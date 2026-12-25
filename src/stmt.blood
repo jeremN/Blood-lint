@@ -1,0 +1,817 @@
+/// Statements, functions, classes and modules.
+namespace bloodlint
+
+pub fn parse(move src: Vec<u8>, opts: Options) -> Ast fails { SyntaxError } {
+    let start: u64 = if std.bytes.starts_with(src, b"\xEF\xBB\xBF") { 3 } else { 0 }
+    let hashbang: Vec<Comment> = []
+    if peek(src, start) == '#' && peek(src, start + 1) == '!' {
+        let end = line_end(src, start)
+        hashbang.push(Comment { start: start.to_u32(), end: end.to_u32(), block: false })
+        start = end
+    }
+    let n = src.len()
+    let p = Parser {
+        src: move src, opts, lx: Lexer { at: start, comments: move hashbang, html: !opts.module && !opts.ts },
+        tok: Tok { kind: .Eof, start: 0, end: 0 }, w: .None, prev_end: 0,
+        nodes: Vec.with_capacity(n / 6 + 16), lists: Vec.with_capacity(n / 12 + 16), toks: Vec.with_capacity(n / 4 + 16),
+        in_async: opts.module, in_generator: false, no_in: false, cover: false, consequent: false,
+        no_conditional_type: false, ambient: false, depth: 0,
+    }
+    p.nodes.push(Node { kind: .None, start: 0, end: 0 })
+    p.lists.push(0)
+    p.load()?
+    let first = p.tok.start
+    let body = p.statements(true)?
+    if !p.at(.Eof) { fail p.fault("Unexpected token") }
+    let l = p.list(body)
+    let root = p.add(.Program, first, a: l)
+    if body.len() == 0 { p.nodes[root.to_u64()].end = p.tok.end }
+    let Parser { src, lx, nodes, lists, toks, .. } = move p
+    let Lexer { comments, .. } = move lx
+    let t = Ast { src: move src, nodes: move nodes, lists: move lists, toks: move toks, comments: move comments, root }
+    t.link()
+    t
+}
+
+/// Statements up to `}` or the end of the file, with a leading run of directives marked.
+pub fn Parser.statements(mut p: Parser, directives: bool) -> Vec<u32> fails { SyntaxError } {
+    let out: Vec<u32> = []
+    let prologue = directives
+    while !p.at(.RBrace) && !p.at(.Eof) {
+        let is_str = p.at(.Str)
+        let n = p.statement()?
+        if prologue {
+            let x = p.nodes[n.to_u64()]
+            prologue = is_str && x.kind == .ExpressionStatement && p.kind(x.a) == .StringLit
+            if prologue { p.nodes[n.to_u64()].flags |= DIRECTIVE }
+        }
+        out.push(n)
+    }
+    out
+}
+
+pub fn Parser.block(mut p: Parser) -> u32 fails { SyntaxError } {
+    let s = p.tok.start
+    p.expect(.LBrace)?
+    let body = p.statements(false)?
+    p.expect(.RBrace)?
+    let l = p.list(body)
+    p.add(.BlockStatement, s, a: l)
+}
+
+pub fn Parser.function_body(mut p: Parser) -> u32 fails { SyntaxError } {
+    let (no_in, cover, cons) = (p.no_in, p.cover, p.consequent)
+    p.no_in = false
+    p.cover = false
+    p.consequent = false
+    let s = p.tok.start
+    p.expect(.LBrace)?
+    let body = p.statements(true)?
+    p.no_in = no_in
+    p.cover = cover
+    p.consequent = cons
+    p.expect(.RBrace)?
+    let l = p.list(body)
+    p.add(.BlockStatement, s, a: l)
+}
+
+pub fn Parser.statement(mut p: Parser) -> u32 fails { SyntaxError } {
+    p.enter()?
+    let n = p.statement_inner()?
+    p.depth -= 1
+    n
+}
+
+priv fn Parser.paren_expr(mut p: Parser) -> u32 fails { SyntaxError } {
+    p.expect(.LParen)?
+    let e = p.fresh_expr()?
+    p.expect(.RParen)?
+    e
+}
+
+priv fn Parser.statement_inner(mut p: Parser) -> u32 fails { SyntaxError } {
+    let s = p.tok.start
+    match p.tok.kind {
+        .LBrace => return p.block()?,
+        .Semi => { p.advance()?; return p.leaf(.EmptyStatement, s) }
+        .At => {
+            let decos = p.decorators()?
+            if p.w == .Export { return p.export(move decos)? }
+            let flags: u32 = 0
+            if p.w == .Abstract { p.advance()?; flags = ABSTRACT }
+            return p.class(s, true, move decos, flags)?
+        }
+        .Name => (),
+        _ => return p.expression_statement()?,
+    }
+    match p.w {
+        .Var => {
+            let d = p.variables(0)?
+            p.semicolon()?
+            p.nodes[d.to_u64()].end = p.prev_end
+            d
+        }
+        .Const => {
+            let (_, w) = p.peek()?
+            if w == .Enum && p.opts.ts {
+                p.advance()?
+                return p.ts_enum(s, CONST)?
+            }
+            let d = p.variables(CONST)?
+            p.semicolon()?
+            p.nodes[d.to_u64()].end = p.prev_end
+            d
+        }
+        .Let | .Using | .Await => {
+            if p.lexical_kind()? is .Some(flags) {
+                let d = p.variables(flags)?
+                p.semicolon()?
+                p.nodes[d.to_u64()].end = p.prev_end
+                return d
+            }
+            p.expression_statement()?
+        }
+        .Function => p.function(s, true, 0)?,
+        .Async => {
+            let (t, w) = p.peek()?
+            if w == .Function && !t.nl {
+                p.advance()?
+                return p.function(s, true, ASYNC)?
+            }
+            p.expression_statement()?
+        }
+        .Class => p.class(s, true, [], 0)?,
+        .If => {
+            p.advance()?
+            let c = p.paren_expr()?
+            let yes = p.statement()?
+            let no: u32 = if p.eat_word(.Else)? { p.statement()? } else { 0 }
+            p.add(.IfStatement, s, a: c, b: yes, c: no)
+        }
+        .For => p.for_statement()?,
+        .While => {
+            p.advance()?
+            let c = p.paren_expr()?
+            let body = p.statement()?
+            p.add(.WhileStatement, s, a: c, b: body)
+        }
+        .Do => {
+            p.advance()?
+            let body = p.statement()?
+            p.expect_word(.While)?
+            let c = p.paren_expr()?
+            let _ = p.eat(.Semi)?
+            p.add(.DoWhileStatement, s, a: body, b: c)
+        }
+        .Return | .Throw => {
+            let k: K = if p.w == .Return { .ReturnStatement } else { .ThrowStatement }
+            p.advance()?
+            let arg: u32 = 0
+            if !p.at(.Semi) && !p.at(.RBrace) && !p.at(.Eof) && !p.tok.nl { arg = p.fresh_expr()? }
+            if arg == 0 && k == .ThrowStatement { fail p.fault("Illegal newline after throw") }
+            p.semicolon()?
+            p.add(k, s, a: arg)
+        }
+        .Break | .Continue => {
+            let k: K = if p.w == .Break { .BreakStatement } else { .ContinueStatement }
+            p.advance()?
+            let label: u32 = if p.is_ident() && !p.tok.nl { p.name()? } else { 0 }
+            p.semicolon()?
+            p.add(k, s, a: label)
+        }
+        .Switch => p.switch()?,
+        .Try => {
+            p.advance()?
+            let block = p.block()?
+            let handler: u32 = 0
+            let hs = p.tok.start
+            if p.eat_word(.Catch)? {
+                let param: u32 = 0
+                if p.eat(.LParen)? {
+                    param = p.binding(true)?
+                    p.expect(.RParen)?
+                }
+                let body = p.block()?
+                handler = p.add(.CatchClause, hs, a: param, b: body)
+            }
+            let fin: u32 = if p.eat_word(.Finally)? { p.block()? } else { 0 }
+            if handler == 0 && fin == 0 { fail p.fault("Missing catch or finally clause") }
+            p.add(.TryStatement, s, a: block, b: handler, c: fin)
+        }
+        .With => {
+            p.advance()?
+            let o = p.paren_expr()?
+            let body = p.statement()?
+            p.add(.WithStatement, s, a: o, b: body)
+        }
+        .Debugger => {
+            p.advance()?
+            p.semicolon()?
+            p.leaf(.DebuggerStatement, s)
+        }
+        .Import => {
+            let (t, _) = p.peek()?
+            if t.kind == .LParen || t.kind == .Dot { return p.expression_statement()? }
+            p.import()?
+        }
+        .Export => p.export([])?,
+        _ => {
+            if p.opts.ts && p.ts_statement(s, 0)? is .Some(n) { return n }
+            p.expression_statement()?
+        }
+    }
+}
+
+priv fn Parser.expression_statement(mut p: Parser) -> u32 fails { SyntaxError } {
+    let s = p.tok.start
+    let named = p.is_ident()
+    let e = p.fresh_expr()?
+    if named && p.at(.Colon) && p.kind(e) == .Identifier && p.toks[p.toks.len() - 1].start == s {
+        p.advance()?
+        let body = p.statement()?
+        return p.add(.LabeledStatement, s, a: e, b: body)
+    }
+    p.semicolon()?
+    p.add(.ExpressionStatement, s, a: e)
+}
+
+/// The flags of a `let`, `using` or `await using` declaration starting here, or `.None`.
+priv fn Parser.lexical_kind(mut p: Parser) -> Option<u32> fails { SyntaxError } {
+    let (t, w) = p.peek()?
+    match p.w {
+        .Let => {
+            let name = t.kind == .Name && !(w == .In || w == .Instanceof || w == .Of && t.nl)
+            if t.kind == .LBrack || t.kind == .LBrace || name { .Some(LET) } else { .None }
+        }
+        .Using => if t.kind == .Name && !t.nl && !w.is_reserved() && w != .Of && w != .As && w != .Satisfies { .Some(USING) } else { .None },
+        .Await => {
+            if w != .Using || t.nl || !p.in_async { return .None }
+            let m = p.mark()
+            p.advance()?
+            let (u, uw) = p.peek()?
+            p.reset(m)
+            if u.kind == .Name && !u.nl && !uw.is_reserved() { .Some(USING | ASYNC) } else { .None }
+        }
+        _ => .None,
+    }
+}
+
+/// A `var`, `let`, `const` or `using` declaration, without its semicolon.
+priv fn Parser.variables(mut p: Parser, flags: u32) -> u32 fails { SyntaxError } {
+    let s = p.tok.start
+    if flags & ASYNC != 0 { p.advance()? }
+    p.advance()?
+    let out: Vec<u32> = []
+    loop {
+        let ds = p.tok.start
+        let id = p.binding_target()?
+        let df: u32 = 0
+        if p.opts.ts && p.at(.Bang) {
+            p.advance()?
+            df = DEFINITE
+        }
+        if p.opts.ts && p.at(.Colon) {
+            let ty = p.type_annotation()?
+            p.annotate(id, ty)
+        }
+        let init: u32 = if p.eat(.Eq)? { p.assign()? } else { 0 }
+        out.push(p.add(.VariableDeclarator, ds, a: id, b: init, flags: df))
+        if !p.eat(.Comma)? { break }
+    }
+    let l = p.list(out)
+    p.add(.VariableDeclaration, s, a: l, flags: flags)
+}
+
+priv fn Parser.for_statement(mut p: Parser) -> u32 fails { SyntaxError } {
+    let s = p.tok.start
+    p.advance()?
+    let flags: u32 = if p.eat_word(.Await)? { ASYNC } else { 0 }
+    p.expect(.LParen)?
+    let init: u32 = 0
+    if !p.at(.Semi) {
+        let no_in = p.no_in
+        p.no_in = true
+        let decl: Option<u32> = match p.w {
+            .Var => .Some(0),
+            .Const => .Some(CONST),
+            .Let | .Using | .Await => p.lexical_kind()?,
+            _ => .None,
+        }
+        let async_of = p.w == .Async
+        if decl is .Some(k) { init = p.variables(k)? } else { init = p.expr()? }
+        p.no_in = no_in
+        if p.w == .Of || p.w == .In {
+            let of = p.w == .Of
+            if of && async_of && flags == 0 && p.kind(init) == .Identifier { fail p.fault("Unexpected token") }
+            if decl is .None {
+                p.to_pattern(init, false)?
+                p.check_target(init)?
+            }
+            p.advance()?
+            let right = if of { p.fresh_assign()? } else { p.fresh_expr()? }
+            p.expect(.RParen)?
+            let body = p.statement()?
+            return p.add(if of { .ForOfStatement } else { .ForInStatement }, s, a: init, b: right, c: body, flags: flags)
+        }
+    }
+    p.expect(.Semi)?
+    let cond: u32 = if p.at(.Semi) { 0 } else { p.fresh_expr()? }
+    p.expect(.Semi)?
+    let step: u32 = if p.at(.RParen) { 0 } else { p.fresh_expr()? }
+    p.expect(.RParen)?
+    let body = p.statement()?
+    p.add(.ForStatement, s, a: init, b: cond, c: step, d: body)
+}
+
+priv fn Parser.switch(mut p: Parser) -> u32 fails { SyntaxError } {
+    let s = p.tok.start
+    p.advance()?
+    let subject = p.paren_expr()?
+    p.expect(.LBrace)?
+    let cases: Vec<u32> = []
+    while !p.at(.RBrace) {
+        let cs = p.tok.start
+        let cond: u32 = 0
+        if p.eat_word(.Case)? { cond = p.fresh_expr()? } else { p.expect_word(.Default)? }
+        p.expect(.Colon)?
+        let body: Vec<u32> = []
+        while !p.at(.RBrace) && !p.at(.Eof) && p.w != .Case && p.w != .Default { body.push(p.statement()?) }
+        let l = p.list(body)
+        cases.push(p.add(.SwitchCase, cs, a: cond, b: l))
+    }
+    p.expect(.RBrace)?
+    let l = p.list(cases)
+    p.add(.SwitchStatement, s, a: subject, b: l)
+}
+
+/// An identifier or destructuring pattern, without annotation or default.
+pub fn Parser.binding_target(mut p: Parser) -> u32 fails { SyntaxError } {
+    let s = p.tok.start
+    if p.at(.LBrack) || p.at(.LBrace) {
+        let e = if p.at(.LBrack) { p.array()? } else { p.object()? }
+        p.to_pattern(e, true)?
+        let _ = s
+        return e
+    }
+    p.name()?
+}
+
+/// A binding with TypeScript's `?` and annotation.
+pub fn Parser.binding(mut p: Parser, annotated: bool) -> u32 fails { SyntaxError } {
+    let id = p.binding_target()?
+    if annotated && p.opts.ts {
+        if p.eat(.Question)? {
+            p.nodes[id.to_u64()].flags |= OPTIONAL
+            p.nodes[id.to_u64()].end = p.prev_end
+        }
+        if p.at(.Colon) {
+            let ty = p.type_annotation()?
+            p.annotate(id, ty)
+        }
+    }
+    id
+}
+
+pub fn Parser.params(mut p: Parser) -> u32 fails { SyntaxError } {
+    p.expect(.LParen)?
+    let out: Vec<u32> = []
+    while !p.at(.RParen) {
+        out.push(p.param()?)
+        if !p.eat(.Comma)? { break }
+    }
+    p.expect(.RParen)?
+    p.list(out)
+}
+
+priv fn Parser.param(mut p: Parser) -> u32 fails { SyntaxError } {
+    let s = p.tok.start
+    let decos = p.decorators()?
+    let mods: u32 = 0
+    while p.opts.ts {
+        let f: u32 = match p.w {
+            .Public => PUBLIC, .Private => PRIVATE, .Protected => PROTECTED, .Readonly => READONLY, .Override => OVERRIDE,
+            _ => 0,
+        }
+        if f == 0 { break }
+        let (t, _) = p.peek()?
+        if t.kind != .Name && t.kind != .LBrace && t.kind != .LBrack { break }
+        p.advance()?
+        mods |= f
+    }
+    let bs = p.tok.start
+    let n: u32 = 0
+    if p.eat(.Ellipsis)? {
+        let arg = p.binding_target()?
+        n = p.add(.RestElement, bs, a: arg)
+        if p.opts.ts && p.at(.Colon) {
+            let ty = p.type_annotation()?
+            p.annotate(n, ty)
+        }
+    } else {
+        n = if p.w == .This && p.opts.ts { p.word_name()? } else { p.binding(false)? }
+        if p.opts.ts {
+            if p.eat(.Question)? {
+                p.nodes[n.to_u64()].flags |= OPTIONAL
+                p.nodes[n.to_u64()].end = p.prev_end
+            }
+            if p.at(.Colon) {
+                let ty = p.type_annotation()?
+                p.annotate(n, ty)
+            }
+        }
+        if p.eat(.Eq)? {
+            let right = p.fresh_assign()?
+            n = p.add(.AssignmentPattern, bs, a: n, b: right)
+        }
+    }
+    let dl = p.list(decos)
+    if mods != 0 { return p.add(.TSParameterProperty, s, a: n, d: dl, flags: mods) }
+    if dl != 0 { p.nodes[n.to_u64()].d = dl }
+    n
+}
+
+/// `function` and what follows; `s` is where a leading `async` began.
+pub fn Parser.function(mut p: Parser, s: u32, decl: bool, base: u32) -> u32 fails { SyntaxError } {
+    p.expect_word(.Function)?
+    let flags = base
+    if p.eat(.Star)? { flags |= GENERATOR }
+    let (a, g) = (p.in_async, p.in_generator)
+    if !decl {
+        p.in_async = flags & ASYNC != 0
+        p.in_generator = flags & GENERATOR != 0
+    }
+    let id: u32 = if p.at(.LParen) || p.at(.Lt) { 0 } else { p.name()? }
+    p.in_async = a
+    p.in_generator = g
+    p.function_rest(s, id, if decl { .FunctionDeclaration } else { .FunctionExpression }, flags)?
+}
+
+/// Type parameters, parameters, return type and body.
+pub fn Parser.function_rest(mut p: Parser, s: u32, id: u32, kind: K, flags: u32) -> u32 fails { SyntaxError } {
+    let (a, g) = (p.in_async, p.in_generator)
+    p.in_async = flags & ASYNC != 0
+    p.in_generator = flags & GENERATOR != 0
+    let tp: u32 = if p.opts.ts && p.at(.Lt) { p.type_params()? } else { 0 }
+    let ps = p.params()?
+    let ret: u32 = if p.opts.ts && p.at(.Colon) { p.return_type()? } else { 0 }
+    let body: u32 = 0
+    let k = kind
+    if p.at(.LBrace) {
+        body = p.function_body()?
+    } else if p.opts.ts {
+        p.semicolon()?
+        k = if kind == .FunctionDeclaration { .TSDeclareFunction } else { .TSEmptyBodyFunctionExpression }
+    } else {
+        fail p.fault("Unexpected token")
+    }
+    p.in_async = a
+    p.in_generator = g
+    let d = p.type_list(tp, ret)
+    p.add(k, s, a: id, b: ps, c: body, d: d, flags: flags)
+}
+
+/// A method's function, which starts at its parameter list.
+pub fn Parser.method(mut p: Parser, flags: u32) -> u32 fails { SyntaxError } {
+    let s = p.tok.start
+    p.function_rest(s, 0, .FunctionExpression, flags)?
+}
+
+pub fn Parser.decorators(mut p: Parser) -> Vec<u32> fails { SyntaxError } {
+    let out: Vec<u32> = []
+    while p.at(.At) {
+        let s = p.tok.start
+        p.advance()?
+        let a = p.in_async
+        let e = p.decorator_expr()?
+        p.in_async = a
+        out.push(p.add(.Decorator, s, a: e))
+    }
+    out
+}
+
+pub fn Parser.class(mut p: Parser, s: u32, decl: bool, move decos: Vec<u32>, flags: u32) -> u32 fails { SyntaxError } {
+    p.expect_word(.Class)?
+    let id: u32 = if p.is_ident() && p.w != .Implements { p.name()? } else { 0 }
+    let tp: u32 = if p.opts.ts && p.at(.Lt) { p.type_params()? } else { 0 }
+    let sup: u32 = 0
+    let sup_args: u32 = 0
+    let extra: Vec<u32> = []
+    if p.eat_word(.Extends)? {
+        sup = p.heritage_expr()?
+        if p.kind(sup) == .TSInstantiationExpression {
+            sup_args = p.nodes[sup.to_u64()].b
+            sup = p.nodes[sup.to_u64()].a
+        } else if p.opts.ts && (p.at(.Lt) || p.at(.Shl)) {
+            // In an expression, a `{` after `>` would have made this `<` a comparison.
+            sup_args = p.type_args()?
+        }
+    }
+    if p.opts.ts && p.eat_word(.Implements)? {
+        loop {
+            extra.push(p.heritage(.TSClassImplements)?)
+            if !p.eat(.Comma)? { break }
+        }
+    }
+    let bs = p.tok.start
+    p.expect(.LBrace)?
+    let members: Vec<u32> = []
+    while !p.at(.RBrace) {
+        if p.eat(.Semi)? { continue }
+        members.push(p.member()?)
+    }
+    p.expect(.RBrace)?
+    let l = p.list(members)
+    let body = p.add(.ClassBody, bs, a: l)
+    let d: u32 = 0
+    if tp != 0 || sup_args != 0 || extra.len() > 0 || decos.len() > 0 {
+        let all: Vec<u32> = [tp, sup_args]
+        for x in extra { all.push(x) }
+        for x in decos { all.push(x) }
+        d = p.list(all)
+    }
+    p.add(if decl { .ClassDeclaration } else { .ClassExpression }, s, a: id, b: sup, c: body, d: d, flags: flags)
+}
+
+priv fn Parser.member(mut p: Parser) -> u32 fails { SyntaxError } {
+    let s = p.tok.start
+    let decos = p.decorators()?
+    let flags: u32 = 0
+    let fn_flags: u32 = 0
+    let accessor = false
+    loop {
+        let f: u32 = match p.w {
+            .Static => STATIC,
+            .Async => ASYNC,
+            .Get => GET,
+            .Set => SET,
+            .Accessor => TAIL,
+            .Declare if p.opts.ts => DECLARE,
+            .Abstract if p.opts.ts => ABSTRACT,
+            .Public if p.opts.ts => PUBLIC,
+            .Private if p.opts.ts => PRIVATE,
+            .Protected if p.opts.ts => PROTECTED,
+            .Readonly if p.opts.ts => READONLY,
+            .Override if p.opts.ts => OVERRIDE,
+            _ => 0,
+        }
+        if f == 0 { break }
+        let (t, _) = p.peek()?
+        if f == STATIC && t.kind == .LBrace {
+            p.advance()?
+            return p.static_block(s)?
+        }
+        if ends_key(t.kind) || (t.nl && (f == ASYNC || f == TAIL || f == DECLARE || f == ABSTRACT)) { break }
+        if (f == GET || f == SET) && t.kind == .Star { break }
+        p.advance()?
+        if f == ASYNC { fn_flags |= ASYNC } else if f == TAIL { accessor = true } else { flags |= f }
+        if f == GET || f == SET || f == ASYNC { break }
+    }
+    if p.eat(.Star)? { fn_flags |= GENERATOR }
+    let dl = p.list(decos)
+    if p.opts.ts && p.at(.LBrack) && fn_flags == 0 && flags & (GET | SET) == 0 {
+        if p.index_signature(s, flags)? is .Some(n) { return n }
+    }
+    let is_ctor = p.w == .Constructor || (p.at(.Str) && p.tok.end - p.tok.start == 13 && std.bytes.eq(p.src[(p.tok.start + 1).to_u64()..(p.tok.end - 1).to_u64()], b"constructor"))
+    let (key, computed) = p.key()?
+    flags |= computed
+    if p.opts.ts && p.eat(.Question)? { flags |= OPTIONAL }
+    if p.at(.LParen) || (p.at(.Lt) && p.opts.ts) {
+        if is_ctor && flags & (STATIC | GET | SET) == 0 && computed == 0 { flags |= CTOR }
+        if flags & (GET | SET | CTOR) == 0 { flags |= METHOD }
+        let f = p.method(fn_flags)?
+        return p.add(.MethodDefinition, s, a: key, b: f, d: dl, flags: flags)
+    }
+    if p.opts.ts && p.at(.Bang) {
+        p.advance()?
+        flags |= DEFINITE
+    }
+    let ty: u32 = if p.opts.ts && p.at(.Colon) { p.type_annotation()? } else { 0 }
+    let v: u32 = 0
+    if p.eat(.Eq)? {
+        let (a, g) = (p.in_async, p.in_generator)
+        p.in_async = false
+        p.in_generator = false
+        v = p.fresh_assign()?
+        p.in_async = a
+        p.in_generator = g
+    }
+    p.semicolon()?
+    p.add(if accessor { .AccessorProperty } else { .PropertyDefinition }, s, a: key, b: v, c: ty, d: dl, flags: flags)
+}
+
+priv fn Parser.static_block(mut p: Parser, s: u32) -> u32 fails { SyntaxError } {
+    let (a, g) = (p.in_async, p.in_generator)
+    p.in_async = false
+    p.in_generator = false
+    p.expect(.LBrace)?
+    let body = p.statements(false)?
+    p.expect(.RBrace)?
+    p.in_async = a
+    p.in_generator = g
+    let l = p.list(body)
+    p.add(.StaticBlock, s, a: l)
+}
+
+/// `with { type: "json" }`, or the older `assert { .. }`.
+priv fn Parser.attributes(mut p: Parser) -> u32 fails { SyntaxError } {
+    if p.w != .With && !(p.w == .Assert && !p.tok.nl) { return 0 }
+    p.advance()?
+    p.expect(.LBrace)?
+    let out: Vec<u32> = []
+    while !p.at(.RBrace) {
+        let s = p.tok.start
+        let k = if p.at(.Str) { p.string()? } else { p.word_name()? }
+        p.expect(.Colon)?
+        let v = p.string()?
+        out.push(p.add(.ImportAttribute, s, a: k, b: v))
+        if !p.eat(.Comma)? { break }
+    }
+    p.expect(.RBrace)?
+    p.list(out)
+}
+
+priv fn Parser.module_name(mut p: Parser) -> u32 fails { SyntaxError } {
+    if p.at(.Str) { p.string()? } else { p.word_name()? }
+}
+
+/// The names in `{ a, type b as c }` of an import (`import`) or export.
+priv fn Parser.specifiers(mut p: Parser, import: bool) -> u32 fails { SyntaxError } {
+    p.expect(.LBrace)?
+    let out: Vec<u32> = []
+    while !p.at(.RBrace) {
+        let s = p.tok.start
+        let flags: u32 = 0
+        if p.opts.ts && p.w == .Type {
+            let (t, w) = p.peek()?
+            // `type as as x` and `type as` import a value; `type as x` too.
+            let modifier = (t.kind == .Name || t.kind == .Str) && w != .As
+            if w == .As {
+                let m = p.mark()
+                p.advance()?
+                p.advance()?
+                let third = p.w
+                let named = p.at(.Name)
+                p.reset(m)
+                modifier = !named || third == .As
+            }
+            if modifier {
+                p.advance()?
+                flags = TYPE_ONLY
+            }
+        }
+        let first = p.module_name()?
+        let second: u32 = 0
+        if p.eat_word(.As)? {
+            second = p.module_name()?
+        } else {
+            let copy = p.nodes[first.to_u64()]
+            second = p.nodes.len().to_u32()
+            p.nodes.push(copy)
+        }
+        out.push(p.add(if import { .ImportSpecifier } else { .ExportSpecifier }, s, a: first, b: second, flags: flags))
+        if !p.eat(.Comma)? { break }
+    }
+    p.expect(.RBrace)?
+    p.list(out)
+}
+
+priv fn Parser.import(mut p: Parser) -> u32 fails { SyntaxError } {
+    let s = p.tok.start
+    p.advance()?
+    if p.at(.Str) {
+        let src = p.string()?
+        let at = p.attributes()?
+        p.semicolon()?
+        return p.add(.ImportDeclaration, s, b: src, c: at)
+    }
+    let flags: u32 = 0
+    let specs: Vec<u32> = []
+    if (p.opts.ts && p.w == .Type) || p.w == .Defer || p.w == .Source {
+        let (t, w) = p.peek()?
+        let from_next = w == .From
+        if from_next {
+            // `import type from from "x"` is type-only; `import type from "x"` imports `type`.
+            let m = p.mark()
+            p.advance()?
+            let (u, uw) = p.peek()?
+            from_next = !(uw == .From || u.kind == .Eq)
+            p.reset(m)
+        }
+        if (t.kind == .Name && !from_next) || t.kind == .LBrace || t.kind == .Star {
+            flags = if p.w == .Type { TYPE_ONLY } else { 0 }
+            p.advance()?
+        }
+    }
+    if p.at(.Name) {
+        let ds = p.tok.start
+        let id = p.name()?
+        if p.opts.ts && p.at(.Eq) { return p.import_equals(s, id, flags)? }
+        specs.push(p.add(.ImportDefaultSpecifier, ds, a: id))
+        if !p.eat(.Comma)? { return p.import_from(s, specs, flags)? }
+    }
+    if p.at(.Star) {
+        let ns = p.tok.start
+        p.advance()?
+        p.expect_word(.As)?
+        let id = p.name()?
+        specs.push(p.add(.ImportNamespaceSpecifier, ns, a: id))
+        return p.import_from(s, specs, flags)?
+    }
+    let named = p.specifiers(true)?
+    for i in 0..p.lists[named.to_u64()] { specs.push(p.lists[(named + 1 + i).to_u64()]) }
+    p.import_from(s, specs, flags)?
+}
+
+priv fn Parser.import_from(mut p: Parser, s: u32, specs: Vec<u32>, flags: u32) -> u32 fails { SyntaxError } {
+    p.expect_word(.From)?
+    let src = p.string()?
+    let at = p.attributes()?
+    p.semicolon()?
+    let l = p.list(specs)
+    p.add(.ImportDeclaration, s, a: l, b: src, c: at, flags: flags)
+}
+
+priv fn Parser.export(mut p: Parser, move decos: Vec<u32>) -> u32 fails { SyntaxError } {
+    let es = p.tok.start
+    p.advance()?
+    if p.eat_word(.Default)? {
+        let ds = p.tok.start
+        let d: u32 = 0
+        if p.at(.At) || decos.len() > 0 {
+            let cs = if p.at(.At) { ds } else { p.tok.start }
+            for x in p.decorators()? { decos.push(x) }
+            let f: u32 = if p.eat_word(.Abstract)? { ABSTRACT } else { 0 }
+            d = p.class(cs, true, move decos, f)?
+        } else if p.w == .Function {
+            d = p.function(ds, true, 0)?
+        } else if p.w == .Class {
+            d = p.class(ds, true, [], 0)?
+        } else {
+            let (t, w) = p.peek()?
+            if p.w == .Async && w == .Function && !t.nl {
+                p.advance()?
+                d = p.function(ds, true, ASYNC)?
+            } else if p.opts.ts && ((p.w == .Abstract && w == .Class) || (p.w == .Interface && t.kind == .Name && !t.nl)) {
+                d = p.ts_statement(ds, 0)? ?? 0
+            } else {
+                d = p.fresh_assign()?
+                p.semicolon()?
+            }
+        }
+        return p.add(.ExportDefaultDeclaration, es, a: d)
+    }
+    if p.opts.ts {
+        if p.at(.Eq) {
+            p.advance()?
+            let e = p.fresh_expr()?
+            p.semicolon()?
+            return p.add(.TSExportAssignment, es, a: e)
+        }
+        if p.w == .As {
+            p.advance()?
+            p.expect_word(.Namespace)?
+            let id = p.name()?
+            p.semicolon()?
+            return p.add(.TSNamespaceExportDeclaration, es, a: id)
+        }
+    }
+    let flags: u32 = 0
+    if p.opts.ts && p.w == .Type {
+        let (t, _) = p.peek()?
+        if t.kind == .LBrace || t.kind == .Star {
+            p.advance()?
+            flags = TYPE_ONLY
+        }
+    }
+    if p.eat(.Star)? {
+        let name: u32 = if p.eat_word(.As)? { p.module_name()? } else { 0 }
+        p.expect_word(.From)?
+        let src = p.string()?
+        let at = p.attributes()?
+        p.semicolon()?
+        return p.add(.ExportAllDeclaration, es, a: name, b: src, c: at, flags: flags)
+    }
+    if p.at(.LBrace) {
+        let specs = p.specifiers(false)?
+        let src: u32 = 0
+        let at: u32 = 0
+        if p.eat_word(.From)? {
+            src = p.string()?
+            at = p.attributes()?
+        }
+        p.semicolon()?
+        return p.add(.ExportNamedDeclaration, es, b: specs, c: src, d: at, flags: flags)
+    }
+    let decl: u32 = 0
+    if decos.len() > 0 || p.at(.At) {
+        let cs = p.tok.start
+        for x in p.decorators()? { decos.push(x) }
+        let f: u32 = if p.eat_word(.Abstract)? { ABSTRACT } else { 0 }
+        decl = p.class(cs, true, move decos, f)?
+    } else {
+        decl = p.statement()?
+    }
+    let k = p.kind(decl)
+    if k == .ExpressionStatement || k == .BlockStatement || k == .EmptyStatement || k == .ImportDeclaration { fail SyntaxError { at: es, msg: "Unexpected token" } }
+    p.add(.ExportNamedDeclaration, es, a: decl, flags: p.nodes[decl.to_u64()].flags & DECLARE)
+}

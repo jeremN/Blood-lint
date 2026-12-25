@@ -1,0 +1,177 @@
+/// JSX elements and fragments.
+namespace bloodlint
+
+/// The element or fragment at `<`. `outer` reads the next token as JavaScript once it closes;
+/// inside another element the text scanner takes over instead.
+pub fn Parser.jsx(mut p: Parser, outer: bool) -> u32 fails { SyntaxError } {
+    let s = p.tok.start
+    p.enter()?
+    p.advance()?
+    if p.at(.Gt) {
+        p.take()
+        let open = p.leaf(.JSXOpeningFragment, s)
+        let kids = p.jsx_children()?
+        let cs = p.tok.start
+        p.expect(.Lt)?
+        p.expect(.Slash)?
+        p.jsx_close(outer)?
+        let close = p.leaf(.JSXClosingFragment, cs)
+        let l = p.list(kids)
+        p.depth -= 1
+        return p.add(.JSXFragment, s, a: open, b: l, c: close)
+    }
+    let name = p.jsx_name()?
+    let ta: u32 = if p.opts.ts && p.at(.Lt) { p.type_args()? } else { 0 }
+    let attrs: Vec<u32> = []
+    while !p.at(.Gt) && !p.at(.Slash) { attrs.push(p.jsx_attribute()?) }
+    let al = p.list(attrs)
+    if p.eat(.Slash)? {
+        p.jsx_close(outer)?
+        let open = p.add(.JSXOpeningElement, s, a: name, b: al, c: ta, flags: SELF_CLOSING)
+        p.depth -= 1
+        return p.add(.JSXElement, s, a: open)
+    }
+    p.take()
+    let open = p.add(.JSXOpeningElement, s, a: name, b: al, c: ta)
+    let kids = p.jsx_children()?
+    let cs = p.tok.start
+    p.expect(.Lt)?
+    p.expect(.Slash)?
+    let cname = p.jsx_name()?
+    if !p.same_name(name, cname) { fail SyntaxError { at: cs, msg: "Expected corresponding JSX closing tag" } }
+    p.jsx_close(outer)?
+    let close = p.add(.JSXClosingElement, cs, a: cname)
+    let l = p.list(kids)
+    p.depth -= 1
+    p.add(.JSXElement, s, a: open, b: l, c: close)
+}
+
+/// Accepts the final `>`. An inner element leaves the lexer right after it, for the text scanner.
+priv fn Parser.jsx_close(mut p: Parser, outer: bool) fails { SyntaxError } {
+    if !p.at(.Gt) {
+        // `<a/>>` or `</a>=`: only the first character is ours.
+        if !(p.tok.kind is .Ge | .Shr | .UShr | .ShrEq | .UShrEq) { fail p.fault("Unexpected token") }
+        p.rescan(.Gt, (p.tok.start + 1).to_u64(), false)
+    }
+    p.take()
+    p.lx.at = p.tok.end.to_u64()
+    if outer { p.load()? }
+}
+
+priv fn Parser.same_name(p: Parser, a: u32, b: u32) -> bool {
+    let (x, y) = (p.nodes[a.to_u64()], p.nodes[b.to_u64()])
+    if x.kind != y.kind { return false }
+    if x.kind == .JSXIdentifier { return std.bytes.eq(p.text(a), p.text(b)) }
+    p.same_name(x.a, y.a) && p.same_name(x.b, y.b)
+}
+
+/// Children up to the `<` of the closing tag, which becomes the current token.
+priv fn Parser.jsx_children(mut p: Parser) -> Vec<u32> fails { SyntaxError } {
+    let out: Vec<u32> = []
+    let n = p.src.len()
+    loop {
+        // The last token was `>` or `}`, and nothing after it has been read yet.
+        let from = p.prev_end.to_u64()
+        let i = from
+        while i < n && p.src[i] != '<' && p.src[i] != '{' { i += 1 }
+        if i >= n { fail SyntaxError { at: from.to_u32(), msg: "Unterminated JSX contents" } }
+        if i > from {
+            p.tok = Tok { kind: .JsxText, start: from.to_u32(), end: i.to_u32() }
+            p.take()
+            out.push(p.leaf(.JSXText, from.to_u32()))
+        }
+        p.lx.at = i
+        p.load()?
+        if p.at(.LBrace) {
+            out.push(p.jsx_container(true)?)
+        } else {
+            if !p.at(.Lt) { p.rescan(.Lt, i + 1, false) }
+            let (t, _) = p.peek()?
+            if t.kind is .Slash | .SlashEq { break }
+            out.push(p.jsx(false)?)
+        }
+    }
+    out
+}
+
+/// `{ .. }` as a child (`child`) or an attribute's value.
+priv fn Parser.jsx_container(mut p: Parser, child: bool) -> u32 fails { SyntaxError } {
+    let s = p.tok.start
+    p.advance()?
+    let kind: K = .JSXExpressionContainer
+    let e: u32 = 0
+    if p.at(.RBrace) {
+        e = p.leaf(.JSXEmptyExpression, s + 1)
+        p.nodes[e.to_u64()].end = p.tok.start
+    } else {
+        if child && p.eat(.Ellipsis)? { kind = .JSXSpreadChild }
+        e = p.fresh_expr()?
+    }
+    if !p.at(.RBrace) { fail p.fault("Unexpected token") }
+    if child {
+        p.take()
+        p.lx.at = p.tok.end.to_u64()
+    } else {
+        p.advance()?
+    }
+    p.add(kind, s, a: e)
+}
+
+/// One JSX identifier, which may hold dashes.
+priv fn Parser.jsx_ident(mut p: Parser) -> u32 fails { SyntaxError } {
+    if !p.at(.Name) { fail p.fault("Unexpected token") }
+    let s = p.tok.start
+    let e = p.tok.end.to_u64()
+    while is_id_part(peek(p.src, e)) || peek(p.src, e) == '-' { e += 1 }
+    p.rescan(.Name, e, false)
+    p.advance()?
+    p.leaf(.JSXIdentifier, s)
+}
+
+priv fn Parser.jsx_name(mut p: Parser) -> u32 fails { SyntaxError } {
+    let s = p.tok.start
+    let n = p.jsx_ident()?
+    if p.eat(.Colon)? {
+        let r = p.jsx_ident()?
+        return p.add(.JSXNamespacedName, s, a: n, b: r)
+    }
+    while p.eat(.Dot)? {
+        let r = p.jsx_ident()?
+        n = p.add(.JSXMemberExpression, s, a: n, b: r)
+    }
+    n
+}
+
+priv fn Parser.jsx_attribute(mut p: Parser) -> u32 fails { SyntaxError } {
+    let s = p.tok.start
+    if p.eat(.LBrace)? {
+        p.expect(.Ellipsis)?
+        let e = p.fresh_assign()?
+        p.expect(.RBrace)?
+        return p.add(.JSXSpreadAttribute, s, a: e)
+    }
+    let n = p.jsx_ident()?
+    if p.eat(.Colon)? {
+        let r = p.jsx_ident()?
+        n = p.add(.JSXNamespacedName, s, a: n, b: r)
+    }
+    if !p.at(.Eq) { return p.add(.JSXAttribute, s, a: n) }
+    p.take()
+    // Attribute strings have no escapes and may span lines, so find their end by hand.
+    let i = p.lx.at
+    while peek(p.src, i) is ' ' | '\t' | '\n' | '\r' { i += 1 }
+    let q = peek(p.src, i)
+    let v: u32 = 0
+    if q == '"' || q == '\'' {
+        let close = p.src.view_of().find_byte(i + 1, p.src.len(), q)
+        if close >= p.src.len() { fail SyntaxError { at: i.to_u32(), msg: "Unterminated string constant" } }
+        p.tok = Tok { kind: .Str, start: i.to_u32(), end: (close + 1).to_u32() }
+        p.lx.at = close + 1
+        p.advance()?
+        v = p.leaf(.StringLit, i.to_u32())
+    } else {
+        p.load()?
+        v = if p.at(.LBrace) { p.jsx_container(false)? } else if p.at(.Lt) { p.jsx(true)? } else { fail p.fault("Unexpected token") }
+    }
+    p.add(.JSXAttribute, s, a: n, b: v)
+}

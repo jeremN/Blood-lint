@@ -1,0 +1,129 @@
+/// Reserved and contextual words, looked up once per identifier token.
+namespace bloodlint
+
+@derive(Copy, Eq, Show)
+pub enum W {
+    None,
+    Break, Case, Catch, Class, Const, Continue, Debugger, Default, Delete, Do, Else, Enum, Export, Extends, False,
+    Finally, For, Function, If, Import, In, Instanceof, New, Null, Return, Super, Switch, This, Throw, True, Try,
+    Typeof, Var, Void, While, With,
+    // Contextual from here on: usable as identifiers.
+    Let, Static, Yield, Await, Async, Of, Get, Set, As, Satisfies, Type, Interface, Namespace, Module, Declare,
+    Abstract, Public, Private, Protected, Readonly, Override, Keyof, Unique, Infer, Is, Asserts, Accessor, Using,
+    From, Out, Global, Any, Unknown, Never, String, Number, Boolean, Symbol, Object, Bigint, Undefined, Intrinsic,
+    Implements, Require, Constructor, Target, Meta, Assert, Defer, Source,
+}
+
+pub fn W.is_reserved(w: W) -> bool {
+    match w {
+        .Break | .Case | .Catch | .Class | .Const | .Continue | .Debugger | .Default | .Delete | .Do | .Else | .Enum
+        | .Export | .Extends | .False | .Finally | .For | .Function | .If | .Import | .In | .Instanceof | .New
+        | .Null | .Return | .Super | .Switch | .This | .Throw | .True | .Try | .Typeof | .Var | .Void | .While
+        | .With => true,
+        _ => false,
+    }
+}
+
+priv fn pick(s: [u8], text: [u8], w: W) -> W { if std.bytes.eq(s, text) { w } else { .None } }
+
+pub fn word(s: [u8]) -> W {
+    if s.len() < 2 || s.len() > 11 { return .None }
+    let c = s[1]
+    match s[0] {
+        'a' => match s.len() {
+            2 => pick(s, b"as", .As),
+            3 => pick(s, b"any", .Any),
+            5 => if c == 'w' { pick(s, b"await", .Await) } else { pick(s, b"async", .Async) },
+            6 => pick(s, b"assert", .Assert),
+            7 => pick(s, b"asserts", .Asserts),
+            8 => if c == 'b' { pick(s, b"abstract", .Abstract) } else { pick(s, b"accessor", .Accessor) },
+            _ => .None,
+        },
+        'b' => if c == 'r' { pick(s, b"break", .Break) } else if c == 'o' { pick(s, b"boolean", .Boolean) } else { pick(s, b"bigint", .Bigint) },
+        'c' => match s.len() {
+            4 => pick(s, b"case", .Case),
+            5 => if c == 'o' { pick(s, b"const", .Const) } else if c == 'l' { pick(s, b"class", .Class) } else { pick(s, b"catch", .Catch) },
+            8 => pick(s, b"continue", .Continue),
+            11 => pick(s, b"constructor", .Constructor),
+            _ => .None,
+        },
+        'd' => match s.len() {
+            2 => pick(s, b"do", .Do),
+            5 => pick(s, b"defer", .Defer),
+            6 => pick(s, b"delete", .Delete),
+            7 => if s[2] == 'f' { pick(s, b"default", .Default) } else { pick(s, b"declare", .Declare) },
+            8 => pick(s, b"debugger", .Debugger),
+            _ => .None,
+        },
+        'e' => match s.len() {
+            4 => if c == 'l' { pick(s, b"else", .Else) } else { pick(s, b"enum", .Enum) },
+            6 => pick(s, b"export", .Export),
+            7 => pick(s, b"extends", .Extends),
+            _ => .None,
+        },
+        'f' => match s.len() {
+            3 => pick(s, b"for", .For),
+            4 => pick(s, b"from", .From),
+            5 => pick(s, b"false", .False),
+            7 => pick(s, b"finally", .Finally),
+            8 => pick(s, b"function", .Function),
+            _ => .None,
+        },
+        'g' => if s.len() == 3 { pick(s, b"get", .Get) } else { pick(s, b"global", .Global) },
+        'i' => match s.len() {
+            2 => if c == 'f' { .If } else if c == 'n' { .In } else if c == 's' { .Is } else { .None },
+            5 => pick(s, b"infer", .Infer),
+            6 => pick(s, b"import", .Import),
+            9 => if s[2] == 't' { pick(s, b"interface", .Interface) } else { pick(s, b"intrinsic", .Intrinsic) },
+            10 => if c == 'm' { pick(s, b"implements", .Implements) } else { pick(s, b"instanceof", .Instanceof) },
+            _ => .None,
+        },
+        'k' => pick(s, b"keyof", .Keyof),
+        'l' => pick(s, b"let", .Let),
+        'm' => if s.len() == 4 { pick(s, b"meta", .Meta) } else { pick(s, b"module", .Module) },
+        'n' => match s.len() {
+            3 => pick(s, b"new", .New),
+            4 => pick(s, b"null", .Null),
+            5 => pick(s, b"never", .Never),
+            6 => pick(s, b"number", .Number),
+            9 => pick(s, b"namespace", .Namespace),
+            _ => .None,
+        },
+        'o' => match s.len() {
+            2 => pick(s, b"of", .Of),
+            3 => pick(s, b"out", .Out),
+            6 => pick(s, b"object", .Object),
+            8 => pick(s, b"override", .Override),
+            _ => .None,
+        },
+        'p' => if c == 'u' { pick(s, b"public", .Public) } else if s.len() == 7 { pick(s, b"private", .Private) } else { pick(s, b"protected", .Protected) },
+        'r' => if s.len() == 6 { pick(s, b"return", .Return) } else if s.len() == 7 { pick(s, b"require", .Require) } else { pick(s, b"readonly", .Readonly) },
+        's' => match s.len() {
+            3 => pick(s, b"set", .Set),
+            5 => pick(s, b"super", .Super),
+            6 => if c == 'w' { pick(s, b"switch", .Switch) } else if c == 'y' { pick(s, b"symbol", .Symbol) }
+                else if c == 'o' { pick(s, b"source", .Source) } else if s[2] == 'a' { pick(s, b"static", .Static) }
+                else { pick(s, b"string", .String) },
+            9 => pick(s, b"satisfies", .Satisfies),
+            _ => .None,
+        },
+        't' => match s.len() {
+            3 => pick(s, b"try", .Try),
+            4 => if c == 'h' { pick(s, b"this", .This) } else if c == 'r' { pick(s, b"true", .True) } else { pick(s, b"type", .Type) },
+            5 => pick(s, b"throw", .Throw),
+            6 => if c == 'y' { pick(s, b"typeof", .Typeof) } else { pick(s, b"target", .Target) },
+            _ => .None,
+        },
+        'u' => match s.len() {
+            5 => pick(s, b"using", .Using),
+            6 => pick(s, b"unique", .Unique),
+            7 => pick(s, b"unknown", .Unknown),
+            9 => pick(s, b"undefined", .Undefined),
+            _ => .None,
+        },
+        'v' => if s.len() == 3 { pick(s, b"var", .Var) } else { pick(s, b"void", .Void) },
+        'w' => if s.len() == 5 { pick(s, b"while", .While) } else { pick(s, b"with", .With) },
+        'y' => pick(s, b"yield", .Yield),
+        _ => .None,
+    }
+}

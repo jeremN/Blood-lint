@@ -1,0 +1,7 @@
+/// bloodlint: a JavaScript and TypeScript linter.
+Package {
+    name: "bloodlint"
+    version: "0.1.0"
+    src: "src"
+    entry: "bloodlint.main"
+}

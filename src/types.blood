@@ -1,0 +1,695 @@
+/// TypeScript's types and type-level declarations.
+namespace bloodlint
+
+/// Accepts one `>`, splitting tokens such as `>>` and `>=`.
+pub fn Parser.expect_gt(mut p: Parser) fails { SyntaxError } {
+    if p.tok.kind is .Ge | .Shr | .UShr | .ShrEq | .UShrEq { p.rescan(.Gt, (p.tok.start + 1).to_u64(), false) }
+    p.expect(.Gt)?
+}
+
+pub fn Parser.at_gt(p: Parser) -> bool { p.tok.kind is .Gt | .Ge | .Shr | .UShr | .ShrEq | .UShrEq }
+
+/// `: type`, colon included in the node.
+pub fn Parser.type_annotation(mut p: Parser) -> u32 fails { SyntaxError } {
+    let s = p.tok.start
+    p.expect(.Colon)?
+    let t = p.ts_type()?
+    p.add(.TSTypeAnnotation, s, a: t)
+}
+
+/// `: type` where the type may be a predicate such as `x is string`.
+pub fn Parser.return_type(mut p: Parser) -> u32 fails { SyntaxError } {
+    let s = p.tok.start
+    p.expect(.Colon)?
+    let t = p.type_or_predicate()?
+    p.add(.TSTypeAnnotation, s, a: t)
+}
+
+priv fn Parser.type_or_predicate(mut p: Parser) -> u32 fails { SyntaxError } {
+    let s = p.tok.start
+    if p.at(.Name) {
+        let (t, w) = p.peek()?
+        if p.w == .Asserts && !t.nl && (w == .This || t.kind == .Name && !w.is_reserved() && w != .Is) {
+            p.advance()?
+            let name = p.predicate_name()?
+            let ty: u32 = if p.eat_word(.Is)? { p.wrapped_type()? } else { 0 }
+            return p.add(.TSTypePredicate, s, a: name, b: ty, flags: ASSERTS)
+        }
+        if w == .Is && !t.nl {
+            let name = p.predicate_name()?
+            p.advance()?
+            let ty = p.wrapped_type()?
+            return p.add(.TSTypePredicate, s, a: name, b: ty)
+        }
+    }
+    p.ts_type()?
+}
+
+/// A predicate's type, which ESTree wraps in an annotation with no colon.
+priv fn Parser.wrapped_type(mut p: Parser) -> u32 fails { SyntaxError } {
+    let s = p.tok.start
+    let t = p.ts_type()?
+    p.add(.TSTypeAnnotation, s, a: t)
+}
+
+priv fn Parser.predicate_name(mut p: Parser) -> u32 fails { SyntaxError } {
+    let s = p.tok.start
+    if p.eat_word(.This)? { return p.leaf(.TSThisType, s) }
+    p.name()?
+}
+
+pub fn Parser.type_args(mut p: Parser) -> u32 fails { SyntaxError } {
+    let s = p.tok.start
+    if p.at(.Shl) { p.rescan(.Lt, (s + 1).to_u64(), false) }
+    p.expect(.Lt)?
+    let out: Vec<u32> = []
+    while !p.at_gt() {
+        out.push(p.ts_type()?)
+        if !p.eat(.Comma)? { break }
+    }
+    p.expect_gt()?
+    let l = p.list(out)
+    p.add(.TSTypeParameterInstantiation, s, a: l)
+}
+
+pub fn Parser.type_params(mut p: Parser) -> u32 fails { SyntaxError } {
+    let s = p.tok.start
+    p.expect(.Lt)?
+    let out: Vec<u32> = []
+    while !p.at_gt() {
+        let ps = p.tok.start
+        let flags: u32 = 0
+        loop {
+            let f: u32 = match p.w { .Const => CONST, .In => GET, .Out => SET, _ => 0 }
+            if f == 0 { break }
+            let (t, _) = p.peek()?
+            if t.kind != .Name { break }
+            p.advance()?
+            flags |= f
+        }
+        let name = p.name()?
+        let con: u32 = if p.eat_word(.Extends)? { p.ts_type()? } else { 0 }
+        let def: u32 = if p.eat(.Eq)? { p.ts_type()? } else { 0 }
+        out.push(p.add(.TSTypeParameter, ps, a: name, b: con, c: def, flags: flags))
+        if !p.eat(.Comma)? { break }
+    }
+    p.expect_gt()?
+    let l = p.list(out)
+    p.add(.TSTypeParameterDeclaration, s, a: l)
+}
+
+pub fn Parser.ts_type(mut p: Parser) -> u32 fails { SyntaxError } {
+    let s = p.tok.start
+    p.enter()?
+    let t: u32 = 0
+    if p.starts_function_type()? {
+        t = p.function_type(s, .TSFunctionType, 0)?
+    } else if p.w == .New {
+        p.advance()?
+        t = p.function_type(s, .TSConstructorType, 0)?
+    } else {
+        let (_, w) = if p.w == .Abstract { p.peek()? } else { (p.tok, W.None) }
+        if w == .New {
+            p.advance()?
+            p.advance()?
+            t = p.function_type(s, .TSConstructorType, ABSTRACT)?
+        } else {
+            t = p.union_type()?
+        }
+    }
+    if !p.no_conditional_type && p.w == .Extends && !p.tok.nl {
+        p.advance()?
+        p.no_conditional_type = true
+        let ext = p.ts_type()?
+        p.no_conditional_type = false
+        p.expect(.Question)?
+        let yes = p.ts_type()?
+        p.expect(.Colon)?
+        let no = p.ts_type()?
+        t = p.add(.TSConditionalType, s, a: t, b: ext, c: yes, d: no)
+    }
+    p.depth -= 1
+    t
+}
+
+/// Runs a type parse in which conditional types are allowed again, as inside brackets.
+priv fn Parser.inner_type(mut p: Parser) -> u32 fails { SyntaxError } {
+    let was = p.no_conditional_type
+    p.no_conditional_type = false
+    let t = p.ts_type()?
+    p.no_conditional_type = was
+    t
+}
+
+/// Whether `(` or `<` opens a function type instead of a parenthesized type.
+priv fn Parser.starts_function_type(mut p: Parser) -> bool fails { SyntaxError } {
+    if p.at(.Lt) { return true }
+    if !p.at(.LParen) { return false }
+    let m = p.mark()
+    p.advance()?
+    let yes = p.at(.RParen) || p.at(.Ellipsis)
+    if !yes {
+        let ok: bool = try {
+            if p.at(.LBrace) || p.at(.LBrack) { let _ = p.binding_target()? } else { let _ = p.word_name()? }
+            true
+        } catch { SyntaxError { .. } => false }
+        if ok {
+            yes = p.tok.kind is .Colon | .Comma | .Question | .Eq
+            if p.at(.RParen) {
+                p.advance()?
+                yes = p.at(.Arrow)
+            }
+        }
+    }
+    p.reset(m)
+    yes
+}
+
+priv fn Parser.function_type(mut p: Parser, s: u32, kind: K, flags: u32) -> u32 fails { SyntaxError } {
+    let was = p.no_conditional_type
+    p.no_conditional_type = false
+    let tp: u32 = if p.at(.Lt) { p.type_params()? } else { 0 }
+    let ps = p.params()?
+    let rs = p.tok.start
+    p.expect(.Arrow)?
+    // `A extends () => B extends C ? 1 : 2 ? 3 : 4`: the return type takes the first conditional.
+    let r = p.type_or_predicate()?
+    p.no_conditional_type = was
+    let ret = p.add(.TSTypeAnnotation, rs, a: r)
+    let d = p.type_list(tp, 0)
+    p.add(kind, s, b: ps, c: ret, d: d, flags: flags)
+}
+
+priv fn Parser.union_type(mut p: Parser) -> u32 fails { SyntaxError } {
+    let s = p.tok.start
+    let lead = p.eat(.Pipe)?
+    let first = p.intersection_type()?
+    if !lead && !p.at(.Pipe) { return first }
+    let out: Vec<u32> = [first]
+    while p.eat(.Pipe)? { out.push(p.intersection_type()?) }
+    if out.len() == 1 { return first }
+    let l = p.list(out)
+    p.add(.TSUnionType, s, a: l)
+}
+
+priv fn Parser.intersection_type(mut p: Parser) -> u32 fails { SyntaxError } {
+    let s = p.tok.start
+    let lead = p.eat(.Amp)?
+    let first = p.operator_type()?
+    if !lead && !p.at(.Amp) { return first }
+    let out: Vec<u32> = [first]
+    while p.eat(.Amp)? { out.push(p.operator_type()?) }
+    if out.len() == 1 { return first }
+    let l = p.list(out)
+    p.add(.TSIntersectionType, s, a: l)
+}
+
+priv fn Parser.operator_type(mut p: Parser) -> u32 fails { SyntaxError } {
+    let s = p.tok.start
+    // `A | () => B` is an error in tsc, but its parser recovers the same tree.
+    if p.starts_function_type()? { return p.function_type(s, .TSFunctionType, 0)? }
+    let op: T = match p.w { .Keyof => .Keyof, .Unique => .Unique, .Readonly => .Readonly, _ => .Eof }
+    if op != .Eof {
+        let (t, w) = p.peek()?
+        let operand = t.kind is .Name | .LBrace | .LBrack | .LParen | .Str | .Num | .Template | .Minus
+        if operand && !(w is .Extends | .Is) && !(t.nl && t.kind == .LBrack) {
+            p.enter()?
+            p.advance()?
+            let t = p.operator_type()?
+            p.depth -= 1
+            return p.add(.TSTypeOperator, s, a: t, op: op)
+        }
+    }
+    if p.w == .Infer {
+        let (t, _) = p.peek()?
+        if t.kind == .Name {
+            p.advance()?
+            let ps = p.tok.start
+            let name = p.name()?
+            let con: u32 = 0
+            if p.w == .Extends {
+                // `infer U extends X ?` belongs to the conditional unless we're in its extends clause.
+                let m = p.mark()
+                let was = p.no_conditional_type
+                p.advance()?
+                p.no_conditional_type = true
+                con = p.ts_type()?
+                p.no_conditional_type = was
+                if !was && p.at(.Question) {
+                    p.reset(m)
+                    con = 0
+                }
+            }
+            let tp = p.add(.TSTypeParameter, ps, a: name, b: con)
+            return p.add(.TSInferType, s, a: tp)
+        }
+    }
+    let t = p.primary_type()?
+    while !p.tok.nl && p.at(.LBrack) {
+        p.advance()?
+        if p.eat(.RBrack)? {
+            t = p.add(.TSArrayType, s, a: t)
+        } else {
+            let i = p.inner_type()?
+            p.expect(.RBrack)?
+            t = p.add(.TSIndexedAccessType, s, a: t, b: i)
+        }
+    }
+    t
+}
+
+/// `A.B.C` in a type.
+priv fn Parser.entity_name(mut p: Parser) -> u32 fails { SyntaxError } {
+    let s = p.tok.start
+    let n = if p.eat_word(.This)? { p.leaf(.ThisExpression, s) } else { p.name()? }
+    while p.eat(.Dot)? {
+        let r = p.word_name()?
+        n = p.add(.TSQualifiedName, s, a: n, b: r)
+    }
+    n
+}
+
+priv fn Parser.primary_type(mut p: Parser) -> u32 fails { SyntaxError } {
+    let s = p.tok.start
+    match p.tok.kind {
+        .LParen => {
+            p.advance()?
+            let t = p.inner_type()?
+            p.expect(.RParen)?
+            t
+        }
+        .LBrack => p.tuple_type()?,
+        .LBrace => if p.is_mapped_type()? { p.mapped_type()? } else {
+            let l = p.type_members()?
+            p.add(.TSTypeLiteral, s, a: l)
+        },
+        .Str | .Num | .BigInt => {
+            let (k, _) = p.key()?
+            p.add(.TSLiteralType, s, a: k)
+        }
+        .Minus => {
+            p.advance()?
+            let (k, _) = p.key()?
+            let u = p.add(.UnaryExpression, s, a: k, flags: PREFIX, op: .Minus)
+            p.add(.TSLiteralType, s, a: u)
+        }
+        .Template => p.template_type()?,
+        .Name => p.named_type()?,
+        _ => fail p.fault("Unexpected token"),
+    }
+}
+
+priv fn Parser.named_type(mut p: Parser) -> u32 fails { SyntaxError } {
+    let s = p.tok.start
+    match p.w {
+        .Any | .Unknown | .Never | .String | .Number | .Boolean | .Symbol | .Object | .Bigint | .Undefined => {
+            let (t, _) = p.peek()?
+            if t.kind != .Dot {
+                p.advance()?
+                return p.leaf(.TSKeywordType, s)
+            }
+        }
+        .Void => { p.advance()?; return p.leaf(.TSKeywordType, s) }
+        .Null => { p.advance()?; return p.leaf(.TSKeywordType, s) }
+        .This => { p.advance()?; return p.leaf(.TSThisType, s) }
+        .True | .False => {
+            p.advance()?
+            let b = p.leaf(.BoolLit, s)
+            return p.add(.TSLiteralType, s, a: b)
+        }
+        .Typeof => {
+            p.advance()?
+            let name = if p.w == .Import { p.import_type()? } else { p.entity_name()? }
+            let ta: u32 = if !p.tok.nl && p.at(.Lt) { p.type_args()? } else { 0 }
+            return p.add(.TSTypeQuery, s, a: name, b: ta)
+        }
+        .Import => return p.import_type()?,
+        _ => (),
+    }
+    let name = p.entity_name()?
+    let ta: u32 = if !p.tok.nl && (p.at(.Lt) || p.at(.Shl)) { p.type_args()? } else { 0 }
+    p.add(.TSTypeReference, s, a: name, b: ta)
+}
+
+priv fn Parser.import_type(mut p: Parser) -> u32 fails { SyntaxError } {
+    let s = p.tok.start
+    p.advance()?
+    p.expect(.LParen)?
+    let arg = p.string()?
+    let opts: u32 = 0
+    if p.eat(.Comma)? && !p.at(.RParen) {
+        opts = p.fresh_assign()?
+        let _ = p.eat(.Comma)?
+    }
+    p.expect(.RParen)?
+    let q: u32 = 0
+    if p.eat(.Dot)? { q = p.entity_name()? }
+    let ta: u32 = if p.at(.Lt) { p.type_args()? } else { 0 }
+    let d: u32 = if opts == 0 { 0 } else { p.list([opts]) }
+    p.add(.TSImportType, s, a: arg, b: q, c: ta, d: d)
+}
+
+priv fn Parser.template_type(mut p: Parser) -> u32 fails { SyntaxError } {
+    let s = p.tok.start
+    let quasis: Vec<u32> = []
+    let types: Vec<u32> = []
+    loop {
+        if !p.at(.Template) { fail p.fault("Unexpected token") }
+        let (from, tail) = (p.tok.start, p.tok.flag)
+        p.advance()?
+        quasis.push(p.add(.TemplateElement, from, flags: if tail { TAIL } else { 0 }))
+        if tail { break }
+        types.push(p.inner_type()?)
+        p.resume_template()?
+    }
+    let a = p.list(quasis)
+    let b = p.list(types)
+    if types.len() == 0 {
+        let t = p.add(.TemplateLiteral, s, a: a)
+        return p.add(.TSLiteralType, s, a: t)
+    }
+    p.add(.TSTemplateLiteralType, s, a: a, b: b)
+}
+
+priv fn Parser.tuple_type(mut p: Parser) -> u32 fails { SyntaxError } {
+    let s = p.tok.start
+    p.advance()?
+    let was = p.no_conditional_type
+    p.no_conditional_type = false
+    let out: Vec<u32> = []
+    while !p.at(.RBrack) {
+        let es = p.tok.start
+        let rest = p.eat(.Ellipsis)?
+        let ns = p.tok.start
+        let named = false
+        if p.at(.Name) {
+            let m = p.mark()
+            p.advance()?
+            let _ = p.eat(.Question)?
+            named = p.at(.Colon)
+            p.reset(m)
+        }
+        let t: u32 = 0
+        if named {
+            let label = p.word_name()?
+            let f: u32 = if p.eat(.Question)? { OPTIONAL } else { 0 }
+            p.expect(.Colon)?
+            let ty = p.ts_type()?
+            t = p.add(.TSNamedTupleMember, ns, a: label, b: ty, flags: f)
+        } else {
+            t = p.ts_type()?
+            if p.eat(.Question)? { t = p.add(.TSOptionalType, ns, a: t) }
+        }
+        if rest { t = p.add(.TSRestType, es, a: t) }
+        out.push(t)
+        if !p.eat(.Comma)? { break }
+    }
+    p.no_conditional_type = was
+    p.expect(.RBrack)?
+    let l = p.list(out)
+    p.add(.TSTupleType, s, a: l)
+}
+
+priv fn Parser.is_mapped_type(mut p: Parser) -> bool fails { SyntaxError } {
+    let m = p.mark()
+    p.advance()?
+    if p.at(.Plus) || p.at(.Minus) {
+        p.reset(m)
+        return true
+    }
+    if p.w == .Readonly { p.advance()? }
+    let yes = false
+    if p.eat(.LBrack)? && p.at(.Name) {
+        p.advance()?
+        yes = p.w == .In
+    }
+    p.reset(m)
+    yes
+}
+
+priv fn Parser.mapped_type(mut p: Parser) -> u32 fails { SyntaxError } {
+    let s = p.tok.start
+    p.advance()?
+    let was = p.no_conditional_type
+    p.no_conditional_type = false
+    if p.at(.Plus) || p.at(.Minus) { p.advance()? }
+    let _ = p.eat_word(.Readonly)?
+    p.expect(.LBrack)?
+    let key = p.name()?
+    p.expect_word(.In)?
+    let con = p.ts_type()?
+    let name: u32 = if p.eat_word(.As)? { p.ts_type()? } else { 0 }
+    p.expect(.RBrack)?
+    if p.at(.Plus) || p.at(.Minus) { p.advance()? }
+    let f: u32 = if p.eat(.Question)? { OPTIONAL } else { 0 }
+    let ty: u32 = if p.eat(.Colon)? { p.ts_type()? } else { 0 }
+    let _ = p.eat(.Semi)? || p.eat(.Comma)?
+    p.no_conditional_type = was
+    p.expect(.RBrace)?
+    let d: u32 = if ty == 0 { 0 } else { p.list([ty]) }
+    p.add(.TSMappedType, s, a: key, b: con, c: name, d: d, flags: f)
+}
+
+/// `{ .. }` of an interface or type literal, as a list.
+priv fn Parser.type_members(mut p: Parser) -> u32 fails { SyntaxError } {
+    let was = p.no_conditional_type
+    p.no_conditional_type = false
+    p.expect(.LBrace)?
+    let out: Vec<u32> = []
+    while !p.at(.RBrace) { out.push(p.type_member()?) }
+    p.no_conditional_type = was
+    p.expect(.RBrace)?
+    p.list(out)
+}
+
+priv fn Parser.member_end(mut p: Parser) fails { SyntaxError } {
+    if !p.eat(.Comma)? { p.semicolon()? }
+}
+
+priv fn Parser.type_member(mut p: Parser) -> u32 fails { SyntaxError } {
+    let s = p.tok.start
+    if p.at(.LParen) || p.at(.Lt) { return p.signature(s, .TSCallSignatureDeclaration, 0, 0)? }
+    if p.w == .New {
+        let (t, _) = p.peek()?
+        if t.kind == .LParen || t.kind == .Lt {
+            p.advance()?
+            return p.signature(s, .TSConstructSignatureDeclaration, 0, 0)?
+        }
+    }
+    let flags: u32 = 0
+    if p.w == .Readonly {
+        let (t, _) = p.peek()?
+        if !ends_key(t.kind) {
+            p.advance()?
+            flags |= READONLY
+        }
+    }
+    if p.at(.LBrack) && p.index_signature(s, flags)? is .Some(n) { return n }
+    if p.w == .Get || p.w == .Set {
+        let (t, _) = p.peek()?
+        if !ends_key(t.kind) {
+            flags |= if p.w == .Get { GET } else { SET }
+            p.advance()?
+        }
+    }
+    let (key, computed) = p.key()?
+    flags |= computed
+    if p.eat(.Question)? { flags |= OPTIONAL }
+    if p.at(.LParen) || p.at(.Lt) { return p.signature(s, .TSMethodSignature, key, flags)? }
+    let ty: u32 = if p.at(.Colon) { p.type_annotation()? } else { 0 }
+    p.member_end()?
+    p.add(.TSPropertySignature, s, a: key, b: ty, flags: flags)
+}
+
+priv fn Parser.signature(mut p: Parser, s: u32, kind: K, key: u32, flags: u32) -> u32 fails { SyntaxError } {
+    let tp: u32 = if p.at(.Lt) { p.type_params()? } else { 0 }
+    let ps = p.params()?
+    let ret: u32 = if p.at(.Colon) { p.return_type()? } else { 0 }
+    p.member_end()?
+    let d = p.type_list(tp, 0)
+    p.add(kind, s, a: key, b: ps, c: ret, d: d, flags: flags)
+}
+
+/// `[key: string]: T`, or `.None` with nothing consumed when the bracket is a computed key.
+pub fn Parser.index_signature(mut p: Parser, s: u32, flags: u32) -> Option<u32> fails { SyntaxError } {
+    let m = p.mark()
+    p.advance()?
+    let yes = p.at(.Name)
+    if yes {
+        p.advance()?
+        yes = p.at(.Colon)
+    }
+    p.reset(m)
+    if !yes { return .None }
+    p.advance()?
+    let id = p.binding(true)?
+    p.expect(.RBrack)?
+    let ty: u32 = if p.at(.Colon) { p.type_annotation()? } else { 0 }
+    p.member_end()?
+    let l = p.list([id])
+    .Some(p.add(.TSIndexSignature, s, b: l, c: ty, flags: flags))
+}
+
+/// The expression after `extends` in a class, or after `@`.
+pub fn Parser.heritage_expr(mut p: Parser) -> u32 fails { SyntaxError } {
+    let s = p.tok.start
+    let e = p.primary()?
+    p.tail(s, e, true)?
+}
+
+/// `@a.b(c)` or `@(expr)`: nothing after the call belongs to the decorator.
+pub fn Parser.decorator_expr(mut p: Parser) -> u32 fails { SyntaxError } {
+    let s = p.tok.start
+    if p.at(.LParen) { return p.heritage_expr()? }
+    let e = p.word_name()?
+    while p.eat(.Dot)? {
+        let r = if p.at(.Private) { p.private_name()? } else { p.word_name()? }
+        e = p.add(.MemberExpression, s, a: e, b: r)
+    }
+    let ta: u32 = if p.opts.ts && p.at(.Lt) { p.type_args()? } else { 0 }
+    if p.at(.LParen) {
+        let args = p.args()?
+        e = p.add(.CallExpression, s, a: e, b: args, c: ta)
+    }
+    e
+}
+
+/// `A.B<C>` in an `extends` or `implements` list.
+pub fn Parser.heritage(mut p: Parser, kind: K) -> u32 fails { SyntaxError } {
+    let s = p.tok.start
+    let e = p.word_name()?
+    while p.eat(.Dot)? {
+        let r = p.word_name()?
+        e = p.add(.MemberExpression, s, a: e, b: r)
+    }
+    let ta: u32 = if p.at(.Lt) || p.at(.Shl) { p.type_args()? } else { 0 }
+    p.add(kind, s, a: e, b: ta)
+}
+
+/// A TypeScript-only statement, or `.None` with nothing consumed when this isn't one.
+pub fn Parser.ts_statement(mut p: Parser, s: u32, base: u32) -> Option<u32> fails { SyntaxError } {
+    let (t, w) = p.peek()?
+    let named = t.kind == .Name && !t.nl
+    match p.w {
+        .Type if named && !(w is .In | .Instanceof) => .Some(p.type_alias(s, base)?),
+        .Interface if named => .Some(p.interface(s, base)?),
+        .Enum => .Some(p.ts_enum(s, base)?),
+        .Abstract if w == .Class && !t.nl => {
+            p.advance()?
+            .Some(p.class(s, true, [], base | ABSTRACT)?)
+        }
+        .Namespace if named => .Some(p.module(s, base)?),
+        .Module if named || (t.kind == .Str && !t.nl) => .Some(p.module(s, base)?),
+        .Global if t.kind == .LBrace && !t.nl => .Some(p.module(s, base | GLOBAL)?),
+        .Declare if named => {
+            p.advance()?
+            let was = p.ambient
+            p.ambient = true
+            let n: u32 = match p.w {
+                .Function | .Class | .Var | .Let | .Const | .Async => p.statement()?,
+                _ => p.ts_statement(s, DECLARE)? ?? fail p.fault("Unexpected token"),
+            }
+            p.ambient = was
+            p.nodes[n.to_u64()].start = s
+            p.nodes[n.to_u64()].flags |= DECLARE
+            .Some(n)
+        }
+        _ => .None,
+    }
+}
+
+priv fn Parser.type_alias(mut p: Parser, s: u32, flags: u32) -> u32 fails { SyntaxError } {
+    p.advance()?
+    let id = p.name()?
+    let tp: u32 = if p.at(.Lt) { p.type_params()? } else { 0 }
+    p.expect(.Eq)?
+    let ty: u32 = 0
+    let ks = p.tok.start
+    if p.w == .Intrinsic {
+        let (t, _) = p.peek()?
+        if t.nl || t.kind == .Semi || t.kind == .Eof {
+            p.advance()?
+            ty = p.leaf(.TSKeywordType, ks)
+        }
+    }
+    if ty == 0 { ty = p.ts_type()? }
+    p.semicolon()?
+    p.add(.TSTypeAliasDeclaration, s, a: id, b: tp, c: ty, flags: flags)
+}
+
+priv fn Parser.interface(mut p: Parser, s: u32, flags: u32) -> u32 fails { SyntaxError } {
+    p.advance()?
+    let id = p.name()?
+    let tp: u32 = if p.at(.Lt) { p.type_params()? } else { 0 }
+    let ext: Vec<u32> = []
+    if p.eat_word(.Extends)? {
+        loop {
+            ext.push(p.heritage(.TSInterfaceHeritage)?)
+            if !p.eat(.Comma)? { break }
+        }
+    }
+    let bs = p.tok.start
+    let l = p.type_members()?
+    let body = p.add(.TSInterfaceBody, bs, a: l)
+    let el = p.list(ext)
+    p.add(.TSInterfaceDeclaration, s, a: id, b: body, c: tp, d: el, flags: flags)
+}
+
+pub fn Parser.ts_enum(mut p: Parser, s: u32, flags: u32) -> u32 fails { SyntaxError } {
+    p.expect_word(.Enum)?
+    let id = p.name()?
+    let bs = p.tok.start
+    p.expect(.LBrace)?
+    let out: Vec<u32> = []
+    while !p.at(.RBrace) {
+        let ms = p.tok.start
+        let (key, f) = p.key()?
+        let init: u32 = if p.eat(.Eq)? { p.fresh_assign()? } else { 0 }
+        out.push(p.add(.TSEnumMember, ms, a: key, b: init, flags: f))
+        if !p.eat(.Comma)? { break }
+    }
+    p.expect(.RBrace)?
+    let l = p.list(out)
+    let body = p.add(.TSEnumBody, bs, a: l)
+    p.add(.TSEnumDeclaration, s, a: id, b: body, flags: flags)
+}
+
+priv fn Parser.module(mut p: Parser, s: u32, flags: u32) -> u32 fails { SyntaxError } {
+    if flags & GLOBAL == 0 { p.advance()? }
+    let is = p.tok.start
+    let id = if p.at(.Str) { p.string()? } else { p.name()? }
+    while p.eat(.Dot)? {
+        let r = p.word_name()?
+        id = p.add(.TSQualifiedName, is, a: id, b: r)
+    }
+    let body: u32 = 0
+    let bs = p.tok.start
+    if p.eat(.LBrace)? {
+        let items = p.statements(false)?
+        p.expect(.RBrace)?
+        let l = p.list(items)
+        body = p.add(.TSModuleBlock, bs, a: l)
+    } else {
+        p.semicolon()?
+    }
+    p.add(.TSModuleDeclaration, s, a: id, b: body, flags: flags)
+}
+
+/// `import a = b.c` or `import a = require("x")`, from the `=`.
+pub fn Parser.import_equals(mut p: Parser, s: u32, id: u32, flags: u32) -> u32 fails { SyntaxError } {
+    p.advance()?
+    let rs = p.tok.start
+    let r: u32 = 0
+    let (t, _) = p.peek()?
+    if p.w == .Require && t.kind == .LParen {
+        p.advance()?
+        p.advance()?
+        let src = p.string()?
+        p.expect(.RParen)?
+        r = p.add(.TSExternalModuleReference, rs, a: src)
+    } else {
+        r = p.entity_name()?
+    }
+    p.semicolon()?
+    p.add(.TSImportEqualsDeclaration, s, a: id, b: r, flags: flags)
+}

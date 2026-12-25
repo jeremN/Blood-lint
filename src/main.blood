@@ -1,0 +1,38 @@
+namespace bloodlint
+
+/// Parses each `[length u32][flags u8][source]` record on stdin and writes its tree, one node per
+/// line, for `test/ast-diff.mjs` to compare with espree and typescript-eslint.
+priv fn dump_trees() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+    let data = input.view_of()
+    let out = std.bytes.Bytes.with_capacity(1 << 20)
+    let at: u64 = 0
+    while at + 5 <= data.len() {
+        let len = data[at].to_u64() | data[at + 1].to_u64() << 8 | data[at + 2].to_u64() << 16 | data[at + 3].to_u64() << 24
+        let f = data[at + 4]
+        let text = std.bytes.Bytes.with_capacity(len)
+        text.push_bytes(data[at + 5..at + 5 + len])
+        at += 5 + len
+        let opts = Options { ts: f & 1 != 0, jsx: f & 2 != 0, module: f & 4 != 0, commonjs: f & 8 != 0 }
+        try { dump_tree(parse(text.into_vec(), opts)?, mut out) } catch {
+            SyntaxError { at, msg } => { out.push_str("!$at $msg\n") }
+        }
+        out.push_str("=\n")
+    }
+    std.sys.Stdio.write_out(out)?
+}
+
+priv fn dump_tree(t: Ast, mut out: std.bytes.Bytes) {
+    let stack: Vec<u32> = [t.root]
+    while (try stack.pop()).ok() is .Some(n) {
+        let x = t.nodes[n.to_u64()]
+        out.push_str("${x.kind} ${x.start} ${x.end}\n")
+        t.children(n, mut stack)
+    }
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.len() > 0 && args[0] == "--dump-trees" { return dump_trees()? }
+    std.sys.Stdio.write_out("bloodlint\n")?
+}

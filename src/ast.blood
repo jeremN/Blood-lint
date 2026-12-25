@@ -1,0 +1,227 @@
+/// The syntax tree: ESTree node kinds in one flat array, linked by index.
+///
+/// Node 0 means "absent". A list is an index into `lists`, where its length comes first; list 0 is
+/// the empty list. Each kind's slots are described next to it, `[x]` marking a list.
+namespace bloodlint
+
+@derive(Copy, Eq, Show)
+pub enum K {
+    None,
+    Program, // [body]
+    ExpressionStatement, // expr
+    BlockStatement, // [body]
+    StaticBlock, // [body]
+    EmptyStatement, DebuggerStatement,
+    WithStatement, // object, body
+    ReturnStatement, ThrowStatement, // arg
+    LabeledStatement, // label, body
+    BreakStatement, ContinueStatement, // label
+    IfStatement, // test, then, else
+    SwitchStatement, // subject, [cases]
+    SwitchCase, // test, [body]
+    TryStatement, // block, handler, finalizer
+    CatchClause, // param, body
+    WhileStatement, // test, body
+    DoWhileStatement, // body, test
+    ForStatement, // init, test, update, body
+    ForInStatement, ForOfStatement, // left, right, body
+    FunctionDeclaration, FunctionExpression, ArrowFunctionExpression, TSDeclareFunction,
+    TSEmptyBodyFunctionExpression, // id, [params], body, [typeParams, returnType]
+    VariableDeclaration, // [declarators]
+    VariableDeclarator, // id, init
+    ClassDeclaration, ClassExpression, // id, super, body, [typeParams, superTypeArgs, implements.., decorators..]
+    ClassBody, // [members]
+    MethodDefinition, PropertyDefinition, AccessorProperty, // key, value, type, [decorators]
+    Identifier, // type, -, -, [decorators]
+    PrivateIdentifier,
+    NumberLit, StringLit, BoolLit, NullLit, RegExpLit, BigIntLit,
+    TemplateLiteral, // [quasis], [exprs]
+    TemplateElement,
+    TaggedTemplateExpression, // tag, quasi, typeArgs
+    ThisExpression, Super,
+    ArrayExpression, ObjectExpression, // [items]
+    Property, // key, value
+    UnaryExpression, UpdateExpression, // arg
+    BinaryExpression, LogicalExpression, AssignmentExpression, // left, right
+    ConditionalExpression, // test, then, else
+    CallExpression, NewExpression, // callee, [args], typeArgs
+    MemberExpression, // object, property
+    ChainExpression, // expr
+    SequenceExpression, // [exprs]
+    SpreadElement, // arg
+    YieldExpression, AwaitExpression, // arg
+    ImportExpression, // source, options
+    MetaProperty, // meta, property
+    ArrayPattern, ObjectPattern, // [items], type, -, [decorators]
+    RestElement, // arg, type, -, [decorators]
+    AssignmentPattern, // left, right, -, [decorators]
+    ImportDeclaration, // [specifiers], source, [attributes]
+    ImportSpecifier, // imported, local
+    ImportDefaultSpecifier, ImportNamespaceSpecifier, // local
+    ImportAttribute, // key, value
+    ExportNamedDeclaration, // declaration, [specifiers], source, [attributes]
+    ExportSpecifier, // local, exported
+    ExportDefaultDeclaration, // declaration
+    ExportAllDeclaration, // exported, source, [attributes]
+    JSXElement, // opening, [children], closing
+    JSXFragment, // opening, [children], closing
+    JSXOpeningElement, // name, [attributes], typeArgs
+    JSXClosingElement, // name
+    JSXOpeningFragment, JSXClosingFragment,
+    JSXAttribute, // name, value
+    JSXSpreadAttribute, JSXExpressionContainer, JSXSpreadChild, // expr
+    JSXEmptyExpression, JSXText, JSXIdentifier,
+    JSXMemberExpression, JSXNamespacedName, // left, right
+    Decorator, // expr
+    TSTypeAnnotation, // type
+    TSKeywordType, TSThisType,
+    TSTypeReference, TSClassImplements, TSInterfaceHeritage, TSTypeQuery, TSInstantiationExpression, // name, typeArgs
+    TSQualifiedName, // left, right
+    TSTypeParameterInstantiation, TSTypeParameterDeclaration, // [params]
+    TSTypeParameter, // name, constraint, default
+    TSUnionType, TSIntersectionType, TSTupleType, TSTypeLiteral, TSInterfaceBody, TSModuleBlock, // [items]
+    TSArrayType, TSOptionalType, TSRestType, TSTypeOperator, TSInferType, TSLiteralType, // type
+    TSNamedTupleMember, // label, type
+    TSFunctionType, TSConstructorType, TSCallSignatureDeclaration, TSConstructSignatureDeclaration,
+    TSMethodSignature, // key, [params], returnType, [typeParams]
+    TSPropertySignature, // key, type
+    TSIndexSignature, // -, [params], type
+    TSIndexedAccessType, // object, index
+    TSConditionalType, // check, extends, then, else
+    TSMappedType, // key, constraint, nameType, type (as a one-item list)
+    TSTemplateLiteralType, // [quasis], [types]
+    TSTypePredicate, // name, type
+    TSImportType, // argument, qualifier, typeArgs, [options]
+    TSAsExpression, TSSatisfiesExpression, // expr, type
+    TSNonNullExpression, // expr
+    TSTypeAssertion, // type, expr
+    TSInterfaceDeclaration, // id, body, typeParams, [extends]
+    TSTypeAliasDeclaration, // id, typeParams, type
+    TSEnumDeclaration, // id, body
+    TSEnumBody, // [members]
+    TSEnumMember, // id, init
+    TSModuleDeclaration, // id, body
+    TSImportEqualsDeclaration, // id, reference
+    TSExternalModuleReference, TSExportAssignment, TSNamespaceExportDeclaration, // expr
+    TSParameterProperty, // param, -, -, [decorators]
+}
+
+pub const ASYNC: u32 = 1
+pub const GENERATOR: u32 = 2
+/// An arrow function whose body is an expression.
+pub const EXPR_BODY: u32 = 4
+pub const COMPUTED: u32 = 8
+pub const OPTIONAL: u32 = 16
+pub const STATIC: u32 = 32
+pub const SHORTHAND: u32 = 64
+pub const METHOD: u32 = 128
+pub const GET: u32 = 256
+pub const SET: u32 = 512
+pub const CTOR: u32 = 1024
+pub const PREFIX: u32 = 2048
+pub const DIRECTIVE: u32 = 4096
+pub const TAIL: u32 = 8192
+pub const LET: u32 = 0x4000
+pub const CONST: u32 = 0x8000
+pub const USING: u32 = 0x10000
+pub const DECLARE: u32 = 0x20000
+pub const TYPE_ONLY: u32 = 0x40000
+pub const ABSTRACT: u32 = 0x80000
+pub const READONLY: u32 = 0x100000
+pub const OVERRIDE: u32 = 0x200000
+pub const PUBLIC: u32 = 0x400000
+pub const PRIVATE: u32 = 0x800000
+pub const PROTECTED: u32 = 0x1000000
+/// The name holds a `\u` escape, so its source text is not its value.
+pub const ESCAPED: u32 = 0x2000000
+pub const DEFINITE: u32 = 0x4000000
+pub const ASSERTS: u32 = 0x8000000
+pub const SELF_CLOSING: u32 = 0x10000000
+pub const GLOBAL: u32 = 0x20000000
+pub const PARENS: u32 = 0x40000000
+
+@derive(Copy)
+pub struct Node {
+    pub kind: K
+    pub op: T = .Eof
+    pub start: u32
+    pub end: u32
+    pub parent: u32 = 0
+    pub a: u32 = 0
+    pub b: u32 = 0
+    pub c: u32 = 0
+    pub d: u32 = 0
+    pub flags: u32 = 0
+}
+
+pub struct Ast {
+    pub src: Vec<u8>
+    pub nodes: Vec<Node>
+    pub lists: Vec<u32>
+    pub toks: Vec<Tok>
+    pub comments: Vec<Comment>
+    pub root: u32
+}
+
+/// Which of a kind's four slots hold lists, as bits 0 to 3; the rest hold nodes.
+pub fn list_slots(k: K) -> u32 {
+    match k {
+        .Program | .BlockStatement | .StaticBlock | .VariableDeclaration | .ClassBody | .ArrayExpression
+        | .ObjectExpression | .SequenceExpression | .TSTypeParameterInstantiation | .TSTypeParameterDeclaration
+        | .TSUnionType | .TSIntersectionType | .TSTupleType | .TSTypeLiteral | .TSInterfaceBody | .TSModuleBlock
+        | .TSEnumBody => 1,
+        .SwitchStatement | .SwitchCase | .CallExpression | .NewExpression | .JSXElement | .JSXFragment
+        | .JSXOpeningElement | .TSIndexSignature => 2,
+        .TemplateLiteral | .TSTemplateLiteralType => 3,
+        .ImportDeclaration => 5,
+        .ExportAllDeclaration => 4,
+        .ClassDeclaration | .ClassExpression | .MethodDefinition | .PropertyDefinition | .AccessorProperty
+        | .Identifier | .RestElement | .AssignmentPattern | .TSParameterProperty | .TSInterfaceDeclaration
+        | .TSMappedType | .TSImportType => 8,
+        .ArrayPattern | .ObjectPattern => 9,
+        .FunctionDeclaration | .FunctionExpression | .ArrowFunctionExpression | .TSDeclareFunction
+        | .TSEmptyBodyFunctionExpression | .TSFunctionType | .TSConstructorType | .TSCallSignatureDeclaration
+        | .TSConstructSignatureDeclaration | .TSMethodSignature => 10,
+        .ExportNamedDeclaration => 10,
+        _ => 0,
+    }
+}
+
+@inline
+pub fn Ast.len_of(t: Ast, list: u32) -> u32 { t.lists[list.to_u64()] }
+
+@inline
+pub fn Ast.item(t: Ast, list: u32, i: u32) -> u32 { t.lists[(list + 1 + i).to_u64()] }
+
+/// Appends the direct children of `n` to `out`, in slot order.
+pub fn Ast.children(t: Ast, n: u32, mut out: Vec<u32>) {
+    let x = t.nodes[n.to_u64()]
+    let lists = list_slots(x.kind)
+    let slots: [u32; 4] = [x.a, x.b, x.c, x.d]
+    for i in 0..4u32 {
+        let v = slots[i.to_u64()]
+        if v == 0 { continue }
+        if (lists >> i) & 1 == 0 {
+            out.push(v)
+        } else {
+            for j in 0..t.len_of(v) {
+                let c = t.item(v, j)
+                if c != 0 { out.push(c) }
+            }
+        }
+    }
+}
+
+/// Fills in every node's parent, starting at the root.
+pub fn Ast.link(mut t: Ast) {
+    let stack: Vec<u32> = [t.root]
+    let kids: Vec<u32> = []
+    while (try stack.pop()).ok() is .Some(n) {
+        kids.clear()
+        t.children(n, mut kids)
+        for k in kids {
+            t.nodes[k.to_u64()].parent = n
+            stack.push(k)
+        }
+    }
+}
