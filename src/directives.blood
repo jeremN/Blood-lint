@@ -40,7 +40,7 @@ pub fn after_word(text: [u8], word: [u8]) -> u64 {
 }
 
 /// Reads the file's `global` and `exported` comments.
-pub fn read_directives(t: Ast, mut globals: Vec<InlineGlobal>, mut exported: Vec<Vec<u8>>) {
+pub fn read_directives(t: Ast, mut globals: Vec<InlineGlobal>, mut exported: Vec<Vec<u8>>, mut bad: Vec<(u32, str)>) {
     for i in 0..t.comments.len() {
         let x = t.comments[i]
         if !x.block { continue }
@@ -81,6 +81,10 @@ pub fn read_directives(t: Ast, mut globals: Vec<InlineGlobal>, mut exported: Vec
                 let v = at
                 while at < names.len() && !is_blank(names[at]) && names[at] != ',' { at += 1 }
                 mode = global_mode(names[v..at])
+                if mode == 1 && !one_of(names[v..at], ["readonly", "readable", "false"]) {
+                    bad.push((i.to_u32(), show(names[v..at])))
+                    continue
+                }
             }
             globals.push(InlineGlobal { name: move name, mode, comment: i.to_u32() })
         }

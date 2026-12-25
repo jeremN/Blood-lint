@@ -18,6 +18,9 @@ pub struct Report {
     pub end_past: Option<u32> = .None
     /// What to do about it, for the rules that come from oxlint.
     pub help: str = ""
+    /// For problems with the file's own configuration comments: the rule they name.
+    pub name: str = ""
+    pub fatal: bool = false
 }
 
 pub struct Out {
@@ -100,6 +103,8 @@ pub struct Cx {
     pub settings: std.json.Value
     pub path: str
     pub inline_globals: Vec<InlineGlobal>
+    /// Inline globals with a setting that isn't one: the comment and the setting.
+    pub bad_globals: Vec<(u32, str)>
     pub exported: Vec<Vec<u8>>
     /// Where each line starts.
     pub lines: Vec<u32>
@@ -199,7 +204,8 @@ pub fn Cx.new(move t: Ast, move s: Scopes, lang: Lang) -> Cx {
     let globals = lang.globals.clone()
     let inline_globals: Vec<InlineGlobal> = []
     let exported = lang.used.clone()
-    read_directives(t, mut inline_globals, mut exported)
+    let bad_globals: Vec<(u32, str)> = []
+    read_directives(t, mut inline_globals, mut exported, mut bad_globals)
     for g in mut inline_globals {
         let since = builtin_since(g.name)
         g.was = globals.lookup(g.name) ?? (if since != 0 && since <= lang.ecma { 1 } else { 0 })
@@ -210,7 +216,7 @@ pub fn Cx.new(move t: Ast, move s: Scopes, lang: Lang) -> Cx {
     let units = if t.src.len() > lines.len() * 256 { Units.new(t.src) } else { Units.few() }
     Cx {
         t: move t, s: move s, ecma: lang.ecma, opts, dts: lang.dts, globals: move globals,
-        envs: lang.envs, svelte: lang.svelte, settings: lang.settings.clone(), path: lang.path.clone(), inline_globals: move inline_globals,
+        envs: lang.envs, svelte: lang.svelte, settings: lang.settings.clone(), path: lang.path.clone(), inline_globals: move inline_globals, bad_globals: move bad_globals,
         exported: move exported, lines: move lines, units: move units, by_kind: move by_kind,
         kind_at: move kind_at, inner_scope: move inner_scope, ref_head: move ref_head, next_ref: move next_ref,
         def_head: move def_head, next_def: move next_def,

@@ -36,6 +36,8 @@ pub struct Config {
     pub ignores: Vec<Glob> = []
     /// Flat configurations only lint what a `files` pattern names, besides plain JavaScript.
     pub flat: bool = false
+    /// The rules Node runs, as the configuration spells them.
+    pub known: Map<str, bool> = []
     /// Rules the configuration names that bloodlint doesn't have.
     pub unknown: Vec<str> = []
     /// Rules the configuration names with another plugin prefix than bloodlint does.
@@ -57,6 +59,8 @@ pub struct Ruleset {
     pub settings: std.json.Value
     pub report_unused: u8
     pub shown: Map<u32, str>
+    /// For flat configurations: report comments that name rules nobody has, as ESLint does.
+    pub known: Option<Map<str, bool>> = .None
 }
 
 /// A rule's name the way bloodlint spells it, whichever plugin prefix it's written with.
@@ -230,6 +234,7 @@ pub fn Config.resolve(cfg: Config, hit: Vec<bool>, rule_count: u64) -> Ruleset {
     for i in 0..rule_count { opts.push(.None) }
     let out = Ruleset {
         active: [], globals: [], envs: 0, ecma: 2026, source_type: .None, jsx: .None, settings: std.json.Value.Null, report_unused: OFF, shown: cfg.shown.clone(),
+        known: if cfg.flat { .Some(cfg.known.clone()) } else { .None },
     }
     for i in 0..cfg.entries.len() {
         if !hit[i] { continue }

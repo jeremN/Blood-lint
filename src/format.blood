@@ -151,7 +151,7 @@ priv fn write_json(files: Vec<Checked>, cwd: str, mut out: std.bytes.Bytes) {
             out.push_str("{\"ruleId\":")
             let name = name_of(m)
             if name == "" { out.push_str("null") } else { push_json(mut out, name) }
-            if name == "" && m.msg.starts_with("Parsing error") {
+            if m.fatal || name == "" && m.msg.starts_with("Parsing error") {
                 fatal += 1
                 out.push_str(",\"fatal\":true")
             }

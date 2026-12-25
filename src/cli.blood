@@ -233,6 +233,7 @@ priv fn run_cli(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sy
         // The launcher's file: `{"base": DIR, "entries": [..]}`.
         let v = read_json(path)?
         if v.get_view("base") is .Some(b) { base = b.as_str() ?? base }
+        if v.get_view("known") is .Some(list) { for i in 0..list.len() { cfg.known.insert((list.at(i) ?? std.json.Value.Null).as_str() ?? "", true) } }
         if v.get_view("entries") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(x) { cfg.add(x, l.index, false) } } }
     } else {
         base = dir_of(full_path(cwd, path))

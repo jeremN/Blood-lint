@@ -100,7 +100,8 @@ export function split(entries, nativeRules, baseDir) {
 		if (e.rules) other.rules = theirs;
 		node.push(other);
 	}
-	return { native: { base: baseDir, entries: native }, node: toNode.size ? node : null, rules: [...toNode] };
+	const known = entries.flatMap((e) => Object.entries(e.plugins ?? {}).flatMap(([prefix, p]) => Object.keys(p?.rules ?? {}).map((r) => `${prefix}/${r}`)));
+	return { native: { base: baseDir, entries: native, known: [...new Set(known)] }, node: toNode.size ? node : null, rules: [...toNode] };
 }
 
 const pick = (x, keys) => Object.fromEntries(keys.filter((k) => x[k] !== undefined).map((k) => [k, x[k]]));

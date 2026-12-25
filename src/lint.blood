@@ -20,6 +20,7 @@ pub struct Message {
     pub help: str = ""
     /// Where it ends, as a byte offset, or `NO`.
     pub end: u32 = NO
+    pub fatal: bool = false
 }
 
 /// A script inside a file, or the whole file.
@@ -44,7 +45,7 @@ pub fn can_lint(path: str) -> bool {
 
 priv fn scripts_of(src: [u8], ext: str, rules: Ruleset) -> Vec<Script> {
     let whole = Script {
-        start: if src.starts_with("\u{FEFF}") { 3 } else { 0 }, end: src.len().to_u32(), ts: ext == "ts" || ext == "mts" || ext == "cts" || ext == "tsx",
+        start: 0, end: src.len().to_u32(), ts: ext == "ts" || ext == "mts" || ext == "cts" || ext == "tsx",
         jsx: ext == "jsx" || ext == "tsx" || ext == "js" || ext == "mjs" || ext == "cjs", module: true,
     }
     if ext == "cjs" { whole.module = false }
@@ -138,8 +139,45 @@ pub fn Linter.new() -> Linter {
     Linter { index: rule_index() }
 }
 
+/// Reports a configuration comment as a whole.
+priv fn Out.comment_problem(mut o: Out, x: Comment, msg: str, name: str, fatal: bool) {
+    o.list.push(Report { rule: NO, start: x.start, end: x.end, msg: msg.clone(), name: name.clone(), fatal })
+}
+
+priv fn Out.unknown_rule(mut o: Out, x: Comment, name: str, known: Option<Map<str, bool>>) {
+    let .Some(k) = known else { return }
+    if k.lookup(name) ?? false { return }
+    let now = replaced_by(name)
+    o.comment_problem(x, if now != "" { "Rule '$name' was removed and replaced by: $now" } else { "Definition for rule '$name' was not found." }, name, false)
+}
+
+/// What took the place of the rules ESLint once had.
+priv fn replaced_by(name: str) -> str {
+    match name {
+        "generator-star" => "generator-star-spacing",
+        "global-strict" => "strict",
+        "no-arrow-condition" => "no-confusing-arrow, no-constant-condition",
+        "no-comma-dangle" => "comma-dangle",
+        "no-empty-class" => "no-empty-character-class",
+        "no-empty-label" => "no-labels",
+        "no-extra-strict" => "strict",
+        "no-reserved-keys" => "quote-props",
+        "no-space-before-semi" => "semi-spacing",
+        "no-wrap-func" => "no-extra-parens",
+        "space-after-function-name" => "space-before-function-paren",
+        "space-after-keywords" => "keyword-spacing",
+        "space-before-function-parentheses" => "space-before-function-paren",
+        "space-before-keywords" => "keyword-spacing",
+        "space-in-brackets" => "object-curly-spacing, array-bracket-spacing, computed-property-spacing",
+        "space-return-throw-case" => "keyword-spacing",
+        "space-unary-word-ops" => "space-unary-ops",
+        "spaced-line-comment" => "spaced-comment",
+        _ => "",
+    }
+}
+
 /// Splits a directive's `a, b` list and looks the rules up; nothing listed means every rule.
-priv fn Linter.names(l: Linter, rest: [u8]) -> Vec<(u32, str)> {
+priv fn Linter.names(l: Linter, x: Comment, rest: [u8], known: Option<Map<str, bool>>, mut problems: Out) -> Vec<(u32, str)> {
     if rest.len() == 0 { return [(NO, "")] }
     let out: Vec<(u32, str)> = []
     let at: u64 = 0
@@ -148,7 +186,15 @@ priv fn Linter.names(l: Linter, rest: [u8]) -> Vec<(u32, str)> {
         while end < rest.len() && rest[end] != ',' { end += 1 }
         let name = trim(rest[at..end])
         if name.len() >= 2 && (name[0] == '"' || name[0] == '\'') && name[name.len() - 1] == name[0] { name = name[1..name.len() - 1] }
-        if name.len() > 0 { out.push((l.index.lookup(canonical(show(name))) ?? NO - 1, show(name))) }
+        if name.len() > 0 {
+            let .Some(rule) = l.index.lookup(canonical(show(name))) else {
+                problems.unknown_rule(x, show(name), known)
+                out.push((NO - 1, show(name)))
+                at = end + 1
+                continue
+            }
+            out.push((rule, show(name)))
+        }
         at = end + 1
     }
     out
@@ -219,8 +265,7 @@ priv fn Linter.run(l: Linter, c: Cx, set: Ruleset, part: bool, mut out: Vec<Mess
     let line_offs: Vec<LineOff> = []
     let inline: Vec<Active> = []
     let off: Vec<u32> = []
-    let bad: Vec<Message> = []
-    l.read_comments(c, mut toggles, mut line_offs, mut inline, mut off, mut bad)
+    l.read_comments(c, set.known, mut toggles, mut line_offs, mut inline, mut off, mut rep)
     let level: Vec<u8> = Vec.filled<u8>(RULES.len(), OFF)
     for a in set.active {
         level[a.rule.to_u64()] = a.level
@@ -276,21 +321,12 @@ priv fn Linter.run(l: Linter, c: Cx, set: Ruleset, part: bool, mut out: Vec<Mess
             end_line += 1
             end_col = x
         }
-        out.push(Message { rule: r.rule, level: level[r.rule.to_u64()], line, col, end_line, end_col, msg: r.msg.clone(), fix: r.fix.clone(), at: r.start, name: set.shown.lookup(r.rule) ?? "", help: r.help.clone(), end: r.end })
-    }
-    let extra = bad.len() > 0
-    for m in move bad {
-        // A bare `eslint-disable` hides these too.
-        let last = NO
-        for i in 0..toggles.len() { if toggles[i].at <= m.at && toggles[i].rule == NO { last = if toggles[i].on { NO } else { i.to_u32() } } }
-        if last == NO { out.push(move m) } else { toggles[last.to_u64()].used = true }
+        out.push(Message { rule: r.rule, level: if r.rule == NO { ERROR } else { level[r.rule.to_u64()] }, line, col, end_line, end_col, msg: r.msg.clone(), fix: r.fix.clone(), at: r.start, name: if r.rule == NO { r.name.clone() } else { set.shown.lookup(r.rule) ?? "" }, help: r.help.clone(), end: r.end, fatal: r.fatal })
     }
     if set.report_unused != OFF {
         let was = out.len()
         c.report_unused(toggles, line_offs, set.report_unused, mut out)
-        if out.len() > was { extra = true }
-    }
-    if extra {
+        if out.len() == was { return }
         let mine: Vec<Message> = []
         for m in out[from..] { mine.push(m.clone()) }
         mine.sort_by { a, b => a.at.cmp(b.at) }
@@ -391,7 +427,10 @@ priv fn is_name_byte(b: u8) -> bool { is_id_part(b) || b == '-' || b == '/' || b
 
 /// Reads the comments that switch rules: `eslint-disable..`, `eslint-enable` and `eslint rule: level`; `oxlint-` and
 /// `bloodlint-` spellings mean the same.
-priv fn Linter.read_comments(l: Linter, c: Cx, mut toggles: Vec<Toggle>, mut line_offs: Vec<LineOff>, mut inline: Vec<Active>, mut off: Vec<u32>, mut bad: Vec<Message>) {
+priv fn Linter.read_comments(l: Linter, c: Cx, known: Option<Map<str, bool>>, mut toggles: Vec<Toggle>, mut line_offs: Vec<LineOff>, mut inline: Vec<Active>, mut off: Vec<u32>, mut out: Out) {
+    if known is .Some(_) {
+        for g in c.bad_globals { out.comment_problem(c.comment(g.0), "'${g.1}' is not a valid configuration for a global (use 'readonly', 'writable', or 'off')", "", true) }
+    }
     for i in 0..c.t.comments.len().to_u32() {
         let x = c.comment(i)
         let text = trim(c.comment_text(i))
@@ -400,26 +439,25 @@ priv fn Linter.read_comments(l: Linter, c: Cx, mut toggles: Vec<Toggle>, mut lin
         let rest = text[if tool < text.len() { tool } else { text.len() }..]
         let word = after_word(rest, "-disable-next-line")
         if word > 0 {
-            for n in l.names(rest[word..]) { line_offs.push(LineOff { line: c.line_of(x.end) + 2, rule: n.0, comment: i, name: n.1.clone() }) }
+            for n in l.names(x, rest[word..], known, mut out) { line_offs.push(LineOff { line: c.line_of(x.end) + 2, rule: n.0, comment: i, name: n.1.clone() }) }
             continue
         }
         word = after_word(rest, "-disable-line")
         if word > 0 {
             // ESLint refuses one that spans lines.
             if c.line_of(x.start) != c.line_of(x.end) {
-                let (line, col) = c.place(x.start)
-                let (end_line, end_col) = c.place(x.end)
-                bad.push(Message { rule: NO, level: ERROR, line, col, end_line, end_col, msg: "eslint-disable-line comment should not span multiple lines.", fix: .None, at: x.start })
+                out.comment_problem(x, "eslint-disable-line comment should not span multiple lines.", "", false)
                 continue
             }
-            for n in l.names(rest[word..]) { line_offs.push(LineOff { line: c.line_of(x.start) + 1, rule: n.0, comment: i, name: n.1.clone() }) }
+            for n in l.names(x, rest[word..], known, mut out) { line_offs.push(LineOff { line: c.line_of(x.start) + 1, rule: n.0, comment: i, name: n.1.clone() }) }
             continue
         }
         if !x.block { continue }
         for on in [false, true] {
             word = after_word(rest, if on { "-enable" } else { "-disable" })
-            if word > 0 { for n in l.names(rest[word..]) { toggles.push(Toggle { at: x.start, on, rule: n.0, comment: i, name: n.1.clone() }) } }
+            if word > 0 { for n in l.names(x, rest[word..], known, mut out) { toggles.push(Toggle { at: x.start, on, rule: n.0, comment: i, name: n.1.clone() }) } }
         }
+        if known is .Some(_) && after_word(rest, "-env") > 0 { out.comment_problem(x, "/* eslint-env */ comments are no longer supported.", "", true) }
         if rest.len() == 0 || !is_blank(rest[0]) { continue }
         let json = std.bytes.Bytes.with_capacity(rest.len() + 8)
         json.push_byte('{')
@@ -428,7 +466,21 @@ priv fn Linter.read_comments(l: Linter, c: Cx, mut toggles: Vec<Toggle>, mut lin
         try {
             if std.json.Value.parse_bytes(json.view_of())? is std.json.Value.Object { keys, values } {
                 for j in 0..keys.len() {
-                    let .Some(rule) = l.index.lookup(canonical(keys[j])) else { continue }
+                    let .Some(rule) = l.index.lookup(canonical(keys[j])) else {
+                        out.unknown_rule(x, keys[j], known)
+                        continue
+                    }
+                    // The last of equal keys counts.
+                    let again = false
+                    for k in j + 1..keys.len() { if keys[k] == keys[j] { again = true } }
+                    if again { continue }
+                    let taken = false
+                    for r in off { if r == rule { taken = true } }
+                    for a in inline { if a.rule == rule { taken = true } }
+                    if taken {
+                        out.comment_problem(x, "Rule \"${keys[j]}\" is already configured by another configuration comment in the preceding code. This configuration is ignored.", "", false)
+                        continue
+                    }
                     let v = values[j]
                     let (level, opts): (Option<u8>, std.json.Value) = if v is std.json.Value.List { items } {
                         let list = std.buf.new<std.json.Value>()
@@ -438,14 +490,18 @@ priv fn Linter.read_comments(l: Linter, c: Cx, mut toggles: Vec<Toggle>, mut lin
                     match level {
                         .Some(n) if n == OFF => off.push(rule),
                         .Some(n) => inline.push(Active { rule, level: n, opts: Opts { v: move opts } }),
-                        .None => {},
+                        .None => {
+                            let parts: Vec<str> = []
+                            if v is std.json.Value.List { items } { for i in 0..items.len() { parts.push(items[i].as_str() ?? std.json.encode(items[i])) } } else { parts.push(v.as_str() ?? std.json.encode(v)) }
+                            let text = std.text.join(parts, ",")
+                            out.comment_problem(x, "Inline configuration for rule \"${keys[j]}\" is invalid:\n\tExpected severity of \"off\", 0, \"warn\", 1, \"error\", or 2. You passed \"$text\".\n", keys[j], false)
+                        },
                     }
                 }
             }
         } catch {
             _ => {
-                let (line, col) = c.place(x.start)
-                bad.push(Message { rule: NO, level: ERROR, line, col, end_line: 0, end_col: 0, msg: "This configuration comment isn't valid.", fix: .None, at: x.start })
+                out.comment_problem(x, "This configuration comment isn't valid.", "", true)
             },
         }
     }
