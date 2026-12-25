@@ -1,0 +1,662 @@
+/// Rules from eslint-plugin-unicorn as oxlint has them, the first third of the alphabet: `catch-error-name` to `filename-case`.
+namespace bloodlint
+
+pub fn unicorn_catch_error_name(c: Cx, o: Opts, mut out: Out) {
+    let name = show(trim_wide(o.text("name", "error")))
+    if !u1_is_name(name) { name = "error" }
+    let ignore: Vec<JsRegex> = []
+    for p in o.names("ignore") { if option_regex(p, "u", mut out) is .Some(re) { ignore.push(move re) } }
+    let free: Vec<u32> = []
+    let looked = false
+    let found: Vec<u32> = []
+    for n in c.all(.CatchClause) {
+        let p = c.n(n).a
+        if p != 0 && c.kind(p) == .Identifier && !u1_error_name(c.name(p), name, ignore) { found.push(p) }
+    }
+    for n in c.all(.CallExpression) {
+        let x = c.n(n)
+        let args = c.len(x.b)
+        if args == 0 || !c.prop_in(x.a, ["catch", "then"]) || c.parens(x.a) != 0 { continue }
+        let f = if c.prop_is(x.a, "catch") { c.item(x.b, 0) } else if args > 1 { c.item(x.b, 1) } else { continue }
+        if !(c.kind(f) is .ArrowFunctionExpression | .FunctionExpression) { continue }
+        let p = c.first_param(f)
+        if p != 0 && !u1_error_name(c.name(p), name, ignore) { found.push(p) }
+    }
+    for p in found {
+        let old = show(c.name(p))
+        let v = u1_param_var(c, p)
+        if v == NO { continue }
+        let uses: Vec<u32> = []
+        for r in c.refs(v) {
+            let i = c.ref_at(r).ident
+            // `var e = 1` in the clause declares another variable.
+            if c.ref_at(r).flags & INIT == 0 && i != p && (uses.len() == 0 || uses[uses.len() - 1] != i) { uses.push(i) }
+        }
+        if old == "_" && uses.len() == 0 { continue }
+        if !looked {
+            looked = true
+            for i in c.all(.Identifier) { if c.t.name_raw(i).starts_with(name) && c.is_free(i) { free.push(i) } }
+        }
+        let new = u1_free_name(c, p, uses, free, name)
+        let end = c.name_end(p)
+        out.span(c.n(p).start, end, "The catch parameter \"$old\" should be named \"$new\"")
+        if uses.len() == 0 {
+            out.replace(c, c.n(p).start, end, new)
+            continue
+        }
+        out.help("Rename `$old` to `$new`")
+        let edits: Vec<Fix> = [Fix { start: c.n(p).start, end, text: new.clone() }]
+        for i in uses {
+            let x = c.n(i)
+            let up = if c.kind(x.parent) == .AssignmentPattern && c.n(x.parent).a == i { c.up(x.parent) } else { x.parent }
+            let short = c.kind(up) == .Property && c.n(up).flags & SHORTHAND != 0
+            edits.push(Fix { start: x.start, end: x.end, text: if short { "$old: $new" } else { new.clone() } })
+        }
+        out.fixes(c, move edits)
+    }
+}
+
+priv fn u1_is_name(name: [u8]) -> bool {
+    if name.len() == 0 || !is_id_start(name[0]) { return false }
+    for b in name { if !is_id_part(b) { return false } }
+    true
+}
+
+/// Whether a parameter's name is the wanted one, ends with it, or is ignored.
+priv fn u1_error_name(old: [u8], name: str, ignore: Vec<JsRegex>) -> bool {
+    let end = old.len()
+    while end > 0 && old[end - 1] == '_' { end -= 1 }
+    let wanted = std.text.lower(name)
+    if old[..end].eq(name) || std.text.lower(show(old[..end])).ends_with(wanted) { return true }
+    if old.starts_with(name) {
+        let rest = old[name.len()..]
+        let plain = true
+        for b in rest { if b != '_' { plain = false } }
+        if plain { return true }
+    }
+    for r in ignore { if r.test(old) { return true } }
+    false
+}
+
+/// The variable a parameter or catch parameter declares, or `NO`.
+priv fn u1_param_var(c: Cx, p: u32) -> u32 {
+    let at = c.up(p)
+    while at != 0 {
+        let s = c.scope_opened(at)
+        if s != NO { return c.var_in(s, c.sym(c.name(p))) }
+        at = c.up(at)
+    }
+    NO
+}
+
+/// The wanted name with as many underscores as keep it clear of other names a parameter and its uses see.
+priv fn u1_free_name(c: Cx, p: u32, uses: Vec<u32>, free: Vec<u32>, name: str) -> str {
+    let owner = c.up(p)
+    while owner != 0 && c.scope_opened(owner) == NO { owner = c.up(owner) }
+    let place = if c.kind(owner) == .CatchClause { c.n(owner).b } else { owner }
+    let new = name.clone()
+    loop {
+        let taken = c.scope_opened(place) != NO && u1_visible(c, c.scope_opened(place), new)
+        if !taken {
+            for i in uses { if c.ref_of(i) != NO && u1_visible(c, c.ref_at(c.ref_of(i)).scope, new) { taken = true; break } }
+        }
+        if !taken {
+            let lo: u64 = 0
+            let hi = free.len()
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                if c.n(free[mid]).start < c.n(owner).start { lo = mid + 1 } else { hi = mid }
+            }
+            while !taken && lo < free.len() && c.n(free[lo]).end <= c.n(owner).end {
+                if c.is_id(free[lo], new) { taken = true }
+                lo += 1
+            }
+        }
+        if !taken { return new }
+        new.push("_")
+    }
+}
+
+/// Whether a name is declared in a scope or one around it.
+pub fn u1_visible(c: Cx, scope: u32, name: str) -> bool {
+    let sym = c.sym(name)
+    if sym == 0 { return false }
+    let s = scope
+    loop {
+        if c.var_in(s, sym) != NO { return true }
+        if s == 0 { return false }
+        s = c.s.scopes[s.to_u64()].up
+    }
+}
+
+pub fn unicorn_consistent_assert(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.ImportDeclaration) {
+        let x = c.n(n)
+        let module = c.str_value(x.b)
+        let plain = one_of(module, ["assert", "node:assert"])
+        if !plain && !one_of(module, ["assert/strict", "node:assert/strict"]) { continue }
+        for s in c.list(x.a) {
+            let y = c.n(s)
+            let local = y.a
+            if y.kind == .ImportNamespaceSpecifier { continue }
+            if y.kind == .ImportSpecifier {
+                if !(c.is_id(y.a, "default") || plain && c.is_id(y.a, "strict")) { continue }
+                local = y.b
+            }
+            for v in c.declared(s) {
+                for r in c.refs(v) {
+                    let i = c.ref_at(r).ident
+                    if i == local || c.kind(i) != .Identifier { continue }
+                    let up = c.n(c.up(i))
+                    let target = if c.parens(i) != 0 { i } else if up.kind == .CallExpression && c.is_bare(up.a, .Identifier) { up.a } else { continue }
+                    let name = show(c.name(target))
+                    out.node(c.n(target), "Inconsistent assert usage.")
+                    out.help("Prefer `$name.ok(...)` over `$name(...)`.")
+                    out.fix(c.n(target).end, c.n(target).end, ".ok")
+                }
+            }
+        }
+    }
+}
+
+pub fn unicorn_consistent_date_clone(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.NewExpression) {
+        let x = c.n(n)
+        if c.len(x.b) != 1 || x.c != 0 || !c.is_name(x.a, "Date") { continue }
+        let call = c.item(x.b, 0)
+        let y = c.n(call)
+        if !c.is_bare(call, .CallExpression) || y.flags & OPTIONAL != 0 || c.len(y.b) != 0 { continue }
+        if !c.is_plain_member(y.a) || !c.is_dot(y.a) || !c.is_id(c.n(y.a).b, "getTime") || c.n(y.a).flags & OPTIONAL != 0 { continue }
+        out.node(y, "Unnecessary `.getTime()` call")
+        out.help("Prefer passing `Date` directly to the constructor when cloning")
+        out.fix(c.with_parens(c.n(y.a).a).1, y.end, "")
+    }
+}
+
+pub fn unicorn_consistent_empty_array_spread(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.ConditionalExpression) {
+        let x = c.n(n)
+        if c.kind(x.parent) != .SpreadElement || c.kind(c.up(x.parent)) != .ArrayExpression { continue }
+        let yes = c.inner(x.b)
+        let no = c.inner(x.c)
+        let text = if c.kind(yes) == .ArrayExpression && c.kind(no) == .StringLit && c.str_value(no).len() == 0 { "[]" }
+            else if c.kind(yes) == .StringLit && c.kind(no) == .ArrayExpression && c.len(c.n(no).a) == 0 { "''" } else { continue }
+        out.node(x, "Prefer consistent types when spreading a ternary in an array literal.")
+        out.replace_help(c, c.n(no).start, c.n(no).end, text)
+    }
+}
+
+pub fn unicorn_consistent_existence_index_check(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.BinaryExpression) {
+        let x = c.n(n)
+        if !(x.op is .Lt | .Gt | .Ge) { continue }
+        let left = c.inner(x.a)
+        let right = c.inner(x.b)
+        if c.kind(left) != .Identifier { continue }
+        let minus = x.op == .Gt
+        if minus {
+            let y = c.n(right)
+            if y.kind != .UnaryExpression || y.op != .Minus || !same(c.text(c.inner(y.a)), "1") { continue }
+        } else if c.kind(right) != .NumberLit || c.num_value(right) != 0.0 { continue }
+        let d = c.declared_by(left)
+        if d == 0 || c.kind(d) != .VariableDeclarator || c.n(c.up(d)).flags & CONST == 0 { continue }
+        let call = c.n(d).b
+        if !c.is_bare(call, .CallExpression) || !c.is_plain_member(c.n(call).a) { continue }
+        if !c.prop_in(c.n(call).a, ["indexOf", "lastIndexOf", "findIndex", "findLastIndex"]) { continue }
+        let new = if x.op == .Lt { "===" } else { "!==" }
+        let old = op_text(x.op)
+        out.node(x, "Prefer `$new -1` over `$old ${if minus { "-1" } else { "0" }}` to check non-existence.")
+        out.help("Replace index check with strict equality check")
+        let k = c.op_token(n)
+        out.fixes(c, [Fix { start: k.start, end: k.end, text: new.clone() }, Fix { start: c.n(right).start, end: c.n(right).end, text: "-1" }])
+    }
+}
+
+pub fn unicorn_consistent_template_literal_escape(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.TemplateLiteral) {
+        if c.kind(c.up(n)) == .TaggedTemplateExpression { continue }
+        for q in c.list(c.n(n).a) {
+            let text = c.chunk(q)
+            let i: u64 = 0
+            while i + 3 <= text.len() {
+                if text[i] != '$' || text[i + 1] != '\\' || text[i + 2] != '{' {
+                    i += 1
+                    continue
+                }
+                let slashes: u64 = 0
+                while slashes < i && text[i - 1 - slashes] == '\\' { slashes += 1 }
+                let from = c.n(q).start + 1 + (i - slashes % 2).to_u32()
+                let to = c.n(q).start + 1 + (i + 3).to_u32()
+                out.span(from, to, "Invalid escape sequence in template literal.")
+                out.help(r"Use '\${' to escape '${' in template literals.")
+                out.fix(from, to, r"\${")
+                i += 3
+            }
+        }
+    }
+}
+
+pub fn unicorn_custom_error_definition(c: Cx, _o: Opts, mut out: Out) {
+    for k in [K.ClassDeclaration, .ClassExpression] {
+        for n in c.all(k) { if c.n(n).b != 0 && u1_extends_error(c, c.n(n).b) { u1_check_error_class(c, n, mut out) } }
+    }
+}
+
+/// Whether a superclass's name is capitalised words ending in `Error`.
+priv fn u1_extends_error(c: Cx, n: u32) -> bool {
+    let at = c.inner(n)
+    let name = if c.kind(at) == .Identifier { c.name(at) } else if c.kind(at) == .MemberExpression { c.prop_name(at) ?? [] } else { return false }
+    let b = name.view_of()
+    if !b.ends_with("Error") { return false }
+    let i: u64 = 0
+    while i < b.len() - 5 {
+        if b[i] < 'A' || b[i] > 'Z' { return false }
+        i += 1
+        while i < b.len() - 5 && (b[i] >= 'a' && b[i] <= 'z' || is_digit(b[i])) { i += 1 }
+    }
+    true
+}
+
+/// A class name with a capital in front and `Error` at its end.
+priv fn u1_error_class_name(name: [u8]) -> str {
+    let one: u64 = 1
+    while one < name.len() && name[one] & 0xC0 == 0x80 { one += 1 }
+    let first = std.text.upper(show(name[..std.num.min(one, name.len())]))
+    let rest = name[std.num.min(one, name.len())..]
+    let all = "$first${show(rest)}"
+    let b: [u8] = all
+    if b.len() >= 5 && same_ignoring_case(b[b.len() - 5..], "error") { "${show(b[..b.len() - 5])}Error" } else { "${all}Error" }
+}
+
+/// The value an expression statement gives `this.name`, or 0.
+priv fn u1_this_value(c: Cx, s: u32, name: str) -> u32 {
+    if c.kind(s) != .ExpressionStatement { return 0 }
+    let e = c.n(s).a
+    if !c.is_bare(e, .AssignmentExpression) { return 0 }
+    let left = c.n(e).a
+    if !c.is_dot(left) || !c.is_bare(c.n(left).a, .ThisExpression) || !c.is_id(c.n(left).b, name) { return 0 }
+    c.n(e).b
+}
+
+priv fn u1_is_string(c: Cx, n: u32, text: [u8]) -> bool { c.is_bare(n, .StringLit) && same(c.str_value(n), text) }
+
+priv fn u1_check_error_class(c: Cx, n: u32, mut out: Out) {
+    let x = c.n(n)
+    if x.a == 0 { return }
+    let name = show(c.name(x.a))
+    let up = c.outer(n)
+    if c.kind(up) == .AssignmentExpression {
+        let left = c.n(up).a
+        if c.is_dot(left) && c.is_id(c.n(left).a, "exports") && c.bare(c.n(left).a) && !same(c.name(c.n(left).b), name) {
+            out.node(c.n(c.n(left).b), "Exported error name should match error class")
+        }
+    }
+    let wanted = u1_error_class_name(name)
+    if wanted != name { out.span(c.n(x.a).start, c.name_end(x.a), "Invalid class name, use `$wanted`.") }
+    let ctor: u32 = 0
+    let signature = false
+    let prop: u32 = 0
+    for m in c.list(c.n(x.c).a) {
+        let y = c.n(m)
+        if y.kind == .MethodDefinition && y.flags & CTOR != 0 {
+            signature = true
+            if ctor == 0 && c.n(y.b).c != 0 { ctor = y.b }
+        }
+        if prop == 0 && y.kind == .PropertyDefinition && y.flags & STATIC == 0 && u1_key_is_name(c, m) { prop = m }
+    }
+    let msg = "The `name` property should be set to `$name`."
+    let value = if prop == 0 { 0 } else { c.n(prop).b }
+    if ctor == 0 {
+        if signature || value != 0 && u1_is_string(c, value, name) { return }
+        let (from, to) = if value != 0 { c.with_parens(value) } else if prop != 0 { (c.n(prop).start, c.n(prop).end) } else { (x.start, x.end) }
+        out.span(from, to, msg)
+        return
+    }
+    let body = c.n(c.n(ctor).c)
+    let call: u32 = 0
+    let message = false
+    let assigned: u32 = 0
+    for s in c.body_of(ctor) {
+        if c.kind(s) != .ExpressionStatement { continue }
+        let e = c.n(s).a
+        if call == 0 && c.is_bare(e, .CallExpression) && c.kind(c.n(e).a) == .Super { call = s }
+        if u1_this_value(c, s, "message") != 0 { message = true }
+        if assigned == 0 { assigned = u1_this_value(c, s, "name") }
+    }
+    if call == 0 { out.node(body, "Missing call to `super()` in constructor.") } else if message {
+        out.node(c.n(call), "Pass the error message to `super()` instead of setting `this.message`.")
+    }
+    if assigned != 0 { value = assigned }
+    if value != 0 {
+        if u1_is_string(c, value, name) { return }
+        let (from, to) = c.with_parens(value)
+        out.span(from, to, msg)
+    } else { out.node(if prop != 0 { c.n(prop) } else { body }, msg) }
+}
+
+/// Whether a class member's key is `name`, written plainly or as a string.
+priv fn u1_key_is_name(c: Cx, m: u32) -> bool {
+    let key = c.n(m).a
+    if c.kind(key) == .Identifier { c.n(m).flags & COMPUTED == 0 && c.is_id(key, "name") } else { c.kind(key) == .StringLit && same(c.str_value(key), "name") }
+}
+
+pub fn unicorn_empty_brace_spaces(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.StaticBlock) {
+        let x = c.n(n)
+        if c.len(x.a) != 0 || c.has_comment(x.start, x.end) { continue }
+        let open = c.tok(c.first(n) + 1)
+        if open.kind != .LBrace || x.end - open.start <= 2 { continue }
+        u1_empty_braces(x, "static {}", mut out)
+    }
+    for k in [K.ObjectExpression, .BlockStatement, .ClassBody] {
+        for n in c.all(k) {
+            let x = c.n(n)
+            if c.len(x.a) == 0 && x.end - x.start > 2 && !c.has_comment(x.start, x.end) { u1_empty_braces(x, "{}", mut out) }
+        }
+    }
+}
+
+priv fn u1_empty_braces(x: Node, text: str, mut out: Out) {
+    out.node(x, "No spaces inside empty pair of braces allowed")
+    out.help("There should be no spaces or new lines inside a pair of empty braces as it affects the overall readability of the code.")
+    out.fix(x.start, x.end, text)
+}
+
+pub fn unicorn_error_message(c: Cx, _o: Opts, mut out: Out) {
+    for k in [K.NewExpression, .CallExpression] {
+        for n in c.all(k) {
+            let x = c.n(n)
+            if !c.id_in(x.a, BUILT_IN_ERRORS) || c.parens(x.a) != 0 || !c.is_free(x.a) { continue }
+            let at: u32 = if c.is_id(x.a, "AggregateError") { 1 } else if c.is_id(x.a, "SuppressedError") { 2 } else { 0 }
+            if c.spreads(x.b, at + 1) { continue }
+            if c.len(x.b) <= at {
+                out.node(x, "Pass a message to the ${show(c.name(x.a))} constructor.")
+                out.help("A descriptive message makes the error easier to debug when it is caught or logged.")
+                continue
+            }
+            let arg = c.item(x.b, at)
+            let y = c.n(arg)
+            if !(y.kind is .ArrayExpression | .ObjectExpression | .StringLit | .TemplateLiteral) || c.parens(arg) != 0 { continue }
+            if y.kind is .ArrayExpression | .ObjectExpression {
+                out.node(y, "Error message should be a string.")
+                out.help("The first argument to an error constructor should be a string describing the error.")
+            } else if if y.kind == .StringLit { c.str_value(arg).len() == 0 } else { y.end - y.start == 2 } {
+                out.node(y, "Error message should not be an empty string.")
+                out.help("Provide a non-empty string that describes what went wrong.")
+            }
+        }
+    }
+}
+
+pub fn unicorn_escape_case(c: Cx, _o: Opts, mut out: Out) {
+    for k in [K.StringLit, .RegExpLit] {
+        for n in c.all(k) { u1_escape_case(c, c.n(n).start, c.n(n).end, k == .RegExpLit, mut out) }
+    }
+    for n in c.all(.TemplateLiteral) {
+        if c.is_string_raw(c.up(n)) { continue }
+        for q in c.list(c.n(n).a) {
+            let from = c.n(q).start + 1
+            u1_escape_case(c, from, from + c.chunk(q).len().to_u32(), false, mut out)
+        }
+    }
+}
+
+priv fn u1_escape_case(c: Cx, start: u32, end: u32, regex: bool, mut out: Out) {
+    let text = c.src(start, end)
+    let low: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    while i < text.len() {
+        if text[i] != '\\' {
+            i += 1
+            continue
+        }
+        let k = peek(text, i + 1)
+        let from = i + 2
+        let to = from
+        i += 2
+        if k == 'x' { to = u1_hex_run(text, from, 2) } else if k == 'u' && peek(text, from) == '{' {
+            from += 1
+            to = from
+            while is_hex(peek(text, to)) { to += 1 }
+            if peek(text, to) != '}' { to = from }
+        } else if k == 'u' { to = u1_hex_run(text, from, 4) } else if k == 'c' && regex && peek(text, from) >= 'a' && peek(text, from) <= 'z' { to = from + 1 }
+        if to == from { continue }
+        i = to
+        for j in from..to { if text[j] >= 'a' && text[j] <= 'z' { low.push((from, to)); break } }
+    }
+    if low.len() == 0 { return }
+    let fixed = to_vec(text)
+    for r in low { for j in r.0..r.1 { if fixed[j] >= 'a' && fixed[j] <= 'z' { fixed[j] -= 32 } } }
+    out.span(start, end, "Use uppercase characters for the value of the escape sequence.")
+    out.replace(c, start, end, show(fixed))
+}
+
+/// Where a run of exactly `n` hexadecimal digits ends, or `from` when there's none.
+priv fn u1_hex_run(text: [u8], from: u64, n: u64) -> u64 {
+    for i in 0..n { if !is_hex(peek(text, from + i)) { return from } }
+    from + n
+}
+
+pub fn unicorn_explicit_length_check(c: Cx, o: Opts, mut out: Out) {
+    let more = if o.text("non-zero", "greater-than") == "not-equal" { T.NotEqEq } else { T.Gt }
+    for n in c.all(.MemberExpression) {
+        let x = c.n(n)
+        if !c.is_dot(n) || !c.id_in(x.b, ["length", "size"]) || x.flags & OPTIONAL != 0 { continue }
+        if c.is_bare(x.a, .ThisExpression) || c.uses_optional(x.a) { continue }
+        let up = c.up(n)
+        let p = c.n(up)
+        let bare = c.parens(n) == 0
+        if bare && p.kind == .BinaryExpression {
+            let zero = u1_length_check(c, p)
+            if zero is .Some(z) {
+                let (at, negative) = c.boolean_ancestor(up)
+                u1_length_report(c, n, at, z != negative, true, more, mut out)
+                continue
+            }
+        }
+        let (at, negative) = c.boolean_ancestor(n)
+        if c.is_boolean_node(at) {
+            u1_length_report(c, n, at, negative, true, more, mut out)
+        } else if bare && p.kind == .LogicalExpression && (p.op == .AmpAmp || p.op == .PipePipe && !c.is_bare(p.b, .NumberLit)) {
+            u1_length_report(c, n, at, negative, false, more, mut out)
+        }
+    }
+}
+
+/// Whether a comparison of a length asks if it's zero, or not zero; nothing when it asks something else.
+priv fn u1_length_check(c: Cx, x: Node) -> Option<bool> {
+    for right in [true, false] {
+        let side = if right { x.b } else { x.a }
+        if !c.is_bare(side, .NumberLit) { continue }
+        let op = if right { x.op } else {
+            match x.op {
+                .Lt => T.Gt,
+                .Gt => T.Lt,
+                .Le => T.Ge,
+                .Ge => T.Le,
+                _ => x.op,
+            }
+        }
+        if c.same_number(side, 0.0) {
+            if op is .EqEqEq | .EqEq | .Le { return .Some(true) }
+            if op is .NotEqEq | .NotEq | .Gt { return .Some(false) }
+        }
+        if c.same_number(side, 1.0) {
+            if op == .Lt { return .Some(true) }
+            if op == .Ge { return .Some(false) }
+        }
+    }
+    .None
+}
+
+priv fn u1_length_report(c: Cx, member: u32, at: u32, zero: bool, fix: bool, more: T, mut out: Out) {
+    let x = c.n(at)
+    let op = if zero { T.EqEqEq } else { more }
+    if x.kind == .BinaryExpression && x.op == op && c.is_bare(x.b, .NumberLit) && c.num_value(x.b) == 0.0 { return }
+    let name = show(c.name(c.n(member).b))
+    let code = "${op_text(op)} 0"
+    out.node(x, "Use `.$name $code` when checking $name is ${if zero { "zero" } else { "not zero" }}.")
+    if !fix {
+        out.help("Replace `.$name` with `.$name $code`.")
+        return
+    }
+    let wrap = x.kind == .UnaryExpression && c.kind(x.parent) is .UnaryExpression | .AwaitExpression && c.parens(at) == 0
+    let text = "${c.show(member)} $code"
+    out.replace(c, x.start, x.end, c.pad(x.start, x.end, if wrap { "($text)" } else { text }))
+}
+
+pub fn unicorn_explicit_timer_delay(c: Cx, o: Opts, mut out: Out) {
+    let never = o.mode(0, "always") == "never"
+    for n in c.all(.CallExpression) {
+        let x = c.n(n)
+        if x.flags & OPTIONAL != 0 || c.len(x.b) != (if never { 2 } else { 1 }) { continue }
+        let callee = c.inner(x.a)
+        let named = callee
+        if c.is_dot(callee) {
+            named = c.n(callee).b
+            let object = c.inner(c.n(callee).a)
+            if !c.id_in(named, ["setTimeout", "setInterval"]) || !c.id_in(object, GLOBAL_OBJECTS) || !c.is_free(object) { continue }
+        } else if !c.id_in(callee, ["setTimeout", "setInterval"]) || !c.is_free(callee) { continue }
+        let name = show(c.name(named))
+        let first = c.item(x.b, 0)
+        let end = c.with_parens(first).1
+        if !never {
+            if c.kind(first) == .SpreadElement { continue }
+            out.node(x, "`$name` should have an explicit delay argument.")
+            out.help("Add an explicit delay argument.")
+            out.fix(end, end, ", 0")
+            continue
+        }
+        let delay = c.item(x.b, 1)
+        let value = delay
+        while c.kind(value) == .UnaryExpression && c.n(value).op is .Plus | .Minus { value = c.n(value).a }
+        if c.kind(value) != .NumberLit || c.num_value(value) != 0.0 { continue }
+        let (from, to) = c.with_parens(delay)
+        out.span(from, to, "`$name` should not have an explicit delay of `0`.")
+        out.help("Remove the explicit `0` delay argument.")
+        out.fix(end, to, "")
+    }
+}
+
+const FILE_CASES: [str; 6] = ["camelCase", "kebabCase", "snakeCase", "pascalCase", "lowercase", "screamingSnakeCase"]
+const FILE_CASE_NAMES: [str; 6] = ["camelCase", "kebab-case", "snake_case", "PascalCase", "lowercase", "SCREAMING_SNAKE_CASE"]
+
+pub fn unicorn_filename_case(c: Cx, o: Opts, mut out: Out) {
+    if !c.first { return }
+    let path: [u8] = c.path
+    let from = path.len()
+    while from > 0 && path[from - 1] != '/' { from -= 1 }
+    let file = path[from..]
+    if file.len() == 0 || file[0] == '.' { return }
+    for p in o.names("ignore") { if option_regex(p, "u", mut out) is .Some(re) && re.test(file) { return } }
+    let end = file.len()
+    let many = o.flag("multipleFileExtensions", true)
+    for i in 0..file.len() {
+        if file[i] == '.' {
+            end = i
+            if many { break }
+        }
+    }
+    let name = file[..end]
+    if same_ignoring_case(name, "index") { return }
+    while name.len() > 0 && name[0] == '_' { name = name[1..] }
+    while name.len() > 0 && name[name.len() - 1] == '_' { name = name[..name.len() - 1] }
+    let allowed: Vec<u64> = []
+    let single = o.text("case", "")
+    for i in 0..6u64 {
+        let on = if single != "" { single == FILE_CASES[i] } else if o.get("cases") is .Some(v) && v.is_object() {
+            v.get_view(FILE_CASES[i]) is .Some(x) && (x.as_bool() ?? false)
+        } else { i == 1 }
+        if on { allowed.push(i) }
+    }
+    let changed: Vec<str> = []
+    for i in allowed {
+        let new = u1_to_case(show(name), i)
+        if same(new, name) { return }
+        changed.push(show(u1_replace_all(file, name, new)))
+    }
+    let msg = "Filename should be in "
+    let help = "Rename the file to "
+    for i in 0..allowed.len() {
+        let sep = if i == 0 { "" } else if i + 1 == allowed.len() { ", or " } else { ", " }
+        msg.push("$sep${FILE_CASE_NAMES[allowed[i]]}")
+        help.push("$sep'${changed[i]}'")
+    }
+    out.span(0, 0, msg)
+    out.help(help)
+}
+
+priv fn u1_replace_all(text: [u8], old: [u8], new: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 8)
+    let i: u64 = 0
+    while i < text.len() {
+        if old.len() > 0 && text[i..].starts_with(old) {
+            out.push_bytes(new)
+            i += old.len()
+        } else {
+            out.push_byte(text[i])
+            i += 1
+        }
+    }
+    out.into_vec()
+}
+
+/// A character's class where words are split: 1 upper case, 2 lower case, 3 digit, 4 separator, 0 anything else.
+priv fn u1_char_class(ch: [u8]) -> u8 {
+    let b = ch[0]
+    if b < 128 {
+        if b >= 'A' && b <= 'Z' { return 1 }
+        if b >= 'a' && b <= 'z' { return 2 }
+        if is_digit(b) { return 3 }
+        return if b == '_' || b == '-' || b == ' ' { 4 } else { 0 }
+    }
+    let s = show(ch)
+    if std.text.lower(s) != s { 1 } else if std.text.upper(s) != s { 2 } else { 0 }
+}
+
+/// A name in one of `FILE_CASES`, its words split where oxlint's `convert_case` splits them.
+priv fn u1_to_case(name: str, style: u64) -> str {
+    if style == 4 { return std.text.lower(name) }
+    let b: [u8] = name
+    let starts: Vec<u64> = []
+    let classes: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() {
+        let end = i + 1
+        while end < b.len() && b[end] & 0xC0 == 0x80 { end += 1 }
+        starts.push(i)
+        classes.push(u1_char_class(b[i..end]))
+        i = end
+    }
+    starts.push(b.len())
+    let words: Vec<str> = []
+    let from: u64 = 0
+    let digits = style != 5
+    for j in 0..classes.len() {
+        let k = classes[j]
+        let next = if j + 1 < classes.len() { classes[j + 1] } else { 0 }
+        let third = if j + 2 < classes.len() { classes[j + 2] } else { 0 }
+        if k == 4 {
+            words.push(show(b[from..starts[j]]))
+            from = starts[j + 1]
+        } else if k == 2 && next == 1 || digits && (k == 1 && next == 3 || k == 3 && next == 1) || k == 1 && next == 1 && third == 2 {
+            words.push(show(b[from..starts[j + 1]]))
+            from = starts[j + 1]
+        }
+    }
+    words.push(show(b[from..]))
+    let out = ""
+    for j in 0..words.len() {
+        if j > 0 && !(style is 0 | 3) { out.push(if style == 1 { "-" } else { "_" }) }
+        out.push(if style == 5 { std.text.upper(words[j]) } else if style == 3 || style == 0 && j > 0 { u1_capital(words[j]) } else { std.text.lower(words[j]) })
+    }
+    out
+}
+
+priv fn u1_capital(word: str) -> str {
+    let b: [u8] = word
+    if b.len() == 0 { return "" }
+    let one: u64 = 1
+    while one < b.len() && b[one] & 0xC0 == 0x80 { one += 1 }
+    "${std.text.upper(show(b[..one]))}${std.text.lower(show(b[one..]))}"
+}

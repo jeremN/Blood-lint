@@ -147,10 +147,17 @@ priv fn is_static_value(c: Cx, n: u32) -> bool {
 
 pub fn no_constant_binary_expression(c: Cx, o: Opts, mut out: Out) {
     let relational = o.flag("checkRelationalComparisons", false)
+    // Which of the chains' links are constant; the whole chain is worked out at its last one.
+    let links: Map<u32, bool> = []
     for i in c.all(.LogicalExpression) {
         let x = c.n(i)
+        if x.op != .QQ && c.kind(x.a) == .LogicalExpression && links.lookup(x.a) is .None {
+            let chain: Vec<(u32, bool)> = []
+            c.constant_links(x.a, true, mut chain)
+            for l in chain { links.insert(l.0, l.1) }
+        }
         let property = if x.op == .QQ { if has_constant_nullishness(c, x.a, false) { "nullishness" } else { "" } }
-            else if c.is_constant(x.a, true) { "truthiness" } else { "" }
+            else if links.lookup(x.a) ?? c.is_constant(x.a, true) { "truthiness" } else { "" }
         if property != "" { out.node(c.n(x.a), "Unexpected constant $property on the left-hand side of a `${op_text(x.op)}` expression.") }
     }
     for i in c.all(.BinaryExpression) {

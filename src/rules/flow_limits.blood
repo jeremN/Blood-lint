@@ -19,6 +19,8 @@ pub fn complexity(c: Cx, o: Opts, mut out: Out) {
     let max = limit_of(o, 20)
     let modified = o.text("variant", "classic") == "modified"
     let count: Vec<u32> = Vec.filled<u32>(c.t.nodes.len(), 0)
+    // The path each node seen so far belongs to, so that long chains aren't climbed again and again.
+    let path: Vec<u32> = Vec.filled<u32>(c.t.nodes.len(), NO)
     for k in [K.CatchClause, K.ConditionalExpression, K.LogicalExpression, K.ForStatement, K.ForInStatement, K.ForOfStatement, K.IfStatement,
         K.WhileStatement, K.DoWhileStatement, K.AssignmentPattern, K.SwitchCase, K.SwitchStatement, K.AssignmentExpression,
         K.MemberExpression, K.CallExpression] {
@@ -31,7 +33,16 @@ pub fn complexity(c: Cx, o: Opts, mut out: Out) {
                 .MemberExpression | .CallExpression => x.flags & OPTIONAL != 0,
                 _ => true,
             }
-            if counts { count[c.path_of(i).to_u64()] += 1 }
+            if !counts { continue }
+            let top = i
+            while top != 0 && path[top.to_u64()] == NO && !c.starts_path(top) { top = c.up(top) }
+            let owner = if top != 0 && path[top.to_u64()] != NO { path[top.to_u64()] } else { top }
+            let at = i
+            while at != top {
+                path[at.to_u64()] = owner
+                at = c.up(at)
+            }
+            count[owner.to_u64()] += 1
         }
     }
     for k in [K.FunctionDeclaration, K.FunctionExpression, K.ArrowFunctionExpression, K.StaticBlock] {
@@ -167,16 +178,26 @@ pub fn max_lines_per_function(c: Cx, o: Opts, mut out: Out) {
 pub fn max_nested_callbacks(c: Cx, o: Opts, mut out: Out) {
     let max = limit_of(o, 10)
     let news = o.flag("checkConstructorCallCallbacks", false)
+    if c.all(.FunctionExpression).len() + c.all(.ArrowFunctionExpression).len() <= max { return }
+    // How many callbacks each node seen so far is in, itself included.
+    let depth: Vec<u32> = Vec.filled<u32>(c.t.nodes.len(), NO)
+    let climbed: Vec<u32> = []
     for k in [K.FunctionExpression, K.ArrowFunctionExpression] {
         for f in c.all(k) {
             if !is_callback(c, f, news) { continue }
-            let n: u64 = 0
+            climbed.clear()
             let at = f
-            while at != 0 {
-                if is_callback(c, at, news) { n += 1 }
+            while at != 0 && depth[at.to_u64()] == NO {
+                climbed.push(at)
                 at = c.up(at)
             }
-            if n <= max { continue }
+            let n: u32 = if at == 0 { 0 } else { depth[at.to_u64()] }
+            for i in 0..climbed.len() {
+                let node = climbed[climbed.len() - 1 - i]
+                if is_callback(c, node, news) { n += 1 }
+                depth[node.to_u64()] = n
+            }
+            if n.to_u64() <= max { continue }
             let (a, b) = c.func_head(f)
             out.span(a, b, "Too many nested callbacks ($n). Maximum allowed is $max.")
         }

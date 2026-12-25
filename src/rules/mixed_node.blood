@@ -1,0 +1,344 @@
+/// Rules from oxlint's `node` plugin.
+namespace bloodlint
+
+pub fn node_callback_return(c: Cx, o: Opts, mut out: Out) {
+    let names: Vec<str> = if o.v.at_view(0) is .Some(x) { if x.is_array() { strings(x) } else { ["callback", "cb", "next"] } } else { ["callback", "cb", "next"] }
+    for n in c.all(.CallExpression) {
+        let x = c.n(n)
+        if !callback_return_names_only(c, x.a) || !one_of(c.text(x.a), names) { continue }
+        let block = x.parent
+        while block != 0 && !(c.kind(block) is .BlockStatement | .ReturnStatement | .ArrowFunctionExpression) { block = c.up(block) }
+        if block == 0 || c.kind(block) != .BlockStatement { continue }
+        let body = c.list(c.n(block).a)
+        let last = body.len() - 1
+        if callback_return_is(c, x, body[last]) && mixed_is_function(c.kind(c.up(block))) { continue }
+        if c.kind(body[last]) == .ReturnStatement && callback_return_is(c, x, body[if last == 0 { 0 } else { last - 1 }]) { continue }
+        if !callback_return_in_function(c, block) { continue }
+        out.node(x, "Expected return with your callback function.")
+        out.help("Return the callback call or add an explicit return immediately after it.")
+    }
+}
+
+/// Whether a callee is `a`, `a.b` or longer, made of names all the way.
+fn callback_return_names_only(c: Cx, callee: u32) -> bool {
+    let at = callee
+    loop {
+        if mixed_plain(c, at, .Identifier) { return true }
+        if !mixed_plain(c, at, .MemberExpression) { return false }
+        let object = c.n(at).a
+        if mixed_plain(c, object, .Identifier) { return true }
+        if !mixed_plain(c, object, .MemberExpression) { return false }
+        at = c.n(object).a
+    }
+}
+
+/// Whether a statement is just the call, or an operator with the call on its right.
+fn callback_return_is(c: Cx, call: Node, s: u32) -> bool {
+    if c.kind(s) != .ExpressionStatement { return false }
+    let x = c.n(c.n(s).a)
+    if x.start == call.start && x.end == call.end { return true }
+    if !(x.kind is .BinaryExpression | .LogicalExpression) { return false }
+    let right = c.n(x.b)
+    right.start == call.start && right.end == call.end
+}
+
+fn callback_return_in_function(c: Cx, n: u32) -> bool {
+    let at = c.up(n)
+    while at != 0 {
+        if mixed_is_function(c.kind(at)) { return true }
+        at = c.up(at)
+    }
+    false
+}
+
+fn mixed_is_function(k: K) -> bool { is_function(k) || k is .TSDeclareFunction | .TSEmptyBodyFunctionExpression }
+
+/// The identifiers referring to a global that isn't turned off, in source order.
+fn exports_style_refs(c: Cx, name: str) -> Vec<u32> {
+    let found: Vec<u32> = []
+    if c.sym(name) == 0 { return found }
+    for id in c.all(.Identifier) { if c.is_id(id, name) && mixed_global(c, id) { found.push(id) } }
+    found
+}
+
+/// Whether a node is `module.exports`, on the global `module`.
+fn mixed_is_module_exports(c: Cx, n: u32) -> bool {
+    mixed_plain(c, n, .MemberExpression) && mixed_prop_at(c, n, ["exports"]) == 0 && mixed_is_id(c, c.n(n).a, "module") && mixed_global(c, c.inner(c.n(n).a))
+}
+
+fn mixed_is_exports(c: Cx, n: u32) -> bool { c.kind(n) == .Identifier && c.is_id(n, "exports") && mixed_global(c, n) }
+
+/// Whether an assignment in the chain `a = b = c` around or below one assigns to `exports` or to `module.exports`.
+fn exports_style_chain(c: Cx, assign: u32, module: bool) -> bool {
+    let at = assign
+    while c.kind(c.up(at)) == .AssignmentExpression && c.parens(at) == 0 { at = c.up(at) }
+    loop {
+        let x = c.n(at)
+        if (if module { mixed_is_module_exports(c, x.a) } else { mixed_is_exports(c, x.a) }) { return true }
+        if !mixed_plain(c, x.b, .AssignmentExpression) { return false }
+        at = x.b
+    }
+}
+
+/// The assignment to a name, or to a member of it at any depth; or 0.
+fn exports_style_assigned(c: Cx, n: u32) -> u32 {
+    let at = n
+    while c.kind(c.up(at)) == .MemberExpression && c.n(c.up(at)).a == at && c.parens(at) == 0 { at = c.up(at) }
+    let up = c.up(at)
+    if c.kind(up) == .AssignmentExpression && c.n(up).a == at { up } else { 0 }
+}
+
+pub fn node_exports_style(c: Cx, o: Opts, mut out: Out) {
+    let batch = o.flag("allowBatchAssign", false)
+    if !o.mode(0, "module.exports").eq("exports") {
+        for id in exports_style_refs(c, "exports") {
+            if batch {
+                let assign = exports_style_assigned(c, id)
+                if assign != 0 && exports_style_chain(c, assign, true) { continue }
+            }
+            out.tok(c.tok(c.first(id)), "Unexpected access to `exports`.")
+            out.help("Use `module.exports` instead.")
+        }
+        return
+    }
+    for id in exports_style_refs(c, "module") {
+        let object = c.wrapped_ts(id)
+        let m = c.up(object)
+        if c.kind(m) != .MemberExpression || c.n(m).a != object || mixed_prop_at(c, m, ["exports"]) != 0 { continue }
+        if batch {
+            let assign = exports_style_assigned(c, m)
+            if assign != 0 && exports_style_chain(c, assign, false) { continue }
+        }
+        out.node(c.n(m), "Unexpected access to `module.exports`.")
+        out.help("Use `exports` instead.")
+    }
+    for id in exports_style_refs(c, "exports") {
+        let assign = c.up(id)
+        if c.kind(assign) != .AssignmentExpression || c.n(assign).a != id || batch && exports_style_chain(c, assign, true) { continue }
+        out.node(c.n(id), "Unexpected assignment to `exports`.")
+        out.help("Do not modify `exports` itself.")
+    }
+}
+
+pub fn node_no_exports_assign(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.AssignmentExpression) {
+        let x = c.n(n)
+        if !mixed_is_exports(c, x.a) { continue }
+        if mixed_plain(c, x.b, .AssignmentExpression) && mixed_is_module_exports(c, c.n(x.b).a) { continue }
+        if c.kind(x.parent) == .AssignmentExpression && c.parens(n) == 0 && mixed_is_module_exports(c, c.n(x.parent).a) { continue }
+        let left = c.n(x.a)
+        out.node(left, "Unexpected assignment to 'exports'.")
+        out.help("Use 'module.exports' instead.")
+        out.fix(left.start, left.end, "module.exports")
+    }
+}
+
+pub fn node_global_require(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.CallExpression) {
+        let x = c.n(n)
+        if !mixed_plain(c, x.a, .Identifier) || !c.is_id(x.a, "require") || c.var_of(x.a) != NO { continue }
+        let at = n
+        while at != 0 && at != c.t.root {
+            if c.parens(at) != 0 { break }
+            at = c.up(at)
+            if !(c.kind(at) is .AssignmentExpression | .VariableDeclarator | .MemberExpression | .ExpressionStatement
+                | .CallExpression | .ConditionalExpression | .Program | .VariableDeclaration) { break }
+        }
+        if at == c.t.root { continue }
+        out.node(x, "Unexpected require().")
+        out.help("Move require() to top-level module scope")
+    }
+}
+
+pub fn node_handle_callback_err(c: Cx, o: Opts, mut out: Out) {
+    let name = o.mode(0, "err")
+    let pattern: Option<JsRegex> = .None
+    if name.starts_with("^") {
+        pattern = option_regex(name, "", mut out)
+        if pattern is .None { return }
+    }
+    for k in MIXED_FUNCTIONS {
+        for f in c.all(k) {
+            let id = mixed_first_param(c, f)
+            if id == 0 { continue }
+            let ok = if pattern is .Some(r) { r.test(c.name(id)) } else { c.is_id(id, name) }
+            if !ok { continue }
+            let scope = c.scope_opened(f)
+            let v = if scope == NO { NO } else { c.var_in(scope, c.s.sym_of[id.to_u64()]) }
+            if v != NO && mixed_is_used(c, v) { continue }
+            out.tok(c.tok(c.first(id)), "Expected error to be handled.")
+            out.help("Handle the error or rename the parameter if it's not an error.")
+        }
+    }
+}
+
+/// Whether anything refers to a variable besides its own declaration.
+fn mixed_is_used(c: Cx, v: u32) -> bool {
+    for r in c.refs(v) { if c.ref_at(r).flags & INIT == 0 { return true } }
+    false
+}
+
+pub fn node_no_mixed_requires(c: Cx, o: Opts, mut out: Out) {
+    let grouping = o.flag("grouping", false)
+    if o.v.at_view(0) is .Some(x) { grouping = x.as_bool() ?? grouping }
+    let allow_call = o.flag("allowCall", false)
+    for n in c.all(.VariableDeclaration) {
+        let x = c.n(n)
+        let required: u32 = 0
+        let groups: u32 = 0
+        for d in c.list(x.a) {
+            let init = c.n(d).b
+            if init == 0 || !no_mixed_requires_is(c, init, allow_call) { continue }
+            required += 1
+            groups |= no_mixed_requires_group(c, init)
+        }
+        if required == 0 { continue }
+        if required != c.len(x.a) { out.node(x, "Do not mix 'require' and other declarations.") } else if grouping && groups & groups - 1 != 0 { out.node(x, "Do not mix core, module, file and computed requires.") }
+    }
+}
+
+/// Whether a value comes from a call to `require`, or a member of one.
+fn no_mixed_requires_is(c: Cx, init: u32, allow_call: bool) -> bool {
+    let at = init
+    loop {
+        if c.parens(at) != 0 { return false }
+        match c.kind(at) {
+            .CallExpression => {
+                let callee = c.n(at).a
+                if mixed_is_id(c, callee, "require") { return true }
+                if !allow_call || c.kind(callee) != .CallExpression { return false }
+                at = callee
+            },
+            .MemberExpression => { at = c.n(at).a },
+            _ => return false,
+        }
+    }
+}
+
+/// What kind of module is required, as a bit: core, file, module or computed.
+fn no_mixed_requires_group(c: Cx, init: u32) -> u32 {
+    let at = init
+    while mixed_plain(c, at, .MemberExpression) { at = c.n(at).a }
+    if !mixed_plain(c, at, .CallExpression) { return 4 }
+    let args = c.n(at).b
+    if c.len(args) == 0 || !mixed_plain(c, c.item(args, 0), .StringLit) { return 8 }
+    let name = c.str_value(c.item(args, 0))
+    if in_sorted(MIXED_NODE_MODULES, name) { return 1 }
+    if name.view_of().starts_with("./") || name.view_of().starts_with("../") || name.view_of().starts_with("/") { 2 } else { 4 }
+}
+
+/// Node's own modules, sorted.
+const MIXED_NODE_MODULES: [str; 54] = [
+    "_http_agent", "_http_client", "_http_common", "_http_incoming", "_http_outgoing", "_http_server", "_stream_duplex",
+    "_stream_passthrough", "_stream_readable", "_stream_transform", "_stream_wrap", "_stream_writable", "_tls_common",
+    "_tls_wrap", "assert", "async_hooks", "buffer", "child_process", "cluster", "console", "constants", "crypto", "dgram",
+    "dns", "domain", "events", "fs", "http", "http2", "https", "inspector", "module", "net", "os", "path", "perf_hooks",
+    "process", "punycode", "querystring", "readline", "repl", "stream", "string_decoder", "sys", "timers", "tls",
+    "trace_events", "tty", "url", "util", "v8", "vm", "worker_threads", "zlib",
+]
+
+pub fn node_no_new_require(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.NewExpression) {
+        if !mixed_is_id(c, c.n(n).a, "require") { continue }
+        out.node(c.n(n), "Unexpected use of `new` operator with `require`")
+        out.help("Separate `require()` from `new` operator")
+    }
+}
+
+pub fn node_no_path_concat(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.BinaryExpression) {
+        let x = c.n(n)
+        if x.op == .Plus && no_path_concat_dir(c, x.a) && no_path_concat_slash(c, x.b) { no_path_concat_report(x, mut out) }
+    }
+    for n in c.all(.TemplateLiteral) {
+        let x = c.n(n)
+        for i in 0..c.len(x.b) {
+            if no_path_concat_dir(c, c.item(x.b, i)) && no_path_concat_chunk(c, x, i + 1) { no_path_concat_report(x, mut out) }
+        }
+    }
+}
+
+fn no_path_concat_report(x: Node, mut out: Out) {
+    out.span(x.start, x.end, "Use `path.join()` or `path.resolve()` instead of string concatenation")
+    out.help("Replace string concatenation of `__dirname` or `__filename` with `path.join()` or `path.resolve()`.")
+}
+
+fn no_path_concat_dir(c: Cx, n: u32) -> bool {
+    mixed_plain(c, n, .Identifier) && mixed_name_at(c, n, ["__dirname", "__filename"]) < 2 && mixed_unresolved(c, n)
+}
+
+/// Whether a string value may start with a path separator.
+fn no_path_concat_slash(c: Cx, n: u32) -> bool {
+    let x = c.n(n)
+    match x.kind {
+        .StringLit => {
+            let s = c.str_value(n)
+            s.len() != 0 && (s[0] == '/' || s[0] == '\\')
+        },
+        .TemplateLiteral => no_path_concat_chunk(c, x, 0),
+        .BinaryExpression if x.op == .Plus => no_path_concat_slash(c, x.a),
+        .ConditionalExpression => no_path_concat_slash(c, x.b) || no_path_concat_slash(c, x.c),
+        .LogicalExpression => no_path_concat_slash(c, x.a) || no_path_concat_slash(c, x.b),
+        .AssignmentExpression => no_path_concat_slash(c, x.b),
+        .SequenceExpression => no_path_concat_slash(c, c.item(x.a, c.len(x.a) - 1)),
+        _ => {
+            let m = mixed_member(c, n)
+            m != 0 && mixed_prop_at(c, m, ["sep"]) == 0 && mixed_is_id(c, c.n(m).a, "path")
+        },
+    }
+}
+
+fn no_path_concat_chunk(c: Cx, template: Node, i: u32) -> bool {
+    if i >= c.len(template.a) { return false }
+    if c.cooked(c.item(template.a, i)) is .Some(s) { if s.len() != 0 && (s[0] == '/' || s[0] == '\\') { return true } }
+    i < c.len(template.b) && no_path_concat_slash(c, c.item(template.b, i))
+}
+
+pub fn node_no_process_env(c: Cx, o: Opts, mut out: Out) {
+    let allowed = o.names("allowedVariables")
+    for n in c.all(.MemberExpression) {
+        let x = c.n(n)
+        if mixed_prop_at(c, n, ["env"]) != 0 || !mixed_is_id(c, x.a, "process") || !mixed_unresolved(c, c.inner(x.a)) { continue }
+        let up = c.n(x.parent)
+        if allowed.len() != 0 && up.kind == .MemberExpression && up.a == n && c.parens(n) == 0 && c.kind(up.b) != .RegExpLit
+            && mixed_prop_at(c, x.parent, allowed) < allowed.len() { continue }
+        out.node(x, "Disallowed usage of `process.env`.")
+        out.help("Remove usage of `process.env`.")
+    }
+}
+
+pub fn node_no_sync(c: Cx, o: Opts, mut out: Out) {
+    let ignores = o.names("ignores")
+    let root = o.flag("allowAtRootLevel", false)
+    for n in c.all(.CallExpression) {
+        let x = c.n(n)
+        let at = c.inner(x.a)
+        while c.kind(at) == .MemberExpression && !no_sync_named(c, at) { at = c.inner(c.n(at).a) }
+        let name = match c.kind(at) {
+            .MemberExpression => mixed_prop(c, at) ?? [],
+            .Identifier => c.name(at),
+            _ => continue,
+        }
+        if !name.view_of().ends_with("Sync") || one_of(name, ignores) || root && c.fn_around(n) == 0 { continue }
+        out.node(x, "Unexpected sync method: '${mixed_shown(name)}'.")
+    }
+}
+
+fn no_sync_named(c: Cx, m: u32) -> bool {
+    let x = c.n(m)
+    if x.flags & COMPUTED == 0 { return c.kind(x.b) == .Identifier && c.n(x.b).flags & ESCAPED == 0 && c.text(x.b).ends_with("Sync") }
+    mixed_prop(c, m) is .Some(name) && name.view_of().ends_with("Sync")
+}
+
+pub fn node_no_top_level_await(c: Cx, o: Opts, mut out: Out) {
+    if o.flag("ignoreBin", false) && c.t.src.view_of().starts_with("#!") { return }
+    for k in [K.AwaitExpression, K.ForOfStatement, K.VariableDeclaration] {
+        for n in c.all(k) {
+            let x = c.n(n)
+            if k == .ForOfStatement && x.flags & ASYNC == 0 || k == .VariableDeclaration && x.flags & (USING | ASYNC) != USING | ASYNC { continue }
+            if c.fn_around(n) != 0 { continue }
+            out.node(x, "Top-level `await` prevents this module from being loaded with `require(esm)`.")
+            out.help("Move the `await` inside an `async` function, as ES modules with top-level `await` cannot be loaded with `require(esm)`.")
+        }
+    }
+}

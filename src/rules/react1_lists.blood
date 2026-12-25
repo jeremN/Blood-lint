@@ -1,0 +1,331 @@
+/// React rules about keys, fragments and children.
+namespace bloodlint
+
+// jsx-key
+
+/// Whether a module gives the file a name, by any kind of import.
+pub fn Cx.react1_imports(c: Cx, name: [u8], module: [u8]) -> bool {
+    for i in c.all(.ImportDeclaration) {
+        if !same(c.str_value(c.n(i).b), module) { continue }
+        for s in c.list(c.n(i).a) {
+            let local = if c.kind(s) == .ImportSpecifier { c.n(s).b } else { c.n(s).a }
+            if same(c.name(local), name) { return true }
+        }
+    }
+    false
+}
+
+/// Whether a file takes in no modules and declares nothing at its top level.
+pub fn Cx.react1_is_snippet(c: Cx) -> bool {
+    if c.all(.ImportDeclaration).len() + c.all(.ExportAllDeclaration).len() > 0 { return false }
+    for e in c.all(.ExportNamedDeclaration) { if c.n(e).c != 0 { return false } }
+    for v in c.s.vars { if v.defs > 0 && c.s.scopes[v.scope.to_u64()].kind is .Global | .Module { return false } }
+    true
+}
+
+/// Whether a call is to a method of React's `Children`.
+pub fn Cx.react1_is_children(c: Cx, call: u32) -> bool {
+    let f = c.n(call).a
+    if !c.is_bare_member(f) { return false }
+    let object = c.n(f).a
+    if c.is_bare_id(object) {
+        let name = c.name(object)
+        if c.react1_imports(name, "react") { return true }
+        if !same(name, "Children") { return false }
+        let init = c.n(c.declarator_of(c.var_of(object))).b
+        return init != 0 && c.is_bare_id(init) && c.react1_imports(c.name(init), "react")
+    }
+    let m = c.inner(object)
+    if c.kind(m) != .MemberExpression || !(c.member_name(m) is .Some(s) && same(s, "Children")) { return false }
+    let root = c.inner(c.n(m).a)
+    if c.kind(root) != .Identifier { return false }
+    c.react1_imports(c.name(root), "react") || c.is_id(root, "React") && c.react1_is_snippet()
+}
+
+pub fn Cx.react1_in_to_array(c: Cx, n: u32) -> bool {
+    let at = c.up(n)
+    while at != 0 {
+        if c.kind(at) == .CallExpression && c.callee_name(at) is .Some(s) && same(s, "toArray") && c.react1_is_children(at) { return true }
+        at = c.up(at)
+    }
+    false
+}
+
+/// What makes an element need a key: the array it's in, or the method name of the call that makes one per item; or 0.
+pub fn Cx.react1_list_around(c: Cx, n: u32) -> u32 {
+    let at = n
+    let functions: u32 = 0
+    let returned = false
+    loop {
+        let up = c.up(at)
+        if up == 0 { return 0 }
+        let x = c.n(up)
+        match x.kind {
+            .ArrowFunctionExpression | .FunctionExpression | .FunctionDeclaration | .TSDeclareFunction | .TSEmptyBodyFunctionExpression => {
+                if x.kind == .ArrowFunctionExpression && !returned && x.flags & EXPR_BODY == 0 { return 0 }
+                if c.kind(x.parent) == .Property && c.parens(up) == 0 || functions > 0 { return 0 }
+                functions += 1
+            },
+            .ArrayExpression => return if at == n { up } else { 0 },
+            .CallExpression => {
+                if c.kind(x.a) != .MemberExpression || c.len(x.b) == 0 { return 0 }
+                let key = c.n(x.a).b
+                let computed = c.n(x.a).flags & COMPUTED != 0
+                if computed && (c.parens(key) != 0 || c.kind(key) == .RegExpLit) { return 0 }
+                let .Some(name) = c.member_name(x.a) else { return 0 }
+                let from = same(name, "from")
+                if !from && !one_of(name, ["flatMap", "map"]) || from && c.len(x.b) < 2 { return 0 }
+                return if c.inside(n, c.item(x.b, if from { 1 } else { 0 })) { key } else { 0 }
+            },
+            .JSXElement | .JSXOpeningElement | .Property | .JSXFragment => return 0,
+            .ReturnStatement => { returned = true },
+            _ => {},
+        }
+        at = up
+    }
+}
+
+/// Reports an element or fragment that needs a key.
+pub fn Cx.react1_needs_key(c: Cx, n: u32, tag: Node, mut out: Out) {
+    let list = c.react1_list_around(n)
+    if list == 0 || c.react1_in_to_array(n) { return }
+    if c.kind(list) == .ArrayExpression {
+        out.node(tag, "Missing \"key\" prop for element in array.")
+        return
+    }
+    out.node(c.n(list), "Missing \"key\" prop for element in iterator.")
+    out.help("Add a \"key\" prop to the element in the iterator (https://react.dev/learn/rendering-lists#keeping-list-items-in-order-with-key).")
+}
+
+/// Reports the elements among siblings whose key an earlier one has.
+pub fn Cx.react1_duplicate_keys(c: Cx, siblings: [u32], mut out: Out) {
+    if siblings.len() < 2 { return }
+    let seen: Map<Vec<u8>, bool> = []
+    for s in siblings {
+        if s == 0 || c.kind(s) != .JSXElement || c.parens(s) != 0 { continue }
+        for a in c.list(c.n(c.n(s).a).b) {
+            if !same(c.plain_attr(a), "key") { continue }
+            let v = c.n(a).b
+            let e = c.n(v).a
+            let key: Vec<u8> = if c.kind(v) == .StringLit { c.attr_text(a) ?? [] } else {
+                if c.kind(v) != .JSXExpressionContainer || c.parens(e) != 0 || !(c.kind(e) is .StringLit | .NumberLit | .TemplateLiteral) { continue }
+                let .Some(text) = c.static_str(e) else { continue }
+                text
+            }
+            if seen.lookup(key) is .Some(_) {
+                out.node(c.n(a), "Duplicate key '${show_js(key)}' found in JSX elements")
+                out.help("Each child in a list should have a unique 'key' prop")
+            } else { seen.insert(key, true) }
+            break
+        }
+    }
+}
+
+pub fn react_jsx_key(c: Cx, o: Opts, mut out: Out) {
+    // These checks are on once there are options, unless one turns them off.
+    let more = o.v.len() > 0
+    let before_spread = o.flag("checkKeyMustBeforeSpread", more)
+    let duplicates = o.flag("warnOnDuplicates", more)
+    for n in c.all(.JSXElement) {
+        let x = c.n(n)
+        if c.attr_index(x.a, "key") == 0 { c.react1_needs_key(n, c.n(c.n(x.a).a), mut out) } else if before_spread {
+            let spread = false
+            for a in c.list(c.n(x.a).b) {
+                if c.kind(a) == .JSXSpreadAttribute { spread = true }
+                if !same(c.plain_attr(a), "key") { continue }
+                if spread {
+                    out.node(c.n(c.n(a).a), "\"key\" prop must be placed before any `{...spread}`")
+                    out.help("To avoid conflicting with React's new JSX transform: https://reactjs.org/blog/2020/09/22/introducing-the-new-jsx-transform.html")
+                }
+                break
+            }
+        }
+        if duplicates { c.react1_duplicate_keys(c.list(x.b), mut out) }
+    }
+    if o.flag("checkFragmentShorthand", more) {
+        for n in c.all(.JSXFragment) { c.react1_needs_key(n, c.n(c.n(n).a), mut out) }
+    }
+    if duplicates && c.all(.JSXElement).len() > 1 {
+        for n in c.all(.ArrayExpression) { c.react1_duplicate_keys(c.list(c.n(n).a), mut out) }
+    }
+}
+
+// jsx-no-useless-fragment
+
+pub fn react_jsx_no_useless_fragment(c: Cx, o: Opts, mut out: Out) {
+    let expressions = o.flag("allowExpressions", false)
+    for n in c.all(.JSXElement) {
+        let open = c.n(n).a
+        if c.is_fragment_tag(open) && c.attr_index(open, "key") == 0 && c.attr_index(open, "ref") == 0 { c.react1_fragment(n, expressions, mut out) }
+    }
+    for n in c.all(.JSXFragment) { c.react1_fragment(n, expressions, mut out) }
+}
+
+pub fn Cx.react1_fragment(c: Cx, n: u32, expressions: bool, mut out: Out) {
+    let x = c.n(n)
+    let parent = c.kind(x.parent)
+    let count: u32 = 0
+    let only: u32 = 0
+    for k in c.list(x.b) {
+        if c.is_jsx_line_break(k) { continue }
+        count += 1
+        only = k
+    }
+    let braces = c.kind(only) == .JSXExpressionContainer
+    let call = braces && c.kind(c.n(only).a) == .CallExpression && c.parens(c.n(only).a) == 0
+    let text = c.len(x.b) == 1 && c.kind(c.item(x.b, 0)) == .JSXText && !(parent is .JSXElement | .JSXFragment)
+    if count < 2 && !call && !text && !(expressions && braces) {
+        out.node(c.n(x.a), "Fragments should contain more than one child.")
+        c.react1_unwrap_advice(n, mut out)
+    }
+    if parent == .JSXElement && c.is_dom_tag(c.n(x.parent).a) && react1_lower_start(c.element_name(c.n(x.parent).a)) {
+        out.node(c.n(x.a), "Passing a fragment to a HTML element is useless.")
+        c.react1_unwrap_advice(n, mut out)
+    }
+}
+
+/// Advises to put a fragment's children in its place, unless that could break the code.
+priv fn Cx.react1_unwrap_advice(c: Cx, n: u32, mut out: Out) {
+    let x = c.n(n)
+    let parent = c.kind(x.parent)
+    if c.parens(n) != 0 || !(parent is .JSXElement | .JSXFragment) {
+        let safe = false
+        for k in c.list(x.b) { if c.kind(k) != .JSXExpressionContainer && !(c.kind(k) == .JSXText && is_all_space(c.text(k))) { safe = true } }
+        if !safe { return }
+    }
+    if parent == .JSXElement {
+        let open = c.n(x.parent).a
+        let tag = c.simple_tag(open)
+        let lower = tag.len() > 0
+        for b in tag { if b < 128 && !(b >= 'a' && b <= 'z') { lower = false } }
+        if !lower && !c.is_fragment_tag(open) { return }
+    }
+    let text = if x.c == 0 { c.src(0, 0) } else { c.src(c.n(x.a).end, c.n(x.c).start) }
+    out.replace_help(c, x.start, x.end, show(react1_trim_lines(text)))
+}
+
+/// Text without the white space at either end that holds a line break, which JSX drops.
+priv fn react1_trim_lines(text: [u8]) -> [u8] {
+    let from: u64 = 0
+    let to = text.len()
+    let top = false
+    let bottom = false
+    while from < text.len() && is_blank(text[from]) && text[from] != 11 {
+        if text[from] == '\n' { top = true }
+        from += 1
+    }
+    while to > 0 && is_blank(text[to - 1]) && text[to - 1] != 11 {
+        if text[to - 1] == '\n' { bottom = true }
+        to -= 1
+    }
+    if !top { from = 0 }
+    if !bottom { to = text.len() }
+    if from >= to { text[..0] } else { text[from..to] }
+}
+
+// no-array-index-key, no-children-prop
+
+/// The variable that holds the index in the closest call to an array method with a callback, or `NO`.
+pub fn Cx.react1_index_var(c: Cx, n: u32) -> u32 {
+    let at = c.up(n)
+    while at != 0 {
+        let x = c.n(at)
+        if x.kind == .CallExpression && c.is_bare_member(x.a) && c.n(x.a).flags & COMPUTED == 0 {
+            let name = c.text(c.n(x.a).b)
+            let place: u32 = if one_of(name, ["every", "filter", "find", "findIndex", "flatMap", "forEach", "map", "some"]) { 1 }
+                else if one_of(name, ["reduce", "reduceRight"]) { 2 } else { 0 }
+            if place != 0 {
+                let f = if c.len(x.b) == 0 { 0 } else { c.item(x.b, 0) }
+                let y = c.n(f)
+                if !(y.kind is .ArrowFunctionExpression | .FunctionExpression) || c.parens(f) != 0 || c.len(y.b) <= place { return NO }
+                let name = c.react1_bound(c.item(y.b, place))
+                if name == 0 { return NO }
+                for v in c.declared(f) { if c.defs(v).len() > 0 && c.def(c.defs(v)[0]).name == name { return v } }
+                return NO
+            }
+        }
+        at = x.parent
+    }
+    NO
+}
+
+pub fn Cx.react1_is_var(c: Cx, n: u32, v: u32) -> bool {
+    let e = c.inner(n)
+    c.kind(e) == .Identifier && c.var_of(e) == v
+}
+
+/// Whether a key is made from an index alone: itself, in a template or sum, or turned into a string.
+pub fn Cx.react1_uses_index(c: Cx, e: u32, v: u32) -> bool {
+    if c.react1_is_var(e, v) { return true }
+    if c.parens(e) != 0 { return false }
+    let x = c.n(e)
+    match x.kind {
+        .TemplateLiteral => {
+            for t in c.list(x.b) { if c.react1_is_var(t, v) { return true } }
+            false
+        },
+        .BinaryExpression => c.react1_binary_index(e, v),
+        .CallExpression => {
+            if c.is_bare_id(x.a) { return c.is_id(x.a, "String") && c.len(x.b) > 0 && c.react1_is_var(c.item(x.b, 0), v) }
+            c.is_bare_member(x.a) && c.n(x.a).flags & COMPUTED == 0 && c.is_id(c.n(x.a).b, "toString") && c.react1_is_var(c.n(x.a).a, v)
+        },
+        _ => false,
+    }
+}
+
+pub fn Cx.react1_binary_index(c: Cx, e: u32, v: u32) -> bool {
+    for side in [c.n(e).a, c.n(e).b] {
+        if c.react1_is_var(side, v) || c.kind(side) == .BinaryExpression && c.parens(side) == 0 && c.react1_binary_index(side, v) { return true }
+    }
+    false
+}
+
+pub fn react1_index_key(at: Node, mut out: Out) {
+    out.node(at, "Usage of Array index in keys is not allowed")
+    out.help("Use a unique data-dependent key to avoid unnecessary rerenders")
+}
+
+pub fn react_no_array_index_key(c: Cx, _o: Opts, mut out: Out) {
+    for a in c.all(.JSXAttribute) {
+        if !same(c.plain_attr(a), "key") { continue }
+        let e = c.attr_expr(a)
+        if e == 0 { continue }
+        // From the element, not the attribute, so that a call inside the element doesn't count.
+        let v = c.react1_index_var(c.up(c.up(a)))
+        if v != NO && c.react1_uses_index(e, v) { react1_index_key(c.n(a), mut out) }
+    }
+    for n in c.all(.CallExpression) {
+        let props = c.object_arg(n, 1)
+        if props == 0 { continue }
+        let f = c.inner(c.n(n).a)
+        let x = c.n(f)
+        if x.kind == .MemberExpression {
+            if x.flags & COMPUTED != 0 || !c.inner_is(x.a, "React") || !(c.is_id(x.b, "createElement") || c.is_id(x.b, "cloneElement")) { continue }
+        } else if x.kind != .Identifier || !(c.is_react_named_import(f, "createElement") || c.is_react_named_import(f, "cloneElement")) { continue }
+        for p in c.list(c.n(props).a) {
+            let y = c.n(p)
+            if y.kind != .Property || y.flags & (COMPUTED | METHOD | GET | SET) != 0 || !c.is_id(y.a, "key") { continue }
+            let v = c.react1_index_var(n)
+            if v == NO { break }
+            if c.react1_uses_index(y.b, v) { react1_index_key(y, mut out) }
+        }
+    }
+}
+
+pub fn react_no_children_prop(c: Cx, _o: Opts, mut out: Out) {
+    for a in c.all(.JSXAttribute) {
+        if same(c.plain_attr(a), "children") { react1_children(c.n(c.n(a).a), mut out) }
+    }
+    for n in c.all(.CallExpression) {
+        if c.len(c.n(n).b) < 2 || !c.is_create_element(n) { continue }
+        let props = c.object_arg(n, 1)
+        if props == 0 { continue }
+        let p = c.find_property(props, "children")
+        if p != 0 { react1_children(c.n(c.n(p).a), mut out) }
+    }
+}
+
+pub fn react1_children(at: Node, mut out: Out) {
+    out.node(at, "Avoid passing children using a prop.")
+    out.help("The canonical way to pass children in React is to use JSX elements")
+}

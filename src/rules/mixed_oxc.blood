@@ -1,0 +1,549 @@
+/// Rules from oxlint's `oxc` plugin that look at one expression at a time.
+namespace bloodlint
+
+/// The first place a text stands between two offsets, outside comments, or `NO`.
+pub fn mixed_find_text(c: Cx, from: u32, to: u32, text: [u8]) -> u32 {
+    let src = c.t.src
+    let end = to.to_u64()
+    let at = from.to_u64()
+    let (comment, comments_end) = c.comments(from, to)
+    while at + text.len() <= end {
+        while comment < comments_end && c.comment(comment).end.to_u64() <= at { comment += 1 }
+        if comment < comments_end && c.comment(comment).start.to_u64() <= at {
+            at = c.comment(comment).end.to_u64()
+            continue
+        }
+        if same(src[at..at + text.len()], text) { return at.to_u32() }
+        at += 1
+    }
+    NO
+}
+
+fn mixed_is_equality(op: T) -> bool { op is .EqEq | .NotEq | .EqEqEq | .NotEqEq }
+
+fn mixed_is_compare(op: T) -> bool { op is .Lt | .Gt | .Le | .Ge }
+
+/// A constant of `Math`: its name, how JavaScript writes it, and its exact digits.
+struct MathConst { name: str, short: str, exact: str }
+
+const MATH_CONSTS: [MathConst; 8] = [
+    MathConst { name: "E", short: "2.718281828459045", exact: "2.71828182845904509079559829842764884233474731445312" },
+    MathConst { name: "LN10", short: "2.302585092994046", exact: "2.30258509299404590109361379290930926799774169921875" },
+    MathConst { name: "LN2", short: "0.6931471805599453", exact: "0.69314718055994528622676398299518041312694549560546" },
+    MathConst { name: "LOG2E", short: "1.4426950408889634", exact: "1.44269504088896338700465094007086008787155151367187" },
+    MathConst { name: "LOG10E", short: "0.4342944819032518", exact: "0.43429448190325181666793241674895398318767547607421" },
+    MathConst { name: "PI", short: "3.141592653589793", exact: "3.141592653589793115997963468544185161590576171875" },
+    MathConst { name: "SQRT1_2", short: "0.7071067811865476", exact: "0.70710678118654757273731092936941422522068023681640" },
+    MathConst { name: "SQRT2", short: "1.4142135623730951", exact: "1.41421356237309514547462185873882845044136047363281" },
+]
+
+pub fn oxc_approx_constant(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.NumberLit) {
+        let v = c.num_value(n)
+        if !(v > 0.4 && v < 3.2) || v == 1.0 || v == 2.0 || v == 3.0 { continue }
+        let text = js_number(v)
+        if text.len() <= 4 { continue }
+        for k in MATH_CONSTS {
+            if !k.short.starts_with(text) && !approx_constant_rounded(k.exact, text) { continue }
+            let name = k.name
+            out.node(c.n(n), "Approximate value of `$name` found.")
+            out.help("Use `Math.$name` instead.")
+            break
+        }
+    }
+}
+
+/// Whether a number's text is the constant rounded to as many digits.
+fn approx_constant_rounded(exact: [u8], text: [u8]) -> bool {
+    let to = text.len()
+    if to >= exact.len() { return false }
+    let digits = to_vec(exact[0..to])
+    let up = exact[to] >= '5'
+    let i = to
+    while up && i != 0 {
+        i -= 1
+        if digits[i] == '.' { continue }
+        if digits[i] == '9' { digits[i] = '0' } else {
+            digits[i] = digits[i] + 1
+            up = false
+        }
+    }
+    same(digits, text)
+}
+
+const ARRAY_METHODS: [str; 38] = [
+    "@@iterator", "at", "concat", "copyWithin", "entries", "every", "fill", "filter", "find", "findIndex", "findLast",
+    "findLastIndex", "flat", "flatMap", "forEach", "groupBy", "includes", "indexOf", "join", "keys", "lastIndexOf", "map",
+    "pop", "push", "reduce", "reduceRight", "reverse", "shift", "slice", "some", "sort", "splice", "toReversed", "toSorted",
+    "toSpliced", "unshift", "values", "with",
+]
+
+pub fn oxc_bad_array_method_on_arguments(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.MemberExpression) {
+        let x = c.n(n)
+        if c.kind(x.parent) != .CallExpression || !mixed_is_id(c, x.a, "arguments") || c.parens(n) != 0 { continue }
+        let .Some(name) = mixed_prop(c, n) else { continue }
+        if !in_sorted(ARRAY_METHODS, name) || !bad_array_method_implicit(c, c.inner(x.a)) { continue }
+        out.node(x, "Bad array method on `arguments`.")
+        out.help("The `arguments` object does not have a `${show(name)}()` method. If you intended to use an array method, consider using rest parameters instead or converting the `arguments` object to an array.")
+    }
+}
+
+/// Whether `arguments` is a function's own object; `var arguments;` alone doesn't replace it.
+fn bad_array_method_implicit(c: Cx, id: u32) -> bool {
+    let r = c.ref_of(id)
+    if r == NO || c.ref_at(r).flags & (TYPE_REF | VALUE_REF) == TYPE_REF { return false }
+    let v = c.var_of(id)
+    if v == NO { return true }
+    let scope = c.s.scopes[c.var(v).scope.to_u64()]
+    if scope.kind != .Function || c.kind(scope.node) == .ArrowFunctionExpression { return false }
+    for d in c.defs(v) {
+        let x = c.n(c.def(d).node)
+        if x.kind != .VariableDeclarator || x.b != 0 || c.kind(x.a) != .Identifier { return false }
+        let list = c.n(x.parent)
+        if list.flags & (LET | CONST | USING) != 0 || c.kind(list.parent) is .ForInStatement | .ForOfStatement { return false }
+    }
+    true
+}
+
+pub fn oxc_bad_bitwise_operator(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.BinaryExpression) {
+        let x = c.n(n)
+        if x.op != .Amp && x.op != .Pipe || !mixed_plain(c, x.a, .Identifier) { continue }
+        if x.op == .Amp {
+            if !mixed_plain(c, x.b, .MemberExpression) { continue }
+            let object = c.n(x.b).a
+            if !mixed_plain(c, object, .Identifier) || !c.same_name(object, x.a) { continue }
+            out.node(x, "Bad bitwise operator")
+            out.help("Bitwise operator '&' seems unintended. Did you mean logical operator '&&'?")
+        } else if !bad_bitwise_operator_numeric(c, x.b) {
+            out.node(x, "Bad bitwise operator")
+            out.help("Bitwise operator '|' seems unintended. Did you mean logical operator '||'?")
+        }
+    }
+    for n in c.all(.AssignmentExpression) {
+        let x = c.n(n)
+        if x.op != .PipeEq || bad_bitwise_operator_numeric(c, x.b) { continue }
+        out.node(x, "Bad bitwise operator")
+        out.help("Bitwise operator '|=' seems unintended. Did you mean logical operator '||='?")
+    }
+}
+
+/// Whether a value may well be a number; what stands in parentheses is judged more kindly.
+fn bad_bitwise_operator_numeric(c: Cx, n: u32) -> bool {
+    let x = c.n(n)
+    let outer = c.parens(n) == 0
+    match x.kind {
+        .NumberLit | .NullLit | .Identifier => true,
+        .UnaryExpression => x.op != .Typeof && !(outer && x.op == .Bang),
+        .BinaryExpression => !bad_bitwise_operator_concat(c, n),
+        .StringLit => false,
+        _ => !outer,
+    }
+}
+
+/// Whether a value is a string, or joined from strings, by its spelling.
+fn bad_bitwise_operator_concat(c: Cx, n: u32) -> bool {
+    let x = c.n(n)
+    match x.kind {
+        .StringLit => true,
+        .UnaryExpression => x.op == .Typeof,
+        .BinaryExpression => x.op == .Plus && (bad_bitwise_operator_concat(c, x.a) || bad_bitwise_operator_concat(c, x.b)),
+        _ => false,
+    }
+}
+
+pub fn oxc_bad_char_at_comparison(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.BinaryExpression) {
+        let x = c.n(n)
+        if !mixed_is_equality(x.op) { continue }
+        let char = if bad_char_at_text(c, x.b) && bad_char_at_access(c, x.a) { x.a } else if bad_char_at_text(c, x.a) && bad_char_at_access(c, x.b) { x.b } else { continue }
+        out.node(c.n(char), "Invalid character comparison")
+        out.help("Character access returns a string of length at most 1. If the return value is compared with a string of length greater than 1, the comparison will always be false.")
+    }
+}
+
+/// Whether an expression is a string longer than one character.
+fn bad_char_at_text(c: Cx, n: u32) -> bool {
+    if c.kind(n) != .StringLit && !c.is_static_template(n) { return false }
+    c.static_str(n) is .Some(s) && utf16_len(s) > 1
+}
+
+/// Whether an expression reads one character of a string.
+fn bad_char_at_access(c: Cx, n: u32) -> bool {
+    let x = c.n(n)
+    if x.kind == .CallExpression {
+        if mixed_method_call(c, n, ["charAt"], 1, 1) { return true }
+        if x.flags & OPTIONAL != 0 || !mixed_method_call(c, n, ["at"], 1, 1) { return false }
+        let m = c.n(mixed_member(c, x.a))
+        return m.flags & OPTIONAL == 0 && bad_char_at_string(c, m.a)
+    }
+    if x.kind != .MemberExpression || x.flags & COMPUTED == 0 || x.flags & OPTIONAL != 0 { return false }
+    let index = c.kind(x.b) == .NumberLit
+    if c.kind(x.b) == .StringLit {
+        let s = c.str_value(x.b)
+        index = s.len() == 1 && s[0] == '0' || s.len() != 0 && s[0] != '0'
+        for b in s { if b < '0' || b > '9' { index = false } }
+        if s.len() > 16 || s.len() == 16 && s.view_of().cmp("9007199254740991") is .Greater { index = false }
+    }
+    index && bad_char_at_string(c, x.a)
+}
+
+/// Whether an expression is a string for certain: a literal, or a variable declared as one.
+fn bad_char_at_string(c: Cx, n: u32) -> bool {
+    if c.kind(n) == .StringLit { return true }
+    if c.kind(n) != .Identifier { return false }
+    let d = c.n(mixed_decl(c, n))
+    if d.kind != .VariableDeclarator { return false }
+    let id = c.n(d.a)
+    let note = if id.kind == .Identifier { id.a } else { id.b }
+    if note != 0 && c.kind(note) == .TSTypeAnnotation && c.kind(c.n(note).a) == .TSKeywordType && same(c.text(c.n(note).a), "string") { return true }
+    c.n(d.parent).flags & CONST != 0 && id.kind == .Identifier && c.kind(d.b) == .StringLit
+}
+
+pub fn oxc_bad_comparison_sequence(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.BinaryExpression) {
+        if !bad_comparison_sequence_is(c, n) || bad_comparison_sequence_inner(c, n) { continue }
+        out.node(c.n(c.n(n).a), "Bad comparison sequence")
+        out.help("Comparison result should not be used directly as an operand of another comparison. If you need to compare three or more operands, you should connect each comparison operation with logical AND operator (`&&`)")
+    }
+}
+
+fn bad_comparison_sequence_is(c: Cx, n: u32) -> bool {
+    let x = c.n(n)
+    if c.kind(x.a) != .BinaryExpression { return false }
+    let left = c.n(x.a).op
+    (mixed_is_equality(x.op) && mixed_is_equality(left) || mixed_is_compare(x.op) && mixed_is_compare(left)) && c.parens(x.a) == 0
+}
+
+/// Whether a sequence is part of a longer one, up to the nearest parentheses or statement.
+fn bad_comparison_sequence_inner(c: Cx, n: u32) -> bool {
+    let at = n
+    while at != 0 {
+        if c.parens(at) != 0 { return false }
+        at = c.up(at)
+        let k = c.kind(at)
+        if k == .BinaryExpression && bad_comparison_sequence_is(c, at) { return true }
+        if is_statement(k) || is_export(k) || k is .VariableDeclaration | .FunctionDeclaration | .TSDeclareFunction | .ClassDeclaration
+            | .TSEnumDeclaration | .TSModuleDeclaration | .TSInterfaceDeclaration | .TSTypeAliasDeclaration | .TSImportEqualsDeclaration
+            | .PropertyDefinition | .ImportDeclaration { return false }
+    }
+    true
+}
+
+pub fn oxc_bad_match_all_arg(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.CallExpression) {
+        if !mixed_lacks_global(c, n, "matchAll") { continue }
+        out.node(c.n(c.n(c.n(n).a).b), "Global flag (g) is missing in the regular expression supplied to the `matchAll` method.")
+        out.help("Add the global flag (g) to the regular expression.")
+    }
+}
+
+pub fn oxc_bad_replace_all_arg(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.CallExpression) {
+        if !mixed_lacks_global(c, n, "replaceAll") { continue }
+        out.node(c.n(c.n(c.n(n).a).b), "Global flag (g) is missing in the regular expression supplied to the `replaceAll` method.")
+        out.help("To replace all occurrences of a string, use the `replaceAll` method with the global flag (g) in the regular expression.")
+    }
+}
+
+/// Whether a call to a string method gets a regular expression without the `g` flag first.
+fn mixed_lacks_global(c: Cx, call: u32, method: str) -> bool {
+    let x = c.n(call)
+    if c.len(x.b) == 0 || !mixed_plain(c, x.a, .MemberExpression) || c.kind(c.n(x.a).b) == .RegExpLit { return false }
+    if mixed_prop_at(c, x.a, [method.clone()]) != 0 { return false }
+    mixed_regex_flags(c, c.item(x.b, 0)) is .Some(flags) && !has_byte(flags, 'g')
+}
+
+/// The flags of the regular expression a value is, through the variables it's kept in.
+fn mixed_regex_flags(c: Cx, n: u32) -> Option<Vec<u8>> {
+    let at = n
+    let seen: Vec<u32> = []
+    while c.kind(at) == .Identifier {
+        let v = c.var_of(at)
+        let d = mixed_decl(c, at)
+        if c.kind(d) != .VariableDeclarator || c.n(d).b == 0 { return .None }
+        for s in seen { if s == v { return .None } }
+        seen.push(v)
+        at = c.n(d).b
+    }
+    let x = c.n(at)
+    if x.kind == .RegExpLit { return .Some(mixed_flags_of(c, at)) }
+    if !(x.kind is .CallExpression | .NewExpression) || !mixed_is_regexp(c, x.a) { return .None }
+    let count = c.len(x.b)
+    if count == 0 { return .Some([]) }
+    if count == 1 {
+        let pattern = c.inner(c.item(x.b, 0))
+        if c.kind(pattern) == .RegExpLit { return .Some(mixed_flags_of(c, pattern)) }
+        return if is_literal(c.kind(pattern)) || c.kind(pattern) == .TemplateLiteral { .Some([]) } else { .None }
+    }
+    let arg = c.item(x.b, 1)
+    if c.parens(arg) != 0 || c.kind(arg) != .StringLit && !c.is_static_template(arg) { return .None }
+    let .Some(flags) = c.static_str(arg) else { return .None }
+    for f in flags { if !has_byte("dgimsuvy", f) { return .None } }
+    .Some(flags)
+}
+
+fn mixed_flags_of(c: Cx, regex: u32) -> Vec<u8> {
+    let raw = c.text(regex)
+    let at = raw.len()
+    while at != 0 && raw[at - 1] != '/' { at -= 1 }
+    to_vec(raw[at..raw.len()])
+}
+
+/// Whether a callee is the global `RegExp`, also as a property of the global object.
+fn mixed_is_regexp(c: Cx, callee: u32) -> bool {
+    if mixed_plain(c, callee, .Identifier) { return c.is_id(callee, "RegExp") && mixed_unresolved(c, callee) }
+    let m = mixed_member(c, callee)
+    if m == 0 || mixed_prop_at(c, m, ["RegExp"]) != 0 { return false }
+    let object = c.inner(c.n(m).a)
+    c.kind(object) == .Identifier && mixed_name_at(c, object, ["globalThis", "window", "global"]) < 3 && mixed_unresolved(c, object)
+}
+
+pub fn oxc_bad_min_max_func(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.CallExpression) {
+        let x = c.n(n)
+        let outer = bad_min_max_method(c, n)
+        if outer == 2 { continue }
+        let limit = bad_min_max_limit(c, x, outer)
+        for a in c.list(x.b) {
+            if !mixed_plain(c, a, .CallExpression) || bad_min_max_method(c, a) != 1 - outer { continue }
+            let inner = bad_min_max_limit(c, c.n(a), 1 - outer)
+            if !(if outer == 0 { limit < inner } else { limit > inner }) { continue }
+            out.node(x, "Math.min and Math.max combination leads to constant result")
+            out.help("This evaluates to ${bad_min_max_text(limit)} because of the incorrect `Math.min`/`Math.max` combination")
+        }
+    }
+}
+
+/// 0 for a call to `Math.min`, 1 for `Math.max`, else 2.
+fn bad_min_max_method(c: Cx, call: u32) -> u64 {
+    let m = mixed_member(c, c.n(call).a)
+    if m == 0 || !mixed_plain(c, c.n(m).a, .Identifier) || !c.is_id(c.n(m).a, "Math") { 2 } else { mixed_prop_at(c, m, ["min", "max"]) }
+}
+
+/// The least or greatest of a call's literal arguments.
+fn bad_min_max_limit(c: Cx, x: Node, method: u64) -> f64 {
+    let limit: f64 = if method == 0 { 1.0 / 0.0 } else { -1.0 / 0.0 }
+    for a in c.list(x.b) {
+        if !mixed_plain(c, a, .NumberLit) { continue }
+        let v = c.num_value(a)
+        if method == 0 && v < limit || method == 1 && v > limit { limit = v }
+    }
+    limit
+}
+
+/// A number the way Rust shows it for debugging, with `.0` on a whole one.
+fn bad_min_max_text(x: f64) -> str {
+    let text = js_number(x)
+    let raw: [u8] = text
+    if x == 0.0 || x >= 0.0001 && x < 10000000000000000.0 { return if has_byte(raw, '.') { text } else { "$text.0" } }
+    if x + x == x { return "inf" }
+    let digits: Vec<u8> = []
+    let exponent: i64 = 0
+    let point: i64 = -1
+    let i: u64 = 0
+    while i < raw.len() && raw[i] != 'e' {
+        if raw[i] == '.' { point = i.to_i64() } else { digits.push(raw[i]) }
+        i += 1
+    }
+    if point < 0 { point = digits.len().to_i64() }
+    if i < raw.len() {
+        let negative = raw[i + 1] == '-'
+        i += 2
+        while i < raw.len() {
+            exponent = exponent * 10 + (raw[i] - '0').to_i64()
+            i += 1
+        }
+        if negative { exponent = 0 - exponent }
+    }
+    let from: u64 = 0
+    while from + 1 < digits.len() && digits[from] == '0' { from += 1 }
+    let to = digits.len()
+    while to > from + 1 && digits[to - 1] == '0' { to -= 1 }
+    exponent = exponent + point - from.to_i64() - 1
+    let rest = show(digits[from + 1..to])
+    let first = show(digits[from..from + 1])
+    if rest.len() == 0 { "${first}e$exponent" } else { "$first.${rest}e$exponent" }
+}
+
+pub fn oxc_bad_object_literal_comparison(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.BinaryExpression) {
+        let x = c.n(n)
+        if !mixed_is_equality(x.op) { continue }
+        let result = if x.op is .NotEq | .NotEqEq { "true" } else { "false" }
+        if bad_object_literal_empty(c, x.a, .ObjectExpression) || bad_object_literal_empty(c, x.b, .ObjectExpression) {
+            out.node(x, "Unexpected object literal comparison.")
+            out.help("This comparison will always return $result as object literals are never equal to each other. Consider using `Object.entries()` of `Object.keys()` and comparing their lengths.")
+        }
+        if bad_object_literal_empty(c, x.a, .ArrayExpression) || bad_object_literal_empty(c, x.b, .ArrayExpression) {
+            out.node(x, "Unexpected array literal comparison.")
+            out.help("This comparison will always return $result as array literals are never equal to each other. Consider using `Array.length` if empty checking was intended.")
+        }
+    }
+}
+
+fn bad_object_literal_empty(c: Cx, n: u32, k: K) -> bool { mixed_plain(c, n, k) && c.len(c.n(n).a) == 0 }
+
+pub fn oxc_erasing_op(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.BinaryExpression) {
+        let x = c.n(n)
+        if !(x.op is .Star | .Amp | .Slash) { continue }
+        let left = erasing_op_zero(c, x.a)
+        let right = erasing_op_zero(c, x.b)
+        if x.op == .Slash && right { continue }
+        for zero in [left, right] {
+            if !zero { continue }
+            out.node(x, "Unexpected erasing operation. This expression will always evaluate to zero.")
+            out.help("This is most likely not the intended outcome. Consider removing the operation, or directly assigning zero to the variable")
+        }
+    }
+}
+
+fn erasing_op_zero(c: Cx, n: u32) -> bool {
+    let at = c.inner(n)
+    c.kind(at) == .NumberLit && c.num_value(at) == 0.0
+}
+
+pub fn oxc_misrefactored_assign_op(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.AssignmentExpression) {
+        let x = c.n(n)
+        if x.op == .Eq || !mixed_plain(c, x.b, .BinaryExpression) { continue }
+        let y = c.n(x.b)
+        let same_op = match x.op {
+            .PlusEq => y.op == .Plus, .MinusEq => y.op == .Minus, .StarEq => y.op == .Star, .SlashEq => y.op == .Slash,
+            .PercentEq => y.op == .Percent, .ShlEq => y.op == .Shl, .ShrEq => y.op == .Shr, .UShrEq => y.op == .UShr,
+            .PipeEq => y.op == .Pipe, .CaretEq => y.op == .Caret, .AmpEq => y.op == .Amp, .StarStarEq => y.op == .StarStar,
+            _ => false,
+        }
+        if !same_op { continue }
+        if misrefactored_assign_op_same(c, x.a, y.a) { misrefactored_assign_op_report(c, x, y.b, mut out) }
+        if y.op is .Plus | .Star | .Pipe | .Caret | .Amp && misrefactored_assign_op_same(c, x.a, y.b) { misrefactored_assign_op_report(c, x, y.a, mut out) }
+    }
+}
+
+fn misrefactored_assign_op_same(c: Cx, target: u32, operand: u32) -> bool {
+    let value = c.inner(operand)
+    let at = target
+    if is_ts_wrapper(c.kind(at)) {
+        at = if c.kind(at) == .TSTypeAssertion { c.n(at).b } else { c.n(at).a }
+        if c.parens(at) != 0 { return false }
+    }
+    if c.kind(at) != c.kind(value) || is_ts_wrapper(c.kind(at)) { return false }
+    if at == target && !(c.kind(at) is .Identifier | .MemberExpression) { return false }
+    c.same_unwrapped(at, value)
+}
+
+fn misrefactored_assign_op_report(c: Cx, x: Node, other: u32, mut out: Out) {
+    let (from, to) = c.with_parens(other)
+    let (left, left_end) = c.with_parens(x.a)
+    out.node(x, "Misrefactored assign op. Variable appears on both sides of an assignment operation")
+    out.help("Did you mean `${show(c.src(left, left_end))} ${op_text(x.op)} ${show(c.src(from, to))}`?")
+}
+
+pub fn oxc_missing_throw(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.NewExpression) {
+        let x = c.n(n)
+        if c.kind(x.parent) != .ExpressionStatement || !mixed_is_id(c, x.a, "Error") || c.parens(n) != 0 { continue }
+        out.node(x, "Missing throw")
+        out.help("The `throw` keyword seems to be missing in front of this 'new' expression")
+    }
+}
+
+pub fn oxc_no_const_enum(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.TSEnumDeclaration) {
+        let x = c.n(n)
+        if x.flags & CONST == 0 { continue }
+        out.span(x.start, x.start + 5, "Unexpected const enum")
+        out.help("Const enums are not supported by bundlers and are incompatible with the isolatedModules mode. Their use can lead to import nonexistent values (because const enums are erased).")
+        let to = mixed_find_text(c, x.start, x.end, "enum")
+        if to != NO && !c.has_comment(x.start, to) { out.fix(x.start, to, "") }
+    }
+}
+
+pub fn oxc_no_optional_chaining(c: Cx, o: Opts, mut out: Out) {
+    let message = o.text("message", "")
+    for n in c.all(.ChainExpression) {
+        out.node(c.n(n), "Optional chaining is not allowed.")
+        if message.len() != 0 { out.help(message) }
+    }
+}
+
+pub fn oxc_no_rest_spread_properties(c: Cx, o: Opts, mut out: Out) {
+    let spread = o.text("objectSpreadMessage", "")
+    let rest = o.text("objectRestMessage", "")
+    for n in c.all(.SpreadElement) {
+        if c.kind(c.up(n)) != .ObjectExpression { continue }
+        out.node(c.n(n), "object spread property are not allowed. $spread")
+        out.help("Use `Object.assign()` to combine objects instead of object spread syntax.")
+    }
+    for n in c.all(.RestElement) {
+        if c.kind(c.up(n)) != .ObjectPattern { continue }
+        out.node(c.n(n), "object rest property are not allowed. $rest")
+        out.help("List the properties you need explicitly instead of using object rest syntax.")
+    }
+}
+
+pub fn oxc_number_arg_out_of_range(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.CallExpression) {
+        let x = c.n(n)
+        if c.len(x.b) == 0 || !mixed_plain(c, c.item(x.b, 0), .NumberLit) { continue }
+        let m = mixed_member(c, x.a)
+        if m == 0 { continue }
+        let names: [str; 4] = ["toString", "toFixed", "toExponential", "toPrecision"]
+        let i = mixed_prop_at(c, m, names)
+        if i == 4 { continue }
+        let (min, max): (f64, f64) = if i == 0 { (2.0, 36.0) } else if i == 3 { (1.0, 21.0) } else { (0.0, 20.0) }
+        let v = c.num_value(c.item(x.b, 0))
+        if v >= min && v <= max { continue }
+        out.node(x, "Radix or precision arguments of number-related functions should not exceed the limit")
+        out.help("The first argument of 'Number.prototype.${names[i]}' should be a number between ${js_number(min)} and ${js_number(max)}")
+    }
+}
+
+pub fn oxc_uninvoked_array_callback(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.NewExpression) {
+        let x = c.n(n)
+        let m = c.n(x.parent)
+        let call = c.n(m.parent)
+        if m.kind != .MemberExpression || call.kind != .CallExpression || c.len(x.b) != 1 || c.len(call.b) == 0 { continue }
+        if !mixed_plain(c, c.item(x.b, 0), .NumberLit) || !mixed_is_id(c, x.a, "Array") || c.parens(n) != 0 || c.parens(x.parent) != 0 { continue }
+        if !mixed_is_fn(c, c.item(call.b, 0)) { continue }
+        let (from, to) = c.with_parens(m.b)
+        out.span(from, to, "Uninvoked array callback")
+        out.help("consider filling the array with `undefined` values using `Array.prototype.fill()`")
+    }
+}
+
+pub fn oxc_no_async_await(c: Cx, _o: Opts, mut out: Out) {
+    for k in MIXED_FUNCTIONS {
+        for n in c.all(k) {
+            let x = c.n(n)
+            if x.flags & ASYNC == 0 { continue }
+            let from = x.start
+            let to = if x.a != 0 { c.n(x.a).end } else { x.end }
+            let up = c.n(x.parent)
+            if x.a == 0 && k != .ArrowFunctionExpression && (up.kind == .MethodDefinition || up.kind == .Property && up.flags & METHOD != 0) {
+                from = up.start
+                to = c.n(up.a).start
+            }
+            let at = mixed_find_text(c, from, to, "async")
+            if at == NO { continue }
+            out.span(at, at + 5, "async is not allowed")
+            out.help("Remove the `async` keyword")
+        }
+    }
+}
+
+/// Counts what the file itself re-exports; the modules those load in turn aren't known here.
+pub fn oxc_no_barrel_file(c: Cx, o: Opts, mut out: Out) {
+    let threshold = o.num("threshold", 100)
+    let total = c.all(.ExportAllDeclaration).len()
+    for n in c.all(.ExportSpecifier) {
+        let x = c.n(n)
+        if c.n(x.parent).c == 0 && c.kind(x.a) == .Identifier && c.kind(mixed_decl(c, x.a)) == .ImportNamespaceSpecifier { total += 1 }
+    }
+    if total <= threshold { return }
+    out.span(0, 0, "Barrel file detected, $total modules are loaded which exceeds the threshold of $threshold.")
+    out.help("Consider importing directly from the specific modules instead of using `export *` or `import *`.\nLoading $total modules may be slow for runtimes and bundlers.")
+}

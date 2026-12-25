@@ -615,6 +615,9 @@ pub fn Parser.tail(mut p: Parser, s: u32, start: u32, calls: bool) -> u32 fails 
 /// Type arguments after an expression, or 0 when what follows shows `<` was a comparison.
 priv fn Parser.expr_type_args(mut p: Parser) -> u32 fails { SyntaxError } {
     let ta = p.type_args()?
+    // `a < b >= c` and `a < b >> c` close no list: the `>` has to stand alone.
+    let end = p.nodes[ta.to_u64()].end.to_u64()
+    if end < p.src.len() && (p.src[end] == '=' || p.src[end] == '>') { return 0 }
     let ok = match p.tok.kind {
         .LParen | .Template => true,
         .Lt | .Gt | .Plus | .Minus => false,
@@ -713,7 +716,7 @@ pub fn Parser.primary(mut p: Parser) -> u32 fails { SyntaxError } {
             if p.opts.ts {
                 let (t, _) = p.peek()?
                 if t.kind == .Name {
-                    // In .tsx only `<T,` and `<T extends` open a generic arrow.
+                    // In .tsx only `<T,`, `<T =` and `<T extends` open a generic arrow.
                     if p.generic_arrow_tsx()? is .Some(f) { return f }
                 }
             }
@@ -738,8 +741,6 @@ priv fn Parser.generic_arrow_tsx(mut p: Parser) -> Option<u32> fails { SyntaxErr
         // `<T extends={..}>` is an element with an attribute called `extends`.
         let (t, _) = p.peek()?
         generic = !(t.kind is .Eq | .Gt | .Slash)
-    } else if p.at(.Eq) {
-        generic = false
     }
     p.reset(m)
     if generic { p.generic_arrow()? } else { .None }

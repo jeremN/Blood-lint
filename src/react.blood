@@ -1,0 +1,579 @@
+/// What the React rules share: components, hooks, `createElement` calls, imports from React and what functions return.
+namespace bloodlint
+
+// Expressions and names
+
+/// Whether an expression is a plain name with no parentheses or wrappers around it.
+pub fn Cx.is_bare_id(c: Cx, n: u32) -> bool { c.kind(n) == .Identifier && c.parens(n) == 0 }
+
+/// Whether an expression is a member access with no parentheses around it, and not in an optional chain.
+pub fn Cx.is_bare_member(c: Cx, n: u32) -> bool { c.kind(n) == .MemberExpression && c.parens(n) == 0 }
+
+/// Whether an expression, less its wrappers, is the name `name`.
+pub fn Cx.inner_is(c: Cx, n: u32, name: [u8]) -> bool { c.is_id(c.inner(n), name) }
+
+/// The name a call uses: `f` for `f()` and for `a.b.f()`. An optional or parenthesised callee has none.
+pub fn Cx.callee_name(c: Cx, call: u32) -> Option<Vec<u8>> {
+    let f = c.n(call).a
+    match c.kind(f) {
+        .Identifier => if c.parens(f) == 0 { .Some(c.name(f)) } else { .None },
+        .MemberExpression => if c.parens(f) == 0 { c.member_name(f) } else { .None },
+        _ => .None,
+    }
+}
+
+/// The property a member access names: `.x`, or a string, plain template or regular expression in brackets.
+pub fn Cx.member_name(c: Cx, m: u32) -> Option<Vec<u8>> {
+    let x = c.n(m)
+    if x.kind != .MemberExpression { return .None }
+    let key = c.kind(x.b)
+    if key == .PrivateIdentifier { return .None }
+    if x.flags & COMPUTED == 0 { return .Some(c.name(x.b)) }
+    if key is .StringLit | .RegExpLit | .TemplateLiteral && c.parens(x.b) == 0 { c.static_str(x.b) } else { .None }
+}
+
+/// Whether a name starts with an ASCII capital, as a component's must.
+pub fn is_component_name(name: [u8]) -> bool { name.len() > 0 && name[0] >= 'A' && name[0] <= 'Z' }
+
+/// Whether a name is `use`, or `use` followed by a capital or a digit.
+pub fn is_hook_name(name: [u8]) -> bool {
+    name.len() >= 3 && name[0] == 'u' && name[1] == 's' && name[2] == 'e'
+        && (name.len() == 3 || is_digit(name[3]) || is_upper_start(name[3..]))
+}
+
+pub fn is_component_or_hook_name(name: [u8]) -> bool { is_component_name(name) || is_hook_name(name) }
+
+/// Whether a callee is a hook: `useX` or `React.useX`.
+pub fn Cx.is_hook(c: Cx, callee: u32) -> bool {
+    if c.parens(callee) != 0 { return false }
+    let x = c.n(callee)
+    if x.kind == .Identifier { return is_hook_name(c.name(callee)) }
+    x.kind == .MemberExpression && x.flags & COMPUTED == 0 && c.kind(x.b) == .Identifier && c.is_bare_id(x.a)
+        && is_component_name(c.name(x.a)) && is_hook_name(c.name(x.b))
+}
+
+// JSX
+
+/// Whether a tag is a DOM element's: a name with a lower-case first letter or a dash.
+pub fn Cx.is_dom_tag(c: Cx, open: u32) -> bool {
+    let name = c.n(open).a
+    if c.kind(name) != .JSXIdentifier { return false }
+    let text = c.text(name)
+    text.len() > 0 && (text[0] >= 'a' && text[0] <= 'z' || has_byte(text, '-')) && !same(text, "this")
+}
+
+/// An element's name when it's a single identifier, whether DOM element or component; empty for `a.B`, `a:b` and `this`.
+pub fn Cx.simple_tag(c: Cx, open: u32) -> [u8] {
+    let name = c.n(open).a
+    if c.kind(name) != .JSXIdentifier || same(c.text(name), "this") { return c.src(0, 0) }
+    c.text(name)
+}
+
+/// An attribute's name when it isn't namespaced, else empty.
+pub fn Cx.plain_attr(c: Cx, attr: u32) -> [u8] {
+    let x = c.n(attr)
+    if x.kind != .JSXAttribute || c.kind(x.a) != .JSXIdentifier { return c.src(0, 0) }
+    c.text(x.a)
+}
+
+/// The plain attribute with a name, or 0.
+pub fn Cx.attr_index(c: Cx, open: u32, name: [u8]) -> u32 {
+    for a in c.list(c.n(open).b) { if same(c.plain_attr(a), name) { return a } }
+    0
+}
+
+/// Whether an attribute's value is `{null}` or `{undefined}`.
+pub fn Cx.is_nullish_attr_value(c: Cx, value: u32) -> bool {
+    if c.kind(value) != .JSXExpressionContainer { return false }
+    let e = c.n(value).a
+    (c.kind(e) == .NullLit || c.is_id(e, "undefined")) && c.parens(e) == 0
+}
+
+/// Whether text holds only white space.
+pub fn is_all_space(text: [u8]) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text[i]
+        if b == ' ' || b >= 9 && b <= 13 {
+            i += 1
+        } else if b == 0xC2 && peek(text, i + 1) == 0x85 {
+            i += 2
+        } else {
+            let (n, _) = wide_space(text, i)
+            if n == 0 || b == 0xEF { return false }
+            i += n
+        }
+    }
+    true
+}
+
+/// Whether a JSX child is only the white space and line breaks between tags, which React drops.
+pub fn Cx.is_jsx_line_break(c: Cx, child: u32) -> bool {
+    c.kind(child) == .JSXText && has_byte(c.text(child), '\n') && is_all_space(c.text(child))
+}
+
+/// Whether an element is written `<Fragment>` or `<React.Fragment>`.
+pub fn Cx.is_fragment_tag(c: Cx, open: u32) -> bool {
+    let name = c.n(open).a
+    let x = c.n(name)
+    if x.kind == .JSXIdentifier { return same(c.text(name), "Fragment") }
+    x.kind == .JSXMemberExpression && c.kind(x.a) == .JSXIdentifier && same(c.text(x.a), "React") && same(c.text(x.b), "Fragment")
+}
+
+/// Whether an element is React's `Fragment`, following imports, `require` and destructuring.
+pub fn Cx.is_react_fragment(c: Cx, open: u32) -> bool {
+    let name = c.n(open).a
+    let x = c.n(name)
+    if x.kind == .JSXMemberExpression {
+        return same(c.text(x.b), "Fragment") && c.kind(x.a) == .JSXIdentifier && !same(c.text(x.a), "this") && c.is_react_object(x.a)
+    }
+    if x.kind != .JSXIdentifier || c.is_dom_tag(open) || same(c.text(name), "this") { return false }
+    let v = c.var_of(name)
+    if v == NO { return same(c.text(name), "Fragment") }
+    if c.is_react_named_import(name, "Fragment") { return true }
+    let d = c.declarator_of(v)
+    if d == 0 { return false }
+    let x = c.n(d)
+    if x.b == 0 { return false }
+    if x.a == c.def(c.defs(v)[0]).name {
+        let init = c.inner(x.b)
+        return c.kind(init) == .MemberExpression && c.member_name(init) is .Some(m) && same(m, "Fragment") && c.is_react_value(c.n(init).a)
+    }
+    if c.kind(x.a) != .ObjectPattern || !c.is_react_value(x.b) { return false }
+    for p in c.list(c.n(x.a).a) {
+        if c.kind(p) == .Property && c.name_is(p, "Fragment") && c.pattern_name(c.n(p).b) == c.def(c.defs(v)[0]).name { return true }
+    }
+    false
+}
+
+/// The name a pattern binds when it's one name, with a default or without; or 0.
+priv fn Cx.pattern_name(c: Cx, p: u32) -> u32 {
+    let at = if c.kind(p) == .AssignmentPattern { c.n(p).a } else { p }
+    if c.kind(at) == .Identifier { at } else { 0 }
+}
+
+// Calls to React
+
+/// Whether a call creates an element: `createElement(..)` or `x.createElement(..)`, except on `document`.
+pub fn Cx.is_create_element(c: Cx, call: u32) -> bool {
+    let f = c.n(call).a
+    if c.parens(f) != 0 { return false }
+    if c.kind(f) == .Identifier { return c.is_id(f, "createElement") }
+    if c.kind(f) != .MemberExpression || c.inner_is(c.n(f).a, "document") { return false }
+    if c.member_name(f) is .Some(name) { same(name, "createElement") } else { false }
+}
+
+/// A call's first argument when it's a string literal, or 0.
+pub fn Cx.first_string(c: Cx, call: u32) -> u32 {
+    let args = c.n(call).b
+    if c.len(args) == 0 || c.kind(c.item(args, 0)) != .StringLit || c.parens(c.item(args, 0)) != 0 { 0 } else { c.item(args, 0) }
+}
+
+/// A call's argument when it's an object literal, or 0.
+pub fn Cx.object_arg(c: Cx, call: u32, at: u32) -> u32 {
+    let args = c.n(call).b
+    if c.len(args) <= at || c.kind(c.item(args, at)) != .ObjectExpression || c.parens(c.item(args, at)) != 0 { 0 } else { c.item(args, at) }
+}
+
+/// The first property of an object literal with a name, or 0.
+pub fn Cx.find_property(c: Cx, object: u32, name: [u8]) -> u32 {
+    for p in c.list(c.n(object).a) { if c.kind(p) == .Property && c.name_is(p, name) { return p } }
+    0
+}
+
+/// Whether a call is `name(..)` or `React.name(..)`, going by names alone.
+pub fn Cx.is_react_call(c: Cx, call: u32, name: [u8]) -> bool {
+    let .Some(callee) = c.callee_name(call) else { return false }
+    if !same(callee, name) { return false }
+    let f = c.n(call).a
+    c.kind(f) != .MemberExpression || c.inner_is(c.n(f).a, "React")
+}
+
+/// Whether a call is to React's `name`, following aliased imports; a local variable of the same name doesn't count.
+pub fn Cx.is_react_call_resolved(c: Cx, call: u32, name: [u8]) -> bool {
+    let f = c.inner(c.n(call).a)
+    if c.kind(f) == .Identifier {
+        if c.var_of(f) == NO { return c.is_id(f, name) }
+        return (!is_hook_name(name) || is_hook_name(c.name(f))) && c.is_react_named_import(f, name)
+    }
+    if c.kind(f) != .MemberExpression { return false }
+    let .Some(m) = c.member_name(f) else { return false }
+    let object = c.inner(c.n(f).a)
+    same(m, name) && c.kind(object) == .Identifier && c.is_react_object(object)
+}
+
+// Where names come from
+
+/// The node declaring a variable first, or 0: a declarator, function, class, import specifier and so on.
+pub fn Cx.declaration_of(c: Cx, v: u32) -> u32 {
+    if v == NO || c.defs(v).len() == 0 { return 0 }
+    c.def(c.defs(v)[0]).node
+}
+
+/// The declarator declaring a variable, or 0 when it's declared some other way.
+pub fn Cx.declarator_of(c: Cx, v: u32) -> u32 {
+    let d = c.declaration_of(v)
+    if c.kind(d) == .VariableDeclarator { d } else { 0 }
+}
+
+/// The specifier importing a name from a module, or 0.
+pub fn Cx.import_of(c: Cx, ident: u32, module: [u8]) -> u32 {
+    let d = c.declaration_of(c.var_of(ident))
+    if !(c.kind(d) is .ImportSpecifier | .ImportDefaultSpecifier | .ImportNamespaceSpecifier) { return 0 }
+    if same(c.str_value(c.n(c.up(d)).b), module) { d } else { 0 }
+}
+
+/// Whether a name is imported from React in any way.
+pub fn Cx.is_react_import(c: Cx, ident: u32) -> bool { c.import_of(ident, "react") != 0 }
+
+/// Whether a name is `import { imported } from "react"`, under an alias or not.
+pub fn Cx.is_react_named_import(c: Cx, ident: u32, imported: [u8]) -> bool {
+    let d = c.import_of(ident, "react")
+    if c.kind(d) != .ImportSpecifier { return false }
+    let key = c.n(d).a
+    if c.kind(key) == .StringLit { same(c.str_value(key), imported) } else { c.is_id(key, imported) }
+}
+
+/// Whether an expression is `require("react")`.
+pub fn Cx.is_react_require(c: Cx, n: u32) -> bool {
+    let call = c.inner(n)
+    let x = c.n(call)
+    if x.kind != .CallExpression || c.len(x.b) != 1 || !c.is_bare_id(x.a) || !c.is_id(x.a, "require") { return false }
+    let source = c.first_string(call)
+    source != 0 && same(c.str_value(source), "react")
+}
+
+/// Whether a name is React itself: its default or namespace import, a `require("react")`, or an undeclared `React`.
+pub fn Cx.is_react_object(c: Cx, ident: u32) -> bool {
+    let v = c.var_of(ident)
+    if v == NO { return same(c.name(ident), "React") }
+    let i = c.import_of(ident, "react")
+    if i != 0 { return c.kind(i) != .ImportSpecifier }
+    let d = c.declarator_of(v)
+    d != 0 && c.n(d).a == c.def(c.defs(v)[0]).name && c.n(d).b != 0 && c.is_react_require(c.n(d).b)
+}
+
+/// Whether an expression gives React itself.
+pub fn Cx.is_react_value(c: Cx, n: u32) -> bool {
+    let e = c.inner(n)
+    if c.kind(e) == .Identifier { c.is_react_object(e) } else { c.is_react_require(e) }
+}
+
+// Components
+
+/// Whether a node is a `createReactClass({..})` call.
+pub fn Cx.is_es5_component(c: Cx, n: u32) -> bool {
+    if c.kind(n) != .CallExpression { return false }
+    let f = c.n(n).a
+    if c.is_bare_member(f) && c.is_bare_id(c.n(f).a) {
+        return c.is_id(c.n(f).a, "React") && c.member_name(f) is .Some(m) && same(m, "createReactClass")
+    }
+    c.inner_is(f, "createReactClass")
+}
+
+/// Whether a class extends `Component` or `PureComponent`, on `React` or alone.
+pub fn Cx.is_es6_component(c: Cx, n: u32) -> bool {
+    let x = c.n(n)
+    if !(x.kind is .ClassDeclaration | .ClassExpression) || x.b == 0 { return false }
+    if c.is_bare_member(x.b) && c.is_bare_id(c.n(x.b).a) {
+        return c.is_id(c.n(x.b).a, "React") && c.member_name(x.b) is .Some(m) && one_of(m, ["Component", "PureComponent"])
+    }
+    let base = c.inner(x.b)
+    c.is_id(base, "Component") || c.is_id(base, "PureComponent")
+}
+
+/// The class component or `createReactClass` call around a node, or 0.
+pub fn Cx.component_around(c: Cx, n: u32) -> u32 {
+    let at = c.up(n)
+    while at != 0 && !c.is_es5_component(at) && !c.is_es6_component(at) { at = c.up(at) }
+    at
+}
+
+/// How many functions stand between a node and the lifecycle method `method` around it, when that belongs to a component.
+/// The method's own function counts, as in `componentDidMount() { .. }`; the node's direct parent isn't looked at.
+pub fn Cx.functions_to_lifecycle(c: Cx, n: u32, method: [u8]) -> Option<u32> {
+    let count: u32 = 0
+    let found = false
+    let at = if c.parens(n) == 0 { c.up(c.up(n)) } else { c.up(n) }
+    while at != 0 {
+        if !found {
+            if c.kind(at) is .Property | .MethodDefinition | .PropertyDefinition && c.name_is(at, method) { found = true }
+            else if is_function(c.kind(at)) { count += 1 }
+        }
+        if found && (c.is_es5_component(at) || c.is_es6_component(at)) { return .Some(count) }
+        at = c.up(at)
+    }
+    .None
+}
+
+/// Whether a member access is `this.state`.
+pub fn Cx.is_this_state(c: Cx, n: u32) -> bool {
+    let x = c.n(n)
+    x.kind == .MemberExpression && x.flags & COMPUTED == 0 && c.kind(x.a) == .ThisExpression && c.parens(x.a) == 0 && c.is_id(x.b, "state")
+}
+
+/// Whether the settings' `react.componentWrapperFunctions` list a function.
+pub fn Cx.is_wrapper_setting(c: Cx, name: [u8]) -> bool {
+    if c.settings.get_view("react") is .None { return false }
+    let list = c.setting("react", "componentWrapperFunctions")
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(x) && x.as_str() is .Some(s) && same(name, s) { return true }
+    }
+    false
+}
+
+/// Whether a name is a higher-order component's: `memo`, `forwardRef`, those on `React`, or one from the settings.
+pub fn Cx.is_hoc_name(c: Cx, name: [u8]) -> bool {
+    one_of(name, ["memo", "forwardRef", "React.memo", "React.forwardRef"]) || c.is_wrapper_setting(name)
+}
+
+/// Whether a call wraps a component: React's `memo` or `forwardRef`, however imported, or a function from the settings.
+pub fn Cx.is_component_wrapper(c: Cx, call: u32) -> bool {
+    let .Some(name) = c.callee_name(call) else { return false }
+    if c.is_wrapper_setting(name) { return true }
+    if !one_of(name, ["memo", "forwardRef"]) { return false }
+    let f = c.n(call).a
+    if c.kind(f) == .MemberExpression { return c.n(f).flags & COMPUTED == 0 && c.inner_is(c.n(f).a, "React") }
+    if c.is_react_import(f) { return true }
+    let d = c.declarator_of(c.var_of(f))
+    if d == 0 || c.n(d).b == 0 { return false }
+    let init = c.n(d).b
+    let source = if c.is_bare_member(init) { c.n(init).a } else { init }
+    if c.parens(source) != 0 { return false }
+    if c.kind(source) == .Identifier { c.is_id(source, "React") } else { c.kind(source) == .CallExpression && c.is_react_require(source) }
+}
+
+/// The version in the settings' `react.version`, as major, minor and patch.
+pub fn Cx.react_version(c: Cx) -> Option<(u32, u32, u32)> {
+    let .Some(version) = c.setting("react", "version").as_str() else { return .None }
+    let text: [u8] = version
+    let parts: [u32; 3] = [0, 0, 0]
+    let at: u64 = 0
+    let digits = false
+    for b in text {
+        if b == '.' {
+            if !digits || at == 2 { return .None }
+            at += 1
+            digits = false
+        } else {
+            if !is_digit(b) || parts[at] > 99999999 { return .None }
+            parts[at] = parts[at] * 10 + (b - '0').to_u32()
+            digits = true
+        }
+    }
+    if digits { .Some((parts[0], parts[1], parts[2])) } else { .None }
+}
+
+/// The attributes the settings name for a component under `react.linkComponents` or `react.formComponents`.
+pub fn Cx.component_attrs(c: Cx, setting: str, name: [u8]) -> Option<Vec<str>> {
+    if c.settings.get_view("react") is .None { return .None }
+    let list = c.setting("react", setting)
+    for i in 0..list.len() {
+        let .Some(item) = list.at_view(i) else { break }
+        if item.as_str() is .Some(s) {
+            if same(name, s) { return .Some([]) }
+            continue
+        }
+        let .Some(own) = item.get_view("name") else { continue }
+        if !(own.as_str() is .Some(s) && same(name, s)) { continue }
+        for key in ["attribute", "formAttribute", "linkAttribute", "attributes"] {
+            if item.get_view(key) is .Some(v) {
+                if v.as_str() is .Some(one) { return .Some([one]) }
+                if v.is_array() { return .Some(strings(v)) }
+            }
+        }
+    }
+    .None
+}
+
+// What functions return
+
+/// The kinds of value a function may return, as far as they matter to React.
+@derive(Copy)
+pub struct Returns {
+    pub jsx: bool = false
+    pub null: bool = false
+}
+
+priv struct ReturnWalk {
+    found: Returns
+    /// Variables already followed.
+    seen: Vec<u32> = []
+    /// Labels of the `break`s met that leave the statement being walked; 0 is a `break` without one.
+    breaks: Vec<u32> = []
+}
+
+/// What a function can return, following variables, conditions and sequences; returns that can't be reached don't count.
+pub fn Cx.returns_of(c: Cx, f: u32) -> Returns {
+    let w = ReturnWalk { found: Returns {} }
+    let x = c.n(f)
+    if !is_function(x.kind) || x.c == 0 { return w.found }
+    if c.kind(x.c) == .BlockStatement { let _ = c.walk_returns(x.c, mut w) } else { c.add_return(x.c, mut w) }
+    w.found
+}
+
+priv fn Cx.add_return(c: Cx, e: u32, mut w: ReturnWalk) {
+    let n = c.inner(e)
+    let x = c.n(n)
+    match x.kind {
+        .JSXElement | .JSXFragment => { w.found.jsx = true },
+        .CallExpression => if c.is_create_element(n) { w.found.jsx = true },
+        .NullLit => { w.found.null = true },
+        .ConditionalExpression => {
+            c.add_return(x.b, mut w)
+            c.add_return(x.c, mut w)
+        },
+        .LogicalExpression => {
+            c.add_return(x.a, mut w)
+            c.add_return(x.b, mut w)
+        },
+        .SequenceExpression => if c.len(x.a) > 0 { c.add_return(c.item(x.a, c.len(x.a) - 1), mut w) },
+        .Identifier => {
+            let v = c.var_of(n)
+            if v == NO || w.seen.contains(v) { return }
+            w.seen.push(v)
+            let d = c.declarator_of(v)
+            if d != 0 && c.n(d).b != 0 { c.add_return(c.n(d).b, mut w) }
+        },
+        _ => {},
+    }
+}
+
+/// Walks statements in a list up to the first that never lets the next one run. Answers whether the end can be reached.
+priv fn Cx.walk_list(c: Cx, list: u32, mut w: ReturnWalk) -> bool {
+    for s in c.list(list) { if !c.walk_returns(s, mut w) { return false } }
+    true
+}
+
+/// Walks a loop or switch body and forgets the plain `break`s in it. Answers whether there were any.
+priv fn Cx.walk_breakable(c: Cx, body: u32, label: u32, mut w: ReturnWalk) -> bool {
+    let from = w.breaks.len()
+    let _ = c.walk_returns(body, mut w)
+    drop_breaks(from, label, c, mut w)
+}
+
+/// Takes the `break`s to one label off the list from a position on. Answers whether there were any.
+priv fn drop_breaks(from: u64, label: u32, c: Cx, mut w: ReturnWalk) -> bool {
+    let kept: Vec<u32> = []
+    let found = false
+    for i in from..w.breaks.len() {
+        let b = w.breaks[i]
+        if b == 0 && label == 0 || b != 0 && label != 0 && c.same_name(b, label) { found = true } else { kept.push(b) }
+    }
+    w.breaks.truncate(from)
+    for b in kept { w.breaks.push(b) }
+    found
+}
+
+/// Records the returns in a statement. Answers whether the statement after it can run.
+priv fn Cx.walk_returns(c: Cx, s: u32, mut w: ReturnWalk) -> bool {
+    if s == 0 { return true }
+    let x = c.n(s)
+    match x.kind {
+        .ReturnStatement => {
+            if x.a != 0 { c.add_return(x.a, mut w) }
+            false
+        },
+        .ThrowStatement | .ContinueStatement => false,
+        .BreakStatement => {
+            w.breaks.push(x.a)
+            false
+        },
+        .BlockStatement => c.walk_list(x.a, mut w),
+        .IfStatement => {
+            let a = c.walk_returns(x.b, mut w)
+            let b = c.walk_returns(x.c, mut w)
+            a || b
+        },
+        .LabeledStatement => {
+            let from = w.breaks.len()
+            let end = c.walk_returns(x.b, mut w)
+            drop_breaks(from, x.a, c, mut w) || end
+        },
+        .TryStatement => {
+            let a = c.walk_returns(x.a, mut w)
+            let b = x.b != 0 && c.walk_returns(c.n(x.b).b, mut w)
+            c.walk_returns(x.c, mut w) && (a || b)
+        },
+        .SwitchStatement => {
+            let from = w.breaks.len()
+            let end = true
+            let default = false
+            for k in c.list(x.b) {
+                if c.n(k).a == 0 { default = true }
+                end = c.walk_list(c.n(k).b, mut w)
+            }
+            drop_breaks(from, 0, c, mut w) || end || !default
+        },
+        .WhileStatement | .WithStatement => {
+            let _ = c.walk_breakable(x.b, 0, mut w)
+            true
+        },
+        .DoWhileStatement => {
+            let _ = c.walk_breakable(x.a, 0, mut w)
+            true
+        },
+        .ForStatement => {
+            let _ = c.walk_breakable(x.d, 0, mut w)
+            true
+        },
+        .ForInStatement | .ForOfStatement => {
+            let _ = c.walk_breakable(x.c, 0, mut w)
+            true
+        },
+        _ => true,
+    }
+}
+
+/// The function that returns JSX inside a chain of component wrappers such as `memo(forwardRef(() => ..))`, or 0.
+pub fn Cx.wrapped_component(c: Cx, e: u32) -> u32 {
+    if e == 0 || c.parens(e) != 0 { return 0 }
+    let x = c.n(e)
+    match x.kind {
+        .CallExpression => {
+            if c.len(x.b) == 0 || !c.is_component_wrapper(e) { return 0 }
+            c.wrapped_component(c.item(x.b, 0))
+        },
+        .FunctionExpression => if c.returns_of(e).jsx { e } else { 0 },
+        .ArrowFunctionExpression => {
+            if c.returns_of(e).jsx { return e }
+            if c.kind(x.c) != .BlockStatement { return c.wrapped_component(x.c) }
+            for s in c.list(c.n(x.c).a) {
+                if c.kind(s) == .ReturnStatement && c.n(s).a != 0 { return c.wrapped_component(c.n(s).a) }
+            }
+            0
+        },
+        _ => 0,
+    }
+}
+
+/// Whether JSX or a `createElement` call stands anywhere in a node, nested functions aside.
+pub fn Cx.contains_jsx(c: Cx, n: u32) -> bool {
+    let stack: Vec<u32> = [n]
+    while (try stack.pop()).ok() is .Some(at) {
+        match c.kind(at) {
+            .JSXElement | .JSXFragment => return true,
+            .CallExpression => if c.is_create_element(at) { return true },
+            .FunctionDeclaration | .FunctionExpression | .ArrowFunctionExpression | .TSDeclareFunction | .TSEmptyBodyFunctionExpression => if at != n { continue },
+            _ => {},
+        }
+        c.t.children(at, mut stack)
+    }
+    false
+}
+
+/// Whether a function's body holds JSX, nested functions aside. Other expressions answer no.
+pub fn Cx.function_has_jsx(c: Cx, f: u32) -> bool { is_function(c.kind(f)) && c.n(f).c != 0 && c.contains_jsx(c.n(f).c) }
+
+/// Where a function's parameters start and end, with the parentheses around them; `x => y` may have none.
+pub fn Cx.params_span(c: Cx, f: u32) -> (u32, u32) {
+    let params = c.n(f).b
+    let open = c.params_paren(f)
+    let last = if c.len(params) == 0 { 0 } else { c.item(params, c.len(params) - 1) }
+    if c.tok(open).kind != .LParen { return (c.n(last).start, c.n(last).end) }
+    let close = c.find(if last == 0 { open + 1 } else { c.after(last) }, .RParen)
+    (c.tok(open).start, c.tok(close).end)
+}
+
+/// The expression or statement around an expression, past the wrappers and parentheses on it.
+pub fn Cx.outer_parent(c: Cx, n: u32) -> u32 { c.up(c.wrapped_ts(n)) }

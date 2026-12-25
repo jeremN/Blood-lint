@@ -79,6 +79,8 @@ pub struct Scopes {
     pub sym_of: Vec<u32>
     /// `scope << 32 | sym` to variable.
     pub index: Map<u64, u32>
+    /// For the links of very long chains, such as `a.b().c()...`, the outermost one.
+    pub tops: Map<u32, u32>
 }
 
 priv struct Binder {
@@ -465,6 +467,7 @@ pub fn Ast.text(t: Ast, n: u32) -> [u8] {
 priv fn Binder.visit(mut b: Binder, n: u32) {
     if n == 0 { return }
     let x = b.node(n)
+    if on_spine(x.kind) && b.is_long(x.a) { return b.visit_spine(n) }
     match x.kind {
         .Identifier => {
             b.refer(n, READ, 0)
@@ -709,6 +712,44 @@ priv fn Binder.visit(mut b: Binder, n: u32) {
     }
 }
 
+/// Expressions that chains of thousands are made of, each holding the one before it in its first slot.
+priv fn on_spine(k: K) -> bool { k is .BinaryExpression | .LogicalExpression | .MemberExpression | .CallExpression }
+
+/// Whether at least a few links of a chain follow.
+priv fn Binder.is_long(b: Binder, n: u32) -> bool {
+    let at = n
+    for _ in 0..16 {
+        let x = b.node(at)
+        if !on_spine(x.kind) { return false }
+        at = x.a
+    }
+    true
+}
+
+/// Visits a chain from its start without a call per link, which would use up the stack.
+priv fn Binder.visit_spine(mut b: Binder, n: u32) {
+    let links: Vec<u32> = []
+    let at = n
+    while on_spine(b.node(at).kind) {
+        links.push(at)
+        at = b.node(at).a
+        b.s.tops.insert(at, n)
+    }
+    b.visit(at)
+    for i in 0..links.len() {
+        let x = b.node(links[links.len() - 1 - i])
+        match x.kind {
+            .MemberExpression => if x.flags & COMPUTED != 0 { b.visit(x.b) },
+            _ => {
+                let lists = list_slots(x.kind)
+                b.visit_slot(x.b, lists & 2 != 0)
+                b.visit_slot(x.c, lists & 4 != 0)
+                b.visit_slot(x.d, lists & 8 != 0)
+            }
+        }
+    }
+}
+
 @inline(always)
 priv fn Binder.visit_slot(mut b: Binder, v: u32, list: bool) {
     if v == 0 { return }
@@ -764,7 +805,7 @@ pub fn bind(move t: Ast, opts: Options) -> (Ast, Scopes) {
         t: move t,
         s: Scopes {
             scopes: [], vars: [], defs: [], refs: [], defs_by_var: [], refs_by_var: [], names: [[]], syms: [],
-            sym_of: Vec.filled<u32>(n, 0), index: [],
+            sym_of: Vec.filled<u32>(n, 0), index: [], tops: [],
         },
         cur: 0, ts: opts.ts, es5: opts.es5, defaults: [], pragma_done: false, body_at: [0],
     }

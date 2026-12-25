@@ -1,0 +1,343 @@
+/// Rules from oxlint's typescript plugin about how types are written.
+namespace bloodlint
+
+/// Whether converting a type would lose a comment that sits outside the parts kept.
+priv fn drops_comments(c: Cx, start: u32, end: u32, kept: [(u32, u32)]) -> bool {
+    let (a, b) = c.comments(start, end)
+    for i in a..b {
+        let x = c.comment(i)
+        let safe = false
+        for k in kept { if k.0 <= x.start && x.end <= k.1 { safe = true } }
+        if !safe { return true }
+    }
+    false
+}
+
+/// The index signature that is the only member of a type, or 0.
+priv fn Cx.lone_index_signature(c: Cx, body: u32) -> u32 {
+    let list = c.n(body).a
+    if c.len(list) != 1 { return 0 }
+    let sig = c.item(list, 0)
+    if c.kind(sig) == .TSIndexSignature && c.n(sig).c != 0 && c.len(c.n(sig).b) == 1 && c.ts_type_of(c.item(c.n(sig).b, 0)) != 0 { sig } else { 0 }
+}
+
+/// The type in an annotation when it isn't in parentheses, or 0.
+pub fn Cx.ts_bare(c: Cx, ty: u32) -> u32 { if ty == 0 || c.parens(ty) != 0 { 0 } else { ty } }
+
+/// Finds types that lead back to their own declaration; `marks` holds the turn each variable was last looked at in.
+priv struct TypeLoops { marks: Vec<u32>, turn: u32 = 0 }
+
+priv fn TypeLoops.new(c: Cx) -> TypeLoops { TypeLoops { marks: Vec.filled<u32>(c.s.vars.len(), 0) } }
+
+/// Whether a type leads to the declaration called `parent`, by name.
+priv fn TypeLoops.reaches(mut s: TypeLoops, c: Cx, ty: u32, parent: u32) -> bool {
+    s.turn += 1
+    let stack: Vec<u32> = [ty]
+    while (try stack.pop()).ok() is .Some(t) {
+        let x = c.n(c.ts_bare(t))
+        match x.kind {
+            .TSTypeReference => {
+                if c.kind(x.a) != .Identifier { continue }
+                if c.same_name(x.a, parent) { return true }
+                if x.b != 0 { for t in c.list(c.n(x.b).a) { stack.push(t) } }
+                let v = c.var_of(x.a)
+                if v == NO || c.defs(v).len() == 0 || s.marks[v.to_u64()] == s.turn { continue }
+                s.marks[v.to_u64()] = s.turn
+                let decl = c.n(c.def(c.defs(v)[0]).node)
+                if decl.kind == .TSTypeAliasDeclaration {
+                    let sig = if c.kind(c.ts_bare(decl.c)) == .TSTypeLiteral { c.lone_index_signature(decl.c) } else { 0 }
+                    stack.push(if sig != 0 { c.n(c.n(sig).c).a } else { decl.c })
+                } else if decl.kind == .TSInterfaceDeclaration {
+                    let sig = c.lone_index_signature(decl.b)
+                    if sig != 0 { stack.push(c.n(c.n(sig).c).a) }
+                }
+            },
+            .TSUnionType | .TSIntersectionType => { for t in c.list(x.a) { stack.push(t) } },
+            .TSConditionalType => {
+                for t in [x.a, x.b, x.c, x.d] { stack.push(t) }
+            },
+            .TSIndexedAccessType => {
+                stack.push(x.a)
+                stack.push(x.b)
+            },
+            _ => (),
+        }
+    }
+    false
+}
+
+/// Whether an index signature could be a record; `parent` names the declaration it's in, or is 0.
+priv fn could_be_record(c: Cx, mut loops: TypeLoops, sig: u32, parent: u32) -> bool {
+    let value = c.n(c.n(sig).c).a
+    let bare = c.ts_bare(value)
+    let x = c.n(bare)
+    if x.kind == .TSTypeLiteral && c.len(x.a) == 1 && c.kind(c.item(x.a, 0)) == .TSIndexSignature { return false }
+    if parent == 0 { return true }
+    if x.kind != .TSUnionType { return !loops.reaches(c, value, parent) }
+    for t in c.list(x.a) { if c.kind(c.ts_bare(t)) == .TSTypeReference && loops.reaches(c, t, parent) { return false } }
+    true
+}
+
+priv fn record_of(c: Cx, sig: u32) -> str {
+    let x = c.n(sig)
+    let key = c.ts_show(c.n(c.ts_type_of(c.item(x.b, 0))).a)
+    let value = c.ts_show(c.n(x.c).a)
+    if x.flags & READONLY != 0 { "Readonly<Record<$key, $value>>" } else { "Record<$key, $value>" }
+}
+
+priv fn prefers_record(n: Node, mut out: Out) {
+    out.node(n, "A record is preferred over an index signature.")
+    out.help("Use a record type such as `Record<string, unknown>` instead of an index signature.")
+}
+
+pub fn typescript_consistent_indexed_object_style(c: Cx, o: Opts, mut out: Out) {
+    if !c.opts.ts { return }
+    if o.mode(0, "record") == "index-signature" {
+        for n in c.all(.TSTypeReference) {
+            let x = c.n(n)
+            if x.b == 0 || !c.is_id(x.a, "Record") { continue }
+            let args = c.list(c.n(x.b).a)
+            if args.len() != 2 { continue }
+            out.node(x, "An index signature is preferred over a record.")
+            out.help("Use an index signature such as `{ [key: string]: unknown }` instead of a record type.")
+            if c.kind(c.ts_bare(args[0])) != .TSKeywordType || !one_of(c.text(args[0]), ["string", "number", "symbol"]) { continue }
+            let comma = c.ts_find(c.n(args[0]).end, c.n(args[1]).start, .Comma)
+            if comma == NO { continue }
+            let key = show(note_trim(c.src(c.n(x.b).start + 1, c.tok(comma).start)))
+            let value = show(note_trim(c.src(c.tok(comma).end, c.n(x.b).end - 1)))
+            out.fix(x.start, x.end, "{ [key: $key]: $value }")
+        }
+        return
+    }
+    if c.all(.TSIndexSignature).len() + c.all(.TSMappedType).len() == 0 { return }
+    let loops = TypeLoops.new(c)
+    for n in c.all(.TSInterfaceDeclaration) {
+        let x = c.n(n)
+        let sig = c.lone_index_signature(x.b)
+        if sig == 0 || !could_be_record(c, mut loops, sig, x.a) { continue }
+        prefers_record(c.n(sig), mut out)
+        if c.kind(x.parent) == .ExportDefaultDeclaration { continue }
+        let kept: Vec<(u32, u32)> = [c.with_parens(c.n(c.ts_type_of(c.item(c.n(sig).b, 0))).a), c.with_parens(c.n(c.n(sig).c).a)]
+        let params = ""
+        if x.c != 0 {
+            kept.push((c.n(x.c).start, c.n(x.c).end))
+            params = c.show(x.c)
+        }
+        let whole = ""
+        for e in c.list(x.d) {
+            kept.push((c.n(e).start, c.n(e).end))
+            whole.push("${c.show(e)} & ")
+        }
+        if drops_comments(c, x.start, x.end, kept) { continue }
+        let declare = if x.flags & DECLARE != 0 { "declare " } else { "" }
+        out.fix(x.start, x.end, "${declare}type ${show(c.name(x.a))}$params = $whole${record_of(c, sig)};")
+    }
+    for n in c.all(.TSTypeLiteral) {
+        let x = c.n(n)
+        let sig = c.lone_index_signature(n)
+        if sig == 0 { continue }
+        let parent: u32 = 0
+        let at = x.parent
+        while at != 0 {
+            if c.kind(at) == .TSTypeLiteral {
+                parent = 0
+                break
+            }
+            if parent == 0 && c.kind(at) == .TSTypeAliasDeclaration { parent = c.n(at).a }
+            at = c.up(at)
+        }
+        if !could_be_record(c, mut loops, sig, parent) { continue }
+        prefers_record(c.n(sig), mut out)
+        let kept = [c.with_parens(c.n(c.ts_type_of(c.item(c.n(sig).b, 0))).a), c.with_parens(c.n(c.n(sig).c).a)]
+        if !drops_comments(c, x.start, x.end, kept) { out.fix(x.start, x.end, record_of(c, sig)) }
+    }
+    for n in c.all(.TSMappedType) {
+        let x = c.n(n)
+        if x.c != 0 || c.kind(c.ts_bare(x.b)) == .TSTypeOperator && c.n(x.b).op == .Keyof { continue }
+        let value: u32 = if x.d == 0 { 0 } else { c.item(x.d, 0) }
+        let (from, to): (u32, u32) = if value == 0 { (0, 0) } else { c.with_parens(value) }
+        let used = false
+        for v in c.declared(n) {
+            for r in c.refs(v) {
+                let id = c.n(c.ref_at(r).ident)
+                if value != 0 && from <= id.start && id.end <= to { used = true }
+            }
+        }
+        if used { continue }
+        if c.kind(x.parent) == .TSTypeAliasDeclaration && c.parens(n) == 0 {
+            let name = c.n(x.parent).a
+            if value != 0 && loops.reaches(c, value, name) || loops.reaches(c, x.b, name) { continue }
+        }
+        prefers_record(x, mut out)
+        let lead = c.tok(c.first(n) + 1).kind
+        if lead == .Minus { continue }
+        let key = c.n(x.b)
+        if drops_comments(c, x.start, x.end, [(key.start, key.end), (from, to)]) { continue }
+        let record = "Record<${c.show(x.b)}, ${if value == 0 { "any" } else { c.ts_show(value) }}>"
+        if x.flags & OPTIONAL != 0 {
+            let close = c.find(c.after(x.b), .RBrack)
+            record = if c.tok(close + 1).kind == .Minus { "Required<$record>" } else { "Partial<$record>" }
+        }
+        if lead == .Plus || c.tok(c.first(n) + 1).kind == .Name { record = "Readonly<$record>" }
+        out.fix(x.start, x.end, record)
+    }
+}
+
+/// The comment around an offset, or `NO`.
+pub fn Cx.ts_comment_at(c: Cx, at: u32) -> u32 {
+    let lo: u64 = 0
+    let hi = c.t.comments.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if c.t.comments[mid].end <= at { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < c.t.comments.len() && c.t.comments[lo].start <= at { lo.to_u32() } else { NO }
+}
+
+/// Whether code goes on after an offset on the same line, so a type alias ending there needs a semicolon.
+priv fn needs_semicolon_after(c: Cx, end: u32) -> bool {
+    let at = end.to_u64()
+    loop {
+        while at < c.t.src.len() && c.t.src[at] != '\n' && c.t.src[at] != '\r' && note_space(c.t.src, at) != 0 && !wide_space(c.t.src, at).1 { at += note_space(c.t.src, at) }
+        if at >= c.t.src.len() { return false }
+        let i = c.ts_comment_at(at.to_u32())
+        if i == NO { return !(c.t.src[at] is '\n' | '\r' | ';' | '}') && !wide_space(c.t.src, at).1 }
+        let x = c.comment(i)
+        if !x.block || !c.same_line(x.start, x.end) { return false }
+        at = x.end.to_u64()
+    }
+}
+
+pub fn Cx.ts_in_global(c: Cx, n: u32) -> bool {
+    let at = n
+    while at != 0 {
+        if c.kind(at) == .TSModuleDeclaration && c.n(at).flags & GLOBAL != 0 { return true }
+        at = c.up(at)
+    }
+    false
+}
+
+pub fn typescript_consistent_type_definitions(c: Cx, o: Opts, mut out: Out) {
+    if !c.opts.ts { return }
+    if o.mode(0, "interface") != "type" {
+        for n in c.all(.TSTypeAliasDeclaration) {
+            let x = c.n(n)
+            if c.kind(x.c) != .TSTypeLiteral { continue }
+            let word = c.first(n)
+            if x.flags & DECLARE != 0 { word += 1 }
+            let start = c.tok(word).start
+            out.span(start, start + 4, "Use `interface` instead of `type`.")
+            out.help("Convert this type alias to an interface.")
+            let head = if x.b != 0 { c.n(x.b).end } else { c.n(x.a).end }
+            let body = c.n(x.c)
+            let eq = c.ts_find(head, body.start, .Eq)
+            if eq == NO { continue }
+            let equals = c.tok(eq).start
+            let cut = head + note_end(c.src(head, equals)).to_u32()
+            let last = c.ts_comment_at(cut - 1)
+            let parts: Vec<Fix> = [Fix { start, end: start + 4, text: "interface" }, Fix { start: body.end, end: x.end, text: "" }]
+            if last != NO && !c.comment(last).block {
+                parts.push(Fix { start: equals, end: body.start, text: "" })
+            } else {
+                parts.push(Fix { start: cut, end: body.start, text: " " })
+            }
+            out.fixes(c, move parts)
+        }
+        return
+    }
+    for n in c.all(.TSInterfaceDeclaration) {
+        let x = c.n(n)
+        let head = show(c.src(c.n(x.a).start, if x.c != 0 { c.n(x.c).end } else { c.n(x.a).end }))
+        let text = "type $head = ${c.show(x.b)}"
+        for e in c.list(x.d) { text.push(" & ${c.show(e)}") }
+        let global = c.ts_in_global(n)
+        let up = c.n(x.parent)
+        if up.kind == .ExportDefaultDeclaration {
+            out.span(x.start, x.start + 9, "Use `type` instead of `interface`.")
+            let whole = "$text\nexport default ${show(c.name(x.a))}${if needs_semicolon_after(c, up.end) { ";" } else { "" }}"
+            if global { out.replace_help(c, up.start, up.end, whole) } else { out.replace(c, up.start, up.end, whole) }
+        }
+        let start = c.tok(c.first(n) + if x.flags & DECLARE != 0 { 1 } else { 0 }).start
+        out.span(start, start + 9, "Use `type` instead of `interface`.")
+        if needs_semicolon_after(c, x.end) { text.push(";") }
+        if global { out.replace_help(c, start, x.end, text) } else { out.replace(c, start, x.end, text) }
+    }
+}
+
+/// Whether a type is `const`, as in `x as const`.
+pub fn Cx.is_const_type(c: Cx, ty: u32) -> bool {
+    let x = c.n(ty)
+    x.kind == .TSTypeReference && c.kind(x.a) == .Identifier && c.is_id(x.a, "const") && c.parens(ty) == 0
+}
+
+/// Whether an expression in place of `<T>x` would stand where `x as T` needs parentheses around it.
+priv fn as_needs_parens(c: Cx, n: u32) -> bool {
+    let p = c.n(c.up(n))
+    match p.kind {
+        .BinaryExpression | .LogicalExpression | .ConditionalExpression | .UnaryExpression | .UpdateExpression | .AwaitExpression
+        | .YieldExpression | .AssignmentExpression | .SequenceExpression | .TSAsExpression | .TSSatisfiesExpression | .TSTypeAssertion => true,
+        .CallExpression | .NewExpression | .MemberExpression | .TaggedTemplateExpression => p.a == n,
+        .ArrowFunctionExpression => p.c == n,
+        _ => false,
+    }
+}
+
+priv fn is_as_parameter(c: Cx, n: u32) -> bool {
+    let p = c.up(n)
+    match c.kind(p) {
+        .NewExpression | .CallExpression | .ThrowStatement | .AssignmentPattern | .JSXExpressionContainer => true,
+        .TemplateLiteral => c.kind(c.up(p)) == .TaggedTemplateExpression,
+        _ => false,
+    }
+}
+
+pub fn typescript_consistent_type_assertions(c: Cx, o: Opts, mut out: Out) {
+    if !c.opts.ts { return }
+    let style = o.text("assertionStyle", "as")
+    let objects = o.text("objectLiteralTypeAssertions", "allow")
+    let arrays = o.text("arrayLiteralTypeAssertions", "allow")
+    for k in [K.TSAsExpression, K.TSTypeAssertion] {
+        let angle = k == .TSTypeAssertion
+        for n in c.all(k) {
+            let x = c.n(n)
+            let ty = if angle { x.a } else { x.b }
+            let value = if angle { x.b } else { x.a }
+            if style == "never" {
+                if c.is_const_type(ty) { continue }
+                out.node(x, "Do not use any type assertions.")
+                out.help("Remove the type assertion and use a type annotation instead. For example, change `const x = value as Type` to `const x: Type = value`. Alternatively, use the `satisfies` operator: `const x = value satisfies Type`.")
+                continue
+            }
+            if angle == (style == "angle-bracket") {
+                let object = c.kind(value) == .ObjectExpression
+                if !object && c.kind(value) != .ArrayExpression { continue }
+                let mode: view str = if object { objects } else { arrays }
+                if mode == "allow" || mode == "allow-as-parameter" && is_as_parameter(c, n) || c.is_const_type(ty)
+                    || c.kind(c.ts_bare(ty)) == .TSTypeReference && c.kind(c.n(ty).a) == .Identifier && c.is_id(c.n(ty).a, "const")
+                    || c.kind(c.ts_bare(ty)) == .TSKeywordType && one_of(c.text(ty), ["any", "unknown"]) { continue }
+                if object {
+                    out.node(x, "Always prefer `const x: T = { ... }`.")
+                    out.help("Replace the object literal type assertion with a type annotation. For example, change `const x = { a: 1 } as Type` to `const x: Type = { a: 1 }`. Alternatively, use `const x = { a: 1 } satisfies Type` if you want TypeScript to infer the exact shape.")
+                } else {
+                    out.node(x, "Always prefer `const x: T[] = [ ... ]`.")
+                    out.help("Replace the array literal type assertion with a type annotation. For example, change `const x = [1, 2] as Type[]` to `const x: Type[] = [1, 2]`. Alternatively, use `const x = [1, 2] satisfies Type[]` if you want TypeScript to infer the exact array type.")
+                }
+                continue
+            }
+            let cast = c.ts_show(ty)
+            if !angle {
+                out.node(x, "Use `<$cast>` instead of `as $cast`.")
+                out.help("Replace `as $cast` with `<$cast>`. For example, change `value as $cast` to `<$cast>value`.")
+                continue
+            }
+            out.node(x, "Use `as $cast` instead of `<$cast>`.")
+            let bare = c.parens(value) == 0
+            let whole = c.parens(n) == 0 && as_needs_parens(c, n)
+            let text = c.ts_show(value)
+            if bare && (c.kind(value) is .SequenceExpression | .AssignmentExpression | .ConditionalExpression | .YieldExpression | .ArrowFunctionExpression
+                | .TSAsExpression | .TSSatisfiesExpression | .TSTypeAssertion | .TSInstantiationExpression
+                || !whole && c.kind(value) == .ObjectExpression && (c.kind(x.parent) == .ExpressionStatement || c.kind(x.parent) == .ArrowFunctionExpression && c.n(x.parent).c == n && c.parens(n) == 0)) { text = "($text)" }
+            out.replace(c, x.start, x.end, if whole { "($text as $cast)" } else { "$text as $cast" })
+        }
+    }
+}

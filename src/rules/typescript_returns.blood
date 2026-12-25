@@ -1,0 +1,580 @@
+/// Rules from oxlint's typescript plugin that want types and modifiers spelled out on functions and members.
+namespace bloodlint
+
+/// A function's return type annotation, or 0.
+pub fn Cx.ts_return_type(c: Cx, f: u32) -> u32 {
+    let d = c.n(f).d
+    if d != 0 && c.len(d) > 1 { c.item(d, 1) } else { 0 }
+}
+
+/// A function's type parameters, or 0.
+pub fn Cx.ts_type_params(c: Cx, f: u32) -> u32 {
+    let d = c.n(f).d
+    if d != 0 && c.len(d) > 0 { c.item(d, 0) } else { 0 }
+}
+
+/// The `=>` of an arrow function, as a token.
+pub fn Cx.ts_arrow(c: Cx, f: u32) -> u32 { c.find_back(c.before(c.n(f).c), .Arrow) }
+
+/// Whether an expression is a function under its TypeScript wrappers.
+priv fn Cx.is_function_inside(c: Cx, n: u32) -> bool { c.kind(c.inner(n)) is .FunctionExpression | .ArrowFunctionExpression }
+
+/// Whether a type is attached to what a function sits in; `f` is the function, or 0 when it's deeper in an object.
+priv fn is_typed_parent(c: Cx, p: u32, f: u32) -> bool {
+    let x = c.n(p)
+    match x.kind {
+        .TSAsExpression | .TSTypeAssertion | .JSXExpressionContainer | .JSXSpreadAttribute => true,
+        .VariableDeclarator | .AssignmentPattern => c.ts_type_of(x.a) != 0,
+        .PropertyDefinition => x.c != 0,
+        .CallExpression => {
+            let k = c.kind(x.a)
+            f == 0 || !(k is .FunctionExpression | .ArrowFunctionExpression) || k == c.kind(f) && x.a != f
+        },
+        _ => false,
+    }
+}
+
+/// Whether a function is in a place with a type: an argument, an annotated variable, a cast object and so on.
+priv fn is_typed_function(c: Cx, f: u32) -> bool {
+    let at = c.up(f)
+    if is_typed_parent(c, at, f) || c.kind(at) == .NewExpression { return true }
+    while c.kind(at) == .Property && c.kind(c.up(at)) == .ObjectExpression {
+        at = c.up(c.up(at))
+        if is_typed_parent(c, at, 0) { return true }
+    }
+    false
+}
+
+/// Whether a returned function gets its type from what's around it.
+priv fn inherits_return_type(c: Cx, f: u32) -> bool {
+    let p = c.n(c.up(f))
+    let can = match p.kind {
+        .ReturnStatement => true,
+        .ArrowFunctionExpression => p.flags & EXPR_BODY != 0,
+        .Property => p.flags & (METHOD | GET | SET) == 0 && c.kind(p.b) == .ArrowFunctionExpression && c.n(p.b).flags & EXPR_BODY != 0,
+        _ => false,
+    }
+    if !can { return false }
+    let at = c.up(f)
+    while at != 0 {
+        let x = c.n(at)
+        match x.kind {
+            .ArrowFunctionExpression | .FunctionExpression | .FunctionDeclaration => { if c.ts_return_type(at) != 0 { return true } },
+            .VariableDeclarator => return c.ts_type_of(x.a) != 0,
+            .PropertyDefinition => return x.c != 0,
+            .ExpressionStatement => { if c.kind(x.a) != .ArrowFunctionExpression || c.parens(x.a) != 0 { return false } },
+            _ => (),
+        }
+        at = x.parent
+    }
+    false
+}
+
+/// The name a function has from its variable or member, for the `allowedNames` option.
+priv fn Cx.ts_given_name(c: Cx, f: u32) -> Vec<u8> {
+    let p = c.up(f)
+    let x = c.n(p)
+    match x.kind {
+        .VariableDeclarator => if c.kind(x.a) == .Identifier { c.name(x.a) } else { [] },
+        .MethodDefinition | .PropertyDefinition | .Property => {
+            if x.flags & COMPUTED == 0 && c.kind(x.a) is .Identifier | .PrivateIdentifier { c.name(x.a) } else { [] }
+        },
+        _ => [],
+    }
+}
+
+pub fn typescript_explicit_function_return_type(c: Cx, o: Opts, mut out: Out) {
+    if !c.opts.ts { return }
+    let expressions = o.flag("allowExpressions", false)
+    let typed = o.flag("allowTypedFunctionExpressions", true)
+    let consts = o.flag("allowDirectConstAssertionInArrowFunctions", true)
+    let voids = o.flag("allowConciseArrowFunctionExpressionsStartingWithVoid", false)
+    let plain = o.flag("allowFunctionsWithoutTypeParameters", false)
+    let higher = o.flag("allowHigherOrderFunctions", true)
+    let iifes = o.flag("allowIIFEs", false)
+    let names = o.names("allowedNames")
+    // What each function returns: 1 for a function, 2 for something else.
+    let returns: Vec<u8> = Vec.filled<u8>(c.t.nodes.len(), 0)
+    if higher {
+        for r in c.all(.ReturnStatement) {
+            let v = c.n(r).a
+            returns[c.fn_around(r)] |= if v != 0 && c.is_function_inside(v) { 1 } else { 2 }
+        }
+    }
+    for k in [K.FunctionDeclaration, K.FunctionExpression, K.ArrowFunctionExpression] {
+        for n in c.all(k) {
+            if c.ts_return_type(n) != 0 { continue }
+            let x = c.n(n)
+            let p = c.n(x.parent)
+            let arrow = k == .ArrowFunctionExpression
+            let bare = c.parens(n) == 0
+            if arrow {
+                if voids && x.flags & EXPR_BODY != 0 && c.kind(x.c) == .UnaryExpression && c.n(x.c).op == .Void && c.parens(x.c) == 0 { continue }
+            } else if p.kind == .MethodDefinition && p.flags & (CTOR | SET) != 0 || p.kind == .Property && p.flags & SET != 0 { continue }
+            if plain && c.ts_type_params(n) == 0 { continue }
+            if iifes {
+                let call = c.up(c.wrapped_ts(n))
+                if c.kind(call) == .CallExpression && c.inside(n, c.n(call).a) { continue }
+            }
+            if names.len() > 0 && ts_listed(names, if !arrow && x.a != 0 { c.name(x.a) } else { c.ts_given_name(n) }) { continue }
+            if typed && k != .FunctionDeclaration {
+                if is_typed_function(c, n) || inherits_return_type(c, n) { continue }
+                if expressions && !(bare && p.kind is .VariableDeclarator | .MethodDefinition | .ExportDefaultDeclaration | .PropertyDefinition) { continue }
+            }
+            if arrow && consts && x.flags & EXPR_BODY != 0 {
+                let e = c.ts_bare(x.c)
+                while c.kind(e) == .TSSatisfiesExpression { e = c.ts_bare(c.n(e).a) }
+                if c.kind(e) == .TSAsExpression && c.is_const_type(c.n(e).b) || c.kind(e) == .TSTypeAssertion && c.is_const_type(c.n(e).a) { continue }
+            }
+            if higher && (if x.flags & EXPR_BODY != 0 { c.is_function_inside(x.c) } else { returns[n.to_u64()] == 1 }) { continue }
+            let start = x.start
+            let end: u32 = 0
+            if p.kind is .MethodDefinition | .PropertyDefinition || p.kind == .Property && c.kind(p.parent) == .ObjectExpression {
+                start = p.start
+                end = c.tok(c.params_paren(if p.kind == .MethodDefinition { p.b } else { n })).start
+            } else if arrow {
+                let last = c.ts_arrow(n)
+                if last == NO || last == 0 { continue }
+                start = c.tok(last - 1).end + 1
+                end = start + 2
+            } else {
+                end = if k == .FunctionDeclaration && x.a != 0 { c.n(x.a).end } else { c.tok(c.params_paren(n)).start }
+            }
+            out.span(start, end, "Missing return type on function.")
+            out.help("Require explicit return types on functions and class methods.")
+        }
+    }
+}
+
+/// How a member's accessibility is checked.
+priv const ACCESS_EXPLICIT: u8 = 0
+priv const ACCESS_NO_PUBLIC: u8 = 1
+priv const ACCESS_OFF: u8 = 2
+
+priv fn access_level(v: std.json.Value, key: str, default: u8) -> u8 {
+    let s = (v.get(key) ?? std.json.Value.Null).as_str() ?? ""
+    if s == "explicit" { ACCESS_EXPLICIT } else if s == "no-public" { ACCESS_NO_PUBLIC } else if s == "off" { ACCESS_OFF } else { default }
+}
+
+/// Reports a `public` that says nothing; `decorators` stand before it.
+priv fn needless_public(c: Cx, n: u32, kind: str, name: str, mut out: Out) {
+    let x = c.n(n)
+    let from = x.start
+    for d in c.list(x.d) { from = c.n(d).end }
+    let i = c.tok_from(from)
+    while c.tok(i).start < x.end && !c.tok_eq(i, "public") { i += 1 }
+    let word = c.tok(i)
+    if word.start >= x.end { return }
+    out.tok(word, "Public accessibility modifier on $kind $name.")
+    out.help("Remove the 'public' modifier. Members are public by default, so the modifier is redundant.")
+    let to = word.end
+    while is_ascii_space(peek(c.t.src, to.to_u64())) { to += 1 }
+    out.fix(word.start, to, "")
+}
+
+priv fn missing_access(start: u32, end: u32, kind: str, name: str, mut out: Out) {
+    out.span(start, end, "Missing accessibility modifier on $kind $name.")
+    out.help("Add an explicit 'public', 'private', or 'protected' modifier. Members without a modifier are implicitly public, which may not be intentional.")
+}
+
+pub fn typescript_explicit_member_accessibility(c: Cx, o: Opts, mut out: Out) {
+    if !c.opts.ts { return }
+    let level = ACCESS_EXPLICIT
+    let ignored = o.names("ignoredMethodNames")
+    let overrides = std.json.Value.Null
+    if o.get("accessibility") is .Some(v) { level = if v.as_str() == .Some("no-public") { ACCESS_NO_PUBLIC } else if v.as_str() == .Some("off") { ACCESS_OFF } else { ACCESS_EXPLICIT } }
+    if o.get("overrides") is .Some(v) { overrides = v.to_owned() }
+    let accessors = access_level(overrides, "accessors", level)
+    let constructors = access_level(overrides, "constructors", level)
+    let methods = access_level(overrides, "methods", level)
+    let parameters = access_level(overrides, "parameterProperties", level)
+    let properties = access_level(overrides, "properties", level)
+    for k in [K.MethodDefinition, K.PropertyDefinition, K.AccessorProperty] {
+        let method = k == .MethodDefinition
+        for n in c.all(k) {
+            let x = c.n(n)
+            if c.kind(x.a) == .PrivateIdentifier { continue }
+            let mode = if !method { properties } else if x.flags & CTOR != 0 { constructors } else if x.flags & (GET | SET) != 0 { accessors } else { methods }
+            let public = x.flags & PUBLIC != 0
+            if mode == ACCESS_OFF || (if mode == ACCESS_EXPLICIT { public || x.flags & (PRIVATE | PROTECTED) != 0 } else { !public }) { continue }
+            let name = c.ts_static_name(n) ?? []
+            if method && ts_listed(ignored, name) { continue }
+            let kind = if !method { "class property" } else if x.flags & GET != 0 { "get property accessor" } else if x.flags & SET != 0 { "set property accessor" } else { "method definition" }
+            if mode == ACCESS_NO_PUBLIC {
+                needless_public(c, n, kind, show(name), mut out)
+            } else {
+                let (from, to) = if x.flags & COMPUTED != 0 { c.with_parens(x.a) } else { (c.n(x.a).start, c.n(x.a).end) }
+                missing_access(from, to, kind, show(name), mut out)
+            }
+        }
+    }
+    if parameters == ACCESS_OFF { return }
+    for n in c.all(.TSParameterProperty) {
+        let x = c.n(n)
+        let id = if c.kind(x.a) == .AssignmentPattern { c.n(x.a).a } else { x.a }
+        let name = if c.kind(id) == .Identifier { show(c.name(id)) } else { "" }
+        if parameters == ACCESS_NO_PUBLIC {
+            if x.flags & PUBLIC != 0 && x.flags & READONLY != 0 { needless_public(c, n, "parameter property", name, mut out) }
+        } else if x.flags & (PUBLIC | PRIVATE | PROTECTED) == 0 {
+            missing_access(c.n(id).start, c.ts_binding_end(id), "parameter property", name, mut out)
+        }
+    }
+}
+
+pub fn typescript_method_signature_style(c: Cx, o: Opts, mut out: Out) {
+    if !c.opts.ts { return }
+    if o.mode(0, "property") != "method" {
+        for n in c.all(.TSMethodSignature) {
+            if c.n(n).flags & (GET | SET) != 0 { continue }
+            out.node(c.n(n), "Use a property signature instead of a method signature.")
+            out.help("Replace the method signature with a property whose type is a function type.")
+        }
+        return
+    }
+    for n in c.all(.TSPropertySignature) {
+        let x = c.n(n)
+        if x.b == 0 || c.kind(c.n(x.b).a) != .TSFunctionType { continue }
+        out.node(x, "Use a method signature instead of a property signature.")
+        out.help("Replace the property signature with method shorthand syntax.")
+    }
+}
+
+/// The name that reports about an anonymous function point at.
+priv struct BoundaryTarget { start: u32, end: u32, name: Vec<u8>, property: bool }
+
+/// Walks what a module exports, looking for functions without types.
+priv struct Boundary {
+    any: bool
+    consts: bool
+    higher: bool
+    overloads: bool
+    typed: bool
+    names: Vec<str>
+    target: Option<BoundaryTarget> = .None
+    /// The functions around the current node, innermost last; 0 for a class.
+    fns: Vec<u32> = []
+    /// Functions around the current node that were seen to return a function.
+    makers: Vec<u32> = []
+    /// Inside a setter of an object literal.
+    setter: bool = false
+    /// The bodiless methods of the class being walked.
+    signatures: Vec<u32> = []
+}
+
+priv fn boundary_expression(c: Cx, n: u32) -> u32 {
+    let at = n
+    while c.kind(at) == .TSNonNullExpression { at = c.n(at).a }
+    at
+}
+
+/// Points reports at a name; answers whether it did.
+priv fn boundary_aim(c: Cx, mut b: Boundary, id: u32) -> bool {
+    if id == 0 { return false }
+    b.target = .Some(BoundaryTarget { start: c.n(id).start, end: c.n(id).start + c.t.name_raw(id).len().to_u32(), name: c.name(id), property: false })
+    true
+}
+
+priv fn boundary_aim_key(c: Cx, mut b: Boundary, member: u32) -> bool {
+    let key = c.key_of(member)
+    if key == 0 || c.kind(key) is .NumberLit | .RegExpLit { return false }
+    let .Some(name) = c.ts_static_name(member) else { return false }
+    b.target = .Some(BoundaryTarget { start: c.n(key).start, end: c.n(key).end, name, property: true })
+    true
+}
+
+priv fn missing_return(start: u32, end: u32, mut out: Out) {
+    out.span(start, end, "Missing return type on function")
+    out.help("Define an explicit return type for the function.")
+}
+
+priv fn boundary_params(c: Cx, b: Boundary, f: u32, mut out: Out) {
+    for p in c.list(c.n(f).b) {
+        let x = c.n(p)
+        let inner = if x.kind == .TSParameterProperty { x.a } else { p }
+        let default = c.kind(inner) == .AssignmentPattern
+        let ty = c.ts_type_of(if default { c.n(inner).a } else { inner })
+        let known = ty != 0
+        let t = c.n(ty).a
+        if if known { b.any || c.kind(t) != .TSKeywordType || c.parens(t) != 0 || !same(c.text(t), "any") } else { default } { continue }
+        let start = if x.d != 0 && c.len(x.d) > 0 { c.n(c.item(x.d, 0)).start } else { x.start }
+        let end = x.end
+        if c.kind(inner) == .RestElement {
+            // A rest parameter's report covers the whole list.
+            start = c.tok(c.params_paren(f)).start
+            end = c.tok(c.find(c.after(p), .RParen)).end
+        }
+        out.span(start, end, if known { "Argument is explicitly typed as `any`" } else { "Missing argument type on function" })
+        out.help(if known { "Avoid explicit `any` at module boundaries; prefer `unknown` and narrow before use." } else { "Define an explicit argument type for each argument." })
+    }
+}
+
+/// Whether another declaration of a function is an overload signature.
+priv fn has_overload(c: Cx, f: u32) -> bool {
+    let id = c.n(f).a
+    if id != 0 {
+        for v in c.declared(f) {
+            for d in c.defs(v) {
+                let g = c.def(d).node
+                if g != f && c.def(d).kind == .FunctionName && (c.n(g).c == 0 || c.n(g).flags & DECLARE != 0) { return true }
+            }
+        }
+        return false
+    }
+    for s in c.all(.ExportDefaultDeclaration) {
+        let g = c.n(s).a
+        if g != f && c.kind(g) == .TSDeclareFunction && c.n(g).a == 0 { return true }
+    }
+    false
+}
+
+priv fn boundary_statements(c: Cx, mut b: Boundary, list: u32, mut out: Out) {
+    let count: u32 = 0
+    for s in c.list(list) { if c.n(s).flags & DIRECTIVE == 0 || c.kind(s) != .ExpressionStatement { count += 1 } }
+    for s in c.list(list) {
+        let x = c.n(s)
+        if x.kind == .ReturnStatement {
+            if b.fns.len() > 0 && x.a != 0 && c.kind(x.a) is .FunctionExpression | .ArrowFunctionExpression && c.parens(x.a) == 0 {
+                let f = b.fns[b.fns.len() - 1]
+                if b.makers.len() == 0 || b.makers[b.makers.len() - 1] != f { b.makers.push(f) }
+            }
+            boundary_visit(c, mut b, x.a, mut out)
+        } else if x.kind == .ExpressionStatement && x.flags & DIRECTIVE == 0 && count == 1 { boundary_visit(c, mut b, x.a, mut out) }
+    }
+}
+
+priv fn boundary_function(c: Cx, mut b: Boundary, f: u32, setter: bool, mut out: Out) {
+    let x = c.n(f)
+    let aimed = boundary_aim(c, mut b, x.a)
+    let makers = b.makers.len()
+    b.fns.push(f)
+    boundary_params(c, b, f, mut out)
+    if c.ts_return_type(f) == 0 && !setter && !b.setter && !(b.overloads && has_overload(c, f)) && x.c != 0 {
+        let allowed = false
+        let start = x.start
+        let end = std.num.min(x.start + 8, c.t.src.len().to_u32())
+        if b.target is .Some(t) {
+            allowed = ts_listed(b.names, t.name)
+            start = t.start
+            end = t.end
+        }
+        if b.higher {
+            boundary_statements(c, mut b, c.n(x.c).a, mut out)
+            if ts_has(b.makers, f) { allowed = true }
+        }
+        if !allowed { missing_return(start, end, mut out) }
+    }
+    let _ = (try b.fns.pop()).ok()
+    b.makers.truncate(makers)
+    if aimed { b.target = .None }
+}
+
+priv fn boundary_arrow(c: Cx, mut b: Boundary, f: u32, mut out: Out) {
+    let makers = b.makers.len()
+    b.fns.push(f)
+    boundary_params(c, b, f, mut out)
+    if c.ts_return_type(f) == 0 { boundary_arrow_return(c, mut b, f, mut out) }
+    let _ = (try b.fns.pop()).ok()
+    b.makers.truncate(makers)
+}
+
+priv fn boundary_arrow_return(c: Cx, mut b: Boundary, f: u32, mut out: Out) {
+    let x = c.n(f)
+    let arrow = c.ts_arrow(f)
+    if arrow == NO || arrow == 0 { return }
+    let start = c.tok(c.params_paren(f)).start
+    let end = c.tok(arrow - 1).end
+    let allowed = false
+    let property = false
+    if b.target is .Some(t) {
+        allowed = ts_listed(b.names, t.name)
+        property = t.property
+        start = t.start
+        end = t.end
+    }
+    if !property && b.fns.len() == 1 {
+        start = c.tok(arrow).start
+        end = c.tok(arrow).end
+    }
+    if !b.higher {
+        if !allowed { missing_return(start, end, mut out) }
+        return
+    }
+    if x.flags & EXPR_BODY != 0 {
+        let at = boundary_expression(c, x.c)
+        loop {
+            match c.kind(at) {
+                .TSAsExpression if b.consts && c.is_const_type(c.n(at).b) => return,
+                .TSSatisfiesExpression => { at = boundary_expression(c, c.n(at).a) },
+                .ArrowFunctionExpression | .FunctionExpression => {
+                    boundary_visit(c, mut b, x.c, mut out)
+                    return
+                },
+                _ => {
+                    missing_return(start, end, mut out)
+                    return
+                },
+            }
+        }
+    }
+    boundary_statements(c, mut b, c.n(x.c).a, mut out)
+    if !allowed && !ts_has(b.makers, f) { missing_return(start, end, mut out) }
+}
+
+/// Walks a class's public members.
+priv fn boundary_members(c: Cx, mut b: Boundary, class: u32, mut out: Out) {
+    for m in c.list(c.n(c.n(class).c).a) {
+        let x = c.n(m)
+        if x.flags & PRIVATE != 0 || c.kind(x.a) == .PrivateIdentifier || x.kind == .PropertyDefinition && x.c != 0 { continue }
+        if x.kind == .StaticBlock {
+            boundary_statements(c, mut b, x.a, mut out)
+            continue
+        }
+        if !(x.kind is .MethodDefinition | .PropertyDefinition | .AccessorProperty) { continue }
+        let name = c.ts_static_name(m)
+        if b.names.len() > 0 && name is .Some(s) && ts_listed(b.names, s) { continue }
+        let aimed = boundary_aim_key(c, mut b, m)
+        if x.kind != .MethodDefinition {
+            for d in c.list(x.d) { boundary_visit(c, mut b, d, mut out) }
+            if x.flags & COMPUTED != 0 { boundary_visit(c, mut b, x.a, mut out) }
+            boundary_visit(c, mut b, x.b, mut out)
+        } else if x.flags & (CTOR | SET) != 0 || b.signatures.len() > 0 && is_overloaded_method(c, b.signatures, m) {
+            boundary_params(c, b, x.b, mut out)
+        } else {
+            for d in c.list(x.d) { boundary_visit(c, mut b, d, mut out) }
+            if x.flags & COMPUTED != 0 { boundary_visit(c, mut b, x.a, mut out) }
+            boundary_function(c, mut b, x.b, false, mut out)
+        }
+        if aimed { b.target = .None }
+    }
+}
+
+priv fn is_overloaded_method(c: Cx, signatures: [u32], m: u32) -> bool {
+    if c.n(c.n(m).b).c == 0 { return false }
+    for s in signatures {
+        if (c.n(s).flags ^ c.n(m).flags) & STATIC != 0 { continue }
+        if c.ts_static_name(s) is .Some(a) && c.ts_static_name(m) is .Some(d) && a.eq(d) { return true }
+    }
+    false
+}
+
+/// Walks a class nested in what's exported, or a declaration with `export` before it.
+priv fn boundary_class(c: Cx, mut b: Boundary, class: u32, mut out: Out) {
+    let aimed = boundary_aim(c, mut b, c.n(class).a)
+    let outer: Vec<u32> = []
+    if b.overloads {
+        for m in c.list(c.n(c.n(class).c).a) { if c.kind(m) == .MethodDefinition && c.n(c.n(m).b).c == 0 { outer.push(m) } }
+        std.mem.swap(mut outer, mut b.signatures)
+    }
+    boundary_members(c, mut b, class, mut out)
+    if b.overloads { b.signatures = move outer }
+    if aimed { b.target = .None }
+}
+
+/// Walks a class that was reached through its name or as the default export.
+priv fn boundary_class_itself(c: Cx, mut b: Boundary, class: u32, mut out: Out) {
+    let x = c.n(class)
+    b.fns.push(0)
+    for i in 0..c.len(x.d) { if c.kind(c.item(x.d, i)) == .Decorator { boundary_visit(c, mut b, c.item(x.d, i), mut out) } }
+    boundary_visit(c, mut b, x.b, mut out)
+    boundary_members(c, mut b, class, mut out)
+    let _ = (try b.fns.pop()).ok()
+}
+
+priv fn boundary_declarator(c: Cx, mut b: Boundary, d: u32, mut out: Out) {
+    let x = c.n(d)
+    if b.typed && c.ts_type_of(x.a) != 0 || x.b == 0 || c.kind(x.a) != .Identifier || b.names.len() > 0 && ts_listed(b.names, c.name(x.a)) { return }
+    let init = boundary_expression(c, x.b)
+    if c.kind(init) is .TSAsExpression | .TSTypeAssertion | .TSSatisfiesExpression || is_literal(c.kind(init)) { return }
+    let _ = boundary_aim(c, mut b, x.a)
+    boundary_visit(c, mut b, init, mut out)
+    b.target = .None
+}
+
+priv fn boundary_visit(c: Cx, mut b: Boundary, n: u32, mut out: Out) {
+    if n == 0 { return }
+    let x = c.n(n)
+    match x.kind {
+        .CallExpression | .TaggedTemplateExpression | .TemplateLiteral | .JSXElement => (),
+        .NewExpression | .TSNonNullExpression | .TSInstantiationExpression | .Decorator => boundary_visit(c, mut b, x.a, mut out),
+        .FunctionExpression | .FunctionDeclaration | .TSDeclareFunction => boundary_function(c, mut b, n, false, mut out),
+        .ArrowFunctionExpression => boundary_arrow(c, mut b, n, mut out),
+        .ClassExpression | .ClassDeclaration => boundary_class(c, mut b, n, mut out),
+        .VariableDeclaration => { for d in c.list(x.a) { boundary_declarator(c, mut b, d, mut out) } },
+        .TSAsExpression | .TSSatisfiesExpression | .TSTypeAssertion => {
+            let e = if x.kind == .TSTypeAssertion { x.b } else { x.a }
+            if !(c.kind(boundary_expression(c, e)) is .ArrowFunctionExpression | .FunctionExpression | .ObjectExpression | .ArrayExpression) { boundary_visit(c, mut b, e, mut out) }
+        },
+        .Property => {
+            let was = b.setter
+            if x.flags & SET != 0 { b.setter = true }
+            let aimed = boundary_aim_key(c, mut b, n)
+            if x.flags & COMPUTED != 0 { boundary_visit(c, mut b, x.a, mut out) }
+            boundary_visit(c, mut b, x.b, mut out)
+            b.setter = was
+            if aimed { b.target = .None }
+        },
+        .BinaryExpression | .LogicalExpression | .MemberExpression => {
+            // These nest to the left without limit, so they're walked in a loop.
+            let at = n
+            while c.kind(at) is .BinaryExpression | .LogicalExpression | .MemberExpression {
+                if c.kind(at) != .MemberExpression || c.n(at).flags & COMPUTED != 0 { boundary_visit(c, mut b, c.n(at).b, mut out) }
+                at = c.n(at).a
+            }
+            boundary_visit(c, mut b, at, mut out)
+        },
+        _ => {
+            if x.kind.index() >= K.Decorator.index() { return }
+            let kids: Vec<u32> = []
+            c.t.children(n, mut kids)
+            for k in kids { boundary_visit(c, mut b, k, mut out) }
+        },
+    }
+}
+
+/// Follows an exported name to the function, class or variable it stands for.
+priv fn boundary_name(c: Cx, mut b: Boundary, id: u32, mut out: Out) {
+    let v = c.var_of(id)
+    if v == NO || c.defs(v).len() == 0 { return }
+    let d = c.def(c.defs(v)[0])
+    match d.kind {
+        .Variable => boundary_declarator(c, mut b, d.node, mut out),
+        .FunctionName => boundary_function(c, mut b, d.node, false, mut out),
+        .ClassName => boundary_class_itself(c, mut b, d.node, mut out),
+        _ => (),
+    }
+}
+
+priv fn boundary_value(c: Cx, mut b: Boundary, value: u32, outermost: bool, mut out: Out) {
+    let n = boundary_expression(c, value)
+    match c.kind(n) {
+        .Identifier => boundary_name(c, mut b, n, mut out),
+        .ArrowFunctionExpression | .FunctionExpression => boundary_visit(c, mut b, n, mut out),
+        .ArrayExpression if outermost => { for e in c.list(c.n(n).a) { if c.kind(e) != .SpreadElement { boundary_value(c, mut b, e, false, mut out) } } },
+        .ObjectExpression if outermost => { for p in c.list(c.n(n).a) { if c.kind(p) == .Property { boundary_value(c, mut b, c.n(p).b, false, mut out) } } },
+        _ => (),
+    }
+}
+
+pub fn typescript_explicit_module_boundary_types(c: Cx, o: Opts, mut out: Out) {
+    if !c.opts.ts || c.all(.ExportNamedDeclaration).len() + c.all(.ExportDefaultDeclaration).len() + c.all(.TSExportAssignment).len() == 0 { return }
+    let b = Boundary {
+        any: o.flag("allowArgumentsExplicitlyTypedAsAny", false), consts: o.flag("allowDirectConstAssertionInArrowFunctions", true),
+        higher: o.flag("allowHigherOrderFunctions", true), overloads: o.flag("allowOverloadFunctions", false),
+        typed: o.flag("allowTypedFunctionExpressions", true), names: o.names("allowedNames"),
+    }
+    for n in c.all(.ExportNamedDeclaration) {
+        let x = c.n(n)
+        if c.kind(x.a) is .VariableDeclaration | .FunctionDeclaration | .TSDeclareFunction | .ClassDeclaration { boundary_visit(c, mut b, x.a, mut out) }
+        if x.c == 0 { for s in c.list(x.b) { if c.kind(c.n(s).a) == .Identifier { boundary_name(c, mut b, c.n(s).a, mut out) } } }
+        b.target = .None
+    }
+    for n in c.all(.TSExportAssignment) { boundary_value(c, mut b, c.n(n).a, true, mut out) }
+    for n in c.all(.ExportDefaultDeclaration) {
+        let x = c.n(c.n(n).a)
+        match x.kind {
+            .FunctionDeclaration | .TSDeclareFunction => boundary_function(c, mut b, c.n(n).a, false, mut out),
+            .ClassDeclaration => boundary_class_itself(c, mut b, c.n(n).a, mut out),
+            _ => boundary_value(c, mut b, c.n(n).a, true, mut out),
+        }
+    }
+}

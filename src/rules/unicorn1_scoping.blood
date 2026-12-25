@@ -1,0 +1,220 @@
+/// `consistent-function-scoping` from eslint-plugin-unicorn as oxlint has it.
+namespace bloodlint
+
+/// What the rule works out once per file, as soon as a function needs it.
+priv struct U1Scoping {
+    /// The function that last looked at each variable.
+    seen: Vec<u32> = []
+    /// Every direct call to `eval`.
+    evals: Vec<u32> = []
+    /// Variables whose references are in `used`, which holds `variable << 32 | node of the scope around it`.
+    indexed: Map<u32, bool> = []
+    used: Map<u64, bool> = []
+}
+
+pub fn unicorn_consistent_function_scoping(c: Cx, o: Opts, mut out: Out) {
+    if c.dts { return }
+    let s = U1Scoping {}
+    for k in [K.FunctionDeclaration, .FunctionExpression, .ArrowFunctionExpression] {
+        if k == .ArrowFunctionExpression && !o.flag("checkArrowFunctions", true) { continue }
+        for n in c.all(k) { u1_scoping_check(c, n, mut s, mut out) }
+    }
+}
+
+priv fn u1_scoping_check(c: Cx, n: u32, mut s: U1Scoping, mut out: Out) {
+    let x = c.n(n)
+    if x.c == 0 { return }
+    let arrow = x.kind == .ArrowFunctionExpression
+    let up = c.up(n)
+    let id = if c.kind(up) == .VariableDeclarator && c.kind(c.n(up).a) == .Identifier { c.n(up).a } else { x.a }
+    if id == 0 { return }
+    let around = u1_scope_around(c, n)
+    if !arrow && c.kind(around) is .Program | .TSModuleDeclaration { return }
+    let own = NO
+    let home = n
+    if x.kind != .FunctionExpression || id != x.a {
+        own = c.lookup(up, c.name(id))
+        if own == NO { return }
+        home = c.s.scopes[c.var(own).scope.to_u64()].node
+        if x.kind == .FunctionDeclaration && x.flags & (ASYNC | GENERATOR) == 0 && !c.is_strict(up) && !u1_is_typescript(c.path) {
+            while !(c.kind(home) is .Program | .StaticBlock) && !u1_is_function(c.kind(home)) { home = u1_scope_around(c, home) }
+        }
+    }
+    if c.kind(home) is .Program | .TSModuleDeclaration { return }
+    let p = c.n(up)
+    if p.kind == .ReturnStatement || p.kind is .CallExpression | .NewExpression && p.a != n && c.parens(n) == 0 { return }
+    if u1_is_function(c.kind(p.parent)) && c.n(p.parent).c == up {
+        let call = c.n(c.up(p.parent))
+        if call.kind == .CallExpression && call.a == p.parent { return }
+    }
+    if u1_is_function(c.kind(around)) && c.parens(around) == 0 {
+        let call = c.n(c.up(around))
+        if call.kind == .CallExpression && u1_is_hook(c, call.a) { return }
+    }
+    if u1_captures(c, n, around, own, mut s) { return }
+    let name = show(c.name(id))
+    let (start, end) = u1_scope_label(c, n, home)
+    if end != 0 { out.span(start, end, "Function `$name` does not capture any variables from its parent scope") }
+    else if x.a != 0 || arrow { out.span(c.n(if arrow { id } else { x.a }).start, c.name_end(if arrow { id } else { x.a }), "Function `$name` does not capture any variables from its parent scope") }
+    else { out.span(x.start, x.start + 8, "Function `$name` does not capture any variables from its parent scope") }
+    out.help("Move `$name` to the outer scope to avoid recreating it on every call.")
+}
+
+priv fn u1_is_typescript(path: str) -> bool { ext_of(path) is "ts" | "tsx" | "mts" | "cts" }
+
+priv fn u1_is_function(k: K) -> bool { k is .FunctionDeclaration | .FunctionExpression | .ArrowFunctionExpression }
+
+/// The nearest node around another that has a scope of its own.
+priv fn u1_scope_around(c: Cx, n: u32) -> u32 {
+    let from = n
+    let at = c.up(n)
+    while at != 0 {
+        match c.kind(at) {
+            .Program | .FunctionDeclaration | .FunctionExpression | .ArrowFunctionExpression | .StaticBlock | .CatchClause
+            | .ForStatement | .ForInStatement | .ForOfStatement | .TSModuleDeclaration | .TSEnumDeclaration => return at,
+            .BlockStatement => { if !u1_is_function(c.kind(c.up(at))) { return at } }
+            .SwitchStatement | .WithStatement => { if c.n(at).a != from { return at } }
+            .ClassDeclaration | .ClassExpression => { if c.kind(from) != .Decorator { return at } }
+            _ => (),
+        }
+        from = at
+        at = c.up(at)
+    }
+    c.t.root
+}
+
+/// Whether a callee is named like a React hook.
+priv fn u1_is_hook(c: Cx, callee: u32) -> bool {
+    if c.parens(callee) != 0 { return false }
+    let id = callee
+    if c.kind(callee) == .MemberExpression {
+        let object = c.n(callee).a
+        if !c.is_dot(callee) || !c.is_bare(object, .Identifier) || !(c.text(object)[0] >= 'A' && c.text(object)[0] <= 'Z') { return false }
+        id = c.n(callee).b
+    }
+    if c.kind(id) != .Identifier { return false }
+    let name = c.name(id)
+    if !(name[..].starts_with("use")) { return false }
+    if name.len() == 3 { return true }
+    is_digit(name[3]) || is_upper_start(name[3..])
+}
+
+/// Whether a function depends on where it is: on variables, `this` or private names of the code around it.
+priv fn u1_captures(c: Cx, f: u32, around: u32, own: u32, mut s: U1Scoping) -> bool {
+    if s.seen.len() == 0 {
+        s.seen = Vec.filled<u32>(c.s.vars.len(), 0)
+        for n in c.all(.CallExpression) { if c.n(n).flags & OPTIONAL == 0 && c.is_name(c.n(n).a, "eval") { s.evals.push(n) } }
+    }
+    let arrow = c.kind(f) == .ArrowFunctionExpression
+    // Each node with whether it's in code that has a `this` of its own.
+    let stack: Vec<(u32, bool)> = [(c.n(f).c, false)]
+    for p in c.params(f) { stack.push((p, false)) }
+    let kids: Vec<u32> = []
+    while (try stack.pop()).ok() is .Some(top) {
+        let (n, nested) = top
+        let x = c.n(n)
+        match x.kind {
+            .ThisExpression | .Super => { if arrow && !nested { return true } }
+            .MetaProperty => {
+                if arrow && !nested && same(c.text(x.a), "new") { return true }
+                continue
+            }
+            .PrivateIdentifier => { if u1_private_capture(c, n, f, around) { return true } }
+            .Identifier => {
+                let v = c.var_of(n)
+                if v != NO && u1_variable_capture(c, v, f, around, own, mut s) { return true }
+            }
+            _ => (),
+        }
+        kids.clear()
+        c.t.children(n, mut kids)
+        let inner = nested || x.kind is .FunctionDeclaration | .FunctionExpression | .TSDeclareFunction | .TSEmptyBodyFunctionExpression | .StaticBlock
+        let field = x.kind is .PropertyDefinition | .AccessorProperty
+        let tag = x.kind is .JSXOpeningElement | .JSXClosingElement
+        for k in kids { if !(tag && k == x.a) { stack.push((k, inner || field && k == x.b)) } }
+    }
+    false
+}
+
+/// Whether a variable that's read in a function keeps the function in the scope around it.
+priv fn u1_variable_capture(c: Cx, found: u32, f: u32, around: u32, own: u32, mut s: U1Scoping) -> bool {
+    let v = found
+    let inside = c.s.scopes[c.var(v).scope.to_u64()]
+    if inside.kind == .Class && c.kind(inside.node) == .ClassDeclaration && c.var(v).defs > 0 && c.def(c.defs(v)[0]).kind == .ClassName {
+        // A class declaration's name means the same variable inside the class.
+        let outer = c.var_in(inside.up, c.var(v).sym)
+        if outer != NO { v = outer }
+    }
+    if s.seen[v.to_u64()] == f || c.var(v).defs == 0 { return false }
+    s.seen[v.to_u64()] = f
+    let d = c.def(c.defs(v)[0])
+    if d.kind == .ImportBinding { return false }
+    let home = c.s.scopes[c.var(v).scope.to_u64()].node
+    if home == f || !c.inside(f, home) { return false }
+    if v == own { for e in c.defs(v) { if c.def(e).kind == .FunctionName { return false } } }
+    if c.kind(d.node) is .ClassDeclaration | .ClassExpression && u1_scope_around(c, around) == d.node { return true }
+    if !u1_is_function(c.kind(around)) || home == around || d.node == around && d.kind == .FunctionName { return true }
+    for e in s.evals { if c.inside(e, around) { return true } }
+    if !s.indexed.contains(v) {
+        s.indexed.insert(v, true)
+        u1_index_refs(c, v, v, mut s)
+        if c.kind(d.node) == .ClassDeclaration {
+            let inner = c.var_in(c.scope_opened(d.node), c.var(v).sym)
+            if inner != NO { u1_index_refs(c, inner, v, mut s) }
+        }
+    }
+    s.used.contains(v.to_u64() << 32 | around.to_u64())
+}
+
+/// Notes the scopes a variable is referenced in, as references to variable `v`.
+priv fn u1_index_refs(c: Cx, from: u32, v: u32, mut s: U1Scoping) {
+    for r in c.refs(from) {
+        let x = c.ref_at(r)
+        if x.flags & INIT == 0 { s.used.insert(v.to_u64() << 32 | u1_scope_around(c, x.ident).to_u64(), true) }
+    }
+}
+
+/// Whether a private name in a function belongs to a class the function would have to leave.
+priv fn u1_private_capture(c: Cx, n: u32, f: u32, around: u32) -> bool {
+    let p = c.n(c.up(n))
+    if p.kind is .MethodDefinition | .PropertyDefinition | .AccessorProperty && p.a == n { return false }
+    let class = c.up(n)
+    while class != 0 && !(c.kind(class) == .ClassBody && u1_has_private(c, class, n)) { class = c.up(class) }
+    if class == 0 || c.inside(class, f) { return false }
+    let target = u1_scope_around(c, around)
+    while c.kind(target) is .ClassDeclaration | .ClassExpression { target = u1_scope_around(c, target) }
+    !c.inside(target, class)
+}
+
+priv fn u1_has_private(c: Cx, body: u32, name: u32) -> bool {
+    for m in c.list(c.n(body).a) {
+        let x = c.n(m)
+        if x.kind is .MethodDefinition | .PropertyDefinition | .AccessorProperty && c.kind(x.a) == .PrivateIdentifier && c.same_name(x.a, name) { return true }
+    }
+    false
+}
+
+/// The name or keyword that stands for the scope a function is declared in, or an empty span at 0.
+priv fn u1_scope_label(c: Cx, f: u32, declared: u32) -> (u32, u32) {
+    let home = declared
+    if home == f && c.parens(f) == 0 && c.kind(c.up(f)) is .AssignmentExpression | .Property { home = u1_scope_around(c, f) }
+    let x = c.n(home)
+    let word: u32 = match x.kind {
+        .FunctionDeclaration | .FunctionExpression | .ClassDeclaration | .ClassExpression => {
+            return if x.a == 0 { (0, 0) } else { (c.n(x.a).start, c.name_end(x.a)) }
+        }
+        .ArrowFunctionExpression => {
+            let p = c.n(c.up(home))
+            if c.parens(home) != 0 || !(p.kind is .VariableDeclarator | .AssignmentExpression) || p.b != home { return (0, 0) }
+            let y = c.n(p.a)
+            if y.kind == .Identifier { return (y.start, c.name_end(p.a)) }
+            if y.kind is .ObjectPattern | .ArrayPattern && y.b != 0 { return (y.start, c.tok(c.before(y.b)).end) }
+            return (y.start, y.end)
+        }
+        .ForStatement | .ForInStatement | .ForOfStatement => 3,
+        .SwitchStatement => 6,
+        .CatchClause => 5,
+        _ => return (0, 0),
+    }
+    (x.start, x.start + word)
+}

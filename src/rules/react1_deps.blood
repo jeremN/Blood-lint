@@ -1,0 +1,800 @@
+/// `react/exhaustive-deps`: the dependency lists given to hooks such as `useEffect`.
+namespace bloodlint
+
+/// A value read by a hook or listed as its dependency: a name, or a chain such as `props.user.id`.
+@derive(Copy)
+priv struct React1Dep {
+    ident: u32
+    /// The variable, or `NO`.
+    var: u32
+    /// The last member expression of the chain (or the name), and how many properties it reads.
+    node: u32
+    depth: u32
+    /// Where to report it.
+    at: u32
+    hash: u64
+}
+
+/// Dependencies without duplicates, in the order they were found.
+priv struct React1Deps {
+    items: Vec<React1Dep> = []
+    index: Map<u64, u32> = []
+    /// How large oxlint's hash table for the same set would be, and how many more fit.
+    buckets: u64 = 0
+    room: u64 = 0
+}
+
+/// An assignment to an outside variable: the name, the value's place and the scope.
+@derive(Copy)
+priv struct React1Write { ident: u32, start: u32, end: u32, scope: u32 }
+
+/// What a walk over a function gathers.
+priv struct React1Reads {
+    /// The hook's callback, or 0 when only dependencies matter.
+    callback: u32
+    deps: React1Deps = React1Deps {}
+    /// `ref.current` inside a cleanup function.
+    cleanups: Vec<u32> = []
+    writes: Vec<React1Write> = []
+    /// Whether a state setter is used outside nested functions.
+    sets_state: bool = false
+    functions: u32 = 0
+    /// Inside a chain that was already recorded.
+    skip: bool = false
+    /// At the start of a callee.
+    callee: bool = false
+}
+
+/// The dependencies of functions already walked, by body.
+priv struct React1Memo { index: Map<u32, u64> = [], pool: Vec<React1Dep> = [] }
+
+priv enum React1Chain { Dep(React1Dep), Jsx, Unknown }
+
+// oxlint keeps dependencies in a hash set and names several missing ones in that set's order,
+// so the order comes from the same hash (rustc-hash 2.1) and table layout (hashbrown).
+
+priv fn react1_word(b: [u8], at: u64, len: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..len { v = v | b[at + i].to_u64() << (8 * i) }
+    v
+}
+
+priv fn react1_hash_bytes(b: [u8]) -> u64 {
+    let n = b.len()
+    let s0: u64 = 0x243f6a8885a308d3
+    let s1: u64 = 0x13198a2e03707344
+    if n > 16 {
+        let at: u64 = 0
+        while at < n - 16 {
+            let t = std.hash.wymix(s0 ^ react1_word(b, at, 8), 0xa4093822299f31d0 ^ react1_word(b, at + 8, 8))
+            s0 = s1
+            s1 = t
+            at += 16
+        }
+        s0 = s0 ^ react1_word(b, n - 16, 8)
+        s1 = s1 ^ react1_word(b, n - 8, 8)
+    } else if n >= 4 {
+        let w: u64 = if n >= 8 { 8 } else { 4 }
+        s0 = s0 ^ react1_word(b, 0, w)
+        s1 = s1 ^ react1_word(b, n - w, w)
+    } else if n > 0 {
+        s0 = s0 ^ b[0].to_u64()
+        s1 = s1 ^ (b[n - 1].to_u64() << 8 | b[n / 2].to_u64())
+    }
+    std.hash.wymix(s0, s1) ^ n
+}
+
+priv fn react1_mix(h: u64, x: u64) -> u64 { h.wrapping_add(x).wrapping_mul(0xf1357aea2e62a9c5) }
+
+priv fn Cx.react1_mix_name(c: Cx, h: u64, n: u32) -> u64 {
+    let x = if c.n(n).flags & ESCAPED != 0 { react1_hash_bytes(c.name(n)) } else { react1_hash_bytes(c.t.name_raw(n)) }
+    react1_mix(react1_mix(h, x), 0xFF)
+}
+
+/// Hashes a dependency, given a number for its variable.
+priv fn Cx.react1_hash(c: Cx, d: React1Dep, id: u32) -> u64 {
+    let h = c.react1_mix_name(0, d.ident)
+    if d.var == NO { h = react1_mix(h, 0) } else { h = react1_mix(react1_mix(h, 1), (id ^ 0xFFFFFFFF).to_u64()) }
+    h = react1_mix(h, d.depth.to_u64())
+    let names: Vec<u32> = []
+    let at = d.node
+    for _ in 0..d.depth {
+        names.push(c.n(at).b)
+        at = c.react1_object(at)
+    }
+    for i in 0..names.len() { h = c.react1_mix_name(h, names[names.len() - 1 - i]) }
+    h << 26 | h >> 38
+}
+
+/// A variable's number in oxlint: how many are declared before it.
+priv fn Cx.react1_rank(c: Cx, v: u32) -> u32 {
+    if v == NO || c.defs(v).len() == 0 { return 0 }
+    let at = c.n(c.def(c.defs(v)[0]).name).start
+    let rank: u32 = 0
+    for x in c.s.vars {
+        if x.defs == 0 { continue }
+        let d = c.def(c.s.defs_by_var[x.def_at.to_u64()])
+        if c.n(d.name).start < at && !(d.kind == .ClassName && c.s.scopes[x.scope.to_u64()].kind == .Class && c.kind(d.node) == .ClassDeclaration) { rank += 1 }
+    }
+    rank
+}
+
+priv fn react1_table_room(buckets: u64) -> u64 { if buckets < 8 { buckets.saturating_sub(1) } else { buckets / 8 * 7 } }
+
+/// Puts an item, counted from 1, into the first free slot for its hash.
+priv fn react1_place(mut slots: Vec<u32>, hash: u64, item: u32) {
+    let mask = slots.len() - 1
+    let pos = hash & mask
+    let stride: u64 = 0
+    loop {
+        for k in 0..16u64 {
+            let i = (pos + k) & mask
+            if slots[i] == 0 {
+                slots[i] = item
+                return
+            }
+        }
+        stride += 16
+        pos = (pos + stride) & mask
+    }
+}
+
+priv fn react1_grown(slots: [u32], hashes: [u64]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled<u32>(slots.len() * 2, 0)
+    for s in slots { if s != 0 { react1_place(mut out, hashes[s.to_u64() - 1], s) } }
+    out
+}
+
+/// The indices of dependencies in the order oxlint goes through them.
+priv fn Cx.react1_order(c: Cx, deps: React1Deps) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if deps.items.len() < 2 {
+        for i in 0..deps.items.len() { out.push(i) }
+        return out
+    }
+    let hashes: Vec<u64> = []
+    let ranks: Map<u32, u32> = []
+    for d in deps.items {
+        let rank = if ranks.lookup(d.var) is .Some(r) { r } else { c.react1_rank(d.var) }
+        ranks.insert(d.var, rank)
+        hashes.push(c.react1_hash(d, rank))
+    }
+    let slots: Vec<u32> = Vec.filled<u32>(4, 0)
+    for i in 0..hashes.len() {
+        if i == react1_table_room(slots.len()) { slots = react1_grown(slots, hashes) }
+        react1_place(mut slots, hashes[i], i.to_u32() + 1)
+    }
+    if slots.len() < deps.buckets { slots = react1_grown(slots, hashes) }
+    for s in slots { if s != 0 { out.push(s.to_u64() - 1) } }
+    out
+}
+
+/// Adds a dependency; false if it was there.
+priv fn React1Deps.add(mut s: React1Deps, d: React1Dep) -> bool {
+    if s.room == 0 {
+        s.buckets = if s.buckets == 0 { 4 } else { s.buckets * 2 }
+        s.room = react1_table_room(s.buckets).saturating_sub(s.items.len())
+    }
+    if s.index.lookup(d.hash) is .Some(_) { return false }
+    s.index.insert(d.hash, s.items.len().to_u32())
+    s.items.push(d)
+    s.room = s.room.saturating_sub(1)
+    true
+}
+
+priv fn React1Deps.has(s: React1Deps, d: React1Dep) -> bool { s.index.lookup(d.hash) is .Some(_) }
+
+// Chains
+
+/// Whether a node is `a.b`: not computed or private.
+priv fn Cx.react1_is_static(c: Cx, n: u32) -> bool {
+    let x = c.n(n)
+    x.kind == .MemberExpression && x.flags & COMPUTED == 0 && c.kind(x.b) == .Identifier
+}
+
+/// The object of a member expression, without wrappers.
+priv fn Cx.react1_object(c: Cx, m: u32) -> u32 { c.skip_chain(c.inner(c.n(m).a)) }
+
+/// Reads an expression as a name and the properties taken from it.
+priv fn Cx.react1_chain(c: Cx, e: u32) -> React1Chain {
+    let node = c.skip_chain(c.inner(e))
+    let at = node
+    let depth: u32 = 0
+    while c.react1_is_static(at) {
+        depth += 1
+        at = c.react1_object(at)
+    }
+    match c.kind(at) {
+        .Identifier => {
+            let d = React1Dep { ident: at, var: c.var_of(at), node, depth, at: node, hash: 0 }
+            d.hash = c.react1_hash(d, d.var)
+            .Dep(d)
+        },
+        .JSXElement => .Jsx,
+        _ => .Unknown,
+    }
+}
+
+priv fn Cx.react1_ends_in_current(c: Cx, d: React1Dep) -> bool { d.depth > 0 && c.is_id(c.n(d.node).b, "current") }
+
+/// A dependency without its last property, still reported where it was.
+priv fn Cx.react1_base(c: Cx, d: React1Dep) -> React1Dep {
+    if d.depth == 0 { return d }
+    let b = React1Dep { ident: d.ident, var: d.var, node: c.react1_object(d.node), depth: d.depth - 1, at: d.at, hash: 0 }
+    b.hash = c.react1_hash(b, b.var)
+    b
+}
+
+/// Whether `b` is the start of `a`, or the same: `props.user.id` and `props.user`.
+priv fn Cx.react1_covers(c: Cx, a: React1Dep, b: React1Dep) -> bool {
+    if a.depth < b.depth || !c.same_name(a.ident, b.ident) { return false }
+    let x = a.node
+    let y = b.node
+    for _ in b.depth..a.depth { x = c.react1_object(x) }
+    for _ in 0..b.depth {
+        if !c.same_name(c.n(x).b, c.n(y).b) { return false }
+        x = c.react1_object(x)
+        y = c.react1_object(y)
+    }
+    true
+}
+
+priv fn Cx.react1_dep_name(c: Cx, d: React1Dep) -> str {
+    let names: Vec<u32> = []
+    let at = d.node
+    for _ in 0..d.depth {
+        names.push(c.n(at).b)
+        at = c.react1_object(at)
+    }
+    let out = show(c.name(d.ident))
+    for i in 0..names.len() { out.push(".${show(c.name(names[names.len() - 1 - i]))}") }
+    out
+}
+
+// Declarations
+
+/// The scope a declaration's node stands in, and its start and end.
+@derive(Copy)
+priv struct React1Decl { def: Def, scope: u32, start: u32, end: u32 }
+
+priv fn Cx.react1_decl(c: Cx, v: u32) -> Option<React1Decl> {
+    if v == NO || c.defs(v).len() == 0 { return .None }
+    let d = c.def(c.defs(v)[0])
+    let n = d.node
+    let scope = c.scope_of(if d.kind is .Parameter | .CatchClause { d.node } else { c.up(d.node) })
+    if d.kind == .Parameter {
+        n = d.name
+        while n != 0 && c.up(n) != d.node { n = c.up(n) }
+    }
+    .Some(React1Decl { def: d, scope, start: c.n(n).start, end: c.n(n).end })
+}
+
+/// The scope that holds a variable; a named function expression's name counts as its own.
+priv fn Cx.react1_var_scope(c: Cx, v: u32) -> u32 {
+    let s = c.var(v).scope
+    let x = c.s.scopes[s.to_u64()]
+    if x.kind == .FunctionName { return c.scope_opened(x.node) }
+    if x.kind == .Class && c.kind(x.node) == .ClassDeclaration && c.defs(v).len() > 0 && c.def(c.defs(v)[0]).kind == .ClassName { return x.up }
+    s
+}
+
+/// Whether `outer` is a scope around `s`, not `s` itself.
+priv fn Cx.react1_is_outside(c: Cx, outer: u32, s: u32) -> bool {
+    let at = s
+    while at != 0 {
+        at = c.s.scopes[at.to_u64()].up
+        if at == outer { return true }
+    }
+    false
+}
+
+/// The declaration of a name in the component's own scope, unless the name stands inside it.
+priv fn Cx.react1_component_decl(c: Cx, d: React1Dep, component: u32) -> Option<React1Decl> {
+    let .Some(x) = c.react1_decl(d.var) else { return .None }
+    if x.scope != component || c.n(d.at).start >= x.start && c.n(d.at).end <= x.end { return .None }
+    .Some(x)
+}
+
+/// The hook called, without `React.`: `useState` for `React.useState(..)`.
+priv fn Cx.react1_hook_name(c: Cx, callee: u32) -> Vec<u8> {
+    if c.kind(callee) == .Identifier { return c.name(callee) }
+    if c.react1_is_static(callee) && c.inner_is(c.n(callee).a, "React") { return c.name(c.n(callee).b) }
+    []
+}
+
+/// Whether the second name in `[state, setState]` is this one.
+priv fn Cx.react1_is_second(c: Cx, pattern: u32, name: u32) -> bool {
+    let x = c.n(pattern)
+    if x.kind != .ArrayPattern || c.len(x.a) < 2 { return false }
+    let second = c.item(x.a, 1)
+    c.kind(second) == .Identifier && c.same_name(second, name)
+}
+
+/// Whether a value may change between renders, so that a hook reading it depends on it.
+priv fn Cx.react1_is_dependency(c: Cx, dep: React1Dep, component: u32, mut memo: React1Memo) -> bool {
+    let todo: Vec<React1Dep> = [dep]
+    let seen: Map<u32, bool> = []
+    while (try todo.pop()).ok() is .Some(d) {
+        let .Some(decl) = c.react1_component_decl(d, component) else { continue }
+        if seen.lookup(d.var) is .Some(_) { continue }
+        seen.insert(d.var, true)
+        let node = decl.def.node
+        let own = NO
+        let f: u32 = 0
+        if decl.def.kind == .FunctionName { f = node } else if decl.def.kind == .Variable && c.kind(node) == .VariableDeclarator {
+            let x = c.n(node)
+            if x.b == 0 { return true }
+            let init = c.inner(x.b)
+            if c.kind(init) is .ArrowFunctionExpression | .FunctionExpression {
+                f = init
+                if c.kind(x.a) == .Identifier { own = d.var }
+            } else {
+                if !c.react1_is_stable(d, x, init) { return true }
+                continue
+            }
+        }
+        if f == 0 || c.n(f).c == 0 { return true }
+        for r in c.react1_reads(c.n(f).c, mut memo) {
+            // A function that calls itself is taken to change.
+            if r.var == own && own != NO { return true }
+            todo.push(r)
+        }
+    }
+    false
+}
+
+/// Whether a variable set to something other than a function keeps its value: constants, refs and state setters.
+priv fn Cx.react1_is_stable(c: Cx, d: React1Dep, x: Node, init: u32) -> bool {
+    if c.kind(init) is .BoolLit | .NullLit | .NumberLit | .BigIntLit | .StringLit && c.n(x.parent).flags & CONST != 0 { return true }
+    if c.kind(init) != .CallExpression { return false }
+    let name = c.react1_hook_name(c.inner(c.n(init).a))
+    if one_of(name, ["useRef", "useEffectEvent"]) { return true }
+    if !one_of(name, ["useState", "useReducer", "useTransition", "useActionState"]) || !c.react1_is_second(x.a, d.ident) { return false }
+    for r in c.refs(d.var) {
+        let i = c.ref_at(r).ident
+        if c.kind(c.up(i)) == .AssignmentExpression && c.n(c.up(i)).a == i { return false }
+    }
+    true
+}
+
+/// The dependencies a function's body reads.
+priv fn Cx.react1_reads(c: Cx, body: u32, mut memo: React1Memo) -> Vec<React1Dep> {
+    if memo.index.lookup(body) is .Some(at) { return memo.pool[(at >> 32)..(at & 0xFFFFFFFF)].to_vec() }
+    let r = React1Reads { callback: 0 }
+    c.react1_walk(body, mut r)
+    let from = memo.pool.len()
+    for d in r.deps.items { memo.pool.push(d) }
+    memo.index.insert(body, from << 32 | memo.pool.len())
+    r.deps.items
+}
+
+// The walk
+
+priv fn Cx.react1_walk(c: Cx, n: u32, mut r: React1Reads) {
+    let x = c.n(n)
+    match x.kind {
+        .Identifier | .JSXIdentifier => {
+            if c.ref_of(n) != NO { c.react1_read(n, mut r) }
+            if x.d != 0 { c.react1_walk_list(x.d, mut r) }
+        },
+        .TSTypeAnnotation | .TSTypeParameterDeclaration | .TSTypeParameterInstantiation | .TSClassImplements | .TSInterfaceDeclaration
+        | .TSTypeAliasDeclaration => {},
+        .TSAsExpression | .TSSatisfiesExpression | .TSNonNullExpression | .TSInstantiationExpression => c.react1_walk(x.a, mut r),
+        .TSTypeAssertion => c.react1_walk(x.b, mut r),
+        .CallExpression => {
+            r.callee = true
+            c.react1_walk(x.a, mut r)
+            r.callee = false
+            c.react1_walk_list(x.b, mut r)
+        },
+        .FunctionDeclaration | .FunctionExpression | .ArrowFunctionExpression => {
+            let was = r.callee
+            r.callee = false
+            r.functions += 1
+            c.react1_walk_list(x.b, mut r)
+            if x.c != 0 { c.react1_walk(x.c, mut r) }
+            r.functions -= 1
+            r.callee = was
+        },
+        .MemberExpression if c.react1_is_static(n) => c.react1_walk_member(n, mut r),
+        _ => {
+            let children: Vec<u32> = []
+            c.t.children(n, mut children)
+            for k in children { c.react1_walk(k, mut r) }
+        },
+    }
+}
+
+priv fn Cx.react1_walk_list(c: Cx, list: u32, mut r: React1Reads) { for k in c.list(list) { if k != 0 { c.react1_walk(k, mut r) } } }
+
+priv fn Cx.react1_walk_member(c: Cx, n: u32, mut r: React1Reads) {
+    let x = c.n(n)
+    let current = c.is_id(x.b, "current")
+    if current && r.callback != 0 && c.react1_in_cleanup(n, r.callback) { r.cleanups.push(n) }
+    if c.kind(c.inner(x.a)) == .CallExpression || r.skip {
+        c.react1_walk(x.a, mut r)
+        return
+    }
+    let called = r.callee
+    r.callee = false
+    let chain = c.react1_chain(x.a)
+    if chain is .Dep(from) {
+        if called {
+            // `ref.current.focus()` reads `ref` as well.
+            if c.react1_ends_in_current(from) { let _ = r.deps.add(c.react1_base(from)) }
+            let _ = r.deps.add(from)
+        } else {
+            if current { let _ = r.deps.add(from) }
+            let d = React1Dep { ident: from.ident, var: from.var, node: n, depth: from.depth + 1, at: from.at, hash: 0 }
+            d.hash = c.react1_hash(d, d.var)
+            let _ = r.deps.add(d)
+        }
+    }
+    r.skip = !(chain is .Unknown)
+    c.react1_walk(x.a, mut r)
+    r.skip = false
+}
+
+priv fn Cx.react1_read(c: Cx, n: u32, mut r: React1Reads) {
+    let ref = c.ref_at(c.ref_of(n))
+    if ref.flags & INIT != 0 { return }
+    if !r.skip {
+        if r.callback != 0 && ref.flags & WRITE != 0 { c.react1_wrote(n, ref.scope, mut r) }
+        let d = React1Dep { ident: n, var: ref.var, node: n, depth: 0, at: n, hash: 0 }
+        d.hash = c.react1_hash(d, d.var)
+        let _ = r.deps.add(d)
+    }
+    if r.sets_state || r.functions > 0 { return }
+    let v = c.n(c.declarator_of(ref.var))
+    if v.kind != .VariableDeclarator || v.b == 0 { return }
+    let init = v.b
+    while c.kind(init) == .TSAsExpression { init = c.n(init).a }
+    if c.kind(init) != .CallExpression || !same(c.react1_hook_name(c.inner(c.n(init).a)), "useState") { return }
+    if c.react1_is_second(v.a, n) { r.sets_state = true }
+}
+
+/// Notes what an assignment to a name writes; `x++` doesn't count.
+priv fn Cx.react1_wrote(c: Cx, ident: u32, scope: u32, mut r: React1Reads) {
+    let at = ident
+    while at != r.callback && at != 0 {
+        let from = at
+        at = c.up(at)
+        let x = c.n(at)
+        let value: u32 = match x.kind {
+            .AssignmentPattern | .AssignmentExpression | .ForInStatement | .ForOfStatement => if x.a == from { x.b } else { 0 },
+            .UpdateExpression => return,
+            _ => 0,
+        }
+        if value == 0 || at == r.callback { continue }
+        let (start, end) = c.with_parens(value)
+        r.writes.push(React1Write { ident, start, end, scope })
+        return
+    }
+}
+
+/// Whether a node is in a function that the callback, or a function in it, returns.
+priv fn Cx.react1_in_cleanup(c: Cx, n: u32, callback: u32) -> bool {
+    let at = n
+    while at != callback && at != 0 {
+        let x = c.n(at)
+        if x.kind is .FunctionDeclaration | .FunctionExpression | .ArrowFunctionExpression && c.parens(at) == 0 {
+            if c.kind(x.parent) == .ReturnStatement { return true }
+            // Of two arrow functions right inside each other, only the inner one is looked at.
+            let p = c.n(x.parent)
+            if x.parent != callback && p.kind == .ArrowFunctionExpression && p.c == at { at = x.parent }
+        }
+        at = c.up(at)
+    }
+    false
+}
+
+// The rule
+
+/// Whether an expression gives a new object each time it runs.
+priv fn Cx.react1_is_always_new(c: Cx, e: u32) -> bool {
+    let n = c.inner(e)
+    let x = c.n(n)
+    match x.kind {
+        .ArrayExpression | .ObjectExpression | .ArrowFunctionExpression | .FunctionExpression | .ClassExpression | .NewExpression
+        | .RegExpLit | .JSXElement | .JSXFragment => true,
+        .ConditionalExpression => c.react1_is_always_new(x.b) || c.react1_is_always_new(x.c),
+        .LogicalExpression => c.react1_is_always_new(x.a) || c.react1_is_always_new(x.b),
+        .AssignmentExpression => c.react1_is_always_new(x.b),
+        _ => false,
+    }
+}
+
+/// Which argument of a hook is the callback, if the rule looks at the hook.
+priv fn react1_callback_index(name: [u8], more: Option<JsRegex>) -> Option<u32> {
+    if one_of(name, ["useEffect", "useLayoutEffect", "useCallback", "useMemo"]) { return .Some(0) }
+    if same(name, "useImperativeHandle") { return .Some(1) }
+    if more is .Some(r) && name.len() > 0 && r.test(name) { .Some(0) } else { .None }
+}
+
+pub fn react_exhaustive_deps(c: Cx, o: Opts, mut out: Out) {
+    let more: Option<JsRegex> = .None
+    let pattern = o.text("additionalHooks", "")
+    if pattern.len() > 0 { more = (try js_regex(pattern, "")).ok() }
+    let memo = React1Memo {}
+    for n in c.all(.CallExpression) {
+        let callee = c.n(n).a
+        if !c.is_bare_id(callee) && !(c.is_bare_member(callee) && c.inner_is(c.n(callee).a, "React")) { continue }
+        let name = c.react1_hook_name(callee)
+        let .Some(at) = react1_callback_index(name, more) else { continue }
+        let f = c.fn_around(n)
+        if f != 0 { c.react1_hook(n, show(name), at, c.scope_opened(f), mut memo, mut out) }
+    }
+}
+
+priv fn Cx.react1_unknown_callback(c: Cx, call: u32, hook: str, mut out: Out) {
+    out.node(c.n(c.n(call).a), "React Hook $hook received a function whose dependencies are unknown.")
+    out.help("Pass an inline function instead.")
+}
+
+priv fn react1_missing(hook: str, names: [str], more: str, start: u32, end: u32, mut out: Out) {
+    let list = ""
+    for i in 0..names.len() { list.push(if i == 0 { "'${names[i]}'" } else if i + 1 == names.len() { ", and '${names[i]}'" } else { ", '${names[i]}'" }) }
+    let what = if names.len() == 1 { "a missing dependency" } else { "missing dependencies" }
+    out.span(start, end, "React Hook $hook has $what: $list$more")
+    out.help("Either include it or remove the dependency array.")
+}
+
+/// The function a hook is given, or 0 when there's nothing to check it for.
+priv fn Cx.react1_callback(c: Cx, call: u32, hook: str, at: u32, component: u32, mut out: Out) -> u32 {
+    let args = c.n(call).b
+    let e = c.inner(c.item(args, at))
+    match c.kind(e) {
+        .ArrowFunctionExpression | .FunctionExpression => return e,
+        .Identifier => {},
+        _ => {
+            c.react1_unknown_callback(call, hook, mut out)
+            return 0
+        },
+    }
+    if at + 1 >= c.len(args) { return 0 }
+    let list = c.n(c.inner(c.item(args, at + 1)))
+    if list.kind == .ArrayExpression {
+        for i in c.list(list.a) { if i != 0 && c.kind(c.inner(i)) == .Identifier && c.same_name(c.inner(i), e) { return 0 } }
+    }
+    let .Some(decl) = c.react1_decl(c.var_of(e)) else { return 0 }
+    if c.react1_is_outside(decl.scope, component) { return 0 }
+    if decl.def.kind == .FunctionName { return decl.def.node }
+    if decl.def.kind == .Variable && c.kind(decl.def.node) == .VariableDeclarator {
+        let init = c.n(decl.def.node).b
+        if init == 0 { return 0 }
+        if c.kind(init) is .FunctionExpression | .ArrowFunctionExpression && c.parens(init) == 0 { return init }
+    } else if decl.def.kind != .Parameter { return 0 }
+    react1_missing(hook, [show(c.name(e))], "", c.n(e).start, c.n(e).end, mut out)
+    0
+}
+
+priv fn Cx.react1_hook(c: Cx, call: u32, hook: str, at: u32, component: u32, mut memo: React1Memo, mut out: Out) {
+    let args = c.n(call).b
+    if at >= c.len(args) {
+        out.node(c.n(call), "React hook $hook requires an effect callback.")
+        out.help("Did you forget to pass a callback to the hook?")
+        return
+    }
+    let list_arg = if at + 1 < c.len(args) { c.item(args, at + 1) } else { 0 }
+    let effect = hook.contains("Effect")
+    if list_arg == 0 && !effect {
+        if one_of(hook, ["useCallback", "useMemo"]) {
+            out.node(c.n(call), "React Hook $hook does nothing when called with only one argument.")
+            out.help("Did you forget to pass an array of dependencies?")
+        }
+        return
+    }
+    let f = c.react1_callback(call, hook, at, component, mut out)
+    if f == 0 { return }
+    if effect && c.n(f).flags & ASYNC != 0 {
+        out.node(c.n(f), "Effect callbacks are synchronous to prevent race conditions.")
+        out.help("Consider putting the asynchronous code inside a function and calling it from the effect.")
+    }
+    let list = if list_arg == 0 { 0 } else { c.inner(list_arg) }
+    if list != 0 && c.kind(list) != .ArrayExpression {
+        if !(c.is_id(list, "undefined") && c.var_of(list) == NO) {
+            let (start, end) = c.with_parens(list_arg)
+            out.span(start, end, "React Hook $hook was passed a dependency list that is not an array literal. This means we can't statically verify whether you've passed the correct dependencies.")
+            out.help("Use an array literal as the second argument.")
+        }
+        list = 0
+    }
+    let r = React1Reads { callback: f }
+    c.react1_walk_list(c.n(f).b, mut r)
+    if c.n(f).c != 0 { c.react1_walk(c.n(f).c, mut r) }
+    if effect { c.react1_cleanups(r.cleanups, component, mut out) }
+    if c.react1_lost_writes(r.writes, hook, component, mut out) { return }
+    if list == 0 {
+        if !effect || c.n(f).c == 0 { return }
+        let body = React1Reads { callback: 0 }
+        c.react1_walk(c.n(f).c, mut body)
+        if body.sets_state {
+            out.node(c.n(c.n(call).a), "React Hook $hook contains a call to setState. Without a list of dependencies, this can lead to an infinite chain of updates.")
+            out.help("Consider adding an empty list of dependencies to make it clear which values are intended to be stable.")
+        }
+        return
+    }
+    let declared = c.react1_declared(list, hook, mut out)
+    c.react1_outer(declared, hook, component, mut memo, mut out)
+    let missing = c.react1_undeclared(r.deps, declared, hook, component, mut memo, mut out)
+    c.react1_unstable(declared, hook, mut out)
+    if !effect && declared.items.len() > 0 { c.react1_unused(r.deps, declared, missing, hook, list, mut out) }
+}
+
+/// Reports `ref.current` in cleanup functions, unless some code sets it.
+priv fn Cx.react1_cleanups(c: Cx, members: [u32], component: u32, mut out: Out) {
+    for m in members {
+        let i = c.inner(c.n(m).a)
+        if c.kind(i) == .Identifier {
+            let v = c.var_of(i)
+            let set = c.react1_decl(v) is .Some(d) && d.scope != component
+            if v != NO && !set {
+                for x in c.refs(v) {
+                    let id = c.ref_at(x).ident
+                    let p = c.up(id)
+                    if c.kind(p) != .MemberExpression || c.parens(id) != 0 || !c.react1_is_static(p) || !c.is_id(c.n(p).b, "current") { continue }
+                    if c.kind(c.up(p)) == .AssignmentExpression && c.parens(p) == 0 {
+                        set = true
+                        break
+                    }
+                }
+            }
+            if set { continue }
+        }
+        out.node(c.n(m), "The ref's value `.current` is accessed directly in the effect cleanup function.")
+        out.help("The ref value will likely have changed by the time this effect cleanup function runs. If this ref points to a node rendered by react, copy it to a variable inside the effect and use that variable in the cleanup function.")
+    }
+}
+
+/// Reports the first write to each variable of the component; whether there was any.
+priv fn Cx.react1_lost_writes(c: Cx, writes: [React1Write], hook: str, component: u32, mut out: Out) -> bool {
+    let first: Vec<React1Write> = []
+    let seen: Map<u32, u64> = []
+    for w in writes {
+        let d = React1Dep { ident: w.ident, var: c.var_of(w.ident), node: w.ident, depth: 0, at: w.ident, hash: 0 }
+        if c.react1_component_decl(d, component) is .None { continue }
+        if seen.lookup(d.var) is .Some(i) {
+            let f = first[i]
+            if w.scope < f.scope || w.scope == f.scope && c.n(w.ident).start < c.n(f.ident).start { first[i] = w }
+        } else {
+            seen.insert(d.var, first.len())
+            first.push(w)
+        }
+    }
+    for w in first {
+        out.span(w.start, w.end, "Assignments to the '${show(c.name(w.ident))}' variable from inside React Hook $hook will be lost after each render. To preserve the value over time, store it in a useRef Hook and keep the mutable value in the '.current' property. Otherwise, you can move this variable directly inside $hook.")
+    }
+    first.len() > 0
+}
+
+/// The dependencies listed, reporting those that can't be checked and duplicates.
+priv fn Cx.react1_declared(c: Cx, list: u32, hook: str, mut out: Out) -> React1Deps {
+    let deps = React1Deps {}
+    for i in c.list(c.n(list).a) {
+        if i == 0 { continue }
+        let e = if c.kind(i) == .SpreadElement { i } else { c.inner(i) }
+        match c.react1_chain(e) {
+            .Dep(d) => if !deps.add(d) {
+                out.node(c.n(d.at), "This dependency is specified more than once in the dependency array.")
+                out.help("Remove the duplicate dependency from the array.")
+            },
+            .Jsx => {},
+            .Unknown => if is_literal(c.kind(e)) {
+                out.node(c.n(e), "The literal is not a valid dependency because it never changes.")
+                out.help("Remove the literal from the array.")
+            } else {
+                out.node(c.n(e), "React Hook $hook has a complex expression in the dependency array.")
+                out.help("Extract the expression to a separate variable so it can be statically checked.")
+            },
+        }
+    }
+    deps
+}
+
+/// Reports listed values from outside the component, which don't cause a render.
+priv fn Cx.react1_outer(c: Cx, declared: React1Deps, hook: str, component: u32, mut memo: React1Memo, mut out: Out) {
+    for d in declared.items {
+        let current = c.react1_ends_in_current(d)
+        if d.var != NO && !c.react1_is_outside(c.react1_var_scope(d.var), component) {
+            if d.depth != 1 || !current || c.react1_is_dependency(d, component, mut memo) { continue }
+        }
+        out.node(c.n(d.at), "React Hook $hook has an unnecessary dependency: ${c.react1_dep_name(d)}.")
+        let what = if current { "Mutable" } else { "Outer scope" }
+        out.help("Consider removing it from the dependency array. $what values aren't valid dependencies because mutating them doesn't re-render the component.")
+    }
+}
+
+/// Reports what the callback reads but the list lacks, and gives it back.
+priv fn Cx.react1_undeclared(c: Cx, found: React1Deps, declared: React1Deps, hook: str, component: u32, mut memo: React1Memo, mut out: Out) -> Vec<React1Dep> {
+    let lacks: Vec<bool> = Vec.filled<bool>(found.items.len(), false)
+    let count: u64 = 0
+    for i in 0..found.items.len() {
+        let d = found.items[i]
+        if declared.has(d) || c.react1_ends_in_current(d) && found.has(c.react1_base(d)) { continue }
+        let covered = false
+        for x in declared.items { if c.react1_covers(d, x) { covered = true } }
+        if covered || !c.react1_is_dependency(d, component, mut memo) { continue }
+        lacks[i] = true
+        count += 1
+    }
+    let missing: Vec<React1Dep> = []
+    if count == 0 { return missing }
+    if count == 1 { for i in 0..lacks.len() { if lacks[i] { missing.push(found.items[i]) } } } else {
+        for i in c.react1_order(found) { if lacks[i] { missing.push(found.items[i]) } }
+    }
+    let mutable: Vec<u64> = []
+    for i in 0..declared.items.len() {
+        let d = declared.items[i]
+        if !c.react1_ends_in_current(d) { continue }
+        let base = c.react1_base(d)
+        for m in missing { if m.depth == base.depth && c.react1_covers(m, base) { mutable.push(i); break } }
+    }
+    let more = ""
+    if mutable.len() > 0 {
+        let first = mutable[0]
+        if mutable.len() > 1 { for i in c.react1_order(declared) { if mutable.contains(i) { first = i; break } } }
+        more = ". Mutable values like '${c.react1_dep_name(declared.items[first])}' aren't valid dependencies because mutating them doesn't re-render the component."
+    }
+    let names: Vec<str> = []
+    for m in missing { names.push(c.react1_dep_name(m)) }
+    let at = c.n(missing[0].at)
+    react1_missing(hook, names, more, at.start, at.end, mut out)
+    missing
+}
+
+/// Reports listed values that differ on every render, and functions from `useEffectEvent`.
+priv fn Cx.react1_unstable(c: Cx, declared: React1Deps, hook: str, mut out: Out) {
+    for d in declared.items {
+        let .Some(decl) = c.react1_decl(d.var) else { continue }
+        let x = c.n(decl.def.node)
+        let variable = decl.def.kind == .Variable && x.kind == .VariableDeclarator
+        if variable && c.kind(x.b) == .CallExpression && c.parens(x.b) == 0 && same(c.react1_hook_name(c.inner(c.n(x.b).a)), "useEffectEvent") {
+            out.node(c.n(d.at), "Functions returned from `useEffectEvent` must not be included in the dependency array.")
+            out.help("Remove the dependency from the dependency array.")
+        }
+        if d.depth != 0 { continue }
+        let fresh = decl.def.kind is .ClassName | .FunctionName || variable && c.kind(x.a) == .Identifier && x.b != 0 && c.react1_is_always_new(x.b)
+        if !fresh { continue }
+        out.node(c.n(d.at), "React hook $hook depends on `${show(c.name(d.ident))}`, which changes every render")
+        out.help("Try memoizing this variable with `useRef` or `useCallback`.")
+    }
+}
+
+/// Reports listed values that the callback doesn't read, or that another listed value covers.
+priv fn Cx.react1_unused(c: Cx, found: React1Deps, declared: React1Deps, missing: [React1Dep], hook: str, list: u32, mut out: Out) {
+    let order: Vec<u64> = []
+    for i in 0..declared.items.len() { order.push(i) }
+    let extra = c.react1_extra(found, declared, missing, order)
+    if extra.len() > 1 { extra = c.react1_extra(found, declared, missing, c.react1_order(declared)) }
+    for i in extra {
+        out.node(c.n(list), "React Hook $hook has unnecessary dependency: ${c.react1_dep_name(declared.items[i])}")
+        out.help("Either include it or remove the dependency array.")
+    }
+}
+
+priv fn Cx.react1_extra(c: Cx, found: React1Deps, declared: React1Deps, missing: [React1Dep], order: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let nested: Vec<bool> = Vec.filled<bool>(declared.items.len(), false)
+    for i in 0..order.len() {
+        for j in i + 1..order.len() {
+            let a = declared.items[order[i]]
+            let b = declared.items[order[j]]
+            if c.react1_covers(a, b) {
+                out.push(order[i])
+                nested[order[i]] = true
+            } else if c.react1_covers(b, a) {
+                out.push(order[j])
+                nested[order[j]] = true
+            }
+        }
+    }
+    for i in order {
+        let d = declared.items[i]
+        if nested[i] || found.has(d) { continue }
+        let used = false
+        for f in found.items { if c.react1_covers(f, d) { used = true; break } }
+        for m in missing { if !used && c.react1_covers(d, m) { used = true } }
+        if !used { out.push(i) }
+    }
+    out
+}

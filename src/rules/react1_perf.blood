@@ -1,0 +1,278 @@
+/// The react-perf rules, and `react/jsx-no-literals`.
+namespace bloodlint
+
+@derive(Copy, Eq)
+priv enum React1New { Jsx, Array, Function, Object }
+
+pub fn react_perf_jsx_no_jsx_as_prop(c: Cx, o: Opts, mut out: Out) {
+    if c.all(.JSXElement).len() > 1 { c.react1_perf(.Jsx, "JSX attribute values should not contain other JSX.", o, mut out) }
+}
+
+pub fn react_perf_jsx_no_new_array_as_prop(c: Cx, o: Opts, mut out: Out) {
+    c.react1_perf(.Array, "JSX attribute values should not contain Arrays created in the same scope.", o, mut out)
+}
+
+pub fn react_perf_jsx_no_new_function_as_prop(c: Cx, o: Opts, mut out: Out) {
+    c.react1_perf(.Function, "JSX attribute values should not contain functions created in the same scope.", o, mut out)
+}
+
+pub fn react_perf_jsx_no_new_object_as_prop(c: Cx, o: Opts, mut out: Out) {
+    c.react1_perf(.Object, "JSX attribute values should not contain objects created in the same scope.", o, mut out)
+}
+
+/// Whether a scope is the file's own, which runs once.
+pub fn Cx.is_top_scope(c: Cx, s: u32) -> bool { c.s.scopes[s.to_u64()].kind is .Global | .Module }
+
+/// Reports attributes given a new value of a kind: written in place, or held by a variable declared in the component.
+priv fn Cx.react1_perf(c: Cx, what: React1New, msg: str, o: Opts, mut out: Out) {
+    if c.all(.JSXAttribute).len() == 0 { return }
+    let help = "simplify props or memoize props in the parent component (https://react.dev/reference/react/memo#my-component-rerenders-when-a-prop-is-an-object-or-array)."
+    let native = false
+    let allowed: Vec<str> = []
+    if o.get("nativeAllowList") is .Some(x) { if x.is_array() { allowed = strings(x) } else { native = same(x.as_str() ?? "", "all") } }
+    for a in c.all(.JSXAttribute) {
+        let e = c.inner(c.attr_expr(a))
+        if e == 0 { continue }
+        let found = c.react1_new(e, what)
+        let v = if found == 0 && c.kind(e) == .Identifier { c.var_of(e) } else { NO }
+        if found == 0 && (v == NO || c.is_top_scope(c.var(v).scope)) || c.is_top_scope(c.scope_of(a)) { continue }
+        if native || allowed.len() > 0 {
+            let tag = c.simple_tag(c.up(a))
+            if tag.len() > 0 && !is_component_name(tag) {
+                if native { continue }
+                let name = c.plain_attr(a)
+                let skip = false
+                for n in allowed { if name.len() > 0 && same_ignoring_case(n, name) { skip = true } }
+                if skip { continue }
+            }
+        }
+        if found != 0 { out.node(c.n(found), msg) } else {
+            if c.defs(v).len() == 0 { continue }
+            let d = c.def(c.defs(v)[0])
+            let at: u32 = if d.kind == .Variable && c.kind(d.node) == .VariableDeclarator {
+                if c.n(d.node).b != 0 && c.react1_new(c.n(d.node).b, what) != 0 { c.n(d.node).a } else { 0 }
+            } else if d.kind == .FunctionName { if what == .Function { d.name } else { 0 } }
+            else if d.kind == .Parameter && what is .Array | .Object {
+                // A default inside the parameter's pattern counts, the parameter's own doesn't.
+                let p = c.up(d.name)
+                let own = c.kind(p) == .AssignmentPattern && c.n(p).a == d.name && !(is_function(c.kind(c.up(p))) || c.kind(c.up(p)) == .TSParameterProperty)
+                if own && c.react1_new(c.n(p).b, what) != 0 { d.name } else { 0 }
+            } else { 0 }
+            if at == 0 { continue }
+            out.span(c.n(at).start, c.pattern_end(at), msg)
+        }
+        out.help(help)
+    }
+}
+
+/// The part of an expression that makes a new value of a kind, or 0; conditions count when a side does.
+priv fn Cx.react1_new(c: Cx, e: u32, what: React1New) -> u32 {
+    let n = if what == .Object { c.inner(e) } else { e }
+    let x = c.n(n)
+    let (l, r): (u32, u32) = match x.kind {
+        .LogicalExpression => (x.a, x.b),
+        .ConditionalExpression => (x.b, x.c),
+        _ => (0, 0),
+    }
+    if l != 0 {
+        let first = c.react1_new(l, what)
+        return if first != 0 { first } else { c.react1_new(r, what) }
+    }
+    let name: str = match what {
+        .Jsx => return if x.kind == .JSXElement { n } else { 0 },
+        .Array => "Array",
+        .Function => "Function",
+        .Object => "Object",
+    }
+    let yes = match x.kind {
+        .ArrayExpression => what == .Array,
+        .ObjectExpression => what == .Object,
+        .ArrowFunctionExpression | .FunctionExpression => what == .Function,
+        .NewExpression => c.is_bare_id(x.a) && c.is_id(x.a, name),
+        .CallExpression => c.is_bare_id(x.a) && c.is_id(x.a, name) || c.react1_makes_new(x, what),
+        _ => false,
+    }
+    if yes { n } else { 0 }
+}
+
+/// Whether a call to a method gives a new array, function or object.
+priv fn Cx.react1_makes_new(c: Cx, call: Node, what: React1New) -> bool {
+    if what == .Function { return c.is_bare_member(call.a) && c.member_name(call.a) is .Some(name) && same(name, "bind") }
+    let m = c.skip_chain(c.inner(call.a))
+    if c.kind(m) != .MemberExpression || what == .Array && c.len(call.b) != 1 { return false }
+    if what == .Object && !c.inner_is(c.n(m).a, "Object") { return false }
+    let .Some(name) = c.member_name(m) else { return false }
+    if what == .Array { one_of(name, ["concat", "map", "filter"]) } else { one_of(name, ["assign", "create"]) }
+}
+
+// jsx-no-literals
+
+/// The settings for one element, or for all of them.
+priv struct React1Literals {
+    element: str = ""
+    no_strings: bool = false
+    allowed: Vec<str> = []
+    ignore_props: bool = false
+    no_attribute_strings: bool = false
+    restricted: Vec<str> = []
+    /// Leaves the element alone.
+    allow: bool = false
+    /// Applies to the elements inside as well.
+    nested: bool = true
+}
+
+priv fn react1_on(x: std.json.Value, key: str) -> bool { if x.get_view(key) is .Some(v) { v.as_bool() ?? false } else { false } }
+
+priv fn react1_literals(x: std.json.Value, element: str) -> React1Literals {
+    let nested = if x.get_view("applyToNestedElements") is .Some(v) { v.as_bool() ?? true } else { true }
+    React1Literals {
+        element: element.clone(), no_strings: react1_on(x, "noStrings"), allowed: react1_names(x, "allowedStrings"), ignore_props: react1_on(x, "ignoreProps"),
+        no_attribute_strings: react1_on(x, "noAttributeStrings"), restricted: react1_names(x, "restrictedAttributes"),
+        allow: react1_on(x, "allowElement"), nested,
+    }
+}
+
+/// Text without the white space at both ends.
+pub fn react1_trim(text: [u8]) -> [u8] {
+    let out = react1_trim_start(text)
+    while react1_ends_in_space(out) {
+        let end = out.len() - 1
+        while end > 0 && out[end] & 0xC0 == 0x80 { end -= 1 }
+        out = out[..end]
+    }
+    out
+}
+
+priv fn react1_is_allowed(text: [u8], s: React1Literals) -> bool {
+    if s.allowed.len() == 0 { return false }
+    let bare = react1_trim(text)
+    for a in s.allowed { if same(react1_trim(a), bare) { return true } }
+    false
+}
+
+/// Whether an expression is `require(..)` or something read off one.
+priv fn Cx.react1_from_require(c: Cx, e: u32) -> bool {
+    let at = e
+    while c.kind(at) == .MemberExpression && c.kind(c.n(at).b) != .PrivateIdentifier { at = c.n(at).a }
+    c.kind(at) == .CallExpression && c.is_id(c.n(at).a, "require")
+}
+
+/// The name a component was exported under, when it was renamed on its way in.
+priv fn Cx.react1_original(c: Cx, ident: u32) -> Vec<u8> {
+    let d = c.declaration_of(c.var_of(ident))
+    if c.kind(d) == .ImportSpecifier && c.kind(c.n(d).a) == .Identifier { return c.name(c.n(d).a) }
+    if c.kind(d) == .VariableDeclarator && c.kind(c.n(d).a) == .ObjectPattern && c.n(d).b != 0 && c.react1_from_require(c.n(d).b) {
+        let name = c.def(c.defs(c.var_of(ident))[0]).name
+        for p in c.list(c.n(c.n(d).a).a) {
+            let x = c.n(p)
+            if x.kind == .Property && x.b == name && x.flags & COMPUTED == 0 && c.kind(x.a) == .Identifier { return c.name(x.a) }
+        }
+    }
+    c.name(ident)
+}
+
+priv fn Cx.react1_original_tag(c: Cx, name: u32) -> str {
+    let x = c.n(name)
+    if x.kind == .JSXMemberExpression { return "${c.react1_original_tag(x.a)}.${show(c.text(x.b))}" }
+    if x.kind == .JSXIdentifier && !same(c.text(name), "this") { show(c.react1_original(name)) } else { show(c.text(name)) }
+}
+
+/// The override for an element by its name, as an index into `overrides` plus one, or 0.
+priv fn Cx.react1_override(c: Cx, open: u32, overrides: Vec<React1Literals>) -> u64 {
+    let name = c.n(open).a
+    let full = c.react1_original_tag(name)
+    if !is_component_name(full) { return 0 }
+    for i in 0..overrides.len() { if overrides[i].element == full { return i + 1 } }
+    if c.kind(name) != .JSXMemberExpression { return 0 }
+    for i in 0..overrides.len() { if same(c.text(c.n(name).b), overrides[i].element) { return i + 1 } }
+    0
+}
+
+/// The settings that count for an element or fragment, as an index into `overrides` plus one, or 0 for the general ones.
+priv fn Cx.react1_literals_for(c: Cx, n: u32, overrides: Vec<React1Literals>) -> u64 {
+    if overrides.len() == 0 { return 0 }
+    // An element's own settings count even when they don't apply to nested elements, and for the fragments in it too.
+    let own = true
+    let at = n
+    while at != 0 {
+        if c.kind(at) == .JSXElement {
+            let i = c.react1_override(c.n(at).a, overrides)
+            if i != 0 && (own || overrides[i - 1].nested) { return i }
+            own = false
+        }
+        at = c.up(at)
+    }
+    0
+}
+
+pub fn react_jsx_no_literals(c: Cx, o: Opts, mut out: Out) {
+    if c.all(.JSXElement).len() + c.all(.JSXFragment).len() == 0 { return }
+    let null = std.json.Value.Null
+    let general = if o.v.at_view(0) is .Some(x) { react1_literals(x, "") } else { react1_literals(null, "") }
+    let overrides: Vec<React1Literals> = []
+    if o.get("elementOverrides") is .Some(map) {
+        if map is .Object { keys, values } {
+            for i in 0..keys.len() { overrides.push(react1_literals(values[i], keys[i])) }
+        }
+    }
+    for kind in [K.JSXElement, K.JSXFragment] {
+        for n in c.all(kind) {
+            let i = c.react1_literals_for(n, overrides)
+            if i == 0 {
+                c.react1_literal_children(n, general, mut out)
+                if kind == .JSXElement { c.react1_literal_props(n, general, mut out) }
+            } else if !overrides[i - 1].allow {
+                c.react1_literal_children(n, overrides[i - 1], mut out)
+                if kind == .JSXElement { c.react1_literal_props(n, overrides[i - 1], mut out) }
+            }
+        }
+    }
+}
+
+priv fn Cx.react1_literal_children(c: Cx, n: u32, s: React1Literals, mut out: Out) {
+    for k in c.list(c.n(n).b) {
+        let at: u32 = 0
+        if c.kind(k) == .JSXText {
+            if !is_all_space(c.text(k)) && !react1_is_allowed(c.text(k), s) { at = k }
+        } else if s.no_strings && c.kind(k) == .JSXExpressionContainer && c.parens(c.n(k).a) == 0 {
+            let e = c.n(k).a
+            if c.kind(e) == .TemplateLiteral || c.kind(e) == .StringLit && !react1_is_allowed(c.str_value(e), s) { at = e }
+        }
+        if at == 0 { continue }
+        out.node(c.n(at), "Disallow literal text as JSX children")
+        out.help("Wrap this text in a JSX expression container, such as a call to a translation function.")
+    }
+}
+
+priv fn Cx.react1_literal_props(c: Cx, n: u32, s: React1Literals, mut out: Out) {
+    if !s.no_strings && !s.no_attribute_strings && s.restricted.len() == 0 { return }
+    for a in c.list(c.n(c.n(n).a).b) {
+        if c.kind(a) != .JSXAttribute { continue }
+        let x = c.n(a)
+        if c.kind(x.b) == .JSXExpressionContainer {
+            if s.no_strings && !s.ignore_props { c.react1_literal_value(c.n(x.b).a, a, s, mut out) }
+            continue
+        }
+        if !(c.attr_text(a) is .Some(text) && !react1_is_allowed(text, s)) { continue }
+        let name = c.text(if c.kind(x.a) == .JSXNamespacedName { c.n(x.a).b } else { x.a })
+        if one_of(name, s.restricted) {
+            out.node(x, "Disallow string literals on restricted JSX attributes")
+            out.help("This attribute is listed in `restrictedAttributes`; replace its string literal value with a non-literal expression.")
+        } else if !s.ignore_props && (s.no_attribute_strings || s.no_strings) { react1_literal_prop(x, mut out) }
+    }
+}
+
+priv fn react1_literal_prop(attr: Node, mut out: Out) {
+    out.node(attr, "Disallow string literals in JSX attributes")
+    out.help("Replace this string literal with a non-literal expression, such as a call to a translation function.")
+}
+
+/// Reports an attribute once for each string or template its value adds up.
+priv fn Cx.react1_literal_value(c: Cx, e: u32, attr: u32, s: React1Literals, mut out: Out) {
+    let x = c.n(e)
+    if !(x.kind is .StringLit | .TemplateLiteral | .BinaryExpression) || c.parens(e) != 0 { return }
+    if x.kind == .BinaryExpression {
+        c.react1_literal_value(x.a, attr, s, mut out)
+        c.react1_literal_value(x.b, attr, s, mut out)
+    } else if x.kind == .TemplateLiteral || !react1_is_allowed(c.str_value(e), s) { react1_literal_prop(c.n(attr), mut out) }
+}

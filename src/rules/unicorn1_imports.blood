@@ -1,0 +1,301 @@
+/// `import-style` and `no-immediate-mutation` from eslint-plugin-unicorn as oxlint has them.
+namespace bloodlint
+
+const U1_NAMED: u8 = 1
+const U1_NAMESPACE: u8 = 2
+const U1_DEFAULT: u8 = 4
+const U1_UNASSIGNED: u8 = 8
+
+pub fn unicorn_import_style(c: Cx, o: Opts, mut out: Out) {
+    if o.flag("checkImport", true) {
+        for n in c.all(.ImportDeclaration) {
+            let x = c.n(n)
+            let styles: u8 = 0
+            for s in c.list(x.a) {
+                let y = c.n(s)
+                styles |= match y.kind {
+                    .ImportDefaultSpecifier => U1_DEFAULT,
+                    .ImportNamespaceSpecifier => U1_NAMESPACE,
+                    _ => u1_specifier_style(c, y.a),
+                }
+            }
+            u1_check_style(c.n(n), c.str_value(x.b), if styles == 0 { U1_UNASSIGNED } else { styles }, false, o, mut out)
+        }
+    }
+    if o.flag("checkExportFrom", false) {
+        for n in c.all(.ExportAllDeclaration) { u1_check_style(c.n(n), c.str_value(c.n(n).b), U1_NAMESPACE, false, o, mut out) }
+        for n in c.all(.ExportNamedDeclaration) {
+            let x = c.n(n)
+            if x.c == 0 { continue }
+            let styles: u8 = 0
+            for s in c.list(x.b) { styles |= u1_specifier_style(c, c.n(s).b) }
+            u1_check_style(x, c.str_value(x.c), if styles == 0 { U1_UNASSIGNED } else { styles }, false, o, mut out)
+        }
+    }
+    if o.flag("checkDynamicImport", true) {
+        for n in c.all(.ImportExpression) {
+            let styles = U1_UNASSIGNED
+            let at = n
+            let up = c.up(n)
+            if c.kind(up) == .AwaitExpression && c.parens(n) == 0 && c.kind(c.up(up)) == .VariableDeclarator && c.parens(up) == 0 {
+                at = c.up(up)
+                styles = u1_target_styles(c, c.n(at).a)
+            }
+            if u1_module_name(c, c.n(n).a) is .Some(name) { u1_check_style(c.n(at), name, styles, false, o, mut out) }
+        }
+    }
+    if o.flag("checkRequire", true) {
+        for n in c.all(.CallExpression) {
+            let x = c.n(n)
+            let p = c.n(x.parent)
+            if !(p.kind is .ExpressionStatement | .VariableDeclarator) || c.len(x.b) != 1 || !c.is_name(x.a, "require") || c.parens(n) != 0 { continue }
+            let .Some(name) = u1_module_name(c, c.item(x.b, 0)) else { continue }
+            let declared = p.kind == .VariableDeclarator
+            u1_check_style(if declared { p } else { x }, name, if declared { u1_target_styles(c, p.a) } else { U1_UNASSIGNED }, true, o, mut out)
+        }
+    }
+}
+
+priv fn u1_specifier_style(c: Cx, name: u32) -> u8 { if c.is_id(name, "default") { U1_DEFAULT } else { U1_NAMED } }
+
+/// The ways a declarator's pattern uses the module it's set to.
+priv fn u1_target_styles(c: Cx, pattern: u32) -> u8 {
+    if c.kind(pattern) != .ObjectPattern { return U1_NAMESPACE }
+    let styles: u8 = 0
+    for p in c.list(c.n(pattern).a) { styles |= if c.kind(p) == .Property && c.name_is(p, "default") { U1_DEFAULT } else { U1_NAMED } }
+    if styles == 0 { U1_UNASSIGNED } else { styles }
+}
+
+/// The module a constant expression names: a string, a template, another literal, or a `+` of those.
+priv fn u1_module_name(c: Cx, expr: u32) -> Option<Vec<u8>> {
+    let name = std.bytes.Bytes.with_capacity(16)
+    let stack: Vec<u32> = [expr]
+    while (try stack.pop()).ok() is .Some(top) {
+        let n = c.inner(top)
+        let x = c.n(n)
+        match x.kind {
+            .StringLit => name.push_bytes(c.str_value(n)),
+            .TemplateElement => {
+                let .Some(text) = c.cooked(n) else { return .None }
+                name.push_bytes(text)
+            }
+            .BoolLit | .NullLit => name.push_bytes(c.text(n)),
+            .NumberLit => name.push_str(js_number(c.num_value(n))),
+            .BigIntLit => name.push_bytes(c.bigint_value(n)),
+            .UnaryExpression if x.op == .Void => name.push_str("undefined"),
+            .BinaryExpression if x.op == .Plus => {
+                stack.push(x.b)
+                stack.push(x.a)
+            }
+            .TemplateLiteral => {
+                let i = c.len(x.a)
+                while i > 0 {
+                    i -= 1
+                    if i < c.len(x.b) {
+                        if c.kind(c.item(x.b, i)) == .BinaryExpression { return .None }
+                        stack.push(c.item(x.b, i))
+                    }
+                    stack.push(c.item(x.a, i))
+                }
+            }
+            _ => return .None,
+        }
+    }
+    .Some(name.into_vec())
+}
+
+/// Reports a module that's used in a way its settings don't allow.
+priv fn u1_check_style(at: Node, name: [u8], styles: u8, require: bool, o: Opts, mut out: Out) {
+    let allowed: u8 = 0
+    if o.flag("extendDefaultStyles", true) {
+        allowed = if one_of(name, ["chalk", "node:path", "path"]) { U1_DEFAULT } else if one_of(name, ["node:util", "util"]) { U1_NAMED } else { 0 }
+    }
+    if o.get("styles") is .Some(all) && all.get_view(show(name)) is .Some(own) {
+        if !own.is_object() { return }
+        for (key, bit) in [("named", U1_NAMED), ("namespace", U1_NAMESPACE), ("default", U1_DEFAULT), ("unassigned", U1_UNASSIGNED)] {
+            if own.get_view(key) is .Some(v) && v.as_bool() is .Some(on) { allowed = if on { allowed | bit } else { allowed & (15 - bit) } }
+        }
+    }
+    if allowed == 0 { return }
+    // `const path = require("path")` is what a default import is in CommonJS.
+    if require && allowed & U1_DEFAULT != 0 { allowed |= U1_NAMESPACE }
+    if styles & (15 - allowed) == 0 { return }
+    let words: Vec<str> = []
+    for (word, bit) in [("named", U1_NAMED), ("namespace", U1_NAMESPACE), ("default", U1_DEFAULT), ("unassigned", U1_UNASSIGNED)] {
+        if allowed & bit != 0 { words.push(word.clone()) }
+    }
+    let list = match words.len() {
+        1 => words[0].clone(),
+        2 => "${words[0]} or ${words[1]}",
+        3 => "${words[0]}, ${words[1]}, or ${words[2]}",
+        _ => "${words[0]}, ${words[1]}, ${words[2]}, or ${words[3]}",
+    }
+    out.node(at, "Use $list import for module `${show(name)}`.")
+}
+
+@derive(Copy, Eq)
+priv enum U1Init { None, Array, Object, Set, Map }
+
+pub fn unicorn_no_immediate_mutation(c: Cx, _o: Opts, mut out: Out) {
+    for k in [K.Program, .BlockStatement, .StaticBlock, .SwitchCase] {
+        for n in c.all(k) {
+            let body = c.list(if k == .SwitchCase { c.n(n).b } else { c.n(n).a })
+            for i in 1..std.num.max(body.len(), 1) {
+                if c.kind(body[i]) != .ExpressionStatement { continue }
+                let (id, kind) = u1_initialized(c, body[i - 1])
+                if kind != .None { u1_mutation(c, c.inner(c.n(body[i]).a), id, kind, mut out) }
+            }
+        }
+    }
+}
+
+/// The variable a statement sets to a new collection, and which kind of collection.
+priv fn u1_initialized(c: Cx, s: u32) -> (u32, U1Init) {
+    let none = (0u32, U1Init.None)
+    let x = c.n(s)
+    let id: u32 = 0
+    let value: u32 = 0
+    if x.kind == .VariableDeclaration {
+        if c.len(x.a) == 0 { return none }
+        let d = c.n(c.item(x.a, c.len(x.a) - 1))
+        id = d.a
+        value = d.b
+    } else if x.kind == .ExpressionStatement && c.is_bare(x.a, .AssignmentExpression) && c.n(x.a).op == .Eq {
+        id = c.n(x.a).a
+        value = c.n(x.a).b
+    }
+    if value == 0 || c.kind(id) != .Identifier { return none }
+    let v = c.n(c.inner(value))
+    match v.kind {
+        .ArrayExpression => (id, U1Init.Array),
+        .ObjectExpression => (id, U1Init.Object),
+        .NewExpression => {
+            let class = c.inner(v.a)
+            if !c.is_free(class) { none }
+            else if c.id_in(class, ["Set", "WeakSet"]) { (id, U1Init.Set) }
+            else if c.id_in(class, ["Map", "WeakMap"]) { (id, U1Init.Map) }
+            else { none }
+        }
+        _ => none,
+    }
+}
+
+/// Reports an expression that changes the collection variable `id` was just set to.
+priv fn u1_mutation(c: Cx, n: u32, id: u32, kind: U1Init, mut out: Out) {
+    let x = c.n(n)
+    if x.kind == .AssignmentExpression {
+        let m = c.n(x.a)
+        if kind != .Object || x.op != .Eq || m.kind != .MemberExpression || c.kind(m.b) == .PrivateIdentifier { return }
+        let object = c.inner(m.a)
+        if c.kind(object) != .Identifier || !c.same_name(object, id) { return }
+        if m.flags & COMPUTED != 0 && u1_mentions(c, m.b, id) || u1_mentions(c, x.b, id) { return }
+        out.node(x, "Do not assign a property immediately after initializing an object literal.")
+        out.help("Move the property into the object initializer.")
+        return
+    }
+    if x.kind != .CallExpression || x.flags & OPTIONAL != 0 { return }
+    let m = c.member(x.a)
+    if m == 0 || c.n(m).flags & OPTIONAL != 0 { return }
+    let object = c.inner(c.n(m).a)
+    if c.kind(object) != .Identifier { return }
+    let args = c.list(x.b)
+    if c.prop_is(m, "assign") && c.is_free_name(object, "Object") {
+        if kind != .Object || args.len() < 2 || c.kind(args[0]) == .SpreadElement || c.kind(args[1]) == .SpreadElement { return }
+        let target = c.inner(args[0])
+        if c.kind(target) != .Identifier || !c.same_name(target, id) || u1_any_mentions(c, args[1..], id) { return }
+        out.node(x, "Do not call `Object.assign()` immediately after initializing an object.")
+        out.help("Move the properties from `Object.assign()` into the object initializer.")
+        return
+    }
+    if !c.same_name(object, id) { return }
+    let known = match kind {
+        .Array => c.prop_in(m, ["push", "unshift"]) && args.len() > 0,
+        .Set => c.prop_is(m, "add") && args.len() == 1 && !c.spreads(x.b, 1),
+        .Map => c.prop_is(m, "set") && args.len() == 2 && !c.spreads(x.b, 2),
+        _ => false,
+    }
+    if !known || u1_any_mentions(c, args, id) { return }
+    match kind {
+        .Array => {
+            let name = show(c.prop_name(m) ?? [])
+            out.node(x, "Do not call `$name()` immediately after initializing an array.")
+            out.help("Move the elements from `$name()` into the array initializer.")
+        }
+        .Set => {
+            out.node(x, "Do not call `.add()` immediately after initializing a Set.")
+            out.help("Add the element to the Set initializer array.")
+        }
+        _ => {
+            out.node(x, "Do not call `.set()` immediately after initializing a Map.")
+            out.help("Add the entry to the Map initializer array.")
+        }
+    }
+}
+
+/// Whether an argument other than a spread one mentions a variable.
+priv fn u1_any_mentions(c: Cx, args: [u32], id: u32) -> bool {
+    for a in args { if c.kind(a) != .SpreadElement && u1_mentions(c, a, id) { return true } }
+    false
+}
+
+/// Whether an expression mentions a variable by name; in functions, only their plain statements count.
+priv fn u1_mentions(c: Cx, expr: u32, id: u32) -> bool {
+    let stack: Vec<u32> = [expr]
+    while (try stack.pop()).ok() is .Some(top) {
+        if top == 0 { continue }
+        let n = c.inner(top)
+        let x = c.n(n)
+        match x.kind {
+            .Identifier => { if c.same_name(n, id) { return true } }
+            .MemberExpression => {
+                if c.kind(x.b) == .PrivateIdentifier { continue }
+                stack.push(x.a)
+                if x.flags & COMPUTED != 0 { stack.push(x.b) }
+            }
+            .CallExpression | .NewExpression => {
+                stack.push(x.a)
+                for a in c.list(x.b) { if c.kind(a) != .SpreadElement { stack.push(a) } }
+            }
+            .ArrayExpression | .ObjectExpression | .SequenceExpression => { for e in c.list(x.a) { stack.push(e) } }
+            .Property => {
+                stack.push(x.b)
+                if x.flags & COMPUTED != 0 { stack.push(x.a) }
+            }
+            .SpreadElement | .UnaryExpression | .AwaitExpression | .YieldExpression => stack.push(x.a),
+            .UpdateExpression => { if c.kind(x.a) == .Identifier { stack.push(x.a) } }
+            .LogicalExpression | .BinaryExpression => {
+                stack.push(x.a)
+                stack.push(x.b)
+            }
+            .AssignmentExpression => {
+                if c.kind(x.a) is .Identifier | .MemberExpression { stack.push(x.a) }
+                stack.push(x.b)
+            }
+            .ConditionalExpression => {
+                stack.push(x.a)
+                stack.push(x.b)
+                stack.push(x.c)
+            }
+            .TemplateLiteral => { for e in c.list(x.b) { stack.push(e) } }
+            .TaggedTemplateExpression => {
+                stack.push(x.a)
+                stack.push(x.b)
+            }
+            .FunctionExpression | .ArrowFunctionExpression => {
+                let shadowed = false
+                for p in c.list(x.b) {
+                    let q = if c.kind(p) == .AssignmentPattern { c.n(p).a } else { p }
+                    if c.kind(q) == .Identifier && c.same_name(q, id) { shadowed = true }
+                }
+                if shadowed { continue }
+                if c.kind(x.c) != .BlockStatement {
+                    stack.push(x.c)
+                    continue
+                }
+                for s in c.list(c.n(x.c).a) { if c.kind(s) is .ExpressionStatement | .ReturnStatement { stack.push(c.n(s).a) } }
+            }
+            _ => (),
+        }
+    }
+    false
+}

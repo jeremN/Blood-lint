@@ -185,6 +185,21 @@ priv fn replaced_by(name: str) -> str {
     }
 }
 
+/// Whether a directive that names a rule, by index and as written, covers a rule. As in oxlint, a plugin's
+/// rule also answers to its name alone, and to its name after another plugin's, unless the configuration is ESLint's.
+priv fn names_rule(named: u32, text: [u8], rule: u32, eslint: bool) -> bool {
+    if named == NO || named == rule { return true }
+    if eslint { return false }
+    let full: [u8] = RULES[rule.to_u64()].name
+    has_byte(full, '/') && after_slash(full).eq(after_slash(text))
+}
+
+priv fn after_slash(name: [u8]) -> [u8] {
+    let i = name.len()
+    while i > 0 && name[i - 1] != '/' { i -= 1 }
+    name[i..]
+}
+
 /// Splits a directive's `a, b` list and looks the rules up; nothing listed means every rule.
 priv fn Linter.names(l: Linter, x: Comment, rest: [u8], known: Option<Map<str, bool>>, mut problems: Out) -> Vec<(u32, str)> {
     if rest.len() == 0 { return [(NO, "")] }
@@ -227,7 +242,7 @@ pub fn Linter.lint(l: Linter, src: Vec<u8>, path: str, set: Ruleset) -> Vec<Mess
         let lang = Lang {
             ecma: set.ecma, opts: Options { ts: s.ts, jsx: s.jsx || (set.jsx ?? false) && !(ext == "ts" || ext == "mts" || ext == "cts"), module: kind == "module", commonjs: kind == "commonjs" || set.global_return, implied_strict: set.implied_strict, es5: set.ecma <= 5, global_return: set.global_return },
             dts: is_dts(path),
-            globals: set.globals.clone(), envs: set.envs, used: if part { words_outside(src, s, ext == "svelte") } else { [] }, svelte: ext == "svelte", settings: set.settings.clone(), path: path.clone(),
+            globals: set.globals.clone(), envs: set.envs, used: if part { words_outside(src, s, ext == "svelte") } else { [] }, svelte: ext == "svelte", settings: set.settings.clone(), path: path.clone(), first: at == 0,
         }
         for other in 0..shared.len() { if other != at { for n in shared[other] { lang.globals.insert(n.clone(), 2) } } }
         if path.ends_with(".svelte.js") || path.ends_with(".svelte.ts") { for n in RUNES { lang.globals.insert(to_vec(n), 1) } }
@@ -311,20 +326,24 @@ priv fn Linter.run(l: Linter, c: Cx, set: Ruleset, part: bool, mut out: Vec<Mess
     }
     let from = out.len()
     let list = rep.list
+    let eslint = set.known is .Some(_)
     list.sort_by { a, b => a.start.cmp(b.start) }
     for r in move list {
         if c.svelte && r.start.to_u64() < c.t.src.len() && c.t.src[r.start.to_u64()] == '$' && one_of(RULES[r.rule.to_u64()].name, ["no-unused-labels", "no-labels"]) { continue }
         let (line, col) = c.place(r.start)
         let hidden = false
         let last = NO
+        // A plugin rule may report the directive itself, which then doesn't hide the report.
+        let plugin = r.rule.to_u64() < RULES.len() && has_byte(RULES[r.rule.to_u64()].name, '/')
         for i in 0..toggles.len() {
-            if toggles[i].at <= r.start && (toggles[i].rule == NO || toggles[i].rule == r.rule) { last = if toggles[i].on { NO } else { i.to_u32() } }
+            if plugin && c.in_comment(toggles[i].comment, r) { continue }
+            if toggles[i].at <= r.start && names_rule(toggles[i].rule, toggles[i].name, r.rule, eslint) { last = if toggles[i].on { NO } else { i.to_u32() } }
         }
         if last != NO {
             toggles[last.to_u64()].used = true
             hidden = true
         } else {
-            for i in 0..line_offs.len() { if line_offs[i].line == line && (line_offs[i].rule == NO || line_offs[i].rule == r.rule) { last = i.to_u32() } }
+            for i in 0..line_offs.len() { if !(plugin && c.in_comment(line_offs[i].comment, r)) && line_offs[i].line == line && names_rule(line_offs[i].rule, line_offs[i].name, r.rule, eslint) { last = i.to_u32() } }
             if last != NO {
                 line_offs[last.to_u64()].used = true
                 hidden = true
@@ -349,6 +368,9 @@ priv fn Linter.run(l: Linter, c: Cx, set: Ruleset, part: bool, mut out: Vec<Mess
         for m in move mine { out.push(move m) }
     }
 }
+
+/// Whether a report is about something inside a comment.
+priv fn Cx.in_comment(c: Cx, comment: u32, r: Report) -> bool { r.start > c.comment(comment).start && r.end <= c.comment(comment).end }
 
 /// Reports the comments that switched nothing, one report per comment, or per rule when only some of its rules did.
 priv fn Cx.report_unused(c: Cx, toggles: Vec<Toggle>, line_offs: Vec<LineOff>, level: u8, mut out: Vec<Message>) {

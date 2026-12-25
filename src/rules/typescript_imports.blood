@@ -1,0 +1,198 @@
+/// Rules from oxlint's typescript plugin about imports, exports and modules.
+namespace bloodlint
+
+/// Whether a reference only exists for types.
+priv fn is_type_reference(c: Cx, r: u32) -> bool {
+    let x = c.ref_at(r)
+    if x.flags & VALUE_REF == 0 { return true }
+    let at = c.up(x.ident)
+    while c.kind(at) == .TSQualifiedName { at = c.up(at) }
+    c.kind(at) == .TSTypeQuery
+}
+
+/// Whether an import is used, and only in types. JSX's own use of `React` doesn't count.
+priv fn is_type_only_import(c: Cx, spec: u32) -> bool {
+    let used = false
+    for v in c.declared(spec) {
+        for r in c.refs(v) {
+            if c.up(c.ref_at(r).ident) == spec { continue }
+            if !is_type_reference(c, r) { return false }
+            used = true
+        }
+    }
+    used
+}
+
+/// The first `import type { .. }` of a module among the file's leading imports, or 0.
+priv fn type_import_of(c: Cx, source: [u8]) -> u32 {
+    for s in c.list(c.n(c.t.root).a) {
+        let x = c.n(s)
+        if x.kind == .ExpressionStatement && x.flags & DIRECTIVE != 0 { continue }
+        if x.kind != .ImportDeclaration { return 0 }
+        if x.flags & TYPE_ONLY == 0 || !same(c.str_value(x.b), source) { continue }
+        let named = true
+        for i in c.list(x.a) { if c.kind(i) != .ImportSpecifier { named = false } }
+        if named { return s }
+    }
+    0
+}
+
+/// The edit that adds names to the end of an import's braces.
+priv fn add_to_import(c: Cx, decl: u32, names: str, mut parts: Vec<Fix>) {
+    let x = c.n(decl)
+    let from = x.start
+    let count = c.len(x.a)
+    if count > 0 { from = c.n(c.item(x.a, count - 1)).end }
+    let close = c.ts_find(from, c.n(x.b).start, .RBrace)
+    if close == NO { return }
+    let at = c.tok(close).start
+    parts.push(Fix { start: at, end: at, text: if count > 0 && c.ts_find(from, at, .Comma) == NO { ",$names" } else { names.clone() } })
+}
+
+/// Marks the imports in `types` as types, by the keyword on the declaration, on names or in a new declaration.
+priv fn mark_type_imports(c: Cx, decl: u32, types: [u32], inline: bool, mut out: Out) {
+    let x = c.n(decl)
+    let main: u32 = 0
+    let space: u32 = 0
+    let named: Vec<u32> = []
+    for s in c.list(x.a) { match c.kind(s) { .ImportDefaultSpecifier => { main = s }, .ImportNamespaceSpecifier => { space = s }, _ => named.push(s) } }
+    let main_is_type = ts_has(types, main)
+    let picked: Vec<u32> = []
+    for s in named { if ts_has(types, s) { picked.push(s) } }
+    let parts: Vec<Fix> = []
+    let whole = if main != 0 { main_is_type && named.len() == 0 && space == 0 } else if space != 0 { x.c == 0 } else { !(inline && picked.len() > 0) && picked.len() == named.len() }
+    if whole {
+        out.help("Add type specifier to this import declaration")
+        parts.push(Fix { start: x.start, end: x.start + 6, text: "import type" })
+        let source = c.n(x.b).start
+        if main != 0 && c.ts_find(x.start, source, .LBrace) != NO {
+            let comma = c.ts_find(x.start, source, .Comma)
+            let close = c.ts_find(x.start, source, .RBrace)
+            if comma != NO && close != NO { parts.push(Fix { start: c.tok(comma).start, end: c.tok(close).end, text: "" }) }
+        }
+        for s in named { if c.n(s).flags & TYPE_ONLY != 0 { parts.push(Fix { start: c.n(s).start, end: c.n(c.n(s).a).start, text: "" }) } }
+        out.fixes(c, move parts)
+        return
+    }
+    if inline && space == 0 && named.len() > 0 && !main_is_type {
+        out.help("Add type specifier to imported types")
+        for s in picked { parts.push(Fix { start: c.n(s).start, end: c.n(s).end, text: "type ${c.show(s)}" }) }
+        out.fixes(c, move parts)
+        return
+    }
+    out.help("Mark all type-only imports with the type specifier")
+    let source = c.show(x.b)
+    let names = ""
+    let open = c.ts_find(x.start, x.end, .LBrace)
+    if picked.len() > 0 && picked.len() == named.len() {
+        let close = c.ts_find(c.n(named[named.len() - 1]).end, x.end, .RBrace)
+        if open == NO || open == 0 || close == NO { return }
+        parts.push(Fix { start: c.tok(open - 1).start, end: c.tok(close).end, text: "" })
+        names = show(c.src(c.tok(open).end, c.tok(close).start))
+    } else if picked.len() > 0 {
+        let i: u64 = 0
+        while i < named.len() {
+            if !ts_has(types, named[i]) {
+                i += 1
+                continue
+            }
+            let from = i
+            while i < named.len() && ts_has(types, named[i]) { i += 1 }
+            // The text runs from the comma or brace before the names to the token after them.
+            let left = c.tok(c.before(named[from]))
+            let right = c.tok(c.after(named[i - 1]))
+            let edge = from == 0 || i == named.len()
+            if names.len() > 0 { names.push(",") }
+            names.push(show(c.src(left.end, right.start)))
+            parts.push(Fix {
+                start: if left.kind == .Comma { left.start } else { left.end },
+                end: if edge && right.kind == .Comma { right.end } else { c.n(named[i - 1]).end },
+                text: "",
+            })
+        }
+    }
+    // Inserted in this order at the declaration's start.
+    let before = ""
+    if picked.len() > 0 {
+        let known = type_import_of(c, c.str_value(x.b))
+        if known != 0 { add_to_import(c, known, names, mut parts) } else if inline {
+            before.push("import {")
+            for i in 0..picked.len() { before.push("${if i > 0 { ", " } else { "" }}type ${c.show(picked[i])}") }
+            before.push("} from $source;\n")
+        } else { before.push("import type {$names} from $source;\n") }
+    }
+    let comma = c.ts_find(x.start, x.end, .Comma)
+    if space != 0 && ts_has(types, space) && comma != NO {
+        parts.push(Fix { start: c.tok(comma).start, end: c.n(space).end, text: "" })
+        before.push("import type ${c.show(space)} from $source;\n")
+    }
+    if main_is_type {
+        if types.len() == c.len(x.a).to_u64() {
+            parts.push(Fix { start: x.start + 6, end: x.start + 6, text: " type" })
+        } else if comma != NO {
+            before.push("import type ${show(c.src(c.n(main).start, c.tok(comma).start))} from $source;\n")
+            let rest = c.tok(comma).end + note_skip(c.src(c.tok(comma).end, x.end), 0).to_u32()
+            parts.push(Fix { start: c.n(main).start, end: rest, text: "" })
+        }
+    }
+    if before.len() > 0 { parts.push(Fix { start: x.start, end: x.start, text: before }) }
+    // Edits that overlap can't be applied together.
+    for i in 0..parts.len() { for j in 0..i { if parts[i].start < parts[j].end && parts[j].start < parts[i].end { return } } }
+    out.fixes(c, move parts)
+}
+
+pub fn typescript_consistent_type_imports(c: Cx, o: Opts, mut out: Out) {
+    if !c.opts.ts || c.path.ends_with(".vue") || c.path.ends_with(".svelte") || c.path.ends_with(".astro") { return }
+    if o.flag("disallowTypeAnnotations", true) {
+        for n in c.all(.TSImportType) {
+            out.node(c.n(n), "`import()` type annotations are forbidden.")
+            out.help("Replace `import()` type annotations with a regular type import. For example, change `type T = import('module').Type` to `import type { Type } from 'module'; type T = Type`.")
+        }
+    }
+    if o.text("prefer", "type-imports") == "no-type-imports" {
+        for k in [K.ImportDeclaration, K.ImportSpecifier] {
+            for n in c.all(k) {
+                let x = c.n(n)
+                if x.flags & TYPE_ONLY == 0 { continue }
+                out.node(x, "Use an `import` instead of an `import type`.")
+                out.help("Replace the `import type` declaration with a regular `import` declaration. For example, `import type { Type } from 'module'` would become `import { Type } from 'module'`.")
+                let word = c.first(n)
+                if k == .ImportDeclaration {
+                    // The keyword goes with the space before it.
+                    let from = x.start + 6 + note_end(c.src(x.start + 6, c.tok(word + 1).start)).to_u32()
+                    out.fix(from, c.tok(word + 1).end, "")
+                } else {
+                    let to = c.tok(word).end
+                    out.fix(x.start, to + note_skip(c.src(to, x.end), 0).to_u32(), "")
+                }
+            }
+        }
+        return
+    }
+    let inline = o.text("fixStyle", "separate-type-imports") == "inline-type-imports"
+    for n in c.all(.ImportDeclaration) {
+        let x = c.n(n)
+        if x.flags & TYPE_ONLY != 0 { continue }
+        let types: Vec<u32> = []
+        for s in c.list(x.a) {
+            if c.n(s).flags & TYPE_ONLY != 0 || c.kind(s) != .ImportSpecifier && c.is_id(c.n(s).a, "React") { continue }
+            if is_type_only_import(c, s) { types.push(s) }
+        }
+        if types.len() == 0 { continue }
+        if types.len() == c.len(x.a).to_u64() {
+            // A type-only import can't have attributes.
+            if x.c != 0 { continue }
+            out.node(x, "All imports in the declaration are only used as types. Use `import type`.")
+            mark_type_imports(c, n, types, inline, mut out)
+            out.help("Replace the `import` declaration with `import type`. For example, change `import { Type } from 'module'` would become `import type { Type } from 'module'`.")
+            continue
+        }
+        let names = ""
+        for i in 0..types.len() {
+            if i > 0 { names.push(if types.len() == 2 { " and " } else if i == types.len() - 1 { ", and " } else { ", " }) }
+            names.push(show(c.name(import_local(c, types[i]))))
+        }
+        out.node(x, "Imports $names are only used as type.")
+        mark_type_imports(c, n, types, inline, mut out)
+    }
+}

@@ -1,0 +1,286 @@
+/// Rules from oxlint's typescript plugin about modules, namespaces, directive comments and loops.
+namespace bloodlint
+
+pub fn typescript_no_dynamic_delete(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.UnaryExpression) {
+        let x = c.n(n)
+        if x.op != .Delete || c.kind(x.a) != .MemberExpression || c.n(x.a).flags & COMPUTED == 0 || c.parens(x.a) != 0 { continue }
+        let key = c.inner(c.n(x.a).b)
+        if c.kind(key) is .StringLit | .NumberLit { continue }
+        if c.kind(key) == .UnaryExpression && c.n(key).op == .Minus && c.kind(c.n(key).a) == .NumberLit && c.parens(c.n(key).a) == 0 { continue }
+        out.node(x, "Do not delete dynamically computed property keys.")
+        out.help("Use a static property key, or use a Map/Set for dynamic keys.")
+    }
+}
+
+pub fn typescript_no_import_type_side_effects(c: Cx, _o: Opts, mut out: Out) {
+    if !c.opts.ts { return }
+    for n in c.all(.ImportDeclaration) {
+        let x = c.n(n)
+        // Without braces after `import` something other than `type` names comes in, or nothing at all.
+        if x.flags & TYPE_ONLY != 0 || !c.tok_is(c.first(n) + 1, .LBrace) { continue }
+        let all = true
+        for s in c.list(x.a) { if c.n(s).flags & TYPE_ONLY == 0 { all = false } }
+        if !all { continue }
+        out.node(x, "TypeScript will only remove the inline type specifiers which will leave behind a side effect import at runtime.")
+        out.help("Convert this to a top-level type qualifier to properly remove the entire import.")
+    }
+}
+
+/// The `module` or `namespace` word of a named namespace, or `NO` for `declare module "x"` and `declare global`.
+priv fn namespace_word(c: Cx, n: u32) -> u32 {
+    let x = c.n(n)
+    if x.flags & GLOBAL != 0 || c.kind(x.a) == .StringLit { return NO }
+    let i = c.before(x.a)
+    if i == NO || c.tok(i).start < x.start { NO } else { i }
+}
+
+pub fn typescript_no_namespace(c: Cx, o: Opts, mut out: Out) {
+    if !c.opts.ts || c.dts && o.flag("allowDefinitionFiles", true) { return }
+    let declared = o.flag("allowDeclarations", false)
+    for n in c.all(.TSModuleDeclaration) {
+        let i = namespace_word(c, n)
+        if i == NO { continue }
+        if declared {
+            let at = n
+            while at != 0 && !(c.kind(at) == .TSModuleDeclaration && c.n(at).flags & (DECLARE | GLOBAL) != 0) { at = c.up(at) }
+            if at != 0 { continue }
+        }
+        out.tok(c.tok(i), "ES2015 module syntax is preferred over namespaces.")
+        out.help("Replace the namespace with an ES2015 module or use `declare module`")
+    }
+}
+
+pub fn typescript_prefer_namespace_keyword(c: Cx, _o: Opts, mut out: Out) {
+    if !c.opts.ts { return }
+    for n in c.all(.TSModuleDeclaration) {
+        let i = namespace_word(c, n)
+        if i == NO || !c.tok_eq(i, "module") { continue }
+        out.node(c.n(n), "Use `namespace` instead of `module` to declare custom TypeScript modules.")
+        out.help("Replace `module` with `namespace` for internal declarations.")
+        out.fix(c.tok(i).start, c.tok(i).end, "namespace")
+    }
+}
+
+/// Whether a call's callee is the global `require`, under any TypeScript wrappers.
+priv fn calls_require(c: Cx, call: u32) -> bool {
+    let id = c.inner(c.n(call).a)
+    c.kind(id) == .Identifier && c.is_id(id, "require") && c.ts_unresolved(id)
+}
+
+/// Whether a string holds half of a surrogate pair, which keeps it from being compared as text.
+priv fn ts_has_surrogate(b: [u8]) -> bool {
+    for i in 0..b.len() { if b[i] == 0xED && peek(b, i + 1) >= 0xA0 { return true } }
+    false
+}
+
+pub fn typescript_no_require_imports(c: Cx, o: Opts, mut out: Out) {
+    let allow: Vec<JsRegex> = []
+    for p in o.names("allow") { if option_regex(to_vec(p), "u", mut out) is .Some(r) { allow.push(move r) } }
+    let imports = o.flag("allowAsImport", false)
+    for k in [K.CallExpression, K.TSImportEqualsDeclaration] {
+        for n in c.all(k) {
+            let x = c.n(n)
+            let path: u32 = 0
+            if k == .CallExpression {
+                if !calls_require(c, n) { continue }
+                if c.len(x.b) > 0 && c.parens(c.item(x.b, 0)) == 0 { path = c.item(x.b, 0) }
+            } else {
+                if imports || c.kind(x.b) != .TSExternalModuleReference { continue }
+                path = c.n(x.b).a
+            }
+            if allow.len() > 0 && path != 0 && c.static_str(path) is .Some(text) && !ts_has_surrogate(text) {
+                let ok = false
+                for r in allow { if r.test(text) { ok = true } }
+                if ok { continue }
+            }
+            out.node(x, "Expected \"import\" statement instead of \"require\" call")
+            out.help("Do not use CommonJS `require` calls")
+        }
+    }
+}
+
+pub fn typescript_no_var_requires(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.CallExpression) {
+        if c.len(c.n(n).b) != 1 || !calls_require(c, n) { continue }
+        let p = c.ts_up(n)
+        if c.kind(p) == .ChainExpression { p = c.ts_up(p) }
+        if c.kind(p) == .ExpressionStatement { continue }
+        out.node(c.n(n), "Require statement not part of import statement.")
+        out.help("Use ES module imports or `import = require` instead.")
+    }
+}
+
+/// Whether a statement makes its file a module without needing `export {}`.
+priv fn makes_module(c: Cx, s: u32) -> bool {
+    let x = c.n(s)
+    match x.kind {
+        .ImportDeclaration | .ExportAllDeclaration | .ExportDefaultDeclaration | .TSExportAssignment => true,
+        .ExportNamedDeclaration => x.a != 0 || x.c != 0 || c.len(x.b) > 0,
+        .TSImportEqualsDeclaration => c.kind(x.b) == .TSExternalModuleReference,
+        _ => false,
+    }
+}
+
+pub fn typescript_no_useless_empty_export(c: Cx, _o: Opts, mut out: Out) {
+    if c.dts || c.all(.ExportNamedDeclaration).len() == 0 { return }
+    // Whether the file is a module anyway: 0 until it's known, then 1 for no and 2 for yes.
+    let module: u8 = 0
+    for n in c.all(.ExportNamedDeclaration) {
+        let x = c.n(n)
+        if x.a != 0 || c.len(x.b) > 0 || c.kind(x.parent) != .Program { continue }
+        if module == 0 {
+            module = 1
+            for s in c.list(c.n(c.t.root).a) { if makes_module(c, s) { module = 2 } }
+        }
+        if module == 1 { return }
+        out.node(x, "Empty exports do nothing in module files")
+        out.help("Remove this empty export.")
+        out.fix(x.start, x.end, "")
+    }
+}
+
+pub fn typescript_prefer_ts_expect_error(c: Cx, _o: Opts, mut out: Out) {
+    if !c.opts.ts { return }
+    for i in 0..c.t.comments.len().to_u32() {
+        let x = c.comment(i)
+        let raw = c.comment_text(i)
+        // A line break right before the end doesn't start another line.
+        if x.block && raw.len() > 0 && raw[raw.len() - 1] == '\n' { raw = raw[..raw.len() - 1] }
+        if !(ts_comment_directive(raw, x.block) is .Some((1, _))) { continue }
+        out.span(x.start, x.end, "Enforce using `@ts-expect-error` over `@ts-ignore`")
+        out.help("Use \"@ts-expect-error\" to ensure an error is actually being suppressed.")
+    }
+}
+
+/// The attribute and value of a `/// <reference path="..." />` comment.
+priv fn reference_comment(raw: [u8]) -> Option<(str, Vec<u8>)> {
+    if peek(raw, 0) != '/' { return .None }
+    let i = note_skip(raw, 1)
+    if i >= raw.len() || !raw[i..].starts_with("<reference") { return .None }
+    i = note_skip(raw, i + 10)
+    for key in ["types", "path", "lib"] {
+        if i >= raw.len() || !raw[i..].starts_with(key) { continue }
+        i = note_skip(raw, i + key.len())
+        if peek(raw, i) != '=' { return .None }
+        i = note_skip(raw, i + 1)
+        let quote = peek(raw, i)
+        if quote != '"' && quote != '\'' { return .None }
+        let to = i + 1
+        while to < raw.len() && raw[to] != quote { to += 1 }
+        return if to < raw.len() { .Some((key.clone(), to_vec(raw[i + 1..to]))) } else { .None }
+    }
+    .None
+}
+
+priv fn report_reference(name: [u8], start: u32, end: u32, mut out: Out) {
+    out.span(start, end, "Do not use a triple slash reference for ${show(name)}, use `import` style instead.")
+    out.help("Use of triple-slash reference type directives is generally discouraged in favor of ECMAScript Module imports.")
+}
+
+pub fn typescript_triple_slash_reference(c: Cx, o: Opts, mut out: Out) {
+    if !c.opts.ts || c.t.comments.len() == 0 { return }
+    let types = o.text("types", "prefer-import")
+    let paths = o.text("path", "never") == "never"
+    let libs = o.text("lib", "always") == "never"
+    let body = c.list(c.n(c.t.root).a)
+    let end = if body.len() > 0 { c.n(body[0]).start } else { c.t.src.len().to_u32() }
+    let wanted: Vec<(Vec<u8>, u32, u32)> = []
+    for i in 0..c.t.comments.len().to_u32() {
+        let x = c.comment(i)
+        if x.start >= end { break }
+        if x.block { continue }
+        let .Some((key, value)) = reference_comment(c.comment_text(i)) else { continue }
+        if key == "types" && types == "never" || key == "path" && paths || key == "lib" && libs { report_reference(value, x.start, x.end, mut out) }
+        if key == "types" && types == "prefer-import" { wanted.push((value, x.start, x.end)) }
+    }
+    if wanted.len() == 0 { return }
+    for k in [K.ImportDeclaration, K.TSImportEqualsDeclaration] {
+        for n in c.all(k) {
+            let from = c.n(n).b
+            if k == .TSImportEqualsDeclaration {
+                if c.kind(from) != .TSExternalModuleReference { continue }
+                from = c.n(from).a
+            }
+            let source = c.str_value(from)
+            for w in wanted { if same(w.0, source) { report_reference(source, w.1, w.2, mut out) } }
+        }
+    }
+}
+
+/// Whether a loop's update adds one to the variable of this name.
+priv fn adds_one(c: Cx, update: u32, name: [u8]) -> bool {
+    if update == 0 || c.parens(update) != 0 { return false }
+    let x = c.n(update)
+    if c.kind(x.a) != .Identifier || !c.is_id(x.a, name) { return false }
+    if x.kind == .UpdateExpression { return x.op == .PlusPlus }
+    if x.kind != .AssignmentExpression || c.parens(x.b) != 0 { return false }
+    if x.op == .PlusEq { return is_one(c, x.b) }
+    let sum = c.n(x.b)
+    if x.op != .Eq || sum.kind != .BinaryExpression || sum.op != .Plus { return false }
+    // The left side decides which of the two has to be the variable.
+    let (id, one) = if c.kind(sum.a) == .Identifier && c.parens(sum.a) == 0 { (sum.a, sum.b) } else { (sum.b, sum.a) }
+    c.kind(id) == .Identifier && c.parens(id) == 0 && c.is_id(id, name) && is_one(c, one)
+}
+
+priv fn is_one(c: Cx, n: u32) -> bool { c.kind(n) == .NumberLit && c.parens(n) == 0 && c.num_value(n) == 1.0 }
+
+/// Whether a pattern is what an assignment writes to, rather than what a declaration binds.
+priv fn is_written_pattern(c: Cx, n: u32) -> bool {
+    if !(c.kind(n) is .ArrayPattern | .ObjectPattern) { return false }
+    let at = n
+    while c.kind(at) is .ArrayPattern | .ObjectPattern | .Property | .RestElement | .AssignmentPattern { at = c.up(at) }
+    c.kind(at) is .AssignmentExpression | .ForInStatement | .ForOfStatement
+}
+
+/// Whether a use of a loop's index needs the index itself, not only the element of `array` it stands for.
+priv fn needs_index(c: Cx, id: u32, array: u32) -> bool {
+    let access = c.ts_up(id)
+    if c.kind(access) != .MemberExpression || !c.same_expr(c.n(access).a, array) { return true }
+    // Parentheses around what's written to don't count.
+    let bare = c.parens(access) == 0
+    let user = c.up(access)
+    let x = c.n(user)
+    match x.kind {
+        .UnaryExpression => { if bare && x.op == .Delete { return true } },
+        .UpdateExpression => return true,
+        .AssignmentExpression => { if x.a == access { return true } },
+        .MemberExpression => return false,
+        _ => { if !bare && !(x.kind is .ArrayPattern | .Property | .RestElement | .AssignmentPattern && x.b != access) { return false } },
+    }
+    if is_written_pattern(c, user) { return true }
+    let next = c.ts_up(user)
+    if c.kind(next) == .Property && c.n(next).flags & SHORTHAND != 0 { next = c.up(next) }
+    is_written_pattern(c, next)
+}
+
+pub fn typescript_prefer_for_of(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.ForStatement) {
+        let x = c.n(n)
+        let decl = c.n(x.a)
+        if decl.kind != .VariableDeclaration || decl.flags & CONST != 0 || c.len(decl.a) != 1 { continue }
+        let d = c.n(c.item(decl.a, 0))
+        let cond = c.n(x.b)
+        if c.kind(d.a) != .Identifier || c.kind(d.b) != .NumberLit || c.parens(d.b) != 0 || c.num_value(d.b) != 0.0 { continue }
+        let name = c.name(d.a)
+        if cond.kind != .BinaryExpression || cond.op != .Lt || c.parens(x.b) != 0 || c.kind(cond.a) != .Identifier || c.parens(cond.a) != 0
+            || !c.is_id(cond.a, name) || c.kind(cond.b) != .MemberExpression || c.parens(cond.b) != 0 { continue }
+        let array = c.n(cond.b).a
+        if !(c.kind(array) is .Identifier | .MemberExpression) || c.parens(array) != 0 { continue }
+        if !c.name_is(cond.b, "length") || !adds_one(c, x.c, name) { continue }
+        let index = false
+        for v in c.declared(c.item(decl.a, 0)) {
+            for r in c.refs(v) {
+                let ref = c.ref_at(r)
+                if ref.flags & INIT != 0 { continue }
+                if c.inside(ref.ident, array) || c.inside(ref.ident, x.d) && needs_index(c, ref.ident, array) {
+                    index = true
+                    break
+                }
+            }
+        }
+        if index { continue }
+        out.span(decl.start, c.n(x.c).end, "Expected a `for...of` loop instead of a `for` loop with this simple iteration.")
+        out.help("Consider using a `for...of` loop for this simple iteration.")
+    }
+}

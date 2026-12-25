@@ -1,0 +1,489 @@
+/// React rules about the values props and children are given.
+namespace bloodlint
+
+// jsx-no-constructed-context-values
+
+/// Whether an element is a context's provider: `<X.Provider>`, or a variable that holds what `createContext` made.
+pub fn Cx.react1_is_provider(c: Cx, open: u32) -> bool {
+    let name = c.n(open).a
+    if c.kind(name) == .JSXMemberExpression { return same(c.text(c.n(name).b), "Provider") }
+    if c.kind(name) != .JSXIdentifier || c.is_dom_tag(open) { return false }
+    let call = c.n(c.declarator_of(c.var_of(name))).b
+    if call == 0 || c.kind(call) != .CallExpression || c.parens(call) != 0 { return false }
+    let f = c.n(call).a
+    if c.is_bare_id(f) { return c.is_id(f, "createContext") }
+    c.is_bare_member(f) && c.n(f).flags & COMPUTED == 0 && c.is_bare_id(c.n(f).a) && c.is_id(c.n(f).a, "React") && c.is_id(c.n(f).b, "createContext")
+}
+
+/// Whether a call is `useMemo(..)` or `useCallback(..)`.
+pub fn Cx.react1_is_memo_call(c: Cx, call: u32) -> bool {
+    let f = c.n(call).a
+    c.is_bare_id(f) && (c.is_id(f, "useMemo") || c.is_id(f, "useCallback"))
+}
+
+/// Whether evaluating an expression makes a new value each time. `depth` bounds how far variables are followed.
+pub fn Cx.react1_constructs(c: Cx, e: u32, depth: u32) -> bool {
+    if depth > 100 { return false }
+    let n = c.inner(e)
+    let x = c.n(n)
+    match x.kind {
+        .ObjectExpression | .ArrayExpression | .ArrowFunctionExpression | .FunctionExpression | .JSXElement | .JSXFragment
+        | .ClassExpression | .NewExpression | .UpdateExpression | .AssignmentExpression | .TaggedTemplateExpression
+        | .AwaitExpression | .YieldExpression | .ImportExpression => true,
+        .CallExpression => !c.react1_is_memo_call(n),
+        .ChainExpression => c.kind(x.a) == .CallExpression && !c.react1_is_memo_call(x.a),
+        .TemplateLiteral => c.len(x.b) > 0,
+        .BinaryExpression | .LogicalExpression => c.react1_constructs(x.a, depth + 1) || c.react1_constructs(x.b, depth + 1),
+        .ConditionalExpression => c.react1_constructs(x.b, depth + 1) || c.react1_constructs(x.c, depth + 1),
+        .UnaryExpression => c.react1_constructs(x.a, depth + 1),
+        .SequenceExpression => {
+            for p in c.list(x.a) { if c.react1_constructs(p, depth + 1) { return true } }
+            false
+        },
+        .Identifier => c.react1_is_constructed(n, depth + 1),
+        _ => false,
+    }
+}
+
+/// Whether a variable declared inside a function holds something made anew on each call.
+pub fn Cx.react1_is_constructed(c: Cx, ident: u32, depth: u32) -> bool {
+    let v = c.var_of(ident)
+    if v == NO || c.s.scopes[c.var(v).scope.to_u64()].kind is .Global | .Module { return false }
+    let d = c.declaration_of(v)
+    match c.kind(d) {
+        .FunctionDeclaration | .FunctionExpression | .TSDeclareFunction | .ClassDeclaration | .ClassExpression => c.def(c.defs(v)[0]).kind is .FunctionName | .ClassName,
+        .VariableDeclarator => c.n(d).b != 0 && c.react1_holds_new(c.n(d).b, depth),
+        _ => false,
+    }
+}
+
+pub fn Cx.react1_holds_new(c: Cx, e: u32, depth: u32) -> bool {
+    if depth > 100 { return false }
+    let n = c.inner(e)
+    let x = c.n(n)
+    match x.kind {
+        .ObjectExpression | .ArrayExpression | .ArrowFunctionExpression | .FunctionExpression | .ClassExpression | .NewExpression
+        | .JSXElement | .JSXFragment | .RegExpLit => true,
+        .ConditionalExpression => c.react1_holds_new(x.b, depth + 1) || c.react1_holds_new(x.c, depth + 1),
+        .LogicalExpression => c.react1_holds_new(x.a, depth + 1) || c.react1_holds_new(x.b, depth + 1),
+        .AssignmentExpression => c.react1_holds_new(x.b, depth + 1),
+        .Identifier => c.react1_is_constructed(n, depth + 1),
+        _ => false,
+    }
+}
+
+pub fn react_jsx_no_constructed_context_values(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.JSXOpeningElement) {
+        if c.attr_index(n, "value") == 0 || !c.react1_is_provider(n) || c.fn_around(n) == 0 { continue }
+        for a in c.list(c.n(n).b) {
+            if !same(c.plain_attr(a), "value") { continue }
+            let e = c.attr_expr(a)
+            if e == 0 || !c.react1_constructs(e, 0) { continue }
+            out.node(c.n(a), "The Context `value` prop should not be constructed.")
+            out.help("Wrap the `value` prop in useMemo() or useCallback(), or use a constant value to prevent unnecessary re-renders.\nAlternatively, move the value outside the render function if it doesn't depend on props or state.")
+        }
+    }
+}
+
+// jsx-curly-brace-presence
+
+/// Where the next HTML entity such as `&nbsp;` starts and ends, or `(0, 0)`.
+pub fn react1_entity(text: [u8], from: u64) -> (u64, u64) {
+    let i = from
+    while i < text.len() {
+        if text[i] == '&' {
+            let j = i + 1
+            while j < text.len() && (is_digit(text[j]) || (text[j] | 32) >= 'a' && (text[j] | 32) <= 'z' || text[j] == '#') { j += 1 }
+            if j > i + 1 && peek(text, j) == ';' { return (i, j + 1) }
+        }
+        i += 1
+    }
+    (0, 0)
+}
+
+/// Whether text is nothing but white space and HTML entities.
+pub fn react1_only_entities(text: [u8]) -> bool {
+    let at: u64 = 0
+    loop {
+        let (start, end) = react1_entity(text, at)
+        if end == 0 { return is_all_space(text[at..]) }
+        if !is_all_space(text[at..start]) { return false }
+        at = end
+    }
+}
+
+/// Text as a double-quoted JavaScript string.
+pub fn react1_quoted(text: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 8)
+    out.push_byte('"')
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text[i]
+        i += 1
+        match b {
+            0 => out.push_str(if is_digit(peek(text, i)) { r"\x00" } else { r"\0" }),
+            7 => out.push_str(r"\x07"),
+            8 => out.push_str(r"\b"),
+            10 => out.push_str(r"\n"),
+            11 => out.push_str(r"\v"),
+            12 => out.push_str(r"\f"),
+            13 => out.push_str(r"\r"),
+            27 => out.push_str(r"\x1B"),
+            '\\' => out.push_str(r"\\"),
+            '"' => out.push_str(r#"\""#),
+            _ => {
+                if b == 0xC2 && peek(text, i) == 0xA0 {
+                    out.push_str(r"\xA0")
+                    i += 1
+                } else if b == 0xE2 && peek(text, i) == 0x80 && peek(text, i + 1) | 1 == 0xA9 {
+                    out.push_str(if text[i + 1] == 0xA8 { r"\u2028" } else { r"\u2029" })
+                    i += 2
+                } else if b == '/' && i >= 2 && text[i - 2] == '<' && i + 6 <= text.len() && same_ignoring_case(text[i..i + 6], "script") {
+                    out.push_str(r"\/")
+                } else { out.push_byte(b) }
+            },
+        }
+    }
+    out.push_byte('"')
+    show(out.view_of())
+}
+
+/// Adds the fix that puts one run of text in braces, without the white space before it.
+pub fn react1_wrap(text: [u8], at: u64, mut fixes: Vec<Fix>) {
+    let body = react1_trim_start(text)
+    if body.len() == 0 { return }
+    let start = at + (text.len() - body.len())
+    fixes.push(Fix { start: start.to_u32(), end: (start + body.len()).to_u32(), text: "{${react1_quoted(body)}}" })
+}
+
+priv struct React1Curly { props: str, children: str, elements: str }
+
+pub fn react_jsx_curly_brace_presence(c: Cx, o: Opts, mut out: Out) {
+    if c.all(.JSXElement).len() + c.all(.JSXFragment).len() == 0 { return }
+    let all = o.mode(0, "")
+    let m = if all.len() > 0 { React1Curly { props: all.clone(), children: all.clone(), elements: all } } else {
+        React1Curly { props: o.text("props", "never"), children: o.text("children", "never"), elements: o.text("propElementValues", "ignore") }
+    }
+    let props_always = same(m.props, "always")
+    let props_never = same(m.props, "never")
+    for a in c.all(.JSXAttribute) {
+        let v = c.n(a).b
+        let x = c.n(v)
+        match x.kind {
+            .JSXExpressionContainer => c.react1_attr_braces(v, props_never, same(m.elements, "never"), mut out),
+            .JSXElement | .JSXFragment => {
+                if !same(m.elements, "always") { continue }
+                react1_need_braces(x, mut out)
+                out.fixes(c, [Fix { start: x.start, end: x.start, text: "{" }, Fix { start: x.end, end: x.end, text: "}" }])
+            },
+            .StringLit => {
+                if !props_always { continue }
+                react1_need_braces(x, mut out)
+                out.fix(x.start, x.end, "{${react1_quoted(c.src(x.start + 1, x.end - 1))}}")
+            },
+            _ => {},
+        }
+    }
+    let always = same(m.children, "always")
+    let never = same(m.children, "never")
+    if !always && !never { return }
+    if never {
+        for v in c.all(.JSXExpressionContainer) { if c.kind(c.up(v)) is .JSXElement | .JSXFragment { c.react1_child_braces(v, mut out) } }
+        return
+    }
+    for t in c.all(.JSXText) {
+        let text = c.text(t)
+        if react1_only_entities(text) { continue }
+        react1_need_braces(c.n(t), mut out)
+        let fixes: Vec<Fix> = []
+        let base = c.n(t).start.to_u64()
+        if !has_byte(text, '\n') { react1_wrap(text, base, mut fixes) } else {
+            let from: u64 = 0
+            while from < text.len() {
+                let to = from
+                while to < text.len() && text[to] != '\n' { to += 1 }
+                let line = text[from..to]
+                let at: u64 = 0
+                loop {
+                    let (start, end) = react1_entity(line, at)
+                    react1_wrap(line[at..if end == 0 { line.len() } else { start }], base + from + at, mut fixes)
+                    if end == 0 { break }
+                    at = end
+                }
+                from = to + 1
+            }
+        }
+        out.fixes(c, fixes)
+    }
+}
+
+pub fn react1_need_braces(at: Node, mut out: Out) {
+    out.node(at, "Curly braces are required here.")
+    out.help("Wrap this value in curly braces")
+}
+
+/// Whether text must stay in braces to keep its meaning as an attribute (`prop`) or a child.
+pub fn react1_needs_braces(text: [u8], prop: bool) -> bool {
+    if text.len() == 0 { return false }
+    if is_all_space(text) { return true }
+    let double = false
+    let single = false
+    for i in 0..text.len() {
+        let b = text[i]
+        if b == '\n' || b == '\r' || b == '\\' { return true }
+        if !prop && (b == '<' || b == '>' || b == '{' || b == '}') { return true }
+        if b == '/' && peek(text, i + 1) == '*' || b == '*' && peek(text, i + 1) == '/' { return true }
+        if b == '"' { double = true }
+        if b == '\'' { single = true }
+    }
+    if prop && double && single { return true }
+    if !prop && (react1_trim_start(text).len() != text.len() || react1_ends_in_space(text)) { return true }
+    let (_, entity) = react1_entity(text, 0)
+    entity != 0
+}
+
+pub fn react1_ends_in_space(text: [u8]) -> bool {
+    let i = text.len()
+    while i > 1 && text[i - 1] & 0xC0 == 0x80 { i -= 1 }
+    i > 0 && is_all_space(text[i - 1..])
+}
+
+/// Whether braces stand next to other braces, in an element that is a statement of its own.
+pub fn Cx.react1_beside_braces(c: Cx, braces: u32) -> bool {
+    let owner = c.up(braces)
+    if !(c.kind(owner) is .JSXElement | .JSXFragment) || c.kind(c.up(owner)) != .ExpressionStatement || c.parens(owner) != 0 { return false }
+    let kids = c.list(c.n(owner).b)
+    for i in 0..kids.len() {
+        if kids[i] == braces {
+            return i > 0 && c.kind(kids[i - 1]) == .JSXExpressionContainer || i + 1 < kids.len() && c.kind(kids[i + 1]) == .JSXExpressionContainer
+        }
+    }
+    false
+}
+
+/// Checks an attribute's braces: `strings` and `elements` say whether those may go without.
+pub fn Cx.react1_attr_braces(c: Cx, v: u32, strings: bool, elements: bool, mut out: Out) {
+    let x = c.n(v)
+    let e = c.n(x.a)
+    if e.kind == .JSXElement {
+        if !elements || e.c != 0 || c.parens(x.a) != 0 || c.has_comment(x.start, x.end) { return }
+        out.node(e, "Curly braces are unnecessary here.")
+        out.replace(c, x.start, x.end, c.show(x.a))
+        return
+    }
+    if !strings || !(e.kind == .StringLit || c.is_static_template(x.a)) || c.parens(x.a) != 0 { return }
+    let text = c.src(e.start + 1, e.end - 1)
+    if react1_needs_braces(text, true) || c.has_comment(x.start, x.end) { return }
+    out.node(e, "Curly braces are unnecessary here.")
+    let quote = if has_byte(text, '"') { "'" } else { "\"" }
+    out.replace(c, x.start, x.end, "$quote${show(text)}$quote")
+}
+
+pub fn Cx.react1_child_braces(c: Cx, v: u32, mut out: Out) {
+    let x = c.n(v)
+    let e = c.n(x.a)
+    let jsx = e.kind is .JSXElement | .JSXFragment
+    if !jsx && e.kind != .StringLit && !c.is_static_template(x.a) || c.parens(x.a) != 0 { return }
+    let owner = c.n(x.parent)
+    if owner.kind == .JSXElement && same(c.element_name(owner.a), "script") { return }
+    if jsx {
+        if c.has_comment(x.start, x.end) || c.react1_beside_braces(v) { return }
+        out.node(e, "Curly braces are unnecessary here.")
+        out.help("remove the curly braces")
+        out.fixes(c, [Fix { start: x.start, end: x.start + 1, text: "" }, Fix { start: x.end - 1, end: x.end, text: "" }])
+        return
+    }
+    let text = c.src(e.start + 1, e.end - 1)
+    if e.kind == .TemplateLiteral && (has_byte(text, '"') || has_byte(text, '\'')) { return }
+    if react1_needs_braces(text, false) || c.has_comment(x.start, x.end) || c.react1_beside_braces(v) { return }
+    out.node(e, "Curly braces are unnecessary here.")
+    out.replace(c, x.start, x.end, show(text))
+}
+
+// jsx-no-target-blank
+
+/// What a string or `a ? "x" : "y"` says: whether it matches, and for a condition, its test and which sides match.
+@derive(Copy)
+priv struct React1Match { ok: bool = false, by: u32 = 0, yes: bool = false, no: bool = false }
+
+/// Whether a `target` is `_blank`; a condition counts when either side is.
+pub fn Cx.react1_target(c: Cx, e: u32) -> React1Match {
+    let x = c.n(e)
+    if x.kind == .StringLit { return React1Match { ok: same_ignoring_case(c.react1_plain(e), "_blank") } }
+    if x.kind != .ConditionalExpression || c.parens(e) != 0 { return React1Match {} }
+    let a = c.react1_target(x.b)
+    let b = c.react1_target(x.c)
+    React1Match { ok: a.ok || b.ok, by: x.a, yes: a.ok, no: b.ok }
+}
+
+/// Whether a `rel` holds a safe word; a condition counts when both sides do.
+pub fn Cx.react1_rel(c: Cx, e: u32, referrer: bool) -> React1Match {
+    let x = c.n(e)
+    if x.kind == .StringLit {
+        if c.parens(e) != 0 { return React1Match {} }
+        let text = c.react1_plain(e)
+        let from: u64 = 0
+        while from <= text.len() {
+            let to = from
+            while to < text.len() && text[to] != ' ' { to += 1 }
+            let word = text[from..to]
+            if if referrer { one_of(word, ["noopener", "noreferrer"]) } else { same_ignoring_case(word, "noreferrer") } { return React1Match { ok: true } }
+            from = to + 1
+        }
+        return React1Match {}
+    }
+    if x.kind != .ConditionalExpression || c.parens(e) != 0 { return React1Match {} }
+    let a = c.react1_rel(x.b, referrer)
+    let b = c.react1_rel(x.c, referrer)
+    React1Match { ok: a.ok && b.ok, by: x.a, yes: a.ok, no: b.ok }
+}
+
+/// A string's value; an attribute's stays as written. Parentheses make it empty.
+pub fn Cx.react1_plain(c: Cx, e: u32) -> Vec<u8> {
+    if c.kind(c.up(e)) == .JSXAttribute { return to_vec(c.src(c.n(e).start + 1, c.n(e).end - 1)) }
+    if c.parens(e) != 0 { [] } else { c.str_value(e) }
+}
+
+/// Notes whether a link can be external or only known at run time. The last string on a condition's sides decides the first.
+pub fn Cx.react1_href(c: Cx, e: u32, mut external: bool, mut dynamic: bool) {
+    let x = c.n(e)
+    if c.parens(e) != 0 { return }
+    match x.kind {
+        .StringLit => {
+            let text = c.react1_plain(e)
+            external = false
+            for i in 1..std.num.max(text.len(), 1) { if text[i] == '/' && text[i - 1] == '/' { external = true } }
+        },
+        .Identifier => { dynamic = true },
+        .ConditionalExpression => {
+            c.react1_href(x.b, mut external, mut dynamic)
+            c.react1_href(x.c, mut external, mut dynamic)
+        },
+        _ => {},
+    }
+}
+
+pub fn react_jsx_no_target_blank(c: Cx, o: Opts, mut out: Out) {
+    let elements = c.all(.JSXOpeningElement)
+    if elements.len() == 0 { return }
+    let dynamic_ok = same(o.text("enforceDynamicLinks", "always"), "never")
+    let warn_spread = o.flag("warnOnSpreadAttributes", false)
+    let referrer = o.flag("allowReferrer", false)
+    let links = o.flag("links", true)
+    let forms = o.flag("forms", false)
+    for n in elements {
+        let tag = c.simple_tag(n)
+        if tag.len() == 0 || c.len(c.n(n).b) == 0 { continue }
+        let link_attrs = c.component_attrs("linkComponents", tag)
+        let form_attrs = c.component_attrs("formComponents", tag)
+        if !(links && (same(tag, "a") || link_attrs is .Some(_)) || forms && (same(tag, "form") || form_attrs is .Some(_))) { continue }
+        let target = React1Match {}
+        let rel = React1Match {}
+        let href_ok = true
+        let has_href = false
+        let at = c.n(n)
+        let spread: u32 = 0
+        for a in c.list(c.n(n).b) {
+            if c.kind(a) == .JSXSpreadAttribute {
+                if !warn_spread { continue }
+                spread = a
+                target = React1Match {}
+                rel = React1Match {}
+                href_ok = false
+                has_href = true
+                continue
+            }
+            let name = c.plain_attr(a)
+            let v = c.n(a).b
+            if name.len() == 0 || v == 0 { continue }
+            let e = if c.kind(v) == .JSXExpressionContainer { c.n(v).a } else { v }
+            if same(name, "target") {
+                target = c.react1_target(e)
+                at = c.n(v)
+            } else if one_of(name, ["href", "action"]) || link_attrs is .Some(l) && one_of(name, l) || form_attrs is .Some(l) && one_of(name, l) {
+                let external = false
+                let dynamic = false
+                c.react1_href(e, mut external, mut dynamic)
+                has_href = true
+                href_ok = if dynamic_ok { !external || dynamic } else { !external && !dynamic }
+            } else if same(name, "rel") { rel = c.react1_rel(e, referrer) }
+        }
+        if spread != 0 {
+            if has_href && href_ok || rel.ok { continue }
+            out.node(c.n(spread), "all spread attributes are treated as if they contain an unsafe combination of props, unless specifically overridden by props after the last spread attribute prop.")
+            out.help("add rel=`noreferrer` to the element")
+            continue
+        }
+        if href_ok { continue }
+        // With the same test for both, each side of the condition is checked on its own.
+        let bad = if target.by != 0 && rel.by != 0 && c.same_expr(target.by, rel.by) {
+            target.yes && !rel.yes || target.no && !rel.no
+        } else { target.ok && !rel.ok }
+        if !bad { continue }
+        if referrer {
+            out.node(at, "Using target=`_blank` without rel=`noreferrer` or rel=`noopener` (the former implies the latter and is preferred due to wider support) is a security risk: see https://mathiasbynens.github.io/rel-noopener/#recommendations")
+            out.help("add rel=`noreferrer` or rel=`noopener` to the element")
+        } else {
+            out.node(at, "Using target=`_blank` without rel=`noreferrer` (which implies rel=`noopener`) is a security risk in older browsers: see https://mathiasbynens.github.io/rel-noopener/#recommendations")
+            out.help("add rel=`noreferrer` to the element")
+        }
+    }
+}
+
+// jsx-no-script-url
+
+/// Whether text holds `javascript:` in any case, line breaks and tabs between its letters aside.
+pub fn react1_has_script_url(text: [u8]) -> bool {
+    let want: [u8] = "javascript:"
+    for i in 0..text.len() {
+        if text[i] | 32 != 'j' { continue }
+        let at = i
+        let k: u64 = 0
+        while at < text.len() && k < want.len() {
+            let b = text[at]
+            if lower_byte(b) == want[k] { k += 1 } else if k == 0 || !(b == '\r' || b == '\n' || b == '\t') { break }
+            at += 1
+        }
+        if k == want.len() { return true }
+    }
+    false
+}
+
+pub fn react_jsx_no_script_url(c: Cx, o: Opts, mut out: Out) {
+    let elements = c.all(.JSXOpeningElement)
+    if elements.len() == 0 { return }
+    let settings = o.flag("includeFromSettings", false)
+    let names: Vec<str> = []
+    let props: Vec<Vec<str>> = []
+    if o.v.at_view(0) is .Some(list) && list.is_array() {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(x) && x.get_view("name") is .Some(name) {
+                names.push(name.as_str() ?? "")
+                props.push(react1_names(x, "props"))
+            }
+        }
+    }
+    for n in elements {
+        let tag = c.simple_tag(n)
+        if tag.len() == 0 { continue }
+        // The last entry for a component is the one that counts.
+        let i = names.len()
+        while i > 0 && !same(tag, names[i - 1]) { i -= 1 }
+        let own: Option<Vec<str>> = .None
+        if i > 0 { own = .Some(props[i - 1].clone()) } else if !same(tag, "a") {
+            if settings { own = c.component_attrs("linkComponents", tag) }
+            if own is .None { continue }
+        }
+        for a in c.list(c.n(n).b) {
+            if c.kind(a) != .JSXAttribute { continue }
+            // An attribute without a value ends the search.
+            if c.n(a).b == 0 { break }
+            let .Some(value) = c.attr_text(a) else { continue }
+            let key = c.n(a).a
+            let name = c.text(if c.kind(key) == .JSXNamespacedName { c.n(key).b } else { key })
+            if own is .Some(list) && !one_of(name, list) || !react1_has_script_url(value) { continue }
+            out.node(c.n(a), "React 19 disallows `javascript:` URLs as a security precaution.")
+            out.help("Use event handlers instead if you can.")
+        }
+    }
+}

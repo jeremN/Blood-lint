@@ -312,9 +312,42 @@ pub fn Cx.is_logical_identity(c: Cx, n: u32, op: T) -> bool {
     if is_literal(x.kind) { return op == .PipePipe && c.is_truthy(n) || op == .AmpAmp && !c.is_truthy(n) }
     match x.kind {
         .UnaryExpression => op == .AmpAmp && x.op == .Void,
-        .LogicalExpression => op == x.op && (c.is_logical_identity(x.a, op) || c.is_logical_identity(x.b, op)),
+        .LogicalExpression => {
+            let at = n
+            while c.kind(at) == .LogicalExpression {
+                if c.n(at).op != op { return false }
+                if c.is_logical_identity(c.n(at).b, op) { return true }
+                at = c.n(at).a
+            }
+            c.is_logical_identity(at, op)
+        },
         .AssignmentExpression => (x.op == .OrOrEq && op == .PipePipe || x.op == .AndAndEq && op == .AmpAmp) && c.is_logical_identity(x.b, op),
         _ => false,
+    }
+}
+
+/// `is_constant` for each of the logical expressions down the left side of `n`, innermost first.
+pub fn Cx.constant_links(c: Cx, n: u32, boolean: bool, mut out: Vec<(u32, bool)>) {
+    let links: Vec<u32> = []
+    let at = n
+    while c.kind(at) == .LogicalExpression {
+        links.push(at)
+        at = c.n(at).a
+    }
+    let constant = c.is_constant(at, boolean)
+    // Whether what came so far decides an `&&` or an `||` that contains it.
+    let ends_and = c.is_logical_identity(at, .AmpAmp)
+    let ends_or = c.is_logical_identity(at, .PipePipe)
+    for i in 0..links.len() {
+        let link = links[links.len() - 1 - i]
+        let x = c.n(link)
+        let left = x.op == .AmpAmp && ends_and || x.op == .PipePipe && ends_or
+        let right = c.is_logical_identity(x.b, x.op)
+        let r = c.is_constant(x.b, boolean)
+        constant = constant && r || constant && left || boolean && r && right
+        ends_and = x.op == .AmpAmp && (left || right)
+        ends_or = x.op == .PipePipe && (left || right)
+        out.push((link, constant))
     }
 }
 
@@ -337,11 +370,18 @@ pub fn Cx.is_constant(c: Cx, n: u32, boolean: bool) -> bool {
             true
         },
         .UnaryExpression => x.op == .Void || x.op == .Typeof && boolean || c.is_constant(x.a, x.op == .Bang),
-        .BinaryExpression => x.op != .In && c.is_constant(x.a, false) && c.is_constant(x.b, false),
+        .BinaryExpression => {
+            let at = n
+            while c.kind(at) == .BinaryExpression {
+                if c.n(at).op == .In || !c.is_constant(c.n(at).b, false) { return false }
+                at = c.n(at).a
+            }
+            c.is_constant(at, false)
+        },
         .LogicalExpression => {
-            let l = c.is_constant(x.a, boolean)
-            let r = c.is_constant(x.b, boolean)
-            l && r || l && c.is_logical_identity(x.a, x.op) || boolean && r && c.is_logical_identity(x.b, x.op)
+            let links: Vec<(u32, bool)> = []
+            c.constant_links(n, boolean, mut links)
+            links[links.len() - 1].1
         },
         .NewExpression => boolean,
         .AssignmentExpression => {

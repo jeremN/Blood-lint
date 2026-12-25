@@ -1,0 +1,634 @@
+/// Rules from oxlint's `oxc` plugin that follow names, branches and callbacks.
+namespace bloodlint
+
+/// The variable a node declares under an identifier, or `NO`.
+fn mixed_declared_as(c: Cx, node: u32, id: u32) -> u32 {
+    let d = c.def_head[node.to_u64()]
+    while d != 0 {
+        if c.def(d - 1).name == id { return c.def(d - 1).var }
+        d = c.next_def[(d - 1).to_u64()]
+    }
+    NO
+}
+
+/// Whether two trees are written the same, spacing and literal spelling aside.
+fn mixed_same_tree(c: Cx, a: u32, b: u32) -> bool {
+    if a == 0 || b == 0 { return a == b }
+    let x = c.n(a)
+    let y = c.n(b)
+    if x.kind != y.kind || x.op != y.op || (x.flags ^ y.flags) & ~ESCAPED != 0 { return false }
+    let leaf = match x.kind {
+        .Identifier | .PrivateIdentifier | .JSXIdentifier => c.same_name(a, b),
+        .StringLit => c.str_value(a).eq(c.str_value(b)),
+        .NumberLit => c.num_value(a) == c.num_value(b),
+        .BoolLit | .RegExpLit | .BigIntLit | .TemplateElement | .JSXText | .TSKeywordType => same(c.text(a), c.text(b)),
+        _ => true,
+    }
+    if !leaf { return false }
+    let lists = list_slots(x.kind)
+    let from = [x.a, x.b, x.c, x.d]
+    let to = [y.a, y.b, y.c, y.d]
+    for i: u64 in 0..4 {
+        if lists >> i.to_u32() & 1 == 0 {
+            if !mixed_same_tree(c, from[i], to[i]) { return false }
+            continue
+        }
+        let l = c.list(from[i])
+        let r = c.list(to[i])
+        if l.len() != r.len() { return false }
+        for j in 0..l.len() { if !mixed_same_tree(c, l[j], r[j]) { return false } }
+    }
+    c.parens(a) == c.parens(b)
+}
+
+pub fn oxc_branches_sharing_code(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.IfStatement) {
+        let x = c.n(n)
+        if x.c == 0 || c.kind(x.parent) == .IfStatement && c.n(x.parent).c == n { continue }
+        // The branches, as long as every one is a block with something in it and the chain ends in `else`.
+        let bodies: Vec<u32> = []
+        let least = NO
+        let at = n
+        loop {
+            let last = c.kind(at) != .IfStatement
+            let body = if last { at } else { c.n(at).b }
+            let count = if c.kind(body) == .BlockStatement { c.len(c.n(body).a) } else { 0 }
+            if count < least { least = count }
+            if count == 0 { break }
+            bodies.push(body)
+            if last { break }
+            at = c.n(at).c
+        }
+        if least == 0 || bodies.len() == 0 || c.kind(at) == .IfStatement || at == 0 { continue }
+        let first = c.n(bodies[0]).a
+        let starts: u32 = 0
+        while starts < least && branches_sharing_all(c, bodies, c.item(first, starts), starts, false) { starts += 1 }
+        if starts == least { continue }
+        let ends: u32 = 0
+        while ends < least - starts && branches_sharing_all(c, bodies, c.item(first, c.len(first) - 1 - ends), ends, true) { ends += 1 }
+        // Two branches that are the same at the end from their first other statement on have nothing left to tell apart.
+        let differ = false
+        for b in bodies { if c.len(c.n(b).a) - ends > starts { differ = true } }
+        if starts != 0 { branches_sharing_report(c, x, bodies, starts, false, mut out) }
+        if ends != 0 && differ { branches_sharing_report(c, x, bodies, ends, true, mut out) }
+    }
+}
+
+/// Whether every branch has the statement at a place, counted from the start or the end.
+fn branches_sharing_all(c: Cx, bodies: [u32], s: u32, at: u32, from_end: bool) -> bool {
+    for i in 1..bodies.len() {
+        let list = c.n(bodies[i]).a
+        if !mixed_same_tree(c, s, c.item(list, if from_end { c.len(list) - 1 - at } else { at })) { return false }
+    }
+    true
+}
+
+fn branches_sharing_report(c: Cx, x: Node, bodies: [u32], count: u32, from_end: bool, mut out: Out) {
+    let empty = true
+    for b in bodies {
+        let list = c.n(b).a
+        for i in 0..count {
+            if c.kind(c.item(list, if from_end { c.len(list) - 1 - i } else { i })) != .EmptyStatement { empty = false }
+        }
+    }
+    if empty { return }
+    out.span(x.start, x.start + 2, "All `if` blocks contain the same code at the ${if from_end { "end" } else { "start" }}")
+    if count != 1 || !branches_sharing_indented(c, x.start) { return }
+    for b in bodies {
+        let list = c.n(b).a
+        let s = c.n(c.item(list, if from_end { c.len(list) - 1 } else { 0 }))
+        let scope = c.scope_opened(b)
+        if scope == NO { continue }
+        for k in [K.Identifier, K.JSXIdentifier] {
+            let ids = c.all(k)
+            let i = mixed_first_from(c, ids, s.start)
+            while i < ids.len() && c.n(ids[i]).start < s.end {
+                let v = c.var_of(ids[i])
+                if v != NO && c.var(v).scope == scope { return }
+                i += 1
+            }
+        }
+    }
+    out.help("Move the shared code outside the `if` statement to reduce code duplication")
+}
+
+/// Whether a line has only spaces before an offset, and there is something before it at all.
+fn branches_sharing_indented(c: Cx, at: u32) -> bool {
+    if at == 0 { return false }
+    let i = at
+    // A line break right before the statement leaves the line above as the last one.
+    if c.t.src[(i - 1).to_u64()] == '\n' { i -= 1 }
+    while i != 0 && c.t.src[(i - 1).to_u64()] != '\n' {
+        i -= 1
+        if !(c.t.src[i.to_u64()] is ' ' | '\t' | '\r' | 0x0B | 0x0C) { return false }
+    }
+    true
+}
+
+/// A comparison of a value with a number, read with the number on the right.
+@derive(Copy)
+struct NumCompare { op: T, value: u32, num: u32, node: u32 }
+
+fn const_comparisons_of(c: Cx, n: u32) -> Option<NumCompare> {
+    let x = c.n(n)
+    if x.kind != .BinaryExpression || !mixed_is_compare(x.op) { return .None }
+    let l = c.inner(x.a)
+    let r = c.inner(x.b)
+    if c.kind(l) == .NumberLit {
+        let op: T = match x.op { .Lt => .Gt, .Gt => .Lt, .Le => .Ge, _ => .Le }
+        return .Some(NumCompare { op, value: x.b, num: l, node: n })
+    }
+    if c.kind(r) == .NumberLit { .Some(NumCompare { op: x.op, value: x.a, num: r, node: n }) } else { .None }
+}
+
+/// Adds the comparisons joined by `&&`, from left to right.
+fn const_comparisons_all(c: Cx, n: u32, mut found: Vec<NumCompare>) {
+    let at = c.inner(n)
+    let x = c.n(at)
+    if x.kind == .LogicalExpression && x.op == .AmpAmp {
+        const_comparisons_all(c, x.a, mut found)
+        const_comparisons_all(c, x.b, mut found)
+    } else if const_comparisons_of(c, at) is .Some(cmp) { found.push(cmp) }
+}
+
+fn mixed_source(c: Cx, n: u32) -> str {
+    let (from, to) = c.with_parens(n)
+    show(c.src(from, to))
+}
+
+pub fn oxc_const_comparisons(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.LogicalExpression) {
+        let x = c.n(n)
+        if x.op == .QQ { continue }
+        if x.op == .AmpAmp && const_comparisons_of(c, c.inner(x.b)) is .Some(right) { const_comparisons_limits(c, x, right, mut out) }
+        let (from, to) = c.with_parens(x.a)
+        let truth = if x.op == .PipePipe { "true" } else { "false" }
+        if c.same_unwrapped(x.a, x.b) {
+            out.span(from, to, "Both sides of the logical operator are the same")
+            out.help("This logical expression will always evaluate to the same value as the expression itself.")
+            continue
+        }
+        let l = c.inner(x.a)
+        let r = c.inner(x.b)
+        let p = c.n(l)
+        let q = c.n(r)
+        if p.kind == .BinaryExpression && q.kind == .BinaryExpression && mixed_is_equality(p.op) && mixed_is_equality(q.op)
+            && (c.same_unwrapped(p.a, q.a) && c.same_unwrapped(p.b, q.b) || c.same_unwrapped(p.a, q.b) && c.same_unwrapped(p.b, q.a)) {
+            let opposite: T = match p.op { .EqEq => .NotEq, .NotEq => .EqEq, .EqEqEq => .NotEqEq, _ => .EqEqEq }
+            if p.op == q.op {
+                out.span(from, to, "Both sides of the logical operator are equivalent")
+                out.help("This logical expression will always evaluate to the same value as either side.")
+                continue
+            }
+            if q.op == opposite {
+                out.span(from, to, "Unexpected constant comparison")
+                out.help("This logical expression will always evaluate to $truth")
+                continue
+            }
+        }
+        if const_comparisons_negates(c, p, r) || const_comparisons_negates(c, q, l) {
+            out.span(from, to, "Unexpected constant comparison")
+            out.help("This logical expression will always evaluate to $truth")
+        }
+    }
+    for n in c.all(.BinaryExpression) {
+        let x = c.n(n)
+        if !mixed_is_compare(x.op) || !c.same_unwrapped(x.a, x.b) { continue }
+        let truth = x.op is .Le | .Ge
+        let how = match x.op { .Lt => "less then", .Gt => "greater than", _ => "equal to" }
+        out.node(x, "This comparison will always evaluate to $truth")
+        out.help("Because `${mixed_source(c, x.a)}` will ${if truth { "always" } else { "never" }} be $how itself")
+    }
+}
+
+/// Whether an expression is `!other`.
+fn const_comparisons_negates(c: Cx, x: Node, other: u32) -> bool {
+    x.kind == .UnaryExpression && x.op == .Bang && c.parens(x.a) == 0 && !is_ts_wrapper(c.kind(x.a)) && c.same_unwrapped(x.a, other)
+}
+
+/// Compares the last limit in a chain of `&&` with the ones before it.
+fn const_comparisons_limits(c: Cx, x: Node, right: NumCompare, mut out: Out) {
+    let lefts: Vec<NumCompare> = []
+    const_comparisons_all(c, x.a, mut lefts)
+    let r = c.num_value(right.num)
+    for left in lefts {
+        let l = c.num_value(left.num)
+        if l == r && left.op is .Le | .Ge && right.op is .Le | .Ge || !c.same_expr(left.value, right.value) { return }
+        let below = left.op is .Lt | .Le
+        if below == (right.op is .Lt | .Le) {
+            let (from, to) = c.with_parens(x.b)
+            let lhs = c.show(left.node)
+            let rhs = show(c.src(from, to))
+            let useless = if l == r { left.op is .Le | .Ge } else { below == (l > r) }
+            if useless {
+                out.span(from, to, "Left-hand side of `&&` operator has no effect.")
+                out.help("if `$rhs` evaluates to true, `$lhs` will always evaluate to true as well")
+            } else {
+                out.node(c.n(left.node), "Right-hand side of `&&` operator has no effect.")
+                out.help("if `$lhs` evaluates to true, `$rhs` will always evaluate to true as well")
+            }
+        } else if l == r || below == (l < r) {
+            let value = mixed_source(c, left.value)
+            let lhs = c.show(left.num)
+            let rhs = c.show(right.num)
+            out.node(c.n(left.node), "Unexpected constant comparison")
+            out.help(if l == r { "`$value` cannot simultaneously be greater than and less than `$lhs`" } else {
+                let sign = if l < r { "<" } else { ">" }
+                "since `$lhs` $sign `$rhs`, the expression evaluates to false for any value of `$value`"
+            })
+        }
+    }
+}
+
+pub fn oxc_no_accumulating_spread(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.SpreadElement) {
+        let id = c.n(n).a
+        if !mixed_plain(c, id, .Identifier) { continue }
+        let v = c.var_of(id)
+        if v == NO || c.defs(v).len() == 0 { continue }
+        let d = c.def(c.defs(v)[0])
+        if d.kind == .Parameter { no_accumulating_spread_reduce(c, n, d, mut out) } else if c.kind(d.node) == .VariableDeclarator { no_accumulating_spread_loop(c, n, v, d.node, mut out) }
+    }
+}
+
+fn no_accumulating_spread_reduce(c: Cx, spread: u32, d: Def, mut out: Out) {
+    let f = d.node
+    if !is_function(c.kind(f)) || c.fn_around(spread) != f || mixed_first_param(c, f) != d.name { return }
+    let (from, _) = mixed_params(c, f)
+    let count = c.len(c.n(f).b) - from
+    if count < 2 || count > 4 { return }
+    let at = c.up(f)
+    while at != 0 {
+        if c.kind(at) == .CallExpression && mixed_method_call(c, at, ["reduce", "reduceRight"], 1, 2) {
+            let args = c.n(at).b
+            let start = if c.len(args) == 2 { c.kind(c.inner(c.item(args, 1))) } else { K.None }
+            out.node(c.n(spread), "Do not spread accumulators in Array.prototype.reduce()")
+            out.help(match start {
+                .ObjectExpression => "It looks like you're spreading an `Object`. Consider using the `Object.assign` or assignment operators to mutate the accumulator instead.",
+                .ArrayExpression => "To append items, use `Array.prototype.push()`. Return the accumulator, not the new length.",
+                _ => "Consider using `Object.assign()` or `Array.prototype.push()` to mutate the accumulator instead.",
+            })
+            return
+        }
+        at = c.up(at)
+    }
+}
+
+fn no_accumulating_spread_loop(c: Cx, spread: u32, v: u32, declarator: u32, mut out: Out) {
+    let declaration = c.n(c.up(declarator))
+    if declaration.kind != .VariableDeclaration || declaration.flags & LET == 0 { return }
+    let value: u32 = 0
+    for r in c.refs(v) {
+        let x = c.ref_at(r)
+        if x.flags & WRITE == 0 || x.flags & INIT != 0 { continue }
+        let assign = c.n(c.up(x.ident))
+        if assign.kind == .AssignmentExpression && assign.a == x.ident { value = c.inner(assign.b) }
+        break
+    }
+    let y = c.n(value)
+    let s = c.n(spread)
+    if !(y.kind is .ArrayExpression | .ObjectExpression) || y.start > s.start || y.end < s.end { return }
+    let at = c.up(spread)
+    while at != 0 {
+        let x = c.n(at)
+        at = x.parent
+        if !is_loop(x.kind) || x.start <= declaration.start && x.end >= declaration.end { continue }
+        let id = c.n(declarator).a
+        let note = if c.kind(id) == .Identifier { c.n(id).a } else { c.n(id).b }
+        out.span(c.n(id).start, if note == 0 { c.n(id).end } else { c.tok(c.before(note)).end }, "Do not spread accumulators in loops")
+        out.help(if y.kind == .ArrayExpression { "Consider using `Array.prototype.push()` to mutate the accumulator instead." } else { "Consider using `Object.assign()` to mutate the accumulator instead." })
+        return
+    }
+}
+
+pub fn oxc_no_async_endpoint_handlers(c: Cx, o: Opts, mut out: Out) {
+    let allowed = o.names("allowedNames")
+    for n in c.all(.CallExpression) {
+        let x = c.n(n)
+        if c.len(x.b) == 0 || !mixed_plain(c, x.a, .MemberExpression) { continue }
+        let routes: [str; 9] = ["all", "delete", "get", "head", "options", "patch", "post", "put", "use"]
+        if mixed_prop_at(c, x.a, routes) == 9 { continue }
+        let path = c.item(x.b, 0)
+        if c.kind(path) == .SpreadElement { continue }
+        let route: Option<Vec<u8>> = .None
+        let from: u32 = 0
+        if c.parens(path) == 0 && c.kind(path) is .StringLit | .TemplateLiteral {
+            route = c.static_str(path)
+            if c.kind(path) == .TemplateLiteral && route is .None { continue }
+            from = 1
+        }
+        for i in from..c.len(x.b) {
+            let arg = c.item(x.b, i)
+            if c.kind(arg) == .SpreadElement { continue }
+            let f = no_async_endpoint_handler(c, c.inner(arg))
+            if f == 0 || c.n(f).flags & ASYNC == 0 { continue }
+            let name = c.n(f).a
+            if name != 0 && c.kind(f) != .ArrowFunctionExpression && one_of(c.name(name), allowed) { continue }
+            let text = if route is .Some(r) { "Express endpoint handler for `${show(r)}` should not be `async`." } else { "Express endpoint handler should not be `async`." }
+            out.span(c.n(f).start, c.n(f).start + 5, text)
+            out.help("Wrap the async handler and forward errors to `next()` (e.g. `(req, res, next) => Promise.resolve(handler(req, res, next)).catch(next)`).\nExpress does not automatically handle rejected promises from async handlers, which results in unhandled promise rejections and server crashes.")
+        }
+    }
+}
+
+/// The function an argument is, also by name, or 0.
+fn no_async_endpoint_handler(c: Cx, arg: u32) -> u32 {
+    let at = arg
+    let seen: Vec<u32> = []
+    while c.kind(at) == .Identifier {
+        for s in seen { if s == at { return 0 } }
+        seen.push(at)
+        let d = mixed_decl(c, at)
+        let x = c.n(d)
+        if x.kind is .FunctionDeclaration | .FunctionExpression | .TSDeclareFunction {
+            // A parameter's declaring node is its function, but what it holds isn't known.
+            return if c.def(c.defs(c.var_of(at))[0]).kind == .FunctionName { d } else { 0 }
+        }
+        if x.kind != .VariableDeclarator || x.b == 0 || c.parens(x.b) != 0 { return 0 }
+        if c.kind(x.b) == .Identifier && c.kind(x.a) == .Identifier && c.same_name(x.a, x.b) { return 0 }
+        at = x.b
+    }
+    if c.kind(at) is .FunctionExpression | .ArrowFunctionExpression && no_async_endpoint_params(c, at) { at } else { 0 }
+}
+
+/// Whether a function takes a request, a response and `next`, or an error before them.
+fn no_async_endpoint_params(c: Cx, f: u32) -> bool {
+    let (from, to) = mixed_params(c, f)
+    let list = c.n(f).b
+    if to != c.len(list) || to == from || to - from > 4 { return false }
+    // What each parameter may be: 1 for a request, 2 a response, 4 `next`, 8 an error.
+    let kinds: Vec<u32> = []
+    for i in from..to {
+        let id = mixed_param_id(c, c.item(list, i))
+        if id == 0 { return false }
+        let at = mixed_name_at(c, id, ["r", "req", "request", "s", "res", "response", "n", "next", "e", "err", "error", "exception"])
+        kinds.push(if at < 3 { 1 } else if at < 6 { 2 } else if at < 8 { 4 } else if at < 12 { 8 } else { 0 })
+    }
+    match kinds.len() {
+        1 => kinds[0] == 1,
+        2 => kinds[0] == 1 && kinds[1] == 2,
+        3 => kinds[0] == 1 && kinds[1] == 2 && kinds[2] == 4 || kinds[0] == 8 && kinds[1] == 1 && kinds[2] == 2,
+        _ => kinds[0] == 8 && kinds[1] == 1 && kinds[2] == 2 && kinds[3] == 4,
+    }
+}
+
+pub fn oxc_no_this_in_exported_function(c: Cx, _o: Opts, mut out: Out) {
+    if c.all(.ThisExpression).len() == 0 && c.all(.JSXIdentifier).len() == 0 { return }
+    for k in [K.ExportNamedDeclaration, K.ExportDefaultDeclaration] {
+        for n in c.all(k) { if c.kind(c.n(n).a) == .FunctionDeclaration { no_this_in_exported_report(c, c.n(n).a, mut out) } }
+    }
+    for n in c.all(.ExportSpecifier) {
+        let x = c.n(n)
+        if c.n(x.parent).c != 0 || c.kind(x.a) != .Identifier { continue }
+        let d = mixed_decl(c, x.a)
+        if c.kind(d) == .FunctionDeclaration { no_this_in_exported_report(c, d, mut out) } else if c.kind(d) == .VariableDeclarator && mixed_plain(c, c.n(d).b, .FunctionExpression) { no_this_in_exported_report(c, c.n(d).b, mut out) }
+    }
+}
+
+/// Reports each `this` in a function's body that means the function's own.
+fn no_this_in_exported_report(c: Cx, f: u32, mut out: Out) {
+    let body = c.n(c.n(f).c)
+    for k in [K.ThisExpression, K.JSXIdentifier] {
+        let all = c.all(k)
+        let i = mixed_first_from(c, all, body.start)
+        while i < all.len() && c.n(all[i]).start < body.end {
+            let n = all[i]
+            i += 1
+            if k == .JSXIdentifier && !(same(c.text(n), "this") && mixed_is_jsx_root(c, n)) || !no_this_in_exported_own(c, n, f) { continue }
+            out.node(c.n(n), "`this` should not be used in exported functions")
+            out.help("Remove `this` or convert to a non-exported function. In bundlers, `this` becomes `undefined` in exported functions.")
+        }
+    }
+}
+
+/// Whether a JSX name is what an element's name starts with.
+fn mixed_is_jsx_root(c: Cx, n: u32) -> bool {
+    let at = n
+    while c.kind(c.up(at)) == .JSXMemberExpression {
+        if c.n(c.up(at)).a != at { return false }
+        at = c.up(at)
+    }
+    c.kind(c.up(at)) is .JSXOpeningElement | .JSXClosingElement && c.n(c.up(at)).a == at
+}
+
+fn no_this_in_exported_own(c: Cx, n: u32, f: u32) -> bool {
+    let at = n
+    loop {
+        let up = c.up(at)
+        if up == f { return true }
+        let x = c.n(up)
+        if up == 0 || x.kind is .FunctionDeclaration | .FunctionExpression | .StaticBlock || x.kind == .PropertyDefinition && x.a != at { return false }
+        at = up
+    }
+}
+
+pub fn oxc_only_used_in_recursion(c: Cx, _o: Opts, mut out: Out) {
+    for k in [K.FunctionDeclaration, K.FunctionExpression, K.ArrowFunctionExpression] {
+        for f in c.all(k) {
+            let x = c.n(f)
+            let (from, to) = mixed_params(c, f)
+            if from == to || x.flags & DECLARE != 0 { continue }
+            let own = if k == .ArrowFunctionExpression || x.a == 0 { NO } else { mixed_declared_as(c, f, x.a) }
+            if c.kind(x.parent) == .VariableDeclarator && c.kind(c.n(x.parent).a) == .Identifier { own = mixed_declared_as(c, x.parent, c.n(x.parent).a) }
+            if own == NO || only_used_reassigned(c, own) { continue }
+            for i in from..to {
+                let p = c.item(x.b, i)
+                let id = mixed_param_id(c, p)
+                if id != 0 {
+                    if only_used_in_calls(c, mixed_declared_as(c, f, id), id, i - from, own) { only_used_report(c.n(id).start, c.tok(c.first(id)).end, show(c.name(id)), mut out) }
+                    continue
+                }
+                if c.kind(p) == .TSParameterProperty { p = c.n(p).a }
+                if c.kind(p) == .AssignmentPattern { p = c.n(p).a }
+                if c.kind(p) != .ObjectPattern { continue }
+                for prop in c.list(c.n(p).a) {
+                    let y = c.n(prop)
+                    if y.kind != .Property || c.kind(y.a) == .BoolLit { continue }
+                    let value = mixed_param_id(c, y.b)
+                    if value == 0 { continue }
+                    let .Some(name) = c.static_name(prop) else { continue }
+                    if only_used_in_attributes(c, mixed_declared_as(c, f, value), name, own) { only_used_report(y.start, y.end, show(name), mut out) }
+                }
+            }
+        }
+    }
+}
+
+fn only_used_report(start: u32, end: u32, name: str, mut out: Out) {
+    out.span(start, end, "Parameter `$name` is only used in recursive calls")
+    out.help("Remove the argument and its usage. Alternatively, use the argument in the function body.")
+}
+
+/// Whether a function's name is assigned again.
+fn only_used_reassigned(c: Cx, own: u32) -> bool {
+    for r in c.refs(own) {
+        let x = c.ref_at(r)
+        let up = c.n(c.up(x.ident))
+        if x.flags & INIT == 0 && up.kind == .AssignmentExpression && up.a == x.ident { return true }
+    }
+    false
+}
+
+/// Whether a parameter is only passed on to the same function.
+fn only_used_in_calls(c: Cx, v: u32, id: u32, index: u32, own: u32) -> bool {
+    if v == NO { return false }
+    let used = false
+    for r in c.refs(v) {
+        let x = c.ref_at(r)
+        if x.flags & INIT != 0 { continue }
+        used = true
+        let call = c.n(c.up(x.ident))
+        if call.kind != .CallExpression || c.len(call.b) <= index || c.parens(x.ident) != 0 { return false }
+        let arg = c.item(call.b, index)
+        if mixed_plain(c, arg, .Identifier) && !c.same_name(arg, id) { return false }
+        if !mixed_plain(c, call.a, .Identifier) || c.var_of(call.a) != own { return false }
+    }
+    used
+}
+
+/// Whether a component's property is only passed on to the same component under the same name.
+fn only_used_in_attributes(c: Cx, v: u32, name: [u8], own: u32) -> bool {
+    if v == NO { return false }
+    let used = false
+    for r in c.refs(v) {
+        let x = c.ref_at(r)
+        if x.flags & INIT != 0 { continue }
+        used = true
+        if c.kind(c.up(x.ident)) != .JSXExpressionContainer || c.parens(x.ident) != 0 { return false }
+        let attr = c.up(x.ident)
+        while attr != 0 && c.kind(attr) != .JSXAttribute { attr = c.up(attr) }
+        if attr == 0 || c.kind(c.n(attr).a) != .JSXIdentifier || !same(c.attr_name(attr), name) { return false }
+        // The element nearest to the value, which may stand in a child of the attribute's own.
+        let open = c.up(x.ident)
+        while open != 0 && c.kind(open) != .JSXOpeningElement { open = c.up(open) }
+        let root = c.n(open).a
+        while c.kind(root) == .JSXMemberExpression { root = c.n(root).a }
+        if c.kind(root) != .JSXIdentifier || c.var_of(root) != own { return false }
+    }
+    used
+}
+
+pub fn oxc_no_map_spread(c: Cx, o: Opts, mut out: Out) {
+    let rereads = o.flag("ignoreRereads", true)
+    let args = o.flag("ignoreArgs", true)
+    for n in c.all(.CallExpression) {
+        if !mixed_method_call(c, n, ["map", "flatMap"], 1, 1) { continue }
+        let x = c.n(n)
+        let f = c.inner(c.item(x.b, 0))
+        if !(c.kind(f) is .FunctionExpression | .ArrowFunctionExpression) { continue }
+        let spreads: Vec<u32> = []
+        let body = c.n(c.n(f).c)
+        let busy: Vec<u32> = []
+        if body.kind != .BlockStatement { no_map_spread_returned(c, c.n(f).c, f, mut busy, mut spreads) } else {
+            let returns = c.all(.ReturnStatement)
+            let i = mixed_first_from(c, returns, body.start)
+            while i < returns.len() && c.n(returns[i]).start < body.end {
+                if c.n(returns[i]).a != 0 && no_map_spread_reaches(c, returns[i], f) { no_map_spread_returned(c, c.n(returns[i]).a, f, mut busy, mut spreads) }
+                i += 1
+            }
+        }
+        if spreads.len() == 0 || no_map_spread_ignored(c, x, rereads, args) { continue }
+        let site = x.a
+        if c.parens(site) == 0 {
+            if c.kind(site) == .MemberExpression { site = c.n(site).b } else { site = c.skip_chain(site) }
+        }
+        let (from, to) = c.with_parens(site)
+        for s in spreads {
+            if c.kind(s) == .ObjectExpression {
+                out.span(from, to, "Spreading to modify object properties in `map` calls is inefficient")
+                out.help("If in-place mutation is acceptable, use `Object.assign` or direct property assignment instead of spreading")
+            } else {
+                out.span(from, to, "Spreading to modify array elements in `map` calls is inefficient")
+                out.help("If in-place mutation is acceptable, use `push` (or `concat` when semantics match) instead of spreading")
+            }
+        }
+    }
+}
+
+/// Whether only statements and declarations stand between a `return` and the callback around it.
+fn no_map_spread_reaches(c: Cx, n: u32, f: u32) -> bool {
+    let at = c.up(n)
+    while at != f {
+        let k = c.kind(at)
+        let ok = is_statement(k) || k is .SwitchCase | .CatchClause | .FunctionDeclaration | .ClassDeclaration | .ClassBody | .MethodDefinition
+            || k == .FunctionExpression && c.kind(c.up(at)) == .MethodDefinition
+        if !ok || at == 0 { return false }
+        at = c.up(at)
+    }
+    true
+}
+
+/// Adds the literals with spreads a returned value may be, through the callback's own variables.
+fn no_map_spread_returned(c: Cx, n: u32, f: u32, mut busy: Vec<u32>, mut found: Vec<u32>) {
+    let at = c.inner(n)
+    let x = c.n(at)
+    match x.kind {
+        .ObjectExpression | .ArrayExpression => {
+            for item in c.list(x.a) { if c.kind(item) == .SpreadElement { found.push(at); break } }
+        },
+        .ConditionalExpression => {
+            no_map_spread_returned(c, x.b, f, mut busy, mut found)
+            no_map_spread_returned(c, x.c, f, mut busy, mut found)
+        },
+        .LogicalExpression => {
+            no_map_spread_returned(c, x.a, f, mut busy, mut found)
+            no_map_spread_returned(c, x.b, f, mut busy, mut found)
+        },
+        .SequenceExpression => no_map_spread_returned(c, c.item(x.a, c.len(x.a) - 1), f, mut busy, mut found),
+        .Identifier => {
+            let d = mixed_decl(c, at)
+            let v = c.var_of(at)
+            if c.kind(d) != .VariableDeclarator || !c.inside(d, f) || c.scope_of(f) == NO { return }
+            // `var` in a nested block still belongs to the callback, but a name from around it doesn't.
+            let s = c.var(v).scope
+            while s != 0 && s != c.scope_opened(f) { s = c.s.scopes[s.to_u64()].up }
+            if s == 0 { return }
+            for b in busy { if b == d { return } }
+            busy.push(d)
+            no_map_spread_pattern(c, c.n(d).a, f, mut busy, mut found)
+            if c.n(d).b != 0 { no_map_spread_returned(c, c.n(d).b, f, mut busy, mut found) }
+            let _ = (try busy.pop()).ok()
+        },
+        _ => (),
+    }
+}
+
+/// Looks through a pattern's default values and computed keys.
+fn no_map_spread_pattern(c: Cx, n: u32, f: u32, mut busy: Vec<u32>, mut found: Vec<u32>) {
+    let x = c.n(n)
+    match x.kind {
+        .ArrayPattern | .ObjectPattern => { for item in c.list(x.a) { no_map_spread_pattern(c, item, f, mut busy, mut found) } },
+        .Property => {
+            if x.flags & COMPUTED != 0 { no_map_spread_returned(c, x.a, f, mut busy, mut found) }
+            no_map_spread_pattern(c, x.b, f, mut busy, mut found)
+        },
+        .AssignmentPattern => {
+            no_map_spread_pattern(c, x.a, f, mut busy, mut found)
+            no_map_spread_returned(c, x.b, f, mut busy, mut found)
+        },
+        .RestElement => no_map_spread_pattern(c, x.a, f, mut busy, mut found),
+        _ => (),
+    }
+}
+
+/// Whether the mapped array is one whose items are better left alone: read again later, or a parameter.
+fn no_map_spread_ignored(c: Cx, call: Node, rereads: bool, args: bool) -> bool {
+    let at = call.a
+    while mixed_plain(c, at, .MemberExpression) { at = c.n(at).a }
+    if c.parens(at) != 0 { return false }
+    if c.kind(at) == .ThisExpression { return true }
+    let v = if c.kind(at) == .Identifier { c.var_of(at) } else { NO }
+    if v == NO { return false }
+    if mixed_name_at(c, at, ["map", "flatMap"]) < 2 { return true }
+    let defs = c.defs(v)
+    if args && defs.len() != 0 && c.def(defs[0]).kind == .Parameter {
+        let up = c.up(c.def(defs[0]).name)
+        if !(c.kind(up) == .RestElement && is_function(c.kind(c.up(up)))) { return true }
+    }
+    if !rereads { return false }
+    for r in c.refs(v) {
+        let x = c.ref_at(r)
+        if x.ident != at && x.flags & READ != 0 && x.flags & VALUE_REF != 0 && c.n(x.ident).end > call.end { return true }
+    }
+    false
+}

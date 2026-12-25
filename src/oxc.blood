@@ -46,8 +46,9 @@ pub fn Cx.parens(c: Cx, n: u32) -> u32 {
     }
     if pairs == 0 { return 0 }
     let owned = match p.kind {
-        .CallExpression | .NewExpression => p.a != n,
-        .ImportExpression => true,
+        // The outer pair is the argument list's when it ends the call; `f((a), b)` has none of that.
+        .CallExpression | .NewExpression => p.a != n && c.tok(right - 1).end == p.end,
+        .ImportExpression => c.tok(right - 1).end == p.end,
         .IfStatement | .WhileStatement | .SwitchStatement | .WithStatement => p.a == n,
         .DoWhileStatement => p.b == n,
         // The pair belongs to the chain around the expression, or is a parameter list.
@@ -202,3 +203,45 @@ pub const HTML_TAGS: [str; 149] = [
     "summary", "sup", "svg", "table", "tbody", "td", "template", "textarea", "tfoot", "th", "thead", "time", "title",
     "tr", "track", "tt", "u", "ul", "var", "video", "wbr", "xmp",
 ]
+
+/// A snippet as oxlint quotes it in advice, cut after 256 characters.
+fn advice_snippet(b: [u8]) -> str {
+    if b.len() <= 256 { return show(b) }
+    let end: u64 = 0
+    let count: u64 = 0
+    while end < b.len() && count < 256 {
+        end += 1
+        while end < b.len() && b[end] & 0xC0 == 0x80 { end += 1 }
+        count += 1
+    }
+    "${show(b[..end])}..."
+}
+
+/// Gives the latest report the advice oxlint makes up from a replacement when its rule gives none.
+pub fn Out.replace_help(mut o: Out, c: Cx, start: u32, end: u32, text: str) {
+    let was = advice_snippet(c.src(start, end))
+    o.help(if text.is_empty() { "Remove `$was`." } else { "Replace `$was` with `${advice_snippet(text)}`." })
+}
+
+/// Gives the latest report a fix that replaces a range, and the advice that comes with it.
+pub fn Out.replace(mut o: Out, c: Cx, start: u32, end: u32, text: str) {
+    o.replace_help(c, start, end, text)
+    o.fix(start, end, text)
+}
+
+/// A string value as text, with halves of surrogate pairs written as `\ud800`, which is how oxlint prints them.
+pub fn show_js(b: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(b.len() + 8)
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == 0xED && i + 2 < b.len() && b[i + 1] >= 0xA0 {
+            out.push_str(r"\u")
+            out.push_hex((0xD000 | (b[i + 1] & 0x3F).to_u64() << 6 | (b[i + 2] & 0x3F).to_u64()), 4, .Lower)
+            i += 3
+        } else {
+            out.push_byte(b[i])
+            i += 1
+        }
+    }
+    show(out.view_of())
+}

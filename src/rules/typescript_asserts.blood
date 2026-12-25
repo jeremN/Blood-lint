@@ -1,0 +1,555 @@
+/// Rules from oxlint's typescript plugin about assertions, annotations and names of types.
+namespace bloodlint
+
+/// A node's parent, or 0 when parentheses stand between them.
+pub fn Cx.ts_up(c: Cx, n: u32) -> u32 { if c.parens(n) == 0 { c.up(n) } else { 0 } }
+
+/// Whether a type is this keyword.
+pub fn Cx.ts_is_keyword(c: Cx, n: u32, word: str) -> bool { c.kind(n) == .TSKeywordType && c.text(n).eq(word) }
+
+/// Text without its white space.
+pub fn ts_squeezed(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        let space = note_space(b, i)
+        if space == 0 {
+            out.push(b[i])
+            i += 1
+        } else { i += space }
+    }
+    out
+}
+
+/// How deep in an expression's right edge a `!` ends it, or `NO`.
+priv fn bang_depth(c: Cx, n: u32) -> u32 {
+    let at = n
+    let depth: u32 = 0
+    while at != 0 && c.parens(at) == 0 {
+        let x = c.n(at)
+        match x.kind {
+            .TSNonNullExpression => return depth,
+            .ChainExpression => return if c.kind(x.a) == .TSNonNullExpression { depth } else { NO },
+            .BinaryExpression | .AssignmentExpression => { at = x.b },
+            .UnaryExpression => { at = x.a },
+            _ => return NO,
+        }
+        depth += 1
+    }
+    NO
+}
+
+pub fn typescript_no_confusing_non_null_assertion(c: Cx, _o: Opts, mut out: Out) {
+    if !c.opts.ts || c.all(.TSNonNullExpression).len() == 0 { return }
+    for n in c.all(.BinaryExpression) {
+        let x = c.n(n)
+        if !(x.op is .EqEq | .EqEqEq | .In | .Instanceof) { continue }
+        let depth = bang_depth(c, x.a)
+        if depth == NO { continue }
+        let op = op_text(x.op)
+        if x.op is .In | .Instanceof {
+            out.node(x, "Confusing combination of non-null assertion and `$op` operator like `a! $op b`, which might be misinterpreted as `!(a $op b)`.")
+            out.help("Remove the `!`, or wrap the left-hand side in parentheses.")
+            continue
+        }
+        out.node(x, "Confusing combinations of non-null assertion and equal test like `a! $op b`, which looks very similar to not equal `a !$op b`.")
+        out.help(if depth == 0 { "Remove the `!`, or prefix the `=` with it." } else { "Wrap left-hand side in parentheses to avoid putting non-null assertion `!` and `=` together." })
+    }
+    for n in c.all(.AssignmentExpression) {
+        let x = c.n(n)
+        if x.op != .Eq || c.kind(x.a) != .TSNonNullExpression { continue }
+        out.node(x, "Confusing combinations of non-null assertion and assignment like `a! = b`, which looks very similar to not equal `a != b`.")
+        out.help("Remove the `!`, or wrap the left-hand side in parentheses.")
+    }
+}
+
+pub fn typescript_no_extra_non_null_assertion(c: Cx, _o: Opts, mut out: Out) {
+    if !c.opts.ts { return }
+    for n in c.all(.TSNonNullExpression) {
+        let x = c.n(n)
+        let p = c.n(x.parent)
+        if !(p.kind == .TSNonNullExpression || p.kind is .MemberExpression | .CallExpression && p.flags & OPTIONAL != 0 && p.a == n) { continue }
+        out.span(x.end - 1, x.end, "extra non-null assertion")
+        out.help("Remove the redundant non-null assertion operator (`!`).")
+        out.fix(x.end - 1, x.end, "")
+    }
+}
+
+/// Whether a variable may have been given a value before an offset.
+priv fn assigned_before(c: Cx, v: u32, end: u32) -> bool {
+    for r in c.refs(v) {
+        let x = c.ref_at(r)
+        if x.flags & WRITE != 0 && x.flags & INIT == 0 && c.n(x.ident).end < end { return true }
+    }
+    let d = c.n(c.def(c.defs(v)[0]).node)
+    d.kind == .VariableDeclarator && (d.flags & DEFINITE != 0 || d.b != 0)
+}
+
+pub fn typescript_no_non_null_asserted_nullish_coalescing(c: Cx, _o: Opts, mut out: Out) {
+    if !c.opts.ts || c.all(.TSNonNullExpression).len() == 0 { return }
+    for n in c.all(.LogicalExpression) {
+        let x = c.n(n)
+        if x.op != .QQ || c.kind(x.a) != .TSNonNullExpression || c.parens(x.a) != 0 { continue }
+        let id = c.n(x.a).a
+        if c.kind(id) == .Identifier {
+            // Only variables of the very scope the expression is in can still be unassigned.
+            let sym = c.sym(c.name(id))
+            let v = if sym == 0 { NO } else { c.var_in(c.scope_of(n), sym) }
+            if v != NO && c.defs(v).len() > 0 && !assigned_before(c, v, x.end) { continue }
+        }
+        out.node(c.n(x.a), "'Disallow non-null assertions in the left operand of a nullish coalescing operator")
+        out.help("The nullish coalescing operator is designed to handle undefined and null - using a non-null assertion is not needed.")
+    }
+}
+
+pub fn typescript_no_non_null_asserted_optional_chain(c: Cx, _o: Opts, mut out: Out) {
+    if !c.opts.ts || c.all(.ChainExpression).len() == 0 { return }
+    for n in c.all(.TSNonNullExpression) {
+        let x = c.n(n)
+        if c.kind(x.a) == .ChainExpression {
+            out.node(c.n(x.a), "Optional chain expressions can return undefined by design: using a non-null assertion is unsafe and wrong.")
+        } else if c.kind(x.parent) == .ChainExpression {
+            let (from, to) = c.with_parens(x.a)
+            out.span(from, to, "Optional chain expressions can return undefined by design: using a non-null assertion is unsafe and wrong.")
+        } else { continue }
+        out.help("Remove the non-null assertion.")
+    }
+}
+
+pub fn typescript_no_non_null_assertion(c: Cx, _o: Opts, mut out: Out) {
+    if !c.opts.ts { return }
+    for n in c.all(.TSNonNullExpression) {
+        out.node(c.n(n), "Forbidden non-null assertion.")
+        if c.kind(c.ts_up(n)) != .MemberExpression { continue }
+        out.help("Consider using the optional chain operator `?.` instead. `x!.y` is equivalent to `x.y` at runtime and will throw if `x` is `null` or `undefined`, but `x?.y` will return `undefined`.")
+    }
+}
+
+/// Whether a rest parameter, not a rest element of a pattern, is around a node.
+priv fn in_rest_parameter(c: Cx, n: u32) -> bool {
+    let at = n
+    while at != 0 {
+        if c.kind(at) == .RestElement && !(c.kind(c.up(at)) is .ArrayPattern | .ObjectPattern) { return true }
+        at = c.up(at)
+    }
+    false
+}
+
+pub fn typescript_no_explicit_any(c: Cx, o: Opts, mut out: Out) {
+    if !c.opts.ts { return }
+    let fix = o.flag("fixToUnknown", false)
+    let rest = o.flag("ignoreRestArgs", false)
+    for n in c.all(.TSKeywordType) {
+        if !same(c.text(n), "any") || rest && in_rest_parameter(c, n) { continue }
+        let x = c.n(n)
+        out.node(x, "Unexpected `any`. Specify a different type.")
+        out.help("Use `unknown` instead, this will force you to explicitly, and safely, assert the type is correct.")
+        if !fix { continue }
+        let up = c.ts_up(n)
+        let bare = c.kind(up) == .TSTypeAnnotation && c.kind(c.up(up)) == .RestElement && in_rest_parameter(c, c.up(up))
+        out.fix(x.start, x.end, if bare { "unknown[]" } else { "unknown" })
+    }
+}
+
+/// Whether an expression calls a function of this name, under any TypeScript wrappers of the name.
+priv fn Cx.ts_calls(c: Cx, call: u32, name: str) -> bool {
+    let x = c.n(call)
+    if x.kind != .CallExpression { return false }
+    let f = c.inner(x.a)
+    c.kind(f) == .Identifier && c.is_id(f, name)
+}
+
+/// Whether an expression is an optional call of a function of this name.
+priv fn Cx.ts_chain_calls(c: Cx, n: u32, name: str) -> bool {
+    c.kind(n) == .ChainExpression && c.parens(n) == 0 && c.ts_calls(c.n(n).a, name)
+}
+
+/// What a sign stands before, or the expression itself, without wrappers.
+priv fn Cx.ts_unsigned(c: Cx, n: u32) -> u32 {
+    let at = c.inner(n)
+    if c.kind(at) == .UnaryExpression && c.n(at).op is .Plus | .Minus { c.inner(c.n(at).a) } else { at }
+}
+
+/// Whether an expression plainly has the primitive type of this name.
+priv fn is_plain_value(c: Cx, init: u32, type: str) -> bool {
+    match type {
+        "string" => {
+            if c.ts_chain_calls(init, "String") { return true }
+            c.parens(init) == 0 && (c.kind(init) is .StringLit | .TemplateLiteral || c.ts_calls(init, "String"))
+        },
+        "number" => {
+            let n = c.ts_unsigned(init)
+            c.kind(n) == .NumberLit || c.ts_calls(c.skip_chain(n), "Number") || c.kind(n) == .Identifier && (c.is_id(n, "Infinity") || c.is_id(n, "NaN"))
+        },
+        "bigint" => {
+            let n = c.ts_unsigned(init)
+            c.kind(n) == .BigIntLit || c.ts_calls(c.skip_chain(n), "BigInt")
+        },
+        "boolean" => {
+            let n = c.inner(init)
+            c.ts_chain_calls(init, "Boolean") || c.kind(n) == .BoolLit || c.ts_calls(n, "Boolean") || c.kind(n) == .UnaryExpression && c.n(n).op == .Bang
+        },
+        "symbol" => c.ts_chain_calls(init, "Symbol") || c.ts_calls(c.inner(init), "Symbol"),
+        "null" => c.kind(c.inner(init)) == .NullLit,
+        "undefined" => {
+            let n = c.inner(init)
+            c.kind(n) == .Identifier && c.is_id(n, "undefined") || c.kind(n) == .UnaryExpression && c.n(n).op == .Void
+        },
+        _ => false,
+    }
+}
+
+/// Reports an annotation that says what its initializer already shows.
+priv fn check_inferrable(c: Cx, note: u32, init: u32, mut out: Out) {
+    if note == 0 || init == 0 { return }
+    let t = c.n(note).a
+    if c.parens(t) != 0 { return }
+    let x = c.n(t)
+    let plain = match x.kind {
+        .TSKeywordType => is_plain_value(c, init, show(c.text(t))),
+        .TSLiteralType => match c.kind(x.a) {
+            .BoolLit => is_plain_value(c, init, "boolean"),
+            .NumberLit => is_plain_value(c, init, "number"),
+            .BigIntLit => is_plain_value(c, init, "bigint"),
+            .StringLit => is_plain_value(c, init, "string"),
+            _ => false,
+        },
+        .TSTypeReference => {
+            if c.kind(x.a) != .Identifier || !c.is_id(x.a, "RegExp") { return }
+            let n = c.inner(init)
+            c.ts_chain_calls(init, "RegExp") || c.kind(n) == .RegExpLit
+                || c.kind(n) is .NewExpression | .CallExpression && c.kind(c.inner(c.n(n).a)) == .Identifier && c.is_id(c.inner(c.n(n).a), "RegExp")
+        },
+        _ => false,
+    }
+    if !plain { return }
+    out.node(c.n(note), "Type can be trivially inferred from the initializer")
+    out.help("Remove the type annotation")
+}
+
+pub fn typescript_no_inferrable_types(c: Cx, o: Opts, mut out: Out) {
+    if c.all(.TSTypeAnnotation).len() == 0 { return }
+    for n in c.all(.VariableDeclarator) { check_inferrable(c, c.ts_type_of(c.n(n).a), c.n(n).b, mut out) }
+    if !o.flag("ignoreParameters", false) {
+        for n in c.all(.AssignmentPattern) {
+            let x = c.n(n)
+            // Defaults inside patterns have no annotation of their own.
+            check_inferrable(c, c.ts_type_of(x.a), x.b, mut out)
+        }
+    }
+    if o.flag("ignoreProperties", false) { return }
+    for n in c.all(.PropertyDefinition) {
+        let x = c.n(n)
+        if x.flags & (READONLY | OPTIONAL) == 0 { check_inferrable(c, x.c, x.b, mut out) }
+    }
+    for n in c.all(.AccessorProperty) { check_inferrable(c, c.n(n).c, c.n(n).b, mut out) }
+}
+
+pub fn typescript_no_this_alias(c: Cx, o: Opts, mut out: Out) {
+    if !c.opts.ts { return }
+    let patterns = o.flag("allowDestructuring", true)
+    let names = o.names(if o.has("allowNames") { "allowNames" } else { "allowedNames" })
+    for n in c.all(.ThisExpression) {
+        let p = c.n(c.up(n))
+        if !(p.kind is .VariableDeclarator | .AssignmentExpression) || p.b != n || c.parens(n) != 0 { continue }
+        if c.kind(p.a) is .ArrayPattern | .ObjectPattern {
+            if patterns { continue }
+            out.span(c.n(p.a).start, c.ts_binding_end(p.a), "Unexpected aliasing of members of 'this' to local variables.")
+            out.help("Disabling destructuring of this is not a default, consider allowing destructuring")
+            continue
+        }
+        let id = c.inner(p.a)
+        if c.kind(id) != .Identifier || ts_listed(names, c.name(id)) { continue }
+        out.span(c.n(id).start, c.ts_binding_end(id), "Unexpected aliasing of 'this' to local variable.")
+        out.help("Assigning a variable to this instead of properly using arrow lambdas may be a symptom of pre-ES2015 practices or not managing scope well.")
+    }
+}
+
+pub fn typescript_no_unnecessary_type_constraint(c: Cx, _o: Opts, mut out: Out) {
+    if !c.opts.ts { return }
+    for d in c.all(.TSTypeParameterDeclaration) {
+        for p in c.list(c.n(d).a) {
+            let x = c.n(p)
+            if x.b == 0 || c.parens(x.b) != 0 { continue }
+            let word = if c.ts_is_keyword(x.b, "any") { "any" } else if c.ts_is_keyword(x.b, "unknown") { "unknown" } else { continue }
+            out.node(c.n(x.a), "constraining the generic type ${ts_quoted(c.name(x.a))} to \"$word\" does nothing and is unnecessary")
+            out.help("Remove the unnecessary \"$word\" constraint")
+        }
+    }
+}
+
+/// Whether a literal type and an expression are the same literal.
+priv fn same_literal(c: Cx, type: u32, value: u32) -> bool {
+    if c.kind(type) != .TSLiteralType || value == 0 { return false }
+    let a = c.n(type).a
+    if c.kind(a) != c.kind(value) { return false }
+    match c.kind(a) {
+        .StringLit => c.static_str(a) is .Some(p) && c.static_str(value) is .Some(q) && p.eq(q),
+        .NumberLit => c.num_value(a) == c.num_value(value),
+        .BoolLit => same(c.text(a), c.text(value)),
+        .BigIntLit => bigint_digits(c.text(a)).eq(bigint_digits(c.text(value))),
+        _ => false,
+    }
+}
+
+priv fn bigint_digits(raw: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in raw { if b != '_' { out.push(lower_byte(b)) } }
+    out
+}
+
+pub fn typescript_prefer_as_const(c: Cx, _o: Opts, mut out: Out) {
+    if !c.opts.ts { return }
+    for n in c.all(.TSLiteralType) {
+        let owner = c.up(n)
+        let note: u32 = 0
+        if c.kind(owner) == .TSTypeAnnotation {
+            note = owner
+            owner = c.up(owner)
+        }
+        let x = c.n(owner)
+        if x.kind is .TSAsExpression | .TSTypeAssertion {
+            if x.kind == .TSAsExpression {
+                if !same_literal(c, n, x.a) { continue }
+            } else if !is_literal(c.kind(x.b)) || !same(c.text(x.b), c.text(n)) { continue }
+            let (from, to) = c.with_parens(n)
+            out.span(from, to, "Expected a `const` instead of a literal type assertion.")
+            let left = if from > 0 && is_id_part(peek(c.t.src, from.to_u64() - 1)) { " " } else { "" }
+            let next = peek(c.t.src, to.to_u64())
+            let right = if is_id_part(next) && !is_digit(next) { " " } else { "" }
+            out.replace(c, from, to, "${left}const$right")
+            continue
+        }
+        if note == 0 { continue }
+        let init: u32 = 0
+        let safe = true
+        if x.kind == .PropertyDefinition {
+            init = x.b
+            safe = c.len(x.d) == 0
+        } else if c.kind(x.parent) == .VariableDeclarator && c.n(x.parent).a == owner {
+            init = c.n(x.parent).b
+            safe = x.kind == .Identifier
+        }
+        if !same_literal(c, n, init) { continue }
+        let (from, to) = c.with_parens(n)
+        out.span(from, to, "Expected a `const` assertion instead of a literal type annotation.")
+        out.help("You should use `as const` instead of type annotation.")
+        if !safe { continue }
+        let end = c.with_parens(init).1
+        out.fixes(c, [Fix { start: c.n(note).start, end: c.n(note).end, text: "" }, Fix { start: end, end, text: " as const" }])
+    }
+}
+
+/// The names that rules about types look at: of references, `implements` clauses and extended interfaces.
+priv const TYPE_NAMES: [K; 3] = [K.TSTypeReference, K.TSClassImplements, K.TSInterfaceHeritage]
+
+pub fn typescript_no_unsafe_function_type(c: Cx, _o: Opts, mut out: Out) {
+    if !c.opts.ts { return }
+    for k in TYPE_NAMES {
+        for n in c.all(k) {
+            let id = c.n(n).a
+            if c.kind(id) != .Identifier || !c.is_id(id, "Function") || !c.ts_unresolved(id) { continue }
+            out.node(c.n(id), "The `Function` type accepts any function-like value.")
+            out.help("Prefer explicitly defining any function parameters and return type.")
+        }
+    }
+}
+
+pub fn typescript_no_wrapper_object_types(c: Cx, _o: Opts, mut out: Out) {
+    if !c.opts.ts { return }
+    for k in TYPE_NAMES {
+        for n in c.all(k) {
+            let id = c.n(n).a
+            if c.kind(id) != .Identifier || !c.ts_unresolved(id) || !one_of(c.name(id), ["BigInt", "Boolean", "Number", "Object", "String", "Symbol"]) { continue }
+            let x = c.n(id)
+            out.node(x, "Do not use wrapper object types.")
+            if k == .TSTypeReference { out.replace(c, x.start, x.end, std.text.lower(show(c.name(id)))) }
+        }
+    }
+}
+
+/// What the configuration says about one banned type.
+priv struct TypeBan { key: Vec<u8>, name: str, message: str, fix: Option<str> }
+
+/// Reports the type written at a range if it's banned.
+priv fn check_banned(bans: Vec<TypeBan>, text: [u8], start: u32, end: u32, mut out: Out) {
+    for b in bans {
+        if !same(b.key, text) { continue }
+        out.span(start, end, "Do not use `${b.name}` as a type")
+        out.help(if b.message.is_empty() { "This type is restricted from being used." } else { b.message })
+        if b.fix is .Some(f) { out.fix(start, end, f) }
+        return
+    }
+}
+
+pub fn typescript_no_restricted_types(c: Cx, o: Opts, mut out: Out) {
+    if !c.opts.ts { return }
+    let bans: Vec<TypeBan> = []
+    if o.get("types") is .Some(std.json.Value.Object { keys, values }) {
+        for i in 0..keys.len() {
+            let v = values[i]
+            let b = to_vec(keys[i])
+            let fix = (v.get("fixWith") ?? std.json.Value.Null).as_str() ?? ""
+            bans.push(TypeBan {
+                key: ts_squeezed(b), name: show(note_trim(b)),
+                message: if v.as_str() is .Some(s) { s } else { (v.get("message") ?? std.json.Value.Null).as_str() ?? "" },
+                fix: if fix.is_empty() { .None } else { .Some(fix) },
+            })
+        }
+    }
+    if bans.len() == 0 { return }
+    for n in c.all(.TSKeywordType) { check_banned(bans, c.text(n), c.n(n).start, c.n(n).end, mut out) }
+    for k in [K.TSTupleType, K.TSTypeLiteral] {
+        for n in c.all(k) { if c.len(c.n(n).a) == 0 { check_banned(bans, ts_squeezed(c.text(n)), c.n(n).start, c.n(n).end, mut out) } }
+    }
+    for k in TYPE_NAMES {
+        for n in c.all(k) {
+            let x = c.n(n)
+            let id = c.n(x.a)
+            check_banned(bans, if id.kind == .Identifier { c.name(x.a) } else { ts_squeezed(c.text(x.a)) }, id.start, id.end, mut out)
+            if x.b != 0 { check_banned(bans, ts_squeezed(c.text(n)), x.start, x.end, mut out) }
+        }
+    }
+}
+
+/// What `void` is allowed as, for the message about it elsewhere.
+priv fn void_message(generics: bool, this: bool, union: bool) -> str {
+    if generics && this { "Use `void` only as a return type, generic type argument, or the type of a `this` parameter." }
+    else if generics { if union { "Remove `void` from this union type constituent." } else { "Use `void` only as a return type or generic type argument." } }
+    else if this { "Use `void` only as a return type or as the type of a `this` parameter." }
+    else { "Use `void` only as a return type." }
+}
+
+priv fn report_void(c: Cx, n: u32, msg: str, mut out: Out) {
+    out.node(c.n(n), msg)
+    out.help("Replace this `void` type with an allowed type, or keep `void` only in a valid return position.")
+}
+
+/// Whether every member of a union is `void`, `never` or a generic given `void`.
+priv fn is_void_union(c: Cx, union: u32) -> bool {
+    for m in c.list(c.n(union).a) {
+        if c.parens(m) != 0 { return false }
+        if c.ts_is_keyword(m, "void") || c.ts_is_keyword(m, "never") { continue }
+        let args = if c.kind(m) == .TSTypeReference { c.n(m).b } else { 0 }
+        if args == 0 { return false }
+        let any = false
+        for a in c.list(c.n(args).a) { if c.ts_is_keyword(a, "void") && c.parens(a) == 0 { any = true } }
+        if !any { return false }
+    }
+    true
+}
+
+/// How a function is exported: 0 for not at all, 1 by name, 2 as the default.
+priv fn export_form(c: Cx, f: u32) -> u8 {
+    match c.kind(c.up(f)) { .ExportNamedDeclaration => 1, .ExportDefaultDeclaration => 2, _ => 0 }
+}
+
+/// The overload signatures seen so far: a file's bodiless functions by name, and the keys of the latest class's bodiless methods.
+priv struct Signatures {
+    functions: Option<Map<Vec<u8>, Vec<u32>>> = .None
+    class: u32 = 0
+    methods: Map<Vec<u8>, bool> = []
+}
+
+/// A method's key as it's written, without white space, after a mark for static ones.
+priv fn method_key(c: Cx, m: u32) -> Vec<u8> {
+    let (from, to) = c.with_parens(c.n(m).a)
+    let key: Vec<u8> = [if c.n(m).flags & STATIC != 0 { 's' } else { 'i' }]
+    for b in ts_squeezed(c.src(from, to)) { key.push(b) }
+    key
+}
+
+/// Whether a function whose return type holds a union has overload signatures.
+priv fn void_overloads(c: Cx, union: u32, mut known: Signatures) -> bool {
+    let f = c.up(union)
+    while f != 0 && !(c.kind(f) is .FunctionDeclaration | .FunctionExpression && c.n(f).c != 0) { f = c.up(f) }
+    if f == 0 { return false }
+    let ret = c.ts_return_type(f)
+    if ret == 0 || !c.inside(union, ret) { return false }
+    let p = c.up(f)
+    if c.kind(p) == .MethodDefinition {
+        if known.class != c.up(p) {
+            known.class = c.up(p)
+            known.methods = []
+            for m in c.list(c.n(known.class).a) { if c.kind(m) == .MethodDefinition && c.n(c.n(m).b).c == 0 { known.methods.insert(method_key(c, m), true) } }
+        }
+        return known.methods.len() > 0 && known.methods.lookup(method_key(c, p)) is .Some(_)
+    }
+    if known.functions is .None {
+        let all: Map<Vec<u8>, Vec<u32>> = []
+        for d in c.all(.TSDeclareFunction) {
+            let id = c.n(d).a
+            let name: Vec<u8> = if id == 0 { [] } else { c.name(id) }
+            let same_name = all.lookup(name) ?? []
+            same_name.push(d)
+            all.insert(name, same_name)
+        }
+        known.functions = .Some(all)
+    }
+    let .Some(all) = known.functions else { return false }
+    let form = export_form(c, f)
+    let id = c.n(f).a
+    if id == 0 && form != 2 { return false }
+    let name: Vec<u8> = if id == 0 { [] } else { c.name(id) }
+    if all.lookup(name) is .Some(found) {
+        for d in found {
+            if export_form(c, d) != form { continue }
+            let home = if form == 0 { c.up(d) } else { c.up(c.up(d)) }
+            if c.kind(home) is .Program | .TSModuleBlock | .BlockStatement && c.inside(f, home) { return true }
+        }
+    }
+    false
+}
+
+pub fn typescript_no_invalid_void_type(c: Cx, o: Opts, mut out: Out) {
+    if !c.opts.ts { return }
+    let this = o.flag("allowAsThisParameter", false)
+    let generics = o.flag("allowInGenericTypeArguments", true)
+    let listed = false
+    let names: Vec<Vec<u8>> = []
+    if o.get("allowInGenericTypeArguments") is .Some(v) && v.as_bool() is .None {
+        listed = true
+        for s in strings(v) { names.push(ts_squeezed(to_vec(s))) }
+    }
+    let known = Signatures {}
+    for n in c.all(.TSKeywordType) {
+        if !same(c.text(n), "void") { continue }
+        let up = c.ts_up(n)
+        let p = c.n(up)
+        let g = c.n(p.parent)
+        if p.kind == .TSTypeParameterInstantiation {
+            let whose: u32 = match g.kind {
+                .TSTypeReference | .TSClassImplements | .TSInterfaceHeritage => g.a,
+                .ClassDeclaration | .ClassExpression => g.b,
+                _ => 0,
+            }
+            if whose != 0 || g.kind == .NewExpression && !listed {
+                if !generics { report_void(c, n, void_message(false, this, false), mut out) }
+                if !listed { continue }
+                let (from, to) = c.with_parens(whose)
+                let name = ts_squeezed(c.src(from, to))
+                let ok = false
+                for s in names { if s.eq(name) { ok = true } }
+                if !ok { report_void(c, n, "Do not use `void` as a type argument for `${show(name)}`.", mut out) }
+                continue
+            }
+        }
+        if generics && p.kind == .TSTypeParameter {
+            if p.c != n { report_void(c, n, "Use `void` only as a return type or generic type argument.", mut out) }
+            continue
+        }
+        let union = p.kind == .TSUnionType
+        if union && (is_void_union(c, up) || void_overloads(c, up, mut known)) { continue }
+        if p.kind == .TSTypeAnnotation {
+            if this && g.kind == .Identifier && is_signature(c, g.parent) && c.is_id(p.parent, "this") { continue }
+            if is_signature(c, p.parent) { continue }
+        }
+        report_void(c, n, void_message(generics, this, union), mut out)
+    }
+}
+
+/// Whether a node takes parameters and returns something. An annotation right under one is its return type.
+priv fn is_signature(c: Cx, n: u32) -> bool {
+    is_function(c.kind(n)) || c.kind(n) is .TSDeclareFunction | .TSEmptyBodyFunctionExpression | .TSFunctionType | .TSConstructorType
+        | .TSCallSignatureDeclaration | .TSConstructSignatureDeclaration | .TSMethodSignature
+}

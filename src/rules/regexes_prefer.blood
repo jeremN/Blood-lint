@@ -85,7 +85,7 @@ pub fn prefer_numeric_literals(c: Cx, o: Opts, mut out: Out) {
         while len < str.len() && is_hex(str[len]) && hex(str[len]).to_f64() < radix { len += 1 }
         let to = len
         while to < str.len() {
-            let n = space_at(str, to)
+            let n = js_space_at(str, to)
             if n == 0 { break }
             to += n
         }
@@ -100,7 +100,7 @@ pub fn prefer_numeric_literals(c: Cx, o: Opts, mut out: Out) {
 }
 
 /// Byte length of the space or line break at `i`, or 0.
-priv fn space_at(s: [u8], i: u64) -> u64 { if is_blank(peek(s, i)) { 1 } else { wide_space(s, i).0 } }
+priv fn js_space_at(s: [u8], i: u64) -> u64 { if is_blank(peek(s, i)) { 1 } else { wide_space(s, i).0 } }
 
 /// Where the space ending at `at` starts.
 priv fn space_before(s: [u8], at: u64) -> u64 {
@@ -288,7 +288,7 @@ priv fn spread_edits(c: Cx, n: u32) -> Vec<Fix> {
         }
         // The space inside the braces goes too, but not a line comment's end.
         let left_end = left.end.to_u64()
-        while space_at(src, left_end) > 0 { left_end += space_at(src, left_end) }
+        while js_space_at(src, left_end) > 0 { left_end += js_space_at(src, left_end) }
         let right_start = right.start
         let (_, after) = c.comments(c.tok(to + around - 1).end, right.start)
         let line = after > 0 && !c.comment(after - 1).block && c.comment(after - 1).start >= c.tok(to + around - 1).end

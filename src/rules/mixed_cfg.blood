@@ -1,0 +1,1032 @@
+/// A file's control flow as a graph of basic blocks shaped like oxc's, and the promise rules that follow it.
+namespace bloodlint
+
+@derive(Copy, Eq)
+enum MixedFlow { Jump, Normal, Backedge, NewFunction, Finalize, Throws, MayThrow, Unreachable, Join }
+
+/// What a block does, in order; `Dead` starts code nothing can reach.
+@derive(Copy, Eq)
+enum MixedStep { Dead, Statement, ImplicitReturn, Return, Leave, Throw, Condition, Iteration }
+
+/// An edge, linked to the edges added before it from and to the same blocks. Links are places in `edges` plus one.
+@derive(Copy)
+struct MixedFlowEdge { from: u32, to: u32, kind: MixedFlow, next_out: u32, next_in: u32 }
+
+@derive(Copy)
+struct MixedFlowStep { kind: MixedStep, node: u32, next: u32 = 0 }
+
+@derive(Copy)
+struct MixedFlowBlock {
+    out: u32 = 0
+    into: u32 = 0
+    first: u32 = 0
+    last: u32 = 0
+    dead: bool = false
+}
+
+const MIXED_CAN_BREAK: u32 = 2
+const MIXED_CAN_CONTINUE: u32 = 4
+const MIXED_IS_FUNCTION: u32 = 1
+
+/// A statement `break` or `continue` may leave, with the blocks that do so.
+struct MixedFlowTarget {
+    can: u32
+    /// The label's identifier, or 0.
+    label: u32 = 0
+    breaks: Vec<u32> = []
+    continues: Vec<u32> = []
+    break_to: u32 = NO
+    continue_to: u32 = NO
+}
+
+struct MixedGraph {
+    blocks: Vec<MixedFlowBlock> = []
+    edges: Vec<MixedFlowEdge> = []
+    steps: Vec<MixedFlowStep> = []
+    /// The block each function starts and each `new` is evaluated in, by node.
+    block_of: Vec<u32> = []
+    now: u32 = 0
+    targets: Vec<MixedFlowTarget> = []
+    /// Where an error goes at this point, and how.
+    errors: Vec<(MixedFlow, u32)> = []
+    /// The `finally` at this point, or `NO`.
+    finals: Vec<u32> = []
+    /// Children still to visit, for the nodes being visited.
+    waiting: Vec<u32> = []
+}
+
+fn mixed_graph(c: Cx) -> MixedGraph {
+    let g = MixedGraph { block_of: Vec.filled<u32>(c.t.nodes.len(), 0) }
+    g.harness(.MayThrow)
+    let _ = g.block()
+    g.children(c, c.t.root)
+    g
+}
+
+fn MixedGraph.bare(mut g: MixedGraph) -> u32 {
+    g.blocks.push(MixedFlowBlock {})
+    g.blocks.len().to_u32() - 1
+}
+
+/// A new current block, joined to where its errors go.
+fn MixedGraph.block(mut g: MixedGraph) -> u32 {
+    let b = g.bare()
+    g.now = b
+    let (kind, to) = g.errors[g.errors.len() - 1]
+    g.edge(b, to, kind)
+    if g.finals.len() != 0 && g.finals[g.finals.len() - 1] != NO { g.edge(b, g.finals[g.finals.len() - 1], .Finalize) }
+    b
+}
+
+fn MixedGraph.harness(mut g: MixedGraph, kind: MixedFlow) -> u32 {
+    let b = g.bare()
+    g.errors.push((kind, b))
+    b
+}
+
+fn MixedGraph.edge(mut g: MixedGraph, from: u32, to: u32, kind: MixedFlow) {
+    let a = from.to_u64()
+    let b = to.to_u64()
+    if kind == .NewFunction { g.blocks[b].dead = false } else if kind == .Unreachable || g.blocks[a].dead {
+        if g.blocks[b].into == 0 { g.blocks[b].dead = true }
+    } else if !g.has_step(to, .Dead) { g.blocks[b].dead = false }
+    g.edges.push(MixedFlowEdge { from, to, kind, next_out: g.blocks[a].out, next_in: g.blocks[b].into })
+    let at = g.edges.len().to_u32()
+    g.blocks[a].out = at
+    g.blocks[b].into = at
+}
+
+fn MixedGraph.has_step(g: MixedGraph, b: u32, kind: MixedStep) -> bool {
+    let s = g.blocks[b.to_u64()].first
+    while s != 0 {
+        if g.steps[(s - 1).to_u64()].kind == kind { return true }
+        s = g.steps[(s - 1).to_u64()].next
+    }
+    false
+}
+
+fn MixedGraph.step(mut g: MixedGraph, b: u32, kind: MixedStep, node: u32) {
+    g.steps.push(MixedFlowStep { kind, node })
+    let at = g.steps.len().to_u32()
+    let last = g.blocks[b.to_u64()].last
+    if last == 0 { g.blocks[b.to_u64()].first = at } else { g.steps[(last - 1).to_u64()].next = at }
+    g.blocks[b.to_u64()].last = at
+}
+
+fn MixedGraph.enter(mut g: MixedGraph, n: u32) { g.step(g.now, .Statement, n) }
+
+fn MixedGraph.dead_end(mut g: MixedGraph) {
+    let from = g.now
+    let b = g.block()
+    g.step(b, .Dead, 0)
+    g.blocks[b.to_u64()].dead = true
+    g.edge(from, b, .Unreachable)
+}
+
+/// The place in `targets` of what a jump may leave: the nearest without a label, or the one with this label.
+fn MixedGraph.target(g: MixedGraph, c: Cx, label: u32, can: u32) -> u64 {
+    let i = g.targets.len()
+    while i != 0 {
+        i -= 1
+        if g.targets[i].can & MIXED_IS_FUNCTION != 0 { break }
+        if g.targets[i].can & can == 0 { continue }
+        let own = g.targets[i].label
+        if (own == 0) == (label == 0) && (label == 0 || c.same_name(own, label)) { return i }
+    }
+    g.targets.len()
+}
+
+fn MixedGraph.jump(mut g: MixedGraph, c: Cx, n: u32, label: u32, can: u32) {
+    let from = g.now
+    g.step(from, .Leave, n)
+    g.dead_end()
+    let count = g.targets.len()
+    if can == MIXED_CAN_BREAK {
+        let i = g.target(c, label, can)
+        if i < count { g.targets[i].breaks.push(from) }
+        return
+    }
+    if label == 0 {
+        let i = g.target(c, 0, can)
+        if i < count { g.targets[i].continues.push(from) }
+        return
+    }
+    let i = count
+    while i != 0 {
+        i -= 1
+        if g.targets[i].can & MIXED_IS_FUNCTION != 0 { return }
+        if g.targets[i].label == 0 || !c.same_name(g.targets[i].label, label) { continue }
+        // The loop itself is the first target without a label inside.
+        let j = i + 1
+        while j < count && g.targets[j].label != 0 { j += 1 }
+        if j < count && g.targets[j].can & MIXED_CAN_CONTINUE != 0 { g.targets[j].continues.push(from) }
+        return
+    }
+}
+
+fn MixedGraph.open(mut g: MixedGraph, can: u32, label: u32) { g.targets.push(MixedFlowTarget { can, label }) }
+
+/// Ends the latest target, joining what leaves it to where that goes.
+fn MixedGraph.close(mut g: MixedGraph) {
+    let .Some(t) = (try g.targets.pop()).ok() else { return }
+    if t.break_to != NO { for b in t.breaks { g.edge(b, t.break_to, .Jump) } }
+    if t.continue_to != NO { for b in t.continues { g.edge(b, t.continue_to, .Jump) } }
+}
+
+fn MixedGraph.close_loop(mut g: MixedGraph, break_to: u32, continue_to: u32) {
+    let last = g.targets.len() - 1
+    g.targets[last].break_to = break_to
+    g.targets[last].continue_to = continue_to
+    g.close()
+    if last != 0 && g.targets[last - 1].label != 0 && g.targets[last - 1].continue_to == NO { g.targets[last - 1].continue_to = continue_to }
+}
+
+fn MixedGraph.children(mut g: MixedGraph, c: Cx, n: u32) {
+    let from = g.waiting.len()
+    c.t.children(n, mut g.waiting)
+    let to = g.waiting.len()
+    for i in from..to { g.visit(c, g.waiting[i]) }
+    g.waiting.truncate(from)
+}
+
+/// Visits a long run like `a + b + c` from its innermost left side, which would nest too deep otherwise.
+fn MixedGraph.binary(mut g: MixedGraph, c: Cx, n: u32) {
+    let from = g.waiting.len()
+    let at = n
+    while c.kind(at) == .BinaryExpression {
+        g.waiting.push(c.n(at).b)
+        at = c.n(at).a
+    }
+    let to = g.waiting.len()
+    g.visit(c, at)
+    let i = to
+    while i > from {
+        i -= 1
+        g.visit(c, g.waiting[i])
+    }
+    g.waiting.truncate(from)
+}
+
+fn MixedGraph.all(mut g: MixedGraph, c: Cx, list: u32) { for x in c.list(list) { g.visit(c, x) } }
+
+fn MixedGraph.visit(mut g: MixedGraph, c: Cx, n: u32) {
+    if n == 0 { return }
+    let x = c.n(n)
+    match x.kind {
+        .Identifier if x.a == 0 && x.d == 0 => (),
+        .TSTypeAnnotation | .TSInterfaceDeclaration | .TSTypeAliasDeclaration | .TSTypeParameterInstantiation | .TSTypeParameterDeclaration => (),
+        .FunctionDeclaration | .FunctionExpression | .ArrowFunctionExpression | .TSDeclareFunction | .TSEmptyBodyFunctionExpression => g.function(c, n, x),
+        .NewExpression => {
+            g.block_of[n.to_u64()] = g.now
+            g.children(c, n)
+        },
+        .ExpressionStatement => {
+            if x.flags & DIRECTIVE != 0 { return }
+            g.enter(n)
+            g.visit(c, x.a)
+        },
+        .BlockStatement => {
+            g.enter(n)
+            g.all(c, x.a)
+        },
+        .VariableDeclaration | .EmptyStatement | .DebuggerStatement | .ExportDefaultDeclaration => {
+            g.enter(n)
+            g.children(c, n)
+        },
+        .BreakStatement => g.jump(c, n, x.a, MIXED_CAN_BREAK),
+        .ContinueStatement => g.jump(c, n, x.a, MIXED_CAN_CONTINUE),
+        .ReturnStatement => {
+            g.visit(c, x.a)
+            g.step(g.now, .Return, n)
+            g.dead_end()
+        },
+        .ThrowStatement => {
+            g.visit(c, x.a)
+            g.step(g.now, .Throw, n)
+            g.dead_end()
+        },
+        .BinaryExpression => g.binary(c, n),
+        .LogicalExpression => g.branch(c, x),
+        .AssignmentExpression if x.op is .AndAndEq | .OrOrEq | .QQEq => g.branch(c, x),
+        .ConditionalExpression => g.conditional(c, x),
+        .IfStatement => g.if_statement(c, n, x),
+        .SwitchStatement => g.switch(c, n, x),
+        .TryStatement => g.try_statement(c, n, x),
+        .LabeledStatement => {
+            g.enter(n)
+            g.open(if is_loop(c.kind(x.b)) { MIXED_CAN_BREAK | MIXED_CAN_CONTINUE } else { MIXED_CAN_BREAK }, x.a)
+            g.visit(c, x.b)
+            let end = g.now
+            let after = g.block()
+            g.edge(end, after, .Normal)
+            let last = g.targets.len() - 1
+            g.targets[last].break_to = after
+            g.close()
+        },
+        .WhileStatement | .DoWhileStatement | .ForStatement | .ForInStatement | .ForOfStatement => {
+            g.enter(n)
+            g.loop_statement(c, x)
+        },
+        .WithStatement => {
+            g.enter(n)
+            let before = g.now
+            let head = g.block()
+            g.visit(c, x.a)
+            let body = g.block()
+            g.visit(c, x.b)
+            let after = g.block()
+            g.edge(before, head, .Normal)
+            g.edge(head, body, .Normal)
+            g.edge(body, after, .Normal)
+            g.edge(head, after, .Normal)
+        },
+        _ => g.children(c, n),
+    }
+}
+
+fn MixedGraph.function(mut g: MixedGraph, c: Cx, n: u32, x: Node) {
+    let before = g.now
+    g.finals.push(NO)
+    let _ = g.harness(.MayThrow)
+    let start = g.block()
+    g.open(MIXED_IS_FUNCTION, 0)
+    g.block_of[n.to_u64()] = start
+    let arrow = x.kind == .ArrowFunctionExpression
+    if !arrow { g.edge(before, start, .NewFunction) }
+    g.all(c, x.b)
+    if arrow { g.edge(before, start, .NewFunction) }
+    if c.kind(x.c) == .BlockStatement { g.all(c, c.n(x.c).a) } else { g.visit(c, x.c) }
+    let last = g.blocks[g.now.to_u64()].last
+    if last == 0 || g.steps[(last - 1).to_u64()].kind != .Dead { g.step(g.now, .ImplicitReturn, 0) }
+    g.close()
+    let _ = (try g.errors.pop()).ok()
+    let _ = (try g.finals.pop()).ok()
+    if arrow { g.now = before } else {
+        let after = g.block()
+        g.edge(before, after, .Normal)
+    }
+}
+
+/// `a && b`, `a ||= b` and the like, whose right side may not run.
+fn MixedGraph.branch(mut g: MixedGraph, c: Cx, x: Node) {
+    let before = g.now
+    let left = g.block()
+    g.visit(c, x.a)
+    g.step(left, .Condition, x.a)
+    let left_end = g.now
+    let right = g.block()
+    g.visit(c, x.b)
+    let right_end = g.now
+    let after = g.block()
+    g.edge(before, left, .Normal)
+    g.edge(left_end, right, .Normal)
+    g.edge(left_end, after, .Normal)
+    g.edge(right_end, after, .Normal)
+}
+
+fn MixedGraph.conditional(mut g: MixedGraph, c: Cx, x: Node) {
+    let before = g.now
+    let tested = g.block()
+    g.visit(c, x.a)
+    g.step(tested, .Condition, x.a)
+    let test_end = g.now
+    let yes = g.block()
+    g.visit(c, x.b)
+    let yes_end = g.now
+    let no = g.block()
+    g.visit(c, x.c)
+    let no_end = g.now
+    let after = g.block()
+    g.edge(before, tested, .Normal)
+    g.edge(yes_end, after, .Normal)
+    g.edge(test_end, yes, .Jump)
+    g.edge(test_end, no, .Normal)
+    g.edge(no_end, after, .Normal)
+}
+
+fn MixedGraph.if_statement(mut g: MixedGraph, c: Cx, n: u32, x: Node) {
+    g.enter(n)
+    let before = g.now
+    let tested = g.block()
+    g.visit(c, x.a)
+    g.step(tested, .Condition, x.a)
+    let test_end = g.now
+    let yes = g.block()
+    g.visit(c, x.b)
+    let yes_end = g.now
+    let no = NO
+    let no_end = NO
+    if x.c != 0 {
+        no = g.block()
+        g.visit(c, x.c)
+        no_end = g.now
+    }
+    let after = g.block()
+    g.edge(before, tested, .Normal)
+    g.edge(test_end, yes, .Jump)
+    g.edge(yes_end, after, .Normal)
+    if x.c == 0 { g.edge(test_end, after, .Jump) } else {
+        g.edge(test_end, no, .Jump)
+        g.edge(no_end, after, .Normal)
+    }
+}
+
+fn MixedGraph.loop_statement(mut g: MixedGraph, c: Cx, x: Node) {
+    match x.kind {
+        .WhileStatement => {
+            let before = g.now
+            let tested = g.block()
+            g.visit(c, x.a)
+            g.step(tested, .Condition, x.a)
+            let test_end = g.now
+            let body = g.block()
+            g.open(MIXED_CAN_BREAK | MIXED_CAN_CONTINUE, 0)
+            g.visit(c, x.b)
+            let body_end = g.now
+            let after = g.block()
+            g.edge(before, tested, .Normal)
+            g.edge(test_end, body, .Jump)
+            g.edge(body_end, tested, .Backedge)
+            g.edge(test_end, after, .Normal)
+            g.close_loop(after, tested)
+        },
+        .DoWhileStatement => {
+            let before = g.now
+            let body = g.block()
+            g.open(MIXED_CAN_BREAK | MIXED_CAN_CONTINUE, 0)
+            g.visit(c, x.a)
+            let body_end = g.now
+            let tested = g.block()
+            g.visit(c, x.b)
+            g.step(tested, .Condition, x.b)
+            let test_end = g.now
+            let after = g.block()
+            g.edge(before, body, .Normal)
+            g.edge(body_end, tested, .Normal)
+            g.close_loop(after, tested)
+            g.edge(test_end, after, .Normal)
+            g.edge(test_end, body, .Backedge)
+        },
+        .ForStatement => {
+            g.visit(c, x.a)
+            let before = g.now
+            let tested = g.block()
+            if x.b != 0 {
+                g.visit(c, x.b)
+                g.step(tested, .Condition, x.b)
+            }
+            let test_end = g.now
+            let update = g.block()
+            g.visit(c, x.c)
+            let update_end = g.now
+            let body = g.block()
+            g.open(MIXED_CAN_BREAK | MIXED_CAN_CONTINUE, 0)
+            g.visit(c, x.d)
+            let body_end = g.now
+            let after = g.block()
+            g.edge(before, tested, .Normal)
+            g.edge(test_end, body, .Jump)
+            g.edge(body_end, update, .Backedge)
+            g.edge(update_end, tested, .Backedge)
+            g.edge(test_end, after, .Normal)
+            g.close_loop(after, update)
+        },
+        _ => {
+            g.visit(c, x.a)
+            let before = g.now
+            let head = g.block()
+            g.visit(c, x.b)
+            let head_end = g.now
+            let next = g.block()
+            g.step(next, .Iteration, x.b)
+            let body = g.block()
+            g.open(MIXED_CAN_BREAK | MIXED_CAN_CONTINUE, 0)
+            g.visit(c, x.c)
+            let body_end = g.now
+            let after = g.block()
+            g.edge(before, head, .Normal)
+            g.edge(head_end, next, .Normal)
+            g.edge(next, body, .Jump)
+            g.edge(body_end, next, .Backedge)
+            g.edge(next, after, .Normal)
+            g.close_loop(after, next)
+        },
+    }
+}
+
+fn MixedGraph.switch(mut g: MixedGraph, c: Cx, n: u32, x: Node) {
+    g.enter(n)
+    g.visit(c, x.a)
+    let subject = g.now
+    g.open(MIXED_CAN_BREAK, 0)
+    let cases: Vec<(u32, u32)> = []
+    let has_default = false
+    // Whether no case falls through and every value compared is a literal.
+    let simple = true
+    for s in c.list(x.b) {
+        let y = c.n(s)
+        if cases.len() != 0 && !g.blocks[g.now.to_u64()].dead { simple = false }
+        let start = g.block()
+        if y.a == 0 { has_default = true } else {
+            if !is_literal(c.kind(y.a)) || c.parens(y.a) != 0 { simple = false }
+            g.visit(c, y.a)
+            g.step(start, .Condition, y.a)
+        }
+        let test_end = g.now
+        let body = g.block()
+        g.edge(test_end, body, .Jump)
+        g.all(c, y.b)
+        cases.push((start, g.now))
+    }
+    for i in 0..cases.len() {
+        let (start, end) = cases[i]
+        if i + 1 < cases.len() {
+            for j in i + 1..if simple { i + 2 } else { cases.len() } { g.edge(start, cases[j].0, .Normal) }
+            g.edge(end, cases[i + 1].0, .Normal)
+        }
+        g.edge(subject, start, .Normal)
+    }
+    let after = g.block()
+    if cases.len() != 0 { g.edge(cases[cases.len() - 1].1, after, .Normal) }
+    if !has_default { g.edge(subject, after, .Normal) }
+    let last = g.targets.len() - 1
+    g.targets[last].break_to = after
+    g.close()
+}
+
+fn MixedGraph.try_statement(mut g: MixedGraph, c: Cx, n: u32, x: Node) {
+    g.enter(n)
+    let before = g.now
+    let caught = if x.b != 0 { g.harness(.Throws) } else { NO }
+    let final = NO
+    if x.c != 0 {
+        final = g.bare()
+        g.finals.push(final)
+    }
+    let body = g.block()
+    g.visit(c, x.a)
+    let body_end = g.now
+    let catch_end = NO
+    if x.b != 0 {
+        let _ = (try g.errors.pop()).ok()
+        let start = g.block()
+        g.edge(caught, start, .Normal)
+        g.children(c, x.b)
+        catch_end = g.now
+    }
+    let final_end = NO
+    if x.c != 0 {
+        let _ = (try g.finals.pop()).ok()
+        let start = g.block()
+        g.edge(final, start, .Normal)
+        g.visit(c, x.c)
+        final_end = g.now
+    }
+    g.edge(before, body, .Normal)
+    if x.b == 0 && x.c == 0 { return }
+    let after = g.block()
+    if x.c == 0 {
+        g.edge(body_end, after, .Normal)
+        g.edge(catch_end, after, .Normal)
+    } else if x.b != 0 { g.edge(final_end, after, .Normal) } else {
+        g.edge(final_end, after, if g.blocks[body_end.to_u64()].dead { .Unreachable } else { .Join })
+    }
+}
+
+/// Whether an expression is written as a plain `x.name`, with one of some names.
+fn mixed_static_in(c: Cx, n: u32, names: [str]) -> bool {
+    mixed_plain(c, n, .MemberExpression) && c.n(n).flags & COMPUTED == 0 && mixed_prop_at(c, n, names) < names.len()
+}
+
+pub fn promise_always_return(c: Cx, o: Opts, mut out: Out) {
+    let ignore_last = o.flag("ignoreLastCallback", false)
+    let ignored: Vec<str> = if o.has("ignoreAssignmentVariable") { o.names("ignoreAssignmentVariable") } else { ["globalThis"] }
+    let g: Option<MixedGraph> = .None
+    let seen: Vec<bool> = []
+    for n in c.all(.CallExpression) {
+        let x = c.n(n)
+        if c.len(x.b) == 0 || !mixed_static_in(c, x.a, ["then"]) { continue }
+        let f = c.item(x.b, 0)
+        if !mixed_is_fn(c, f) || c.kind(c.n(f).c) != .BlockStatement { continue }
+        if (ignore_last || ignored.len() != 0 && always_return_assigns(c, f, ignored)) && always_return_last(c, n) { continue }
+        if g is .None {
+            g = .Some(mixed_graph(c))
+            if g is .Some(made) { seen = Vec.filled(made.blocks.len(), false) }
+        }
+        let .Some(graph) = g else { continue }
+        if always_return_falls_out(c, graph, graph.block_of[f.to_u64()], mut seen) { out.node(c.n(f), "Each then() should return a value or throw") }
+    }
+}
+
+/// Whether nothing uses the promise a call makes, except to add `catch` or `finally`.
+fn always_return_last(c: Cx, call: u32) -> bool {
+    let at = call
+    let up = c.up(call)
+    while up != 0 {
+        let x = c.n(up)
+        match x.kind {
+            .ExpressionStatement => return true,
+            .UnaryExpression => return x.op == .Void,
+            .SequenceExpression => {
+                if c.len(x.a) != 0 && c.item(x.a, c.len(x.a) - 1) != at { return true }
+            },
+            .ChainExpression | .AwaitExpression => (),
+            .MemberExpression => {
+                let outer = c.up(up)
+                if c.kind(outer) != .CallExpression || c.n(outer).a != up || !mixed_static_in(c, up, ["catch", "finally"]) { return false }
+                up = outer
+            },
+            _ => return false,
+        }
+        at = up
+        up = c.up(up)
+    }
+    false
+}
+
+/// Whether a statement of a function's body assigns to one of some names, or into one.
+fn always_return_assigns(c: Cx, f: u32, names: [str]) -> bool {
+    for s in c.list(c.n(c.n(f).c).a) {
+        if c.kind(s) != .ExpressionStatement || !mixed_plain(c, c.n(s).a, .AssignmentExpression) { continue }
+        let at = c.n(c.n(s).a).a
+        while mixed_plain(c, at, .MemberExpression) && c.kind(c.n(at).b) != .PrivateIdentifier { at = c.n(at).a }
+        if mixed_plain(c, at, .Identifier) && mixed_name_at(c, at, names) < names.len() { return true }
+    }
+    false
+}
+
+/// Whether some way through the blocks from one ends without returning, throwing or leaving the process.
+fn always_return_falls_out(c: Cx, g: MixedGraph, start: u32, mut seen: Vec<bool>) -> bool {
+    let stack: Vec<u32> = [start]
+    seen[start.to_u64()] = true
+    while (try stack.pop()).ok() is .Some(b) {
+        let goes_on = false
+        let e = g.blocks[b.to_u64()].out
+        while e != 0 {
+            let x = g.edges[(e - 1).to_u64()]
+            if x.kind is .Normal | .Jump | .Throws | .Backedge { goes_on = true }
+            if x.kind is .Normal | .Jump | .Throws && !seen[x.to.to_u64()] {
+                seen[x.to.to_u64()] = true
+                stack.push(x.to)
+            }
+            e = x.next_out
+        }
+        if !goes_on && !always_return_ends(c, g, b) { return true }
+    }
+    false
+}
+
+fn always_return_ends(c: Cx, g: MixedGraph, b: u32) -> bool {
+    let s = g.blocks[b.to_u64()].first
+    while s != 0 {
+        let x = g.steps[(s - 1).to_u64()]
+        if x.kind is .Return | .Throw { return true }
+        if x.kind == .Statement && c.kind(x.node) == .ExpressionStatement && mixed_plain(c, c.n(x.node).a, .CallExpression) {
+            let callee = c.n(c.n(x.node).a).a
+            if mixed_static_in(c, callee, ["exit", "abort"]) && mixed_plain(c, c.n(callee).a, .Identifier) && c.is_id(c.n(callee).a, "process") { return true }
+        }
+        s = x.next
+    }
+    false
+}
+
+/// What's known about a block: the call that settled the promise before its end, if it's sure to have, and
+/// whether something could still throw after that inside a `try`.
+@derive(Copy)
+struct MixedSettled {
+    known: bool = false
+    kind: u8 = 0
+    throws_after: bool = false
+    call: u32 = 0
+}
+
+/// A link of a chain of dominators: its block, the cell of the closest dominator plus one, how long the chain is,
+/// and a cell further up plus one, which makes finding what two chains share quick.
+@derive(Copy)
+struct MixedDominator { block: u32 = 0, up: u32 = 0, depth: u32 = 0, jump: u32 = 0 }
+
+const MIXED_UNASKED: u32 = 4294967294
+const MIXED_UNSETTLED: u8 = 0
+const MIXED_MAYBE: u8 = 1
+const MIXED_CERTAIN: u8 = 2
+
+struct MixedResolver {
+    g: MixedGraph = MixedGraph {}
+    resolve: u32 = NO
+    reject: u32 = NO
+    settled: Vec<MixedSettled> = []
+    seen: Vec<bool> = []
+    /// Each block's cell in `cells` once its dominators are known, plus one.
+    cell_of: Vec<u32> = []
+    cells: Vec<MixedDominator> = []
+    /// What `loop_end` and `ways_out` said about each block, or `MIXED_UNASKED`.
+    loop_ends: Vec<u32> = []
+    ways: Vec<u32> = []
+    /// Where the line feeds are, the only line breaks the messages count.
+    breaks: Vec<u32> = []
+    /// How many `try` blocks with a `catch` are open.
+    tries: i32 = 0
+    /// Where the last expression that may throw starts, or `NO`.
+    throws_at: u32 = NO
+}
+
+pub fn promise_no_multiple_resolved(c: Cx, _o: Opts, mut out: Out) {
+    let m = MixedResolver {}
+    for n in c.all(.NewExpression) {
+        let x = c.n(n)
+        if c.len(x.b) != 1 || !mixed_is_id(c, x.a, "Promise") { continue }
+        let f = c.item(x.b, 0)
+        if !mixed_is_fn(c, f) { continue }
+        let (from, to) = mixed_params(c, f)
+        let scope = c.scope_opened(f)
+        let vars: [u32; 2] = [NO, NO]
+        let used = false
+        for i: u32 in 0..2 {
+            if from + i >= to { break }
+            let id = mixed_param_id(c, c.item(c.n(f).b, from + i))
+            if id == 0 { continue }
+            let v = if scope == NO { NO } else { c.var_in(scope, c.s.sym_of[id.to_u64()]) }
+            vars[i.to_u64()] = v
+            if v != NO && c.refs(v).len() != 0 { used = true }
+        }
+        if !used { continue }
+        if m.g.blocks.len() == 0 {
+            m.g = mixed_graph(c)
+            let count = m.g.blocks.len()
+            m.settled = Vec.filled(count, MixedSettled {})
+            m.seen = Vec.filled(count, false)
+            m.cell_of = Vec.filled(count, 0)
+            m.loop_ends = Vec.filled(count, MIXED_UNASKED)
+            m.ways = Vec.filled(count, MIXED_UNASKED)
+            for at in c.lines { if at != 0 && c.t.src[(at - 1).to_u64()] == 10 { m.breaks.push(at - 1) } }
+        }
+        m.resolve = vars[0]
+        m.reject = vars[1]
+        m.tries = 0
+        // Only the last function written in the block with `new` is followed, which another arrow function can be.
+        let e = m.g.blocks[m.g.block_of[n.to_u64()].to_u64()].out
+        while e != 0 && m.g.edges[(e - 1).to_u64()].kind != .NewFunction { e = m.g.edges[(e - 1).to_u64()].next_out }
+        if e == 0 || m.g.edges[(e - 1).to_u64()].to != m.g.block_of[f.to_u64()] { continue }
+        let visited: Vec<u32> = []
+        m.function(c, m.g.block_of[f.to_u64()], mut visited, mut out)
+        for b in visited {
+            m.seen[b.to_u64()] = false
+            m.settled[b.to_u64()] = MixedSettled {}
+            m.cell_of[b.to_u64()] = 0
+        }
+        m.cells.clear()
+    }
+}
+
+fn MixedResolver.function(mut m: MixedResolver, c: Cx, start: u32, mut visited: Vec<u32>, mut out: Out) {
+    let blocks = m.order(c, start, mut visited, mut out)
+    let any = false
+    for b in blocks { if m.settle(c, b, mut out) { any = true } }
+    if !any { return }
+    m.dominate(blocks)
+    for i in 1..blocks.len() {
+        let b = blocks[i].to_u64()
+        let (call, kind) = m.before(blocks[i])
+        if kind == MIXED_UNSETTLED { continue }
+        if m.settled[b].kind != MIXED_CERTAIN {
+            m.settled[b].kind = kind
+            m.settled[b].call = call
+        } else if call != 0 {
+            m.say(c, call, m.settled[b].call, if kind == MIXED_CERTAIN { "already" } else { "potentially" }, mut out)
+        }
+    }
+}
+
+fn MixedResolver.say(m: MixedResolver, c: Cx, first: u32, again: u32, how: str, mut out: Out) {
+    let lo: u64 = 0
+    let hi = m.breaks.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if m.breaks[mid] < c.n(first).end { lo = mid + 1 } else { hi = mid }
+    }
+    let line = lo + 1
+    out.node(c.n(again), "Promise should not be resolved multiple times. Promise is $how resolved on line $line.")
+}
+
+/// A function's blocks, each after the ones that lead to it but for loops. Checks the functions inside on the way.
+fn MixedResolver.order(mut m: MixedResolver, c: Cx, start: u32, mut visited: Vec<u32>, mut out: Out) -> Vec<u32> {
+    let done: Vec<u32> = []
+    // The blocks on the way here, each with the next edge to follow.
+    let stack: Vec<(u32, u32)> = [(start, m.g.blocks[start.to_u64()].out)]
+    m.seen[start.to_u64()] = true
+    visited.push(start)
+    while stack.len() != 0 {
+        let top = stack.len() - 1
+        let (b, e) = stack[top]
+        if e == 0 {
+            done.push(b)
+            let _ = (try stack.pop()).ok()
+            continue
+        }
+        let x = m.g.edges[(e - 1).to_u64()]
+        stack[top].1 = x.next_out
+        if m.seen[x.to.to_u64()] { continue }
+        if x.kind == .NewFunction {
+            m.function(c, x.to, mut visited, mut out)
+            continue
+        }
+        if x.kind == .Backedge && m.has_backedge_out(x.to) { continue }
+        m.seen[x.to.to_u64()] = true
+        visited.push(x.to)
+        stack.push((x.to, m.g.blocks[x.to.to_u64()].out))
+    }
+    let blocks: Vec<u32> = Vec.with_capacity(done.len())
+    let i = done.len()
+    while i != 0 {
+        i -= 1
+        blocks.push(done[i])
+    }
+    blocks
+}
+
+fn MixedResolver.has_backedge_out(m: MixedResolver, b: u32) -> bool {
+    let e = m.g.blocks[b.to_u64()].out
+    while e != 0 {
+        if m.g.edges[(e - 1).to_u64()].kind == .Backedge { return true }
+        e = m.g.edges[(e - 1).to_u64()].next_out
+    }
+    false
+}
+
+/// Whether a block does nothing but decide where to go.
+fn MixedResolver.only_condition(m: MixedResolver, b: u32) -> bool {
+    let s = m.g.blocks[b.to_u64()].first
+    if s == 0 { return false }
+    while s != 0 {
+        if m.g.steps[(s - 1).to_u64()].kind != .Condition { return false }
+        s = m.g.steps[(s - 1).to_u64()].next
+    }
+    true
+}
+
+/// Where the loop a block goes back to continues after it, or `NO`.
+fn MixedResolver.after_loop(m: MixedResolver, b: u32) -> u32 {
+    let at = b
+    for _ in 0..m.g.blocks.len() {
+        let next = NO
+        let e = m.g.blocks[at.to_u64()].out
+        while e != 0 {
+            let x = m.g.edges[(e - 1).to_u64()]
+            if x.kind == .Backedge && !m.only_condition(at) {
+                next = x.to
+                break
+            }
+            if x.kind == .Normal && at != b { return x.to }
+            e = x.next_out
+        }
+        if next == NO { return NO }
+        at = next
+    }
+    NO
+}
+
+/// The end of the loop a block starts, followed through the loops that start there, or `NO`.
+fn MixedResolver.loop_end(mut m: MixedResolver, b: u32) -> u32 {
+    if m.loop_ends[b.to_u64()] != MIXED_UNASKED { return m.loop_ends[b.to_u64()] }
+    let end = NO
+    for _ in 0..m.g.blocks.len() {
+        let e = m.g.blocks[(if end == NO { b } else { end }).to_u64()].into
+        while e != 0 && m.g.edges[(e - 1).to_u64()].kind != .Backedge { e = m.g.edges[(e - 1).to_u64()].next_in }
+        if e == 0 || m.only_condition(m.g.edges[(e - 1).to_u64()].from) { break }
+        end = m.g.edges[(e - 1).to_u64()].from
+    }
+    m.loop_ends[b.to_u64()] = end
+    end
+}
+
+/// How many ways lead on from a block.
+fn MixedResolver.ways_out(mut m: MixedResolver, b: u32) -> u32 {
+    if m.ways[b.to_u64()] != MIXED_UNASKED { return m.ways[b.to_u64()] }
+    let count: u32 = 0
+    let e = m.g.blocks[b.to_u64()].out
+    while e != 0 {
+        let x = m.g.edges[(e - 1).to_u64()]
+        match x.kind {
+            .Normal | .Jump | .Join | .Throws | .Finalize => count += 1,
+            .Backedge => if m.after_loop(b) != NO { count += 1 },
+            _ => (),
+        }
+        e = x.next_out
+    }
+    m.ways[b.to_u64()] = count
+    count
+}
+
+/// The blocks that lead to a block, the earliest joined first.
+fn MixedResolver.ways_in(mut m: MixedResolver, b: u32) -> Vec<u32> {
+    let found: Vec<u32> = []
+    let e = m.g.blocks[b.to_u64()].into
+    while e != 0 {
+        let x = m.g.edges[(e - 1).to_u64()]
+        match x.kind {
+            .Normal => {
+                let end = m.loop_end(x.from)
+                if end != NO { found.push(end) }
+                found.push(x.from)
+            },
+            .Jump | .Join | .Throws | .Finalize => found.push(x.from),
+            .Backedge => if m.has_backedge_out(b) { found.push(x.from) },
+            _ => (),
+        }
+        e = x.next_in
+    }
+    let blocks: Vec<u32> = Vec.with_capacity(found.len())
+    let i = found.len()
+    while i != 0 {
+        i -= 1
+        blocks.push(found[i])
+    }
+    blocks
+}
+
+/// Whether only thrown errors lead to a block.
+fn MixedResolver.catches(m: MixedResolver, b: u32) -> bool {
+    let e = m.g.blocks[b.to_u64()].into
+    while e != 0 {
+        if m.g.edges[(e - 1).to_u64()].kind != .Throws { return false }
+        e = m.g.edges[(e - 1).to_u64()].next_in
+    }
+    true
+}
+
+/// Notes the calls in a block that settle the promise, reports all but the first, and says whether there's any.
+fn MixedResolver.settle(mut m: MixedResolver, c: Cx, b: u32, mut out: Out) -> bool {
+    if m.catches(b) { m.tries -= 1 }
+    m.throws_at = NO
+    let calls: Vec<u32> = []
+    let s = m.g.blocks[b.to_u64()].first
+    while s != 0 {
+        let x = m.g.steps[(s - 1).to_u64()]
+        s = x.next
+        if x.kind != .Statement { continue }
+        if c.kind(x.node) == .ExpressionStatement { m.calls(c, x.node, mut calls) } else if c.kind(x.node) == .TryStatement && c.n(x.node).b != 0 { m.tries += 1 }
+    }
+    let count = calls.len()
+    let throws_after = false
+    if m.tries > 0 {
+        throws_after = count != 0 && m.throws_at != NO && m.throws_at > c.n(calls[count - 1]).end
+        if !throws_after {
+            let ways = m.ways_in(b)
+            throws_after = ways.len() != 0
+            for w in ways { if !m.settled[w.to_u64()].known || !m.settled[w.to_u64()].throws_after { throws_after = false } }
+        }
+    }
+    for i in 1..count { m.say(c, calls[0], calls[i], "already", mut out) }
+    m.settled[b.to_u64()] = MixedSettled {
+        known: true, kind: if count == 0 { MIXED_UNSETTLED } else { MIXED_CERTAIN }, throws_after, call: if count == 0 { 0 } else { calls[0] },
+    }
+    count != 0
+}
+
+/// Finds the calls in a statement that settle the promise, and the last expression that may throw.
+fn MixedResolver.calls(mut m: MixedResolver, c: Cx, statement: u32, mut calls: Vec<u32>) {
+    // Each node goes on the stack twice: to add its children, then once those are done.
+    let stack: Vec<(u32, bool)> = [(statement, false)]
+    let children: Vec<u32> = []
+    while (try stack.pop()).ok() is .Some(item) {
+        let (n, left) = item
+        let x = c.n(n)
+        if left {
+            m.throws_at = x.start
+            continue
+        }
+        match x.kind {
+            .FunctionDeclaration | .FunctionExpression | .ArrowFunctionExpression | .TSDeclareFunction | .TSEmptyBodyFunctionExpression => continue,
+            .Identifier if x.a == 0 && x.d == 0 => continue,
+            .CallExpression => {
+                let v = if mixed_plain(c, x.a, .Identifier) { c.var_of(x.a) } else { NO }
+                if v != NO && (v == m.resolve || v == m.reject) { calls.push(n) } else if m.tries > 0 { m.throws_at = x.start }
+                continue
+            },
+            .NewExpression | .ImportExpression | .YieldExpression => if m.tries > 0 { stack.push((n, true)) },
+            .MemberExpression => if m.tries > 0 && c.kind(x.b) != .PrivateIdentifier { stack.push((n, true)) },
+            _ => (),
+        }
+        children.clear()
+        c.t.children(n, mut children)
+        let i = children.len()
+        while i != 0 {
+            i -= 1
+            stack.push((children[i], false))
+        }
+    }
+}
+
+/// Finds each block's closest dominator, in one pass that doesn't go round loops again.
+fn MixedResolver.dominate(mut m: MixedResolver, blocks: [u32]) {
+    for b in blocks {
+        let shared: u32 = 0
+        let first = true
+        for w in m.ways_in(b) {
+            if !m.settled[w.to_u64()].known { continue }
+            let cell = m.cell_of[w.to_u64()]
+            if cell == 0 && w != b { cell = m.link(w, 0) }
+            shared = if first { cell } else { m.shared(shared, cell) }
+            first = false
+        }
+        m.cell_of[b.to_u64()] = m.link(b, shared)
+    }
+}
+
+fn MixedResolver.cell(m: MixedResolver, at: u32) -> MixedDominator { if at == 0 { MixedDominator {} } else { m.cells[(at - 1).to_u64()] } }
+
+/// Adds a block to a chain.
+fn MixedResolver.link(mut m: MixedResolver, block: u32, up: u32) -> u32 {
+    let x = m.cell(up)
+    let far = m.cell(x.jump)
+    let jump = if x.depth - far.depth == far.depth - m.cell(far.jump).depth && x.jump != 0 { far.jump } else { up }
+    m.cells.push(MixedDominator { block, up, depth: x.depth + 1, jump })
+    m.cells.len().to_u32()
+}
+
+/// The longest chain two chains of dominators share.
+fn MixedResolver.shared(m: MixedResolver, a: u32, b: u32) -> u32 {
+    let (x, y) = if m.cell(a).depth >= m.cell(b).depth { (a, b) } else { (b, a) }
+    let depth = m.cell(y).depth
+    while m.cell(x).depth > depth { x = if m.cell(m.cell(x).jump).depth >= depth { m.cell(x).jump } else { m.cell(x).up } }
+    while x != y {
+        let p = m.cell(x)
+        let q = m.cell(y)
+        if p.jump != q.jump {
+            x = p.jump
+            y = q.jump
+        } else {
+            x = p.up
+            y = q.up
+        }
+    }
+    x
+}
+
+/// The call that settled the promise before a block, and how sure that is.
+fn MixedResolver.before(mut m: MixedResolver, b: u32) -> (u32, u8) {
+    let ways = m.ways_in(b)
+    let catches = m.catches(b)
+    let count: u64 = 0
+    let certain: u32 = 0
+    let maybe: u32 = 0
+    for w in ways {
+        let s = m.settled[w.to_u64()]
+        if !s.known || catches && !s.throws_after { continue }
+        if s.kind == MIXED_CERTAIN {
+            count += 1
+            if certain == 0 { certain = s.call }
+        } else if s.kind == MIXED_MAYBE && maybe == 0 && m.ways_out(w) == 1 { maybe = s.call }
+    }
+    if count == ways.len() { return (certain, MIXED_CERTAIN) }
+    if certain != 0 { return (certain, MIXED_MAYBE) }
+    if maybe != 0 { return (maybe, MIXED_MAYBE) }
+    if ways.len() > 1 {
+        let up = m.cell(m.cell_of[b.to_u64()]).up
+        if up != 0 {
+            let s = m.settled[m.cell(up).block.to_u64()]
+            return (s.call, s.kind)
+        }
+    }
+    (0, MIXED_UNSETTLED)
+}

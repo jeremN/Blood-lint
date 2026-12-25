@@ -1,0 +1,447 @@
+/// Rules from oxlint's `promise` plugin.
+namespace bloodlint
+
+const PROMISE_METHODS: [str; 11] = [
+    "then", "catch", "finally", "all", "allSettled", "any", "race", "reject", "resolve", "try", "withResolvers",
+]
+
+/// The promise method a call is to, or an empty string: any `then`, `catch` or `finally`, or a static of `Promise`.
+fn mixed_promise(c: Cx, call: u32) -> str {
+    let m = mixed_member(c, c.n(call).a)
+    if m == 0 { return "" }
+    let i = mixed_prop_at(c, m, PROMISE_METHODS)
+    if i == PROMISE_METHODS.len() || i >= 3 && !mixed_is_id(c, c.n(m).a, "Promise") { return "" }
+    PROMISE_METHODS[i].clone()
+}
+
+fn mixed_is_handler(name: str) -> bool { name.eq("then") || name.eq("catch") || name.eq("finally") }
+
+/// `mixed_promise`, without calls whose object is known not to be a promise.
+fn mixed_likely_promise(c: Cx, call: u32) -> str {
+    let name = mixed_promise(c, call)
+    if mixed_is_handler(name) && mixed_not_promise(c, c.n(mixed_member(c, c.n(call).a)).a) { "" } else { name }
+}
+
+fn mixed_not_promise(c: Cx, n: u32) -> bool {
+    let at = c.inner(n)
+    let seen: Vec<u32> = []
+    while c.kind(at) == .Identifier {
+        let v = c.var_of(at)
+        let d = mixed_decl(c, at)
+        if c.kind(d) != .VariableDeclarator || c.n(d).b == 0 { return false }
+        for s in seen { if s == v { return false } }
+        seen.push(v)
+        at = c.inner(c.n(d).b)
+    }
+    match c.kind(at) {
+        .NewExpression => !mixed_is_id(c, c.n(at).a, "Promise"),
+        .ObjectExpression | .ArrayExpression | .FunctionExpression | .ArrowFunctionExpression | .ClassExpression => true,
+        _ => false,
+    }
+}
+
+pub fn promise_avoid_new(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.NewExpression) {
+        let x = c.n(n)
+        if !mixed_plain(c, x.a, .Identifier) || !c.is_id(x.a, "Promise") || !mixed_global(c, x.a) { continue }
+        out.node(x, "Avoid creating new promises")
+        out.help("Use `async`/`await` instead, or return an existing promise from a library function.")
+    }
+}
+
+pub fn promise_no_new_statics(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.NewExpression) {
+        let x = c.n(n)
+        let m = mixed_member(c, x.a)
+        if m == 0 { continue }
+        let object = c.n(m).a
+        if !mixed_plain(c, object, .Identifier) || !c.is_id(object, "Promise") || !mixed_global(c, object) { continue }
+        let i = mixed_prop_at(c, m, PROMISE_METHODS)
+        if i < 3 || i == PROMISE_METHODS.len() { continue }
+        let name = PROMISE_METHODS[i].clone()
+        let start = c.n(object).start
+        out.span(x.start, start - 1, "Do not use `new` on `Promise.$name`")
+        out.help("`Promise.$name` is not a constructor. Call it as a function instead.")
+        out.fix(x.start, start, "")
+    }
+}
+
+pub fn promise_no_return_in_finally(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.CallExpression) {
+        if !mixed_promise(c, n).eq("finally") { continue }
+        for a in c.list(c.n(n).b) {
+            if !mixed_is_fn(c, a) || c.kind(c.n(a).c) != .BlockStatement { continue }
+            for s in c.list(c.n(c.n(a).c).a) {
+                if c.kind(s) != .ReturnStatement { continue }
+                out.node(c.n(s), "Don't return in a finally callback")
+                out.help("Remove the return statement as nothing can consume the return value")
+                break
+            }
+        }
+    }
+}
+
+pub fn promise_param_names(c: Cx, o: Opts, mut out: Out) {
+    let resolve = mixed_param_pattern(o, "resolvePattern", mut out)
+    let reject = mixed_param_pattern(o, "rejectPattern", mut out)
+    for n in c.all(.NewExpression) {
+        let x = c.n(n)
+        if c.len(x.b) != 1 || !mixed_is_id(c, x.a, "Promise") { continue }
+        let f = c.item(x.b, 0)
+        if !mixed_is_fn(c, f) { continue }
+        let (from, to) = mixed_params(c, f)
+        for i: u32 in 0..2 {
+            if from + i >= to { break }
+            let id = mixed_param_id(c, c.item(c.n(f).b, from + i))
+            if id == 0 { continue }
+            let name = c.name(id)
+            let shown = if i == 0 { o.text("resolvePattern", "^_?resolve$$") } else { o.text("rejectPattern", "^_?reject$$") }
+            let ok = if i == 0 { mixed_param_ok(resolve, name, ["resolve", "_resolve"]) } else { mixed_param_ok(reject, name, ["reject", "_reject"]) }
+            if !ok { out.tok(c.tok(c.first(id)), "Promise constructor parameters must be named to match `$shown`") }
+        }
+    }
+}
+
+fn mixed_param_ok(pattern: Option<JsRegex>, name: [u8], names: [str]) -> bool {
+    if pattern is .Some(r) { r.test(name) } else { one_of(name, names) }
+}
+
+fn mixed_param_pattern(o: Opts, key: str, mut out: Out) -> Option<JsRegex> {
+    if o.has(key) { option_regex(o.text(key, ""), "", mut out) } else { .None }
+}
+
+pub fn promise_spec_only(c: Cx, o: Opts, mut out: Out) {
+    let allowed = o.names("allowedMethods")
+    for n in c.all(.MemberExpression) {
+        if !mixed_is_id(c, c.n(n).a, "Promise") { continue }
+        let i = mixed_prop_at(c, n, PROMISE_METHODS)
+        if i >= 3 && i < PROMISE_METHODS.len() { continue }
+        let .Some(name) = mixed_prop(c, n) else { continue }
+        if one_of(name, allowed) { continue }
+        let shown = if name.view_of().is_valid_utf8() { ".${show(name)}" } else { "[\"${mixed_shown(name)}\"]" }
+        out.node(c.n(n), "Avoid using non-standard `Promise$shown` method.")
+    }
+}
+
+pub fn promise_valid_params(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.CallExpression) {
+        let x = c.n(n)
+        let count = c.len(x.b)
+        if count == 1 { continue }
+        let name = mixed_likely_promise(c, n)
+        let wants = match name {
+            "resolve" | "reject" if count > 1 => "0 or 1 arguments",
+            "then" if count != 2 => "1 or 2 arguments",
+            "race" | "all" | "allSettled" | "any" | "catch" | "finally" => "1 argument",
+            _ => continue,
+        }
+        out.node(x, "`Promise.$name()` requires $wants, but received $count.")
+    }
+}
+
+pub fn promise_catch_or_return(c: Cx, o: Opts, mut out: Out) {
+    let ends = o.names("terminationMethod")
+    if !o.has("terminationMethod") { ends.push("catch") } else if ends.len() == 0 {
+        let one = o.text("terminationMethod", "")
+        if one.len() != 0 { ends.push(one) }
+    }
+    for s in c.all(.ExpressionStatement) {
+        let call = c.n(s).a
+        if !mixed_plain(c, call, .CallExpression) { continue }
+        if mixed_promise(c, call).len() == 0 {
+            let m = mixed_member(c, c.n(call).a)
+            if m == 0 || !mixed_plain(c, c.n(m).a, .CallExpression) || mixed_promise(c, c.n(m).a).len() == 0 { continue }
+        }
+        if catch_or_return_ended(c, o, ends, call) { continue }
+        let listed = ""
+        for e in ends { listed = "$listed`$e`, " }
+        out.node(c.n(call), match ends.len() {
+            0 => "Expected `return`.",
+            1 => "Expected `${ends[0]}` or `return`.",
+            _ => "Expected ${listed}or `return`.",
+        })
+        let count = ends.len()
+        out.help(match count {
+            0 => "Return the promise.",
+            1 => "Return the promise or chain a `${ends[0]}()`.",
+            2 => "Return the promise or chain `${ends[0]}()` or `${ends[1]}()`.",
+            _ => {
+                let chain = ""
+                for i in 0..count { chain = if i + 1 == count { "${chain}or `${ends[i]}()`" } else { "$chain`${ends[i]}()`, " } }
+                "Return the promise or chain $chain."
+            },
+        })
+    }
+}
+
+/// Whether a promise chain's last call deals with its failure.
+fn catch_or_return_ended(c: Cx, o: Opts, ends: [str], call: u32) -> bool {
+    let at = call
+    loop {
+        let x = c.n(at)
+        let m = mixed_member(c, x.a)
+        if m == 0 { return false }
+        let .Some(name) = mixed_prop(c, m) else { return false }
+        if same(name, "then") && c.len(x.b) == 2
+            && (o.flag("allowThen", false) || o.flag("allowThenStrict", false) && mixed_plain(c, c.item(x.b, 0), .NullLit)) { return true }
+        let object = c.n(m).a
+        let is_call = mixed_plain(c, object, .CallExpression)
+        if one_of(name, ends) { return true }
+        if o.flag("allowFinally", false) && same(name, "finally") {
+            if !is_call { return false }
+            if mixed_promise(c, object).len() != 0 && catch_or_return_ended(c, o, ends, object) { return true }
+        }
+        if !is_call { return false }
+        // Cypress chains look like promises: `cy.get().then(..)`.
+        at = object
+        loop {
+            let inner = mixed_member(c, c.n(at).a)
+            if inner == 0 { return false }
+            if mixed_is_id(c, c.n(inner).a, "cy") { return true }
+            if !mixed_plain(c, c.n(inner).a, .CallExpression) { return false }
+            at = c.n(inner).a
+        }
+    }
+}
+
+const CALLBACK_NAMES: [str; 4] = ["callback", "cb", "done", "next"]
+const TIMEOUT_NAMES: [str; 4] = ["setImmediate", "setTimeout", "requestAnimationFrame", "nextTick"]
+
+pub fn promise_no_callback_in_promise(c: Cx, o: Opts, mut out: Out) {
+    let exceptions = o.names("exceptions")
+    let timeouts = o.flag("timeoutsErr", false)
+    for n in c.all(.CallExpression) {
+        let x = c.n(n)
+        if !no_callback_in_promise_names(c, x.a, exceptions) {
+            if c.len(x.b) == 0 || !no_callback_in_promise_names(c, c.item(x.b, 0), exceptions) { continue }
+            if no_callback_in_promise_handler(c, n) {
+                no_callback_in_promise_report(c.n(c.inner(c.item(x.b, 0))), mut out)
+                continue
+            }
+            if !timeouts && no_callback_in_promise_timeout(c, n) { continue }
+        }
+        let at = c.up(n)
+        while at != 0 {
+            if c.kind(at) == .CallExpression {
+                if !timeouts && no_callback_in_promise_timeout(c, at) { break }
+            } else if is_function(c.kind(at)) && mixed_is_argument(c, at) && no_callback_in_promise_handler(c, c.up(at)) {
+                no_callback_in_promise_report(x, mut out)
+                break
+            }
+            at = c.up(at)
+        }
+    }
+}
+
+fn no_callback_in_promise_report(x: Node, mut out: Out) {
+    out.span(x.start, x.end, "Avoid calling back inside of a promise")
+    out.help("Use `then` and `catch` directly")
+}
+
+fn no_callback_in_promise_names(c: Cx, n: u32, exceptions: [str]) -> bool {
+    let id = c.inner(n)
+    if c.kind(id) != .Identifier { return false }
+    let i = mixed_name_at(c, id, CALLBACK_NAMES)
+    i < CALLBACK_NAMES.len() && !one_of(CALLBACK_NAMES[i], exceptions)
+}
+
+fn no_callback_in_promise_handler(c: Cx, call: u32) -> bool {
+    let callee = c.n(call).a
+    mixed_plain(c, callee, .MemberExpression) && mixed_prop_at(c, callee, ["then", "catch"]) < 2
+}
+
+fn no_callback_in_promise_timeout(c: Cx, call: u32) -> bool {
+    let callee = c.n(call).a
+    !(c.kind(callee) == .MemberExpression && c.n(callee).flags & COMPUTED != 0) && mixed_callee_in(c, callee, TIMEOUT_NAMES)
+}
+
+pub fn promise_no_nesting(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.CallExpression) {
+        if !no_nesting_handler(c, n) { continue }
+        let closest: u32 = 0
+        let inside = false
+        let at = c.up(n)
+        while at != 0 && !inside {
+            if closest == 0 && c.kind(at) == .CallExpression && no_nesting_handler(c, at) { closest = at }
+            if is_function(c.kind(at)) && mixed_is_argument(c, at) { inside = no_nesting_handler(c, c.up(at)) }
+            if inside && closest == 0 { closest = c.up(at) }
+            at = if closest == 0 { c.up(at) } else { c.climb(at) }
+        }
+        if !inside || !no_nesting_flat(c, n, closest) { continue }
+        let (from, to) = c.with_parens(c.n(n).a)
+        out.span(from, to, "Avoid nesting promises.")
+        out.help("Refactor so that promises are chained in a flat manner.")
+    }
+}
+
+fn no_nesting_handler(c: Cx, call: u32) -> bool {
+    let name = mixed_promise(c, call)
+    name.eq("then") || name.eq("catch")
+}
+
+/// Whether a nested call's callback uses nothing the handler around it declares.
+fn no_nesting_flat(c: Cx, call: u32, closest: u32) -> bool {
+    if c.len(c.n(call).b) == 0 { return true }
+    let callback = c.item(c.n(call).b, 0)
+    let (from, to) = c.with_parens(callback)
+    for f in c.list(c.n(closest).b) {
+        if !mixed_is_fn(c, f) { continue }
+        let scope = c.scope_opened(f)
+        // The names in the callback are the only ones that matter, so walk those rather than the handler's.
+        for k in [K.Identifier, K.JSXIdentifier] {
+            let ids = c.all(k)
+            let i = mixed_first_from(c, ids, from)
+            while i < ids.len() && c.n(ids[i]).start < to {
+                let v = c.var_of(ids[i])
+                i += 1
+                if v == NO || c.var(v).defs == 0 { continue }
+                if c.var(v).scope == scope || c.def(c.defs(v)[0]).node == f { return false }
+            }
+        }
+    }
+    true
+}
+
+pub fn promise_no_promise_in_callback(c: Cx, o: Opts, mut out: Out) {
+    let exempt = o.flag("exemptDeclarations", false)
+    for n in c.all(.CallExpression) {
+        if mixed_promise(c, n).len() == 0 || c.kind(c.up(n)) == .ReturnStatement && c.parens(n) == 0 { continue }
+        let at = c.fn_around(n)
+        while at != 0 && !no_promise_in_callback_error_first(c, at, exempt) { at = c.fn_around(at) }
+        if at == 0 { continue }
+        let (from, to) = c.with_parens(c.n(n).a)
+        out.span(from, to, "Avoid using promises inside of callbacks.")
+        out.help("Use either promises or callbacks exclusively for handling asynchronous code.")
+    }
+}
+
+fn no_promise_in_callback_error_first(c: Cx, f: u32, exempt: bool) -> bool {
+    let id = mixed_first_param(c, f)
+    if id == 0 || mixed_name_at(c, id, ["err", "error"]) == 2 { return false }
+    if exempt && c.kind(f) == .FunctionDeclaration { return false }
+    !(mixed_is_argument(c, f) && mixed_callee_in(c, c.n(c.up(f)).a, ["then", "catch"]))
+}
+
+pub fn promise_no_return_wrap(c: Cx, o: Opts, mut out: Out) {
+    let allow_reject = o.flag("allowReject", false)
+    for n in c.all(.CallExpression) {
+        let x = c.n(n)
+        if !mixed_plain(c, x.a, .MemberExpression) || c.n(x.a).flags & COMPUTED != 0 { continue }
+        let i = mixed_prop_at(c, x.a, ["resolve", "reject"])
+        if i == 2 || i == 1 && allow_reject || !mixed_is_id(c, c.n(x.a).a, "Promise") || !mixed_global(c, c.inner(c.n(x.a).a)) { continue }
+        if c.parens(n) != 0 { continue }
+        let f = if c.kind(x.parent) == .ReturnStatement { c.fn_around(n) } else { x.parent }
+        if !(c.kind(f) is .FunctionExpression | .ArrowFunctionExpression) { continue }
+        if f == x.parent && c.n(f).c != n { continue }
+        let host = no_return_wrap_host(c, f)
+        while host != 0 && !(c.kind(host) == .CallExpression && mixed_promise(c, host).len() != 0) { host = c.up(host) }
+        if host == 0 { continue }
+        if i == 0 {
+            out.node(x, "Avoid wrapping return values in Promise.resolve")
+            out.help("Return the value being passed into Promise.resolve instead")
+        } else {
+            out.node(x, "Expected throw instead of Promise.reject")
+            out.help("Throw the value being passed into Promise.reject instead")
+        }
+    }
+}
+
+/// The call that gets a function as an argument, also as `f.bind(this)` or `f.bind(x).bind(this)`; or 0.
+fn no_return_wrap_host(c: Cx, f: u32) -> u32 {
+    let up = c.up(f)
+    if c.kind(up) == .CallExpression && c.n(up).a != f { return up }
+    let call = no_return_wrap_bound(c, f)
+    if call == 0 { return 0 }
+    if c.is_id(c.n(c.inner(c.n(call).a)).b, "bind") && no_return_wrap_this(c, call) && no_return_wrap_argument(c, call) { return c.up(call) }
+    if c.kind(up) != .MemberExpression { return 0 }
+    let outer = no_return_wrap_bound(c, call)
+    if outer != 0 && c.is_id(c.n(c.inner(c.n(outer).a)).b, "bind") && no_return_wrap_this(c, outer) && no_return_wrap_argument(c, outer) { c.up(outer) } else { 0 }
+}
+
+/// The call of a method of `n`, as in `n.bind(..)`, or 0.
+fn no_return_wrap_bound(c: Cx, n: u32) -> u32 {
+    let object = c.wrapped_ts(n)
+    let m = c.up(object)
+    if c.kind(m) != .MemberExpression || c.n(m).a != object || c.n(m).flags & COMPUTED != 0 || c.kind(c.n(m).b) != .Identifier { return 0 }
+    let callee = c.wrapped_ts(m)
+    let call = c.up(callee)
+    if c.kind(call) == .CallExpression && c.n(call).a == callee { call } else { 0 }
+}
+
+fn no_return_wrap_this(c: Cx, call: u32) -> bool { c.len(c.n(call).b) != 0 && mixed_plain(c, c.item(c.n(call).b, 0), .ThisExpression) }
+
+fn no_return_wrap_argument(c: Cx, n: u32) -> bool { c.kind(c.up(n)) == .CallExpression && c.n(c.up(n)).a != n }
+
+pub fn promise_prefer_await_to_callbacks(c: Cx, _o: Opts, mut out: Out) {
+    for k in MIXED_FUNCTIONS {
+        for f in c.all(k) {
+            let (from, to) = mixed_params(c, f)
+            if from == to { continue }
+            let p = c.item(c.n(f).b, to - 1)
+            let id = mixed_param_id(c, p)
+            if id != 0 && mixed_name_at(c, id, ["callback", "cb"]) < 2 { prefer_await_to_callbacks_report(c.n(p), mut out) }
+        }
+    }
+    for n in c.all(.CallExpression) {
+        let x = c.n(n)
+        let callee = c.inner(x.a)
+        let named = c.kind(callee) == .Identifier
+        if named && mixed_name_at(c, callee, ["callback", "cb"]) < 2 {
+            prefer_await_to_callbacks_report(x, mut out)
+            continue
+        }
+        let count = c.len(x.b)
+        if count == 0 { continue }
+        let f = c.item(x.b, count - 1)
+        if !mixed_is_fn(c, f) { continue }
+        let id = mixed_first_param(c, f)
+        if id == 0 || mixed_name_at(c, id, ["err", "error"]) == 2 { continue }
+        let arrays: [str; 6] = ["map", "every", "forEach", "some", "find", "filter"]
+        if mixed_plain(c, x.a, .MemberExpression) {
+            if mixed_prop_at(c, x.a, ["on", "once", "addEventListener", "removeEventListener"]) < 4 { continue }
+            let object = c.n(x.a).a
+            let lodash = mixed_plain(c, object, .Identifier) && mixed_name_at(c, object, ["_", "lodash", "underscore"]) < 3
+            if (count == 1 || count == 2 && lodash) && mixed_prop_at(c, x.a, arrays) < 6 { continue }
+        } else if named && count == 2 && mixed_name_at(c, callee, arrays) < 6 { continue }
+        if !mixed_awaited(c, n) { prefer_await_to_callbacks_report(c.n(f), mut out) }
+    }
+}
+
+fn prefer_await_to_callbacks_report(x: Node, mut out: Out) {
+    out.span(x.start, x.end, "Prefer `async`/`await` to the callback pattern")
+    out.help("Refactor to use an `async` function with `await` instead of passing callbacks for cleaner error handling and control flow.")
+}
+
+/// Whether a node is anywhere inside an `await` or `yield`.
+fn mixed_awaited(c: Cx, n: u32) -> bool {
+    let at = c.climb(n)
+    while at != 0 {
+        if c.kind(at) is .AwaitExpression | .YieldExpression { return true }
+        at = c.climb(at)
+    }
+    false
+}
+
+pub fn promise_prefer_await_to_then(c: Cx, o: Opts, mut out: Out) {
+    let strict = o.flag("strict", false)
+    for n in c.all(.CallExpression) {
+        if !mixed_is_handler(mixed_likely_promise(c, n)) { continue }
+        let x = c.n(n)
+        if c.kind(x.parent) == .ReturnStatement && c.parens(n) == 0 || !strict && mixed_awaited(c, n) { continue }
+        let key = c.n(x.a).b
+        let at = if mixed_plain(c, x.a, .MemberExpression) && c.kind(key) != .RegExpLit { c.n(key) } else { x }
+        out.node(at, "Prefer await to then()/catch()/finally()")
+        out.help("Use `await` with `try`/`catch` instead of promise chaining for more readable and maintainable async code.")
+    }
+}
+
+pub fn promise_prefer_catch(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.CallExpression) {
+        let x = c.n(n)
+        if c.len(x.b) < 2 { continue }
+        let m = mixed_member(c, x.a)
+        if m == 0 || c.n(m).flags & COMPUTED != 0 || mixed_prop_at(c, m, ["then"]) == 1 { continue }
+        out.node(c.n(c.n(m).b), "Prefer `catch` to `then(a, b)` or `then(null, b)`")
+        out.help("Handle promise errors in a `catch` instead of using the second argument of `then`.")
+    }
+}

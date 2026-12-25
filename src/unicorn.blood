@@ -1,0 +1,395 @@
+/// Questions the unicorn rules share: method calls, property names, boolean positions, and what oxc's tree calls things.
+///
+/// Where oxc's rules look at an expression's kind without taking its parentheses off, the port asks for `c.bare(n)`.
+namespace bloodlint
+
+pub const BUILT_IN_ERRORS: [str; 10] = ["Error", "EvalError", "RangeError", "ReferenceError", "SyntaxError", "TypeError",
+    "URIError", "InternalError", "AggregateError", "SuppressedError"]
+/// The names of the global object.
+pub const GLOBAL_OBJECTS: [str; 4] = ["global", "globalThis", "self", "window"]
+/// Constructors whose instances are indexed collections, sorted.
+const INDEXED: [str; 13] = ["Array", "BigInt64Array", "BigUint64Array", "Float16Array", "Float32Array", "Float64Array",
+    "Int16Array", "Int32Array", "Int8Array", "Uint16Array", "Uint32Array", "Uint8Array", "Uint8ClampedArray"]
+
+/// Whether an expression has no parentheses of its own around it.
+pub fn Cx.bare(c: Cx, n: u32) -> bool { c.parens(n) == 0 }
+
+/// Whether an expression is of a kind and stands without parentheses: oxc's `matches!(expr, Expression::X(_))`.
+pub fn Cx.is_bare(c: Cx, n: u32, kind: K) -> bool { n != 0 && c.kind(n) == kind && c.parens(n) == 0 }
+
+/// Whether an identifier refers to something the file doesn't declare: oxc's `is_global_reference`. Unlike
+/// `is_global`, the name needn't be a known global.
+pub fn Cx.is_free(c: Cx, ident: u32) -> bool { c.kind(ident) == .Identifier && c.ref_of(ident) != NO && c.var_of(ident) == NO }
+
+/// Whether an expression is a name nobody declares, looking through wrappers and parentheses.
+pub fn Cx.is_free_name(c: Cx, n: u32, name: [u8]) -> bool {
+    let i = c.inner(n)
+    c.is_id(i, name) && c.is_free(i)
+}
+
+/// Whether an expression, without wrappers and parentheses, is a name: oxc's `is_specific_id`.
+pub fn Cx.is_name(c: Cx, n: u32, name: [u8]) -> bool { c.is_id(c.inner(n), name) }
+
+/// Whether an identifier spells one of some names.
+pub fn Cx.id_in(c: Cx, n: u32, names: [str]) -> bool {
+    let x = c.n(n)
+    if x.kind != .Identifier { return false }
+    if x.flags & ESCAPED != 0 { one_of(c.name(n), names) } else { one_of(c.t.name_raw(n), names) }
+}
+
+/// The member expression an expression is, looking through wrappers, parentheses and an optional chain; or 0.
+pub fn Cx.member(c: Cx, n: u32) -> u32 {
+    let m = c.inner(n)
+    if c.kind(m) == .ChainExpression { m = c.n(m).a }
+    if c.kind(m) == .MemberExpression { m } else { 0 }
+}
+
+/// Whether an expression is a member expression as it stands, with no parentheses, wrappers or optional chain.
+pub fn Cx.is_plain_member(c: Cx, n: u32) -> bool { c.is_bare(n, .MemberExpression) }
+
+/// Whether a member expression is `a.b`, not `a[b]` or `a.#b`.
+pub fn Cx.is_dot(c: Cx, m: u32) -> bool {
+    let x = c.n(m)
+    x.kind == .MemberExpression && x.flags & COMPUTED == 0 && c.kind(x.b) == .Identifier
+}
+
+/// The property a member expression names when that's plain to see: `a.b`, `a["b"]`, a template or a regex as key.
+pub fn Cx.prop_name(c: Cx, m: u32) -> Option<Vec<u8>> {
+    let x = c.n(m)
+    if x.kind != .MemberExpression { return .None }
+    if x.flags & COMPUTED == 0 { return if c.kind(x.b) == .Identifier { .Some(c.name(x.b)) } else { .None } }
+    if !(c.kind(x.b) is .StringLit | .TemplateLiteral | .RegExpLit) || c.parens(x.b) != 0 { return .None }
+    c.static_str(x.b)
+}
+
+/// Whether a member expression names one of some properties.
+pub fn Cx.prop_in(c: Cx, m: u32, names: [str]) -> bool {
+    let x = c.n(m)
+    if x.kind != .MemberExpression { return false }
+    if x.flags & COMPUTED == 0 { return c.id_in(x.b, names) }
+    c.prop_name(m) is .Some(p) && one_of(p, names)
+}
+
+pub fn Cx.prop_is(c: Cx, m: u32, name: str) -> bool { c.prop_in(m, [name.clone()]) }
+
+/// Whether a call is `object.method(..)`: the member expression it calls, or 0. An empty list allows any object or
+/// method; `max` is `NO` for no limit.
+pub fn Cx.method_call(c: Cx, call: u32, objects: [str], methods: [str], min: u32, max: u32) -> u32 {
+    let x = c.n(call)
+    if x.kind != .CallExpression || c.len(x.b) < min || max != NO && c.len(x.b) > max { return 0 }
+    let m = c.member(x.a)
+    if m == 0 { return 0 }
+    if methods.len() > 0 && !c.prop_in(m, methods) { return 0 }
+    if objects.len() > 0 && !c.id_in(c.inner(c.n(m).a), objects) { return 0 }
+    m
+}
+
+/// Whether an expression is `new Name(..)` for one of some names.
+pub fn Cx.is_new_of(c: Cx, n: u32, names: [str], min: u32, max: u32) -> bool {
+    let x = c.n(n)
+    x.kind == .NewExpression && c.id_in(x.a, names) && c.len(x.b) >= min && (max == NO || c.len(x.b) <= max)
+}
+
+/// Whether a call or anything it's made on is optional.
+pub fn Cx.call_is_optional(c: Cx, call: u32) -> bool { c.n(call).flags & OPTIONAL != 0 || c.uses_optional(c.n(call).a) }
+
+/// Whether an expression holds an optional chain along its objects and callees.
+pub fn Cx.uses_optional(c: Cx, n: u32) -> bool {
+    let at = c.inner(n)
+    loop {
+        let x = c.n(at)
+        if x.kind == .ChainExpression { return true }
+        if !(x.kind is .MemberExpression | .CallExpression) { return false }
+        if x.flags & OPTIONAL != 0 { return true }
+        at = c.inner(x.a)
+    }
+}
+
+pub fn Cx.is_not(c: Cx, n: u32) -> bool { c.kind(n) == .UnaryExpression && c.n(n).op == .Bang }
+
+pub fn Cx.is_and_or(c: Cx, n: u32) -> bool { c.kind(n) == .LogicalExpression && c.n(n).op != .QQ }
+
+/// Whether a node is `Boolean(x)`.
+pub fn Cx.is_boolean_call(c: Cx, n: u32) -> bool {
+    let x = c.n(n)
+    x.kind == .CallExpression && c.len(x.b) == 1 && c.is_id(x.a, "Boolean") && c.parens(x.a) == 0
+}
+
+/// Whether only an expression's truthiness matters, or it's a boolean already: oxc's `is_boolean_node`.
+pub fn Cx.is_boolean_node(c: Cx, n: u32) -> bool {
+    let at = n
+    loop {
+        if c.is_not(at) || c.is_boolean_call(at) { return true }
+        let up = c.up(at)
+        let p = c.n(up)
+        if c.is_not(up) { return true }
+        // oxc asks two nodes up, one of which may be a pair of parentheses.
+        if if c.parens(at) == 0 { c.is_boolean_call(p.parent) && c.parens(up) == 0 } else { c.is_boolean_call(up) && c.parens(at) == 1 } { return true }
+        // oxc looks at the parent alone, so a loop's body or a `for`'s update counts as well.
+        if p.kind is .IfStatement | .WhileStatement | .DoWhileStatement | .ForStatement { return true }
+        if p.kind == .ConditionalExpression { return c.inner(p.a) == at }
+        if !c.is_and_or(up) { return false }
+        at = up
+    }
+}
+
+/// The outermost `!` or `Boolean()` around an expression, or itself, and whether the `!`s negate it.
+pub fn Cx.boolean_ancestor(c: Cx, n: u32) -> (u32, bool) {
+    let at = n
+    let negative = false
+    loop {
+        let up = c.up(at)
+        if c.is_not(up) { negative = !negative } else if !c.is_boolean_call(up) { return (at, negative) }
+        at = up
+    }
+}
+
+/// The node around an expression besides the wrappers `inner` takes off.
+pub fn Cx.outer(c: Cx, n: u32) -> u32 { c.up(c.wrapped_ts(n)) }
+
+/// The first expression a chain of members starts with.
+pub fn Cx.leftmost(c: Cx, n: u32) -> u32 {
+    let at = n
+    while c.is_plain_member(at) { at = c.n(at).a }
+    at
+}
+
+/// The declarator, import specifier or other node that declares what an identifier refers to; or 0.
+pub fn Cx.declared_by(c: Cx, ident: u32) -> u32 {
+    if c.kind(ident) != .Identifier { return 0 }
+    let v = c.var_of(ident)
+    if v == NO || c.var(v).defs == 0 { 0 } else { c.def(c.defs(v)[0]).node }
+}
+
+/// What a `const` name was set to when declared, or 0 for other expressions and declarations.
+pub fn Cx.const_init(c: Cx, ident: u32) -> u32 {
+    let d = c.declared_by(ident)
+    if d == 0 || c.kind(d) != .VariableDeclarator || c.kind(c.n(d).a) != .Identifier || c.n(c.up(d)).flags & CONST == 0 { return 0 }
+    c.n(d).b
+}
+
+/// Whether an identifier was imported from a module, in any way.
+pub fn Cx.is_from_module(c: Cx, ident: u32, module: str) -> bool {
+    let d = c.declared_by(ident)
+    if d == 0 || !(c.kind(d) is .ImportSpecifier | .ImportDefaultSpecifier | .ImportNamespaceSpecifier) { return false }
+    same(c.str_value(c.n(c.up(d)).b), module)
+}
+
+/// Whether an identifier was imported from a module as one of its named exports.
+pub fn Cx.is_import_of(c: Cx, ident: u32, module: str, name: str) -> bool {
+    if !c.is_from_module(ident, module) { return false }
+    let d = c.declared_by(ident)
+    if c.kind(d) != .ImportSpecifier { return false }
+    let from = c.n(d).a
+    if c.kind(from) == .StringLit { same(c.str_value(from), name) } else { same(c.name(from), name) }
+}
+
+/// Whether an expression can't be a DOM node: a literal, a function or a class.
+pub fn Cx.is_not_dom_node(c: Cx, n: u32) -> bool {
+    c.kind(n) is .ArrayExpression | .ArrowFunctionExpression | .ClassExpression | .FunctionExpression | .ObjectExpression | .TemplateLiteral
+        | .StringLit && c.parens(n) == 0
+}
+
+/// Whether an expression, or what its `const` was set to, is surely no array.
+pub fn Cx.is_not_indexed(c: Cx, n: u32) -> bool {
+    let at = c.inner(n)
+    if c.kind(at) == .Identifier {
+        let init = c.const_init(at)
+        if init != 0 { at = c.inner(init) }
+    }
+    let k = c.kind(at)
+    if k == .NewExpression {
+        let callee = c.inner(c.n(at).a)
+        return !(c.kind(callee) == .Identifier && in_sorted(INDEXED, c.name(callee)) && c.is_free(callee))
+    }
+    is_literal(k) || k is .ObjectExpression | .FunctionExpression | .ArrowFunctionExpression | .ClassExpression | .TemplateLiteral
+}
+
+/// The statements of a function's body after its directives; none for an expression body.
+pub fn Cx.body_of(c: Cx, f: u32) -> [u32] {
+    let body = c.n(f).c
+    if body == 0 || c.kind(body) != .BlockStatement { return c.list(0) }
+    c.after_directives(c.n(body).a)
+}
+
+/// A list of statements without the directives at its start.
+pub fn Cx.after_directives(c: Cx, list: u32) -> [u32] {
+    let all = c.list(list)
+    let i: u64 = 0
+    while i < all.len() && c.n(all[i]).flags & DIRECTIVE != 0 { i += 1 }
+    all[i..]
+}
+
+/// The range of the name a member expression reads: the identifier, or the string or template used as key.
+pub fn Cx.prop_node(c: Cx, m: u32) -> Node { c.n(c.n(m).b) }
+
+/// The operator of a binary expression, as a token.
+pub fn Cx.op_token(c: Cx, n: u32) -> Tok {
+    let left = c.n(n).a
+    c.tok(c.after(left) + c.parens(left))
+}
+
+/// Where an identifier's name ends; a declared one's node goes on over its type.
+pub fn Cx.name_end(c: Cx, n: u32) -> u32 { c.n(n).start + c.t.name_raw(n).len().to_u32() }
+
+/// Whether a call or `new` has a spread among its first arguments.
+pub fn Cx.spreads(c: Cx, args: u32, first: u32) -> bool {
+    for i in 0..std.num.min(first, c.len(args)) { if c.kind(c.item(args, i)) == .SpreadElement { return true } }
+    false
+}
+
+/// Whether an expression is `[...x]`.
+pub fn Cx.is_spread_array(c: Cx, n: u32) -> bool {
+    c.is_bare(n, .ArrayExpression) && c.len(c.n(n).a) == 1 && c.kind(c.item(c.n(n).a, 0)) == .SpreadElement
+}
+
+/// Whether a call stands alone as a statement, without parentheses around it.
+pub fn Cx.is_statement_call(c: Cx, n: u32) -> bool {
+    if c.parens(n) != 0 { return false }
+    let up = c.up(n)
+    if c.kind(up) == .ChainExpression {
+        if c.parens(up) != 0 { return false }
+        up = c.up(up)
+    }
+    c.kind(up) == .ExpressionStatement
+}
+
+/// Text without the white space around it, any of Unicode's.
+pub fn trim_wide(b: [u8]) -> [u8] {
+    let from: u64 = 0
+    let to = b.len()
+    while from < to {
+        let n = space_at(b, from)
+        if n == 0 { break }
+        from += n
+    }
+    while to > from {
+        let n: u64 = 0
+        for w in [1u64, 2, 3] { if to >= from + w && space_at(b, to - w) == w { n = w } }
+        if n == 0 { break }
+        to -= n
+    }
+    b[from..to]
+}
+
+/// The length of the white space character at an offset, or 0.
+pub fn space_at(b: [u8], i: u64) -> u64 {
+    let x = peek(b, i)
+    if x == ' ' || x >= 9 && x <= 13 { return 1 }
+    if x < 128 || x == 0xEF { return 0 }
+    if x == 0xC2 && peek(b, i + 1) == 0x85 { return 2 }
+    wide_space(b, i).0
+}
+
+/// Whether a statement does nothing: `;`, or a block of such statements.
+pub fn Cx.is_empty_statement(c: Cx, n: u32) -> bool {
+    match c.kind(n) {
+        .EmptyStatement => true,
+        .BlockStatement => {
+            for s in c.list(c.n(n).a) { if !c.is_empty_statement(s) { return false } }
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Whether an expression is `[]`.
+pub fn Cx.is_empty_array(c: Cx, n: u32) -> bool { c.is_bare(n, .ArrayExpression) && c.len(c.n(n).a) == 0 }
+
+/// Whether an expression is `{}`.
+pub fn Cx.is_empty_object(c: Cx, n: u32) -> bool { c.is_bare(n, .ObjectExpression) && c.len(c.n(n).a) == 0 }
+
+/// Whether a member expression reads a method off a prototype: `Array.prototype.x` or `[].x`, or the same for `Object`.
+pub fn Cx.is_prototype_method(c: Cx, m: u32, property: str, object: str) -> bool {
+    let x = c.n(m)
+    if x.kind != .MemberExpression || x.flags & OPTIONAL != 0 || !c.prop_is(m, property) { return false }
+    if c.is_plain_member(x.a) {
+        let p = c.n(x.a)
+        if c.is_id(p.a, object) && c.parens(p.a) == 0 && p.flags & OPTIONAL == 0 && c.prop_is(x.a, "prototype") { return true }
+    }
+    if object == "Array" { c.is_empty_array(x.a) } else { object == "Object" && c.is_empty_object(x.a) }
+}
+
+/// Whether an expression without parentheses around it is `a.b.c`, given as its parts: oxc's `does_expr_match_any_path`.
+pub fn Cx.is_path(c: Cx, n: u32, parts: [str]) -> bool {
+    if c.parens(n) != 0 { return false }
+    let at = n
+    let i = parts.len()
+    while i > 1 {
+        i -= 1
+        if c.kind(at) != .MemberExpression || !c.is_dot(at) || !c.is_id(c.n(at).b, parts[i]) { return false }
+        at = c.inner(c.n(at).a)
+    }
+    i == 1 && c.is_id(at, parts[0])
+}
+
+/// The parameters a function takes besides TypeScript's `this`.
+pub fn Cx.params(c: Cx, f: u32) -> [u32] {
+    let list = c.list(c.n(f).b)
+    if list.len() > 0 && c.is_id(list[0], "this") { list[1..] } else { list }
+}
+
+/// A function's first parameter when it's a plain name, with or without a default; or 0.
+pub fn Cx.first_param(c: Cx, f: u32) -> u32 {
+    let list = c.params(f)
+    if list.len() == 0 { return 0 }
+    let p = list[0]
+    if c.kind(p) == .TSParameterProperty { p = c.n(p).a }
+    if c.kind(p) == .AssignmentPattern { p = c.n(p).a }
+    if c.kind(p) == .Identifier { p } else { 0 }
+}
+
+/// Whether a node is a template tagged `String.raw`.
+pub fn Cx.is_string_raw(c: Cx, n: u32) -> bool {
+    let x = c.n(n)
+    if x.kind != .TaggedTemplateExpression || !c.is_plain_member(x.a) || !c.is_dot(x.a) { return false }
+    let m = c.n(x.a)
+    c.is_id(m.b, "raw") && c.is_id(m.a, "String") && c.parens(m.a) == 0
+}
+
+/// Whether an expression is the global `RegExp`, perhaps read off the global object.
+pub fn Cx.is_regexp_class(c: Cx, n: u32) -> bool {
+    if c.is_bare(n, .Identifier) { return c.is_id(n, "RegExp") && c.is_free(n) }
+    let m = c.member(n)
+    if m == 0 || !c.prop_is(m, "RegExp") { return false }
+    let o = c.inner(c.n(m).a)
+    c.id_in(o, ["globalThis", "window", "global"]) && c.is_free(o)
+}
+
+/// Whether a number is a value or as good as it: oxc's `is_number_value`.
+pub fn Cx.same_number(c: Cx, n: u32, value: f64) -> bool { (c.num_value(n) - value).abs() < 2.220446049250313e-16 }
+
+/// Whether an expression is a number written with one value.
+pub fn Cx.is_number(c: Cx, n: u32, value: f64) -> bool { c.is_bare(n, .NumberLit) && c.same_number(n, value) }
+
+/// Adds spaces to a replacement for a range where its ends would join the words next to it.
+pub fn Cx.pad(c: Cx, start: u32, end: u32, text: str) -> str {
+    let b: [u8] = text
+    if b.len() == 0 { return "" }
+    let left = start > 0 && is_id_part(c.src(start - 1, start)[0]) && is_id_part(b[0])
+    let after = peek(c.t.src, end.to_u64())
+    let right = is_id_start(after) && !(b[b.len() - 1] == ' ' || b[b.len() - 1] >= 9 && b[b.len() - 1] <= 13)
+    "${if left { " " } else { "" }}$text${if right { " " } else { "" }}"
+}
+
+/// Whether replacing the start of a statement with `(`, `[` or a template could join it to the line before: oxc's
+/// `could_be_asi_hazard`.
+pub fn Cx.may_join_line_before(c: Cx, n: u32) -> bool {
+    let at = c.up(n)
+    loop {
+        let k = c.kind(at)
+        if k == .ExpressionStatement { break }
+        if !(is_ts_wrapper(k) || k is .CallExpression | .MemberExpression | .ChainExpression | .TaggedTemplateExpression | .SequenceExpression
+            | .AssignmentExpression | .LogicalExpression | .BinaryExpression | .ConditionalExpression | .AwaitExpression) { return false }
+        at = c.up(at)
+    }
+    if c.kind(c.up(at)) is .IfStatement | .WhileStatement | .DoWhileStatement | .ForStatement | .ForInStatement | .ForOfStatement | .WithStatement
+        | .LabeledStatement { return false }
+    if c.n(n).start != c.n(at).start { return false }
+    let prev = c.before(n)
+    if prev == NO { return false }
+    let b = c.tok_text(prev)
+    if b.len() == 0 { return false }
+    let last = b[b.len() - 1]
+    is_id_part(last) || has_byte(")]}\"'`+-/.", last)
+}

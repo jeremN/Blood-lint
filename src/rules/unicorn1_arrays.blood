@@ -1,0 +1,330 @@
+/// Rules from eslint-plugin-unicorn as oxlint has them: calls, constructors and array methods.
+namespace bloodlint
+
+pub fn unicorn_max_nested_calls(c: Cx, o: Opts, mut out: Out) {
+    let max = o.num("max", 3)
+    for k in [K.CallExpression, .NewExpression] {
+        for n in c.all(k) {
+            let depth: u64 = 1
+            let at = n
+            while depth <= max {
+                let link = c.up(at)
+                let up = c.climb(at)
+                let p = c.n(up)
+                if up == 0 || is_function(p.kind) || p.kind is .TSDeclareFunction | .TSEmptyBodyFunctionExpression | .ClassDeclaration
+                    | .ClassExpression | .StaticBlock | .JSXElement | .JSXFragment { break }
+                if p.kind is .CallExpression | .NewExpression && up == link && p.a != at && p.c != at { depth += 1 }
+                at = up
+            }
+            if depth <= max { continue }
+            out.node(c.n(n), "Call is nested too deeply. Maximum allowed is $max.")
+            out.help("Extract intermediate results into named variables to reduce nesting.")
+        }
+    }
+}
+
+const U1_NEEDS_NEW: [str; 29] = ["Array", "ArrayBuffer", "BigInt64Array", "BigUint64Array", "DataView", "Date", "Error",
+    "FinalizationRegistry", "Float16Array", "Float32Array", "Float64Array", "Function", "Int16Array", "Int32Array", "Int8Array",
+    "Map", "Object", "Promise", "Proxy", "RegExp", "Set", "SharedArrayBuffer", "Uint16Array", "Uint32Array", "Uint8Array",
+    "Uint8ClampedArray", "WeakMap", "WeakRef", "WeakSet"]
+
+/// The name of the global a callee is, perhaps read off the global object, when it's in a sorted list; or nothing.
+priv fn u1_builtin(c: Cx, n: u32, names: [str]) -> str {
+    let x = c.n(n)
+    let id = if x.kind == .MemberExpression {
+        if !c.id_in(x.a, GLOBAL_OBJECTS) { return "" }
+        if !c.is_dot(n) {
+            let name = c.prop_name(n) ?? []
+            return if in_sorted(names, name) { show(name) } else { "" }
+        }
+        x.b
+    } else { n }
+    if c.kind(id) != .Identifier || id == n && !c.is_free(id) { return "" }
+    let known = if c.n(id).flags & ESCAPED != 0 { in_sorted(names, c.name(id)) } else { in_sorted(names, c.t.name_raw(id)) }
+    if known { show(c.name(id)) } else { "" }
+}
+
+pub fn unicorn_new_for_builtins(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.NewExpression) {
+        let name = u1_builtin(c, c.n(n).a, ["BigInt", "Boolean", "Number", "String", "Symbol"])
+        if name != "" { out.node(c.n(n), "Use `$name()` instead of `new $name()`") }
+    }
+    for n in c.all(.CallExpression) {
+        let x = c.n(n)
+        let name = u1_builtin(c, x.a, U1_NEEDS_NEW)
+        if name == "" || c.call_is_optional(n) { continue }
+        if name == "Object" && c.parens(n) == 0 && c.kind(x.parent) == .BinaryExpression && c.n(x.parent).op is .EqEqEq | .NotEqEq { continue }
+        out.node(x, if name == "Date" { "Use `String(new Date())` instead of `Date()`" } else { "Use `new $name()` instead of `$name()`" })
+    }
+}
+
+const U1_ITERATORS: [str; 10] = ["every", "filter", "find", "findIndex", "findLast", "findLastIndex", "flatMap", "forEach", "map", "some"]
+const ITERATORS_AND_REDUCE: [str; 12] = ["every", "filter", "find", "findIndex", "findLast", "findLastIndex", "flatMap", "forEach",
+    "map", "some", "reduce", "reduceRight"]
+/// Builtins that are safe to pass as they are, sorted.
+const SAFE_CALLBACKS: [str; 36] = ["AggregateError", "Array", "ArrayBuffer", "BigInt", "BigInt64Array", "BigUint64Array", "Boolean",
+    "DataView", "Date", "Error", "EvalError", "Float32Array", "Float64Array", "Int16Array", "Int32Array", "Int8Array", "Map",
+    "Number", "Object", "Promise", "RangeError", "ReferenceError", "RegExp", "Set", "SharedArrayBuffer", "String", "Symbol",
+    "SyntaxError", "TypeError", "URIError", "Uint16Array", "Uint32Array", "Uint8Array", "Uint8ClampedArray", "WeakMap", "WeakSet"]
+
+pub fn unicorn_no_array_callback_reference(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.CallExpression) {
+        let m = c.method_call(n, [], ITERATORS_AND_REDUCE, 1, 2)
+        if m == 0 || c.n(m).flags & COMPUTED != 0 { continue }
+        let object = c.n(m).a
+        if c.is_plain_member(object) { continue }
+        if c.is_bare(object, .Identifier) {
+            if c.id_in(object, ["Promise", "lodash", "underscore", "_", "React", "Vue", "Async", "async", "$", "jQuery", "Children", "types"]) { continue }
+            if c.is_from_module(object, "effect") { continue }
+        }
+        if c.is_bare(object, .CallExpression) && c.id_in(c.n(object).a, ["$", "jQuery"]) { continue }
+        let arg = c.item(c.n(n).b, 0)
+        if !u1_is_reference(c, arg) { continue }
+        out.node(c.n(arg), "Avoid passing a function reference directly to iterator methods")
+        out.help("Wrap the function in an arrow function to explicitly pass only the element argument")
+    }
+}
+
+/// Whether an expression can be a function that's defined elsewhere.
+priv fn u1_is_reference(c: Cx, n: u32) -> bool {
+    let x = c.n(n)
+    let maybe = match x.kind {
+        .Identifier => !in_sorted(SAFE_CALLBACKS, c.name(n)),
+        .ConditionalExpression => u1_is_reference(c, x.b) || u1_is_reference(c, x.c),
+        .SequenceExpression => c.len(x.a) == 0 || u1_is_reference(c, c.item(x.a, c.len(x.a) - 1)),
+        .MemberExpression | .YieldExpression | .AssignmentExpression | .LogicalExpression | .BinaryExpression | .UnaryExpression
+            | .UpdateExpression | .NewExpression => true,
+        _ => false,
+    }
+    maybe && c.parens(n) == 0
+}
+
+pub fn unicorn_no_array_fill_with_reference_type(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.CallExpression) {
+        let m = c.method_call(n, [], ["fill"], 1, NO)
+        if m == 0 || (c.n(n).flags | c.n(m).flags) & OPTIONAL != 0 { continue }
+        let arg = c.item(c.n(n).b, 0)
+        let value = c.inner(arg)
+        if c.kind(value) == .Identifier {
+            let init = c.const_init(value)
+            if init == 0 { continue }
+            value = c.inner(init)
+        }
+        let k = c.kind(value)
+        if !(k is .ObjectExpression | .ArrayExpression | .ClassExpression || k == .NewExpression && !c.is_regexp_class(c.inner(c.n(value).a))) { continue }
+        let (from, to) = c.with_parens(arg)
+        out.span(from, to, "Do not use a reference value as the fill value.")
+        out.help("Use `Array.from({ length: n }, () => /* new value */)` or `.map(() => /* new value */)` to create a distinct value for each element.")
+    }
+}
+
+pub fn unicorn_no_array_for_each(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.CallExpression) {
+        let m = c.method_call(n, [], ["forEach"], 0, NO)
+        if m == 0 || !c.is_dot(m) { continue }
+        let object = c.n(m).a
+        let ignored = ["Children", "r", "pIteration"]
+        if c.parens(object) == 0 && (c.id_in(object, ignored) || c.prop_in(object, ignored)) { continue }
+        let first = c.leftmost(object)
+        if c.is_bare(first, .Identifier) && c.is_import_of(first, "effect", "Effect") { continue }
+        out.node(c.prop_node(m), "Do not use `Array#forEach`")
+        let args = c.n(n).b
+        let f = if c.len(args) == 0 { 0 } else { c.inner(c.item(args, 0)) }
+        let params = if c.kind(f) is .ArrowFunctionExpression | .FunctionExpression { c.params(f) } else { c.list(0) }
+        out.help(if params.len() >= 3 || params.len() > 0 && c.kind(params[params.len() - 1]) == .RestElement {
+            "Replace it with a `for…of` loop that preserves the extra callback arguments you use. For arrays, `.entries()` provides the numeric index, and the original array can be referenced directly if needed."
+        } else if params.len() == 2 {
+            "For arrays that need the index, replace it with a `for…of` loop over `.entries()`, such as `for (const [index, element] of array.entries())`. Otherwise, use the appropriate `for…of` loop. Array `.entries()` keeps indexes numeric and loops allow early exits with `break` or `return`."
+        } else { "Replace it with a `for…of` loop. It is faster, more readable, and allows early exits with `break` or `return`." })
+    }
+}
+
+/// Whether an argument can't be a function.
+priv fn u1_not_function(c: Cx, n: u32) -> bool {
+    let x = c.n(n)
+    let known = match x.kind {
+        .Identifier => c.is_id(n, "undefined"),
+        .CallExpression => c.method_call(n, [], ["bind"], 0, NO) == 0,
+        .SpreadElement | .ArrayExpression | .BinaryExpression | .ClassExpression | .NullLit | .RegExpLit | .StringLit | .BigIntLit
+            | .NumberLit | .TemplateLiteral | .UnaryExpression | .UpdateExpression | .AssignmentExpression | .AwaitExpression
+            | .NewExpression | .TaggedTemplateExpression | .ThisExpression => true,
+        _ => false,
+    }
+    known && c.parens(n) == 0
+}
+
+/// Whether a method call is on a library whose method of that name takes other arguments than an array's.
+priv fn u1_other_iterator(c: Cx, callee: u32) -> bool {
+    if !c.is_plain_member(callee) || !c.is_dot(callee) { return false }
+    let name = c.name(c.n(callee).b)
+    let object = c.inner(c.n(callee).a)
+    let each = one_of(name, ["forEach", "map"])
+    if c.id_in(object, ["lodash", "_"]) { return true }
+    if c.is_id(object, "underscore") { return !one_of(name, ["flatMap", "forEach", "some"]) }
+    if c.is_id(object, "R") { return !one_of(name, ["every", "flatMap", "some"]) }
+    if c.is_id(object, "Vue") { return same(name, "filter") }
+    if c.id_in(object, ["jQuery", "$"]) { return same(name, "map") }
+    each && (c.is_id(object, "Children") || c.is_path(callee, ["React", "Children", show(name)]))
+}
+
+pub fn unicorn_no_array_method_this_argument(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.CallExpression) {
+        let x = c.n(n)
+        let args = c.len(x.b)
+        if args < 2 || args > 3 || x.flags & OPTIONAL != 0 { continue }
+        let at: u32 = 0
+        if args == 2 {
+            if c.method_call(n, [], U1_ITERATORS, 2, 2) == 0 || u1_not_function(c, c.item(x.b, 0)) || c.kind(c.item(x.b, 1)) == .SpreadElement
+                || u1_other_iterator(c, x.a) { continue }
+        } else {
+            if c.method_call(n, ["Array"], ["from", "fromAsync"], 3, 3) == 0 || c.is_plain_member(x.a) && c.n(x.a).flags & OPTIONAL != 0
+                || c.kind(c.item(x.b, 0)) == .SpreadElement || c.kind(c.item(x.b, 2)) == .SpreadElement || u1_not_function(c, c.item(x.b, 1)) { continue }
+            at = 2
+        }
+        let (from, to) = c.with_parens(c.item(x.b, at))
+        out.span(from, to, "Avoid using 'thisArg' with array iteration methods")
+        out.help("Use arrow functions or lexical scoping instead of passing 'thisArg' as a second argument to array methods like map, filter, etc.")
+    }
+}
+
+pub fn unicorn_no_array_reduce(c: Cx, o: Opts, mut out: Out) {
+    let simple = o.flag("allowSimpleOperations", true)
+    for n in c.all(.CallExpression) {
+        let x = c.n(n)
+        if x.flags & OPTIONAL != 0 { continue }
+        let m = c.member(x.a)
+        if m == 0 || !c.is_dot(m) { continue }
+        if c.method_call(n, [], ["reduce", "reduceRight"], 1, 2) != 0 {
+            let f = c.item(x.b, 0)
+            if c.kind(f) == .SpreadElement || simple && u1_simple_reducer(c, f) { continue }
+        } else {
+            let object = c.n(m).a
+            if !c.prop_in(m, ["call", "apply"]) || c.n(m).flags & OPTIONAL != 0 || !c.is_plain_member(object) || !c.is_dot(object) { continue }
+            if !c.is_prototype_method(object, "reduce", "Array") && !c.is_prototype_method(object, "reduceRight", "Array") { continue }
+        }
+        out.node(c.prop_node(m), "Don't use `Array#reduce()` and `Array#reduceRight()`, use `for` loops instead.")
+        out.help("Refactor your code to use `for` loops instead.")
+    }
+}
+
+/// Whether a reducer only combines its values with an operator.
+priv fn u1_simple_reducer(c: Cx, f: u32) -> bool {
+    if !(c.kind(f) is .ArrowFunctionExpression | .FunctionExpression) || c.parens(f) != 0 { return false }
+    let body = c.n(f).c
+    if body == 0 { return false }
+    if c.kind(body) != .BlockStatement { return c.is_bare(body, .BinaryExpression) }
+    let list = c.body_of(f)
+    if list.len() != 1 { return false }
+    let s = c.n(list[0])
+    if s.kind == .BlockStatement {
+        if c.len(s.a) != 1 { return false }
+        let r = c.n(c.item(s.a, 0))
+        return r.kind == .ReturnStatement && c.is_bare(r.a, .BinaryExpression)
+    }
+    s.kind is .ExpressionStatement | .ReturnStatement && c.is_bare(s.a, .BinaryExpression)
+}
+
+/// The call's member expression when a method that changes its array is named without a regex key, or 0.
+priv fn u1_mutator(c: Cx, n: u32, name: str) -> u32 {
+    if c.n(n).flags & OPTIONAL != 0 { return 0 }
+    let m = c.method_call(n, [], [name.clone()], 0, 1)
+    if m == 0 || c.kind(c.n(m).b) == .RegExpLit { 0 } else { m }
+}
+
+pub fn unicorn_no_array_reverse(c: Cx, o: Opts, mut out: Out) {
+    let statements = o.flag("allowExpressionStatement", true)
+    for n in c.all(.CallExpression) {
+        let m = u1_mutator(c, n, "reverse")
+        if m == 0 || c.len(c.n(n).b) != 0 || statements && c.is_statement_call(n) && !c.is_spread_array(c.n(m).a) { continue }
+        out.node(c.prop_node(m), "Use `Array#toReversed()` instead of `Array#reverse()`.")
+        out.help("`Array#reverse()` mutates the original array. Use `Array#toReversed()` to return a new reversed array without modifying the original.")
+    }
+}
+
+pub fn unicorn_no_array_sort(c: Cx, o: Opts, mut out: Out) {
+    let statements = o.flag("allowExpressionStatement", true)
+    let spreads = o.flag("allowAfterSpread", false)
+    for n in c.all(.CallExpression) {
+        let m = u1_mutator(c, n, "sort")
+        if m == 0 { continue }
+        let args = c.n(n).b
+        if c.len(args) == 1 && u1_not_compare(c, c.item(args, 0)) { continue }
+        let object = c.n(m).a
+        let first = c.leftmost(object)
+        if c.is_bare(first, .Identifier) && c.is_import_of(first, "effect", "Chunk") { continue }
+        if c.is_spread_array(object) { if spreads { continue } } else if statements && c.is_statement_call(n) { continue }
+        out.node(c.prop_node(m), "Use `Array#toSorted()` instead of `Array#sort()`.")
+        out.help("`Array#sort()` mutates the original array. Use `Array#toSorted()` to return a new sorted array without modifying the original.")
+    }
+}
+
+/// Whether an argument can't be what an array's `sort` takes, so the call is some other `sort`.
+priv fn u1_not_compare(c: Cx, n: u32) -> bool {
+    let x = c.n(n)
+    x.kind is .SpreadElement | .ObjectExpression | .StringLit | .TemplateLiteral | .NumberLit | .ArrayExpression
+        || x.kind == .UnaryExpression && x.op is .Plus | .Minus && c.kind(x.a) is .NumberLit | .BigIntLit
+}
+
+pub fn unicorn_no_confusing_array_with(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.CallExpression) {
+        let m = c.method_call(n, [], ["with"], 1, NO)
+        if m == 0 || !c.is_dot(m) || (c.n(n).flags | c.n(m).flags) & OPTIONAL != 0 { continue }
+        let index = c.inner(c.item(c.n(n).b, 0))
+        let length = c.member(index)
+        if u1_is_negative(c, index) {
+            out.node(c.prop_node(m), "Avoid using a negative index with `Array#with()`.")
+            out.help("Use a non-negative index to make the intended position explicit.")
+        } else if length != 0 && c.is_dot(length) && c.n(length).flags & OPTIONAL == 0 && c.prop_is(length, "length") && c.same_unwrapped(c.n(length).a, c.n(m).a) {
+            out.node(c.prop_node(m), "Avoid using `.length` as the index in `Array#with()`.")
+            out.help("Use `.length - 1` to replace the last element.")
+        }
+    }
+}
+
+/// Whether an expression is a written-out number of -1 or less.
+priv fn u1_is_negative(c: Cx, n: u32) -> bool {
+    let at = n
+    let minus = false
+    while c.kind(at) == .UnaryExpression && c.n(at).op is .Plus | .Minus {
+        if c.n(at).op == .Minus { minus = !minus }
+        at = c.inner(c.n(at).a)
+    }
+    if c.kind(at) != .NumberLit || !minus { return false }
+    let v = c.num_value(at)
+    v >= 1.0 && v <= 1.7976931348623157e308
+}
+
+pub fn unicorn_no_length_as_slice_end(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.CallExpression) {
+        let m = c.method_call(n, [], ["slice"], 2, 2)
+        let x = c.n(n)
+        if m == 0 || x.flags & OPTIONAL != 0 || c.kind(c.n(m).b) == .RegExpLit || c.spreads(x.b, 2) { continue }
+        let end = c.member(c.item(x.b, 1))
+        if end == 0 || !c.is_dot(end) || !c.prop_is(end, "length") || !c.same_expr(c.n(m).a, c.n(end).a) { continue }
+        out.node(c.prop_node(m), "Passing `length` as the end argument of a `slice` call is unnecessary.")
+        out.help("Remove the second argument.")
+        out.fix(c.with_parens(c.item(x.b, 0)).1, c.with_parens(c.item(x.b, 1)).1, "")
+    }
+}
+
+pub fn unicorn_no_magic_array_flat_depth(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.CallExpression) {
+        let x = c.n(n)
+        if x.flags & OPTIONAL != 0 || c.method_call(n, [], ["flat"], 1, 1) == 0 { continue }
+        let arg = c.item(x.b, 0)
+        if c.kind(arg) != .NumberLit || c.same_number(arg, 1.0) { continue }
+        let open = c.tok(c.find(c.after(x.a) + c.parens(x.a), .LParen))
+        if open.start >= x.end || c.has_comment(open.start, x.end) { continue }
+        out.node(c.n(arg), "Magic number for `Array.prototype.flat` depth is not allowed.")
+        out.help("Add a comment explaining the depth.")
+    }
+}
+
+pub fn unicorn_no_new_array(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.NewExpression) {
+        let x = c.n(n)
+        if c.len(x.b) != 1 || !c.is_id(x.a, "Array") || c.parens(x.a) != 0 { continue }
+        out.node(x, "Do not use `new Array(singleArgument)`.")
+        out.help("It's not clear whether the argument is meant to be the length of the array or the only element. If the argument is the array's length, consider using `Array.from({ length: n })`. If the argument is the only element, use `[element]`.")
+    }
+}

@@ -1,0 +1,569 @@
+/// Rules from oxlint's typescript plugin: overloads, array types, banned comments and types, generic constructors.
+namespace bloodlint
+
+/// Whether an identifier means something the file doesn't declare.
+pub fn Cx.ts_unresolved(c: Cx, id: u32) -> bool { c.kind(id) == .Identifier && c.var_of(id) == NO }
+
+/// A token of a kind between two offsets, or `NO`.
+pub fn Cx.ts_find(c: Cx, from: u32, to: u32, kind: T) -> u32 {
+    let i = c.tok_from(from)
+    while c.tok(i).kind != .Eof && c.tok(i).start < to {
+        if c.tok(i).kind == kind { return i }
+        i += 1
+    }
+    NO
+}
+
+/// Where a binding ends, without its `?` and type annotation.
+pub fn Cx.ts_binding_end(c: Cx, n: u32) -> u32 {
+    let x = c.n(n)
+    if x.kind == .Identifier { return x.start + c.t.name_raw(n).len().to_u32() }
+    let i = if x.kind is .ArrayPattern | .ObjectPattern | .RestElement && x.b != 0 { c.before(x.b) } else { c.last(n) }
+    if c.tok_is(i, .Question) && i > 0 { i -= 1 }
+    c.tok(i).end
+}
+
+/// A node's source, with the parentheses around it.
+pub fn Cx.ts_show(c: Cx, n: u32) -> str {
+    let (from, to) = c.with_parens(n)
+    show(c.src(from, to))
+}
+
+/// The type a binding is annotated with, colon included, or 0.
+pub fn Cx.ts_type_of(c: Cx, n: u32) -> u32 {
+    match c.kind(n) {
+        .Identifier => c.n(n).a,
+        .ArrayPattern | .ObjectPattern | .RestElement => c.n(n).b,
+        _ => 0,
+    }
+}
+
+/// The property name a class or type member has, when oxc knows it: `PropertyKey::static_name`.
+pub fn Cx.ts_static_name(c: Cx, n: u32) -> Option<Vec<u8>> {
+    let key = c.key_of(n)
+    if c.kind(key) is .BoolLit | .PrivateIdentifier || c.n(n).flags & COMPUTED != 0 && c.parens(key) != 0 { return .None }
+    c.static_name(n)
+}
+
+/// As `ts_static_name`, but private names count too: `PropertyKey::name`.
+pub fn Cx.ts_key_name(c: Cx, n: u32) -> Option<Vec<u8>> {
+    let key = c.key_of(n)
+    if c.kind(key) == .PrivateIdentifier { .Some(c.name(key)) } else { c.ts_static_name(n) }
+}
+
+pub fn ts_has(list: [u32], x: u32) -> bool {
+    for y in list { if y == x { return true } }
+    false
+}
+
+/// Whether one of an option's names is this one.
+pub fn ts_listed(names: Vec<str>, x: [u8]) -> bool {
+    for n in names { if x.eq(n) { return true } }
+    false
+}
+
+/// Text in double quotes, escaped as Rust's debug format does.
+pub fn ts_quoted(b: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(b.len() + 2)
+    out.push_byte('"')
+    let skip: u32 = 0
+    for i in 0..b.len() {
+        let x = b[i]
+        if skip > 0 {
+            skip -= 1
+            continue
+        }
+        if x == 0xED && peek(b, i + 1) >= 0xA0 {
+            // Half of a surrogate pair, which no text can hold.
+            out.push_str("\\u")
+            out.push_hex(0xD000 | (b[i + 1] & 0x3F).to_u64() << 6 | (peek(b, i + 2) & 0x3F).to_u64(), 4, .Lower)
+            skip = 2
+            continue
+        }
+        match x {
+            '"' => out.push_str(r#"\""#),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => out.push_byte(x),
+        }
+    }
+    out.push_byte('"')
+    show(out.view_of())
+}
+
+/// The first statement of a list that isn't a directive, or 0.
+pub fn Cx.ts_first_statement(c: Cx, body: u32) -> u32 {
+    if body == 0 { return 0 }
+    for s in c.list(c.n(body).a) { if c.n(s).flags & DIRECTIVE == 0 || c.kind(s) != .ExpressionStatement { return s } }
+    0
+}
+
+/// The comments that start between two offsets, one after another, each line comment ending its line.
+priv fn Cx.ts_comments_text(c: Cx, from: u32, to: u32) -> str {
+    let out = ""
+    let (a, b) = c.comments(from, to)
+    for i in a..b {
+        let x = c.comment(i)
+        out.push(show(c.src(x.start, x.end)))
+        if !x.block { out.push("\n") }
+    }
+    out
+}
+
+/// A method for telling overloads apart: its name and kind as a key, and what to highlight.
+priv struct OverloadMember { key: Vec<u8>, name: str, start: u32, end: u32 }
+
+priv fn overload_member(c: Cx, n: u32) -> Option<OverloadMember> {
+    let x = c.n(n)
+    if x.kind is .TSCallSignatureDeclaration { return .Some(OverloadMember { key: to_vec("ccall"), name: "\"call\"", start: x.start, end: x.end }) }
+    if x.kind is .TSConstructSignatureDeclaration {
+        return .Some(OverloadMember { key: to_vec("nnew"), name: "\"new\"", start: x.start, end: x.start + 3 })
+    }
+    let key = std.bytes.Bytes.with_capacity(16)
+    if x.kind is .MethodDefinition | .TSMethodSignature {
+        let .Some(name) = c.ts_static_name(n) else { return .None }
+        let k = c.kind(x.a)
+        let normal = k == .StringLit || k == .Identifier
+        let fixed = x.kind == .MethodDefinition && x.flags & STATIC != 0
+        key.push_byte(if fixed { if normal { 's' } else { 't' } } else if normal { 'n' } else { 'q' })
+        key.push_bytes(name)
+        let text = ts_quoted(name)
+        if fixed { text = "\"static ${text[1..]}" }
+        let start = if x.kind == .MethodDefinition { x.start } else { c.n(x.a).start }
+        return .Some(OverloadMember { key: key.into_vec(), name: text, start, end: c.n(x.a).end })
+    }
+    let f = if x.kind is .ExportNamedDeclaration | .ExportDefaultDeclaration { x.a } else { n }
+    if !(c.kind(f) is .FunctionDeclaration | .TSDeclareFunction) || c.n(f).a == 0 { return .None }
+    let id = c.n(f).a
+    key.push_byte('n')
+    key.push_bytes(c.name(id))
+    .Some(OverloadMember { key: key.into_vec(), name: ts_quoted(c.name(id)), start: c.n(id).start, end: c.n(id).end })
+}
+
+pub fn typescript_adjacent_overload_signatures(c: Cx, _o: Opts, mut out: Out) {
+    if !c.opts.ts { return }
+    for k in [K.Program, K.ClassBody, K.TSTypeLiteral, K.TSInterfaceBody, K.TSModuleBlock, K.BlockStatement] {
+        for n in c.all(k) {
+            let members = c.list(c.n(n).a)
+            if members.len() < 2 { continue }
+            // The latest place each name was seen where it belonged.
+            let seen: Map<Vec<u8>, (u32, u32)> = []
+            let last: Vec<u8> = []
+            for m in members {
+                let .Some(x) = overload_member(c, m) else {
+                    last = []
+                    continue
+                }
+                let apart = !same(x.key, last)
+                last = x.key.clone()
+                if apart && seen.lookup(x.key) is .Some(at) {
+                    out.span(at.0, at.1, "All ${x.name} signatures should be adjacent.")
+                    out.help("Move all ${x.name} overload signatures together, placing them consecutively before any other members.")
+                    continue
+                }
+                seen.insert(x.key.clone(), (x.start, x.end))
+            }
+        }
+    }
+}
+
+priv const ARRAY_PLAIN: u8 = 0
+priv const ARRAY_SIMPLE: u8 = 1
+priv const ARRAY_GENERIC: u8 = 2
+
+priv fn array_mode(s: str, default: u8) -> u8 {
+    if s == "array" { ARRAY_PLAIN } else if s == "array-simple" { ARRAY_SIMPLE } else if s == "generic" { ARRAY_GENERIC } else { default }
+}
+
+/// The leftmost name of a type reference, or 0.
+priv fn Cx.ts_root_name(c: Cx, n: u32) -> u32 {
+    let at = c.n(n).a
+    while c.kind(at) == .TSQualifiedName { at = c.n(at).a }
+    if c.kind(at) == .Identifier { at } else { 0 }
+}
+
+/// Whether an array of a type reads well without brackets around it. `bare` is false for one in parentheses.
+priv fn Cx.array_simple_type(c: Cx, n: u32, bare: bool) -> bool {
+    if !bare { return false }
+    let x = c.n(n)
+    if x.kind is .TSKeywordType | .TSArrayType | .TSThisType { return true }
+    if x.kind != .TSTypeReference { return false }
+    let id = c.ts_root_name(n)
+    if id == 0 { return false }
+    if !c.is_id(id, "Array") { return x.b == 0 }
+    if x.b == 0 { return true }
+    let args = c.list(c.n(x.b).a)
+    args.len() == 1 && c.array_simple_type(args[0], c.parens(args[0]) == 0)
+}
+
+priv fn Cx.array_type_name(c: Cx, n: u32) -> str { if c.array_simple_type(n, true) { c.show(n) } else { "T" } }
+
+/// Whether a type is the operand of `readonly`.
+priv fn Cx.is_readonly_operand(c: Cx, n: u32) -> bool {
+    let up = c.n(c.up(n))
+    up.kind == .TSTypeOperator && up.op == .Readonly && c.parens(n) == 0
+}
+
+/// Whether a type sits inside a `T[]` that is itself reported, so its own report can wait.
+priv fn array_reported_around(c: Cx, n: u32, plain: u8, readonly: u8) -> bool {
+    let at = c.up(n)
+    while at != 0 {
+        match c.kind(at) {
+            .TSArrayType => {
+                let mode = if c.is_readonly_operand(at) { readonly } else { plain }
+                return mode == ARRAY_GENERIC || mode == ARRAY_SIMPLE && !c.array_simple_type(c.n(at).a, true)
+            },
+            .TSTypeAnnotation | .TSTypeAliasDeclaration | .TSAsExpression | .TSTypeAssertion | .TSSatisfiesExpression
+            | .TSTypeParameter | .TSConditionalType | .TSIndexedAccessType | .TSMappedType => return false,
+            _ => (),
+        }
+        at = c.up(at)
+    }
+    false
+}
+
+pub fn typescript_array_type(c: Cx, o: Opts, mut out: Out) {
+    if !c.opts.ts { return }
+    let plain = array_mode(o.text("default", "array"), ARRAY_PLAIN)
+    let readonly = array_mode(o.text("readonly", ""), plain)
+    for n in c.all(.TSArrayType) {
+        let ro = c.is_readonly_operand(n)
+        let mode = if ro { readonly } else { plain }
+        let item = c.n(n).a
+        if mode == ARRAY_PLAIN || mode == ARRAY_SIMPLE && c.array_simple_type(item, true) { continue }
+        let whole = c.n(if ro { c.up(n) } else { n })
+        let name = if ro { "ReadonlyArray" } else { "Array" }
+        let text = c.array_type_name(item)
+        let why = if mode == ARRAY_SIMPLE { " for non-simple types" } else { "" }
+        let lead = if ro { "readonly " } else { "" }
+        out.node(whole, "Array type using '$lead$text[]' is forbidden$why. Use '$name<$text>' instead.")
+        out.replace(c, whole.start, whole.end, "$name<${c.show(item)}>")
+    }
+    for n in c.all(.TSTypeReference) {
+        let x = c.n(n)
+        let id = c.ts_root_name(n)
+        if id == 0 { continue }
+        let ro = c.is_id(id, "ReadonlyArray")
+        if ro || c.is_id(id, "Array") {
+            let mode = if ro { readonly } else { plain }
+            if mode == ARRAY_GENERIC || id != x.a || !c.ts_unresolved(id) || array_reported_around(c, n, plain, readonly) { continue }
+            let lead = if ro { "readonly " } else { "" }
+            let name = if ro { "ReadonlyArray" } else { "Array" }
+            let why = if mode == ARRAY_SIMPLE { " for simple types" } else { "" }
+            let args: u32 = if x.b == 0 { 0 } else { c.n(x.b).a }
+            if c.len(args) == 0 {
+                out.node(x, "Array type using '$name<any>' is forbidden$why. Use '${lead}any[]' instead.")
+                out.replace(c, x.start, x.end, "${lead}any[]")
+                continue
+            }
+            let item = c.item(args, 0)
+            if c.len(args) != 1 || mode == ARRAY_SIMPLE && !c.array_simple_type(item, true) { continue }
+            let text = c.array_type_name(item)
+            out.node(x, "Array type using '$name<$text>' is forbidden$why. Use '$lead$text[]' instead.")
+            let wrap = match c.kind(item) {
+                .TSTypeReference => c.is_id(c.n(item).a, "ReadonlyArray"),
+                .TSUnionType | .TSFunctionType | .TSIntersectionType | .TSTypeOperator | .TSInferType | .TSConstructorType | .TSConditionalType => true,
+                _ => false,
+            }
+            let inner = if wrap { "$lead(${c.show(item)})[]" } else { "$lead${c.show(item)}[]" }
+            if ro && c.kind(x.parent) == .TSArrayType && c.parens(n) == 0 { inner = "($inner)" }
+            out.replace(c, x.start, x.end, inner)
+        } else if readonly != ARRAY_GENERIC && x.b != 0 && c.is_id(id, "Readonly") && c.ts_unresolved(id) {
+            let args = c.list(c.n(x.b).a)
+            if args.len() != 1 || c.kind(args[0]) != .TSArrayType { continue }
+            let text = c.show(args[0])
+            let why = if readonly == ARRAY_SIMPLE { " for simple types" } else { "" }
+            out.node(x, "Array type using 'Readonly<$text>' is forbidden$why. Use 'readonly $text' instead.")
+            let up = c.n(x.parent)
+            let wrap = c.parens(n) == 0 && (up.kind is .TSArrayType | .TSOptionalType || up.kind == .TSIndexedAccessType && up.a == n)
+            out.replace(c, x.start, x.end, if wrap { "(readonly $text)" } else { "readonly $text" })
+        }
+    }
+}
+
+pub const TS_COMMENTS: [str; 4] = ["expect-error", "ignore", "nocheck", "check"]
+
+/// The `@ts-` directive a comment holds, as an index into `TS_COMMENTS`, and where its description starts.
+pub fn ts_comment_directive(raw: [u8], block: bool) -> Option<(u64, u64)> {
+    // A block comment's directive counts on its last line.
+    let from: u64 = 0
+    if block { for i in 0..raw.len() { if raw[i] == '\n' { from = i + 1 } } }
+    let i = from
+    loop {
+        if i >= raw.len() { return .None }
+        if raw[i] == '@' && raw[i..].starts_with("@ts-") { break }
+        let space = note_space(raw, i)
+        if space == 0 && raw[i] != '/' && !(block && raw[i] == '*') { return .None }
+        i += if space == 0 { 1 } else { space }
+    }
+    let rest = raw[i + 4..]
+    for k in 0..TS_COMMENTS.len() {
+        if rest.starts_with(TS_COMMENTS[k]) { return .Some((k, i + 4 + TS_COMMENTS[k].len())) }
+    }
+    .None
+}
+
+pub fn typescript_ban_ts_comment(c: Cx, o: Opts, mut out: Out) {
+    if !c.opts.ts { return }
+    for i in 0..c.t.comments.len().to_u32() {
+        let x = c.comment(i)
+        let raw = c.comment_text(i)
+        let .Some((kind, at)) = ts_comment_directive(raw, x.block) else { continue }
+        if kind >= 2 {
+            let lead = note_skip(raw, 0)
+            if x.block || peek(raw, lead) == '/' { continue }
+        }
+        let name = TS_COMMENTS[kind]
+        let start = x.start + 2
+        let end = start + raw.len().to_u32()
+        let format: Option<str> = .None
+        let banned = kind == 1 || kind == 2
+        if o.get("ts-$name") is .Some(v) {
+            if v.as_bool() is .Some(on) {
+                if !on { continue }
+                banned = true
+            } else {
+                banned = false
+                format = (v.get("descriptionFormat") ?? std.json.Value.Null).as_str()
+            }
+        } else if kind == 3 { continue }
+        if banned {
+            if kind == 1 {
+                out.span(start, end, r#"Use "@ts-expect-error" instead of @ts-ignore, as "@ts-ignore" will do nothing if the following line is error-free."#)
+                out.help(r#"Replace "@ts-ignore" with "@ts-expect-error"."#)
+            } else {
+                out.span(start, end, "Do not use @ts-$name because it alters compilation errors.")
+                out.help("Remove the @ts-$name directive and fix the underlying TypeScript error instead. If you must suppress an error, consider using @ts-expect-error with a descriptive comment explaining why it's necessary.")
+            }
+            continue
+        }
+        let text = raw[at..]
+        let least = o.num("minimumDescriptionLength", 3)
+        if note_trim(text).len() < least {
+            out.span(start, end, "Include a description after the @ts-$name directive to explain why the @ts-$name is necessary. The description must be $least characters or longer.")
+            out.help("Add a description after @ts-$name that is at least $least characters long, explaining why the directive is necessary. For example: `// @ts-$name: TS2345 - This is a known limitation with third-party types`")
+        }
+        if format is .Some(pattern) {
+            let ok: bool = try { js_regex(pattern, "")?.test(text) } catch { BadRegex { .. } => true }
+            if !ok {
+                out.span(start, end, "The description for the @ts-$name directive must match the $pattern format.")
+                out.help("Update the description after @ts-$name to match the required pattern: $pattern.")
+            }
+        }
+    }
+}
+
+priv fn is_tslint_comment(raw: [u8]) -> bool {
+    let rest = raw[note_skip(raw, 0)..]
+    if !rest.starts_with("tslint:") { return false }
+    rest = rest[7..]
+    rest = if rest.starts_with("enable") { rest[6..] } else if rest.starts_with("disable") { rest[7..] } else { return false }
+    if rest.starts_with("-line") { rest = rest[5..] } else if rest.starts_with("-next-line") { rest = rest[10..] }
+    rest.len() == 0 || rest[0] == ':' || note_space(rest, 0) != 0
+}
+
+pub fn typescript_ban_tslint_comment(c: Cx, _o: Opts, mut out: Out) {
+    for i in 0..c.t.comments.len().to_u32() {
+        let raw = c.comment_text(i)
+        if !is_tslint_comment(raw) { continue }
+        let x = c.comment(i)
+        let line = c.lines[c.line_of(x.start).to_u64()]
+        let lead = c.src(line, x.start)
+        let end = if note_skip(lead, 0) == lead.len() && peek(c.t.src, x.end.to_u64()) == '\n' { x.end + 1 } else { x.end }
+        out.span(x.start, end, "tslint comment detected: \"${show(note_trim(raw))}\"")
+        if x.block && !c.same_line(x.start, x.end) {
+            out.replace(c, x.start, end, "\n")
+        } else {
+            out.help("Delete this code.")
+            out.fix(x.start, end, "")
+        }
+    }
+}
+
+pub fn typescript_ban_types(c: Cx, _o: Opts, mut out: Out) {
+    if !c.opts.ts { return }
+    for n in c.all(.TSTypeReference) {
+        let x = c.n(n)
+        if c.kind(x.a) != .Identifier { continue }
+        for name in ["String", "Boolean", "Number", "Symbol", "BigInt"] {
+            if !c.is_id(x.a, name) { continue }
+            let lower = std.text.lower(name)
+            out.node(x, "Do not use \"$name\" as a type. Use \"$lower\" instead")
+            out.help("Replace \"$name\" with the lowercase primitive type \"$lower\".")
+        }
+        if c.is_id(x.a, "Object") {
+            out.node(x, r#"'The `Object` type actually means "any non-nullish value""#)
+            out.help("Replace `Object` with a more specific type. If you need a generic object, use `Record<string, unknown>` or define an interface/type with explicit properties. If you need any value, use `unknown` instead.")
+        } else if c.is_id(x.a, "Function") {
+            out.node(x, "Don't use `Function` as a type")
+            out.help("The `Function` type accepts any function-like value")
+        }
+    }
+    for n in c.all(.TSTypeLiteral) {
+        if c.len(c.n(n).a) != 0 { continue }
+        out.node(c.n(n), "Prefer explicitly define the object shape")
+        out.help(r#"This type means "any non-nullish value", which is slightly better than 'unknown', but it's still a broad type"#)
+    }
+}
+
+/// Whether an expression is a literal or a template without expressions, tagged or not.
+priv fn Cx.is_plain_literal(c: Cx, n: u32) -> bool {
+    if n == 0 || c.parens(n) != 0 { return false }
+    is_literal(c.kind(n)) || c.is_static_template(n) || c.kind(n) == .TaggedTemplateExpression && c.is_static_template(c.n(n).b)
+}
+
+/// What a getter and a setter of the same property share, or `.None` when it isn't known.
+priv fn accessor_key(c: Cx, n: u32) -> Option<Vec<u8>> {
+    let x = c.n(n)
+    let key: Vec<u8> = [if x.flags & STATIC != 0 { 's' } else { 'i' }]
+    let name: Vec<u8> = []
+    if c.ts_key_name(n) is .Some(s) {
+        key.push('n')
+        name = s
+    } else if x.flags & COMPUTED != 0 && c.kind(x.a) == .Identifier && c.parens(x.a) == 0 {
+        key.push('c')
+        name = c.name(x.a)
+    } else { return .None }
+    for b in name { key.push(b) }
+    .Some(key)
+}
+
+/// The keys of a class's setters.
+priv fn setter_keys(c: Cx, members: [u32]) -> Map<Vec<u8>, bool> {
+    let out: Map<Vec<u8>, bool> = []
+    for m in members { if c.kind(m) == .MethodDefinition && c.n(m).flags & SET != 0 && accessor_key(c, m) is .Some(k) { out.insert(k, true) } }
+    out
+}
+
+/// The names of the properties a class's constructor assigns to `this`.
+priv fn assigned_in_constructor(c: Cx, members: [u32]) -> Map<Vec<u8>, bool> {
+    let names: Map<Vec<u8>, bool> = []
+    for m in members {
+        if c.kind(m) != .MethodDefinition || c.n(m).flags & CTOR == 0 { continue }
+        let stack: Vec<u32> = [c.n(c.n(m).b).c]
+        while (try stack.pop()).ok() is .Some(n) {
+            let x = c.n(n)
+            if n == 0 || is_function(x.kind) || x.kind is .ClassDeclaration | .ClassExpression { continue }
+            if x.kind != .AssignmentExpression {
+                c.t.children(n, mut stack)
+                continue
+            }
+            let left = c.n(x.a)
+            if left.kind != .MemberExpression || c.kind(left.a) != .ThisExpression { continue }
+            if c.kind(left.b) == .PrivateIdentifier { names.insert(c.name(left.b), true) } else if c.static_name(x.a) is .Some(name) { names.insert(name, true) }
+        }
+    }
+    names
+}
+
+pub fn typescript_class_literal_property_style(c: Cx, o: Opts, mut out: Out) {
+    if o.mode(0, "fields") != "getters" {
+        let around: u32 = 0
+        let setters: Map<Vec<u8>, bool> = []
+        for n in c.all(.MethodDefinition) {
+            let x = c.n(n)
+            if x.flags & GET == 0 || x.flags & OVERRIDE != 0 { continue }
+            let ret = c.ts_first_statement(c.n(x.b).c)
+            if c.kind(ret) != .ReturnStatement || !c.is_plain_literal(c.n(ret).a) { continue }
+            if around != x.parent {
+                around = x.parent
+                setters = setter_keys(c, c.list(c.n(around).a))
+            }
+            if setters.len() > 0 && accessor_key(c, n) is .Some(k) && setters.lookup(k) is .Some(_) { continue }
+            let (from, to) = c.with_parens(x.a)
+            out.span(from, to, "Literals should be exposed using readonly fields.")
+            out.help("Replace this getter with a readonly field initialized to the returned literal.")
+        }
+        return
+    }
+    let class: u32 = 0
+    let assigned: Map<Vec<u8>, bool> = []
+    for n in c.all(.PropertyDefinition) {
+        let x = c.n(n)
+        if x.flags & READONLY == 0 || x.flags & (DECLARE | OVERRIDE) != 0 || !c.is_plain_literal(x.b) { continue }
+        if class != x.parent {
+            class = x.parent
+            assigned = assigned_in_constructor(c, c.list(c.n(class).a))
+        }
+        if assigned.len() > 0 && c.ts_key_name(n) is .Some(name) && assigned.lookup(name) is .Some(_) { continue }
+        let (from, to) = c.with_parens(x.a)
+        out.span(from, to, "Literals should be exposed using getters.")
+        out.help("Replace this readonly literal field with a getter.")
+    }
+}
+
+priv const TYPED_ARRAYS: [str; 9] = ["Float32Array", "Float64Array", "Int16Array", "Int32Array", "Int8Array", "Uint16Array",
+    "Uint32Array", "Uint8Array", "Uint8ClampedArray"]
+
+/// Checks one place that may have both a type annotation and an initial value; `at` is where a new annotation would go.
+priv fn generic_constructor(c: Cx, ann: u32, init: u32, at: u32, annotate: bool, mut out: Out) {
+    if c.kind(init) != .NewExpression { return }
+    let call = c.n(init)
+    if c.kind(call.a) != .Identifier || c.parens(call.a) != 0 { return }
+    if in_sorted(TYPED_ARRAYS, c.name(call.a)) && c.ts_unresolved(call.a) { return }
+    let ty = c.n(c.n(ann).a)
+    if ann != 0 && (ty.kind != .TSTypeReference || c.kind(ty.a) != .Identifier || !c.same_name(ty.a, call.a) || c.parens(c.n(ann).a) != 0) { return }
+    let callee_end = c.n(call.a).end
+    if annotate {
+        if ann != 0 || call.c == 0 { return }
+        let args = c.n(call.c)
+        out.node(args, "The generic type arguments should be specified as part of the type annotation.")
+        out.help("Move the generic type to the type annotation")
+        out.fixes(c, [
+            Fix { start: at, end: at, text: ": ${show(c.name(call.a))}${c.show(call.c)}" },
+            Fix { start: callee_end, end: args.end, text: c.ts_comments_text(callee_end, args.start) },
+        ])
+        return
+    }
+    if ann == 0 || ty.b == 0 || call.c != 0 { return }
+    let note = c.n(ann)
+    out.node(note, "The generic type arguments should be specified as part of the constructor type arguments.")
+    out.help("Move the type annotation to the constructor")
+    let args = "${c.ts_comments_text(note.start + 1, c.n(ty.a).start)}${c.ts_comments_text(c.n(ty.a).end, c.n(ty.b).start)}${c.show(ty.b)}"
+    let from = note.start
+    while from > 0 && is_ascii_space(c.t.src[(from - 1).to_u64()]) { from -= 1 }
+    let parts: Vec<Fix> = [Fix { start: from, end: note.end, text: "" }]
+    if has_byte(c.src(callee_end, call.end), '(') {
+        parts.push(Fix { start: callee_end, end: callee_end, text: args })
+    } else if callee_end == call.end {
+        parts.push(Fix { start: callee_end, end: callee_end, text: "$args()" })
+    } else {
+        parts.push(Fix { start: callee_end, end: callee_end, text: args })
+        parts.push(Fix { start: call.end, end: call.end, text: "()" })
+    }
+    out.fixes(c, move parts)
+}
+
+pub fn is_ascii_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12 }
+
+pub fn typescript_consistent_generic_constructors(c: Cx, o: Opts, mut out: Out) {
+    if !c.opts.ts || c.all(.NewExpression).len() == 0 { return }
+    let annotate = o.mode(0, "constructor") == "type-annotation"
+    for n in c.all(.NewExpression) {
+        let p = c.up(n)
+        let x = c.n(p)
+        if x.b != n { continue }
+        match x.kind {
+            .VariableDeclarator => generic_constructor(c, c.ts_type_of(x.a), n, c.ts_binding_end(x.a), annotate, mut out),
+            .AssignmentPattern => {
+                if c.kind(x.parent) is .Property | .ArrayPattern | .AssignmentExpression | .ForOfStatement | .ForInStatement | .RestElement { continue }
+                generic_constructor(c, c.ts_type_of(x.a), n, c.ts_binding_end(x.a), annotate, mut out)
+            },
+            .PropertyDefinition | .AccessorProperty => {
+                let at = c.n(x.a).end
+                if x.flags & COMPUTED != 0 {
+                    let i = c.ts_find(at, x.end, .RBrack)
+                    if i != NO { at = c.tok(i).end }
+                }
+                if x.flags & OPTIONAL != 0 && x.kind == .PropertyDefinition {
+                    let i = c.ts_find(at, x.end, .Question)
+                    if i != NO { at = c.tok(i).end }
+                }
+                generic_constructor(c, x.c, n, at, annotate, mut out)
+            },
+            _ => (),
+        }
+    }
+}

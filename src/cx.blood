@@ -88,6 +88,8 @@ pub struct Lang {
     pub settings: std.json.Value = std.json.Value.Null
     /// The file's path, relative to the configuration's directory.
     pub path: str = ""
+    /// The code is a file's only script or a component's first one.
+    pub first: bool = true
 }
 
 pub struct Cx {
@@ -102,6 +104,7 @@ pub struct Cx {
     pub svelte: bool
     pub settings: std.json.Value
     pub path: str
+    pub first: bool
     pub inline_globals: Vec<InlineGlobal>
     /// Inline globals with a setting that isn't one: the comment and the setting.
     pub bad_globals: Vec<(u32, str)>
@@ -218,7 +221,7 @@ pub fn Cx.new(move t: Ast, move s: Scopes, lang: Lang) -> Cx {
     let units = if t.src.len() > lines.len() * 256 { Units.new(t.src) } else { Units.few() }
     Cx {
         t: move t, s: move s, ecma: lang.ecma, opts, dts: lang.dts, globals: move globals,
-        envs: lang.envs, svelte: lang.svelte, settings: lang.settings.clone(), path: lang.path.clone(), inline_globals: move inline_globals, bad_globals: move bad_globals,
+        envs: lang.envs, svelte: lang.svelte, settings: lang.settings.clone(), path: lang.path.clone(), first: lang.first, inline_globals: move inline_globals, bad_globals: move bad_globals,
         exported: move exported, used: lang.used.clone(), lines: move lines, units: move units, by_kind: move by_kind,
         kind_at: move kind_at, inner_scope: move inner_scope, ref_head: move ref_head, next_ref: move next_ref,
         def_head: move def_head, next_def: move next_def,
@@ -493,10 +496,15 @@ pub fn Cx.params_paren(c: Cx, n: u32) -> u32 {
     c.find(from, .LParen)
 }
 
+/// The parent, for loops looking for something other than a call, member or operator to climb with: it goes straight
+/// from the start or middle of a very long chain to its outermost link.
+@inline
+pub fn Cx.climb(c: Cx, n: u32) -> u32 { if c.s.tops.len() == 0 { c.up(n) } else { c.s.tops.lookup(n) ?? c.up(n) } }
+
 /// The nearest function around a node, or 0.
 pub fn Cx.fn_around(c: Cx, n: u32) -> u32 {
-    let at = c.up(n)
-    while at != 0 && !is_function(c.kind(at)) { at = c.up(at) }
+    let at = c.climb(n)
+    while at != 0 && !is_function(c.kind(at)) { at = c.climb(at) }
     at
 }
 
@@ -511,7 +519,7 @@ pub fn Cx.scope_of(c: Cx, n: u32) -> u32 {
     while at != 0 {
         let s = c.inner_scope[at.to_u64()]
         if s != 0 { return s - 1 }
-        at = c.up(at)
+        at = c.climb(at)
     }
     0
 }

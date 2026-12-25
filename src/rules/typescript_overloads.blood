@@ -1,0 +1,265 @@
+/// `typescript/unified-signatures`: overloads that one signature with a union or an optional parameter could replace.
+namespace bloodlint
+
+/// An overload signature: a node with parameters, and where the comment about it would end.
+priv struct Overload { node: u32, start: u32 }
+
+/// Collects overloads by name.
+priv struct Overloads { names: Map<Vec<u8>, u32> = [], groups: Vec<Vec<Overload>> = [] }
+
+priv fn Overloads.add(mut s: Overloads, key: Vec<u8>, node: u32, start: u32) {
+    let at = s.names.lookup(key) ?? NO
+    if at == NO {
+        at = s.groups.len().to_u32()
+        s.names.insert(key.clone(), at)
+        s.groups.push([])
+    }
+    s.groups[at.to_u64()].push(Overload { node, start })
+}
+
+/// The key that overloads of a class or type member share.
+priv fn member_key(c: Cx, n: u32) -> Vec<u8> {
+    let x = c.n(n)
+    let key: Vec<u8> = [if x.flags & COMPUTED != 0 { '0' } else { '1' }, if x.kind == .MethodDefinition && x.flags & STATIC != 0 { '0' } else { '1' }]
+    let (from, to) = if x.flags & COMPUTED != 0 { c.with_parens(x.a) } else { (c.n(x.a).start, c.n(x.a).end) }
+    let kind = c.kind(x.a)
+    // A name and other keys spelled the same are different members.
+    key.push(if x.flags & COMPUTED == 0 && kind == .Identifier { 'i' } else if kind == .PrivateIdentifier { 'p' } else { 'k' })
+    for b in if x.flags & COMPUTED == 0 && kind is .Identifier | .PrivateIdentifier { c.name(x.a) } else { to_vec(c.src(from, to)) } { key.push(b) }
+    key
+}
+
+/// The function a statement declares without a body, and the key it's exported by when it has no name.
+priv fn declared_overload(c: Cx, s: u32) -> (u32, str) {
+    let x = c.n(s)
+    let (f, key): (u32, str) = match x.kind {
+        .TSDeclareFunction => (s, ""),
+        .ExportNamedDeclaration => (x.a, "ExportNamedDeclaration"),
+        .ExportDefaultDeclaration => (x.a, "ExportDefaultDeclaration"),
+        _ => (0, ""),
+    }
+    if c.kind(f) == .TSDeclareFunction { (f, key) } else { (0, "") }
+}
+
+priv const P_THIS: u8 = 0
+priv const P_PLAIN: u8 = 1
+priv const P_REST: u8 = 2
+
+priv fn param_role(c: Cx, p: u32) -> u8 {
+    if c.kind(p) == .RestElement { P_REST } else if c.kind(p) == .Identifier && c.is_id(p, "this") { P_THIS } else { P_PLAIN }
+}
+
+/// A parameter's type, or 0.
+priv fn Cx.param_type(c: Cx, p: u32) -> u32 {
+    let note = c.ts_type_of(c.ts_param_binding(p))
+    if note == 0 { 0 } else { c.n(note).a }
+}
+
+priv fn Cx.same_type(c: Cx, a: u32, b: u32) -> bool { if a == 0 || b == 0 { a == b } else { same(c.text(a), c.text(b)) } }
+
+priv fn Cx.is_optional_param(c: Cx, p: u32) -> bool { param_role(c, p) == P_PLAIN && c.n(c.ts_param_binding(p)).flags & OPTIONAL != 0 }
+
+priv fn Cx.same_sigils(c: Cx, a: u32, b: u32) -> bool {
+    (param_role(c, a) == P_REST) == (param_role(c, b) == P_REST) && c.is_optional_param(a) == c.is_optional_param(b)
+}
+
+priv fn Cx.same_param(c: Cx, a: u32, b: u32) -> bool { c.same_sigils(a, b) && c.same_type(c.param_type(a), c.param_type(b)) }
+
+/// A signature's return type, or 0.
+priv fn Cx.signature_return(c: Cx, f: u32) -> u32 {
+    let note = if c.kind(f) is .TSDeclareFunction | .TSEmptyBodyFunctionExpression { c.ts_return_type(f) } else { c.n(f).c }
+    if note == 0 { 0 } else { c.n(note).a }
+}
+
+priv fn Cx.same_type_params(c: Cx, a: u32, b: u32) -> bool {
+    if a == 0 || b == 0 { return a == b }
+    let l = c.list(c.n(a).a)
+    let r = c.list(c.n(b).a)
+    if l.len() != r.len() { return false }
+    for i in 0..l.len() {
+        if !c.same_name(c.n(l[i]).a, c.n(r[i]).a) || !c.same_type(c.n(l[i]).b, c.n(r[i]).b) { return false }
+    }
+    true
+}
+
+/// Whether a parameter's type is one of the type parameters around the signature, or an array of one.
+priv fn uses_outer_type(c: Cx, f: u32, outer: u32) -> bool {
+    if outer == 0 { return false }
+    for p in c.list(c.n(f).b) {
+        let t = c.param_type(p)
+        while t != 0 && c.kind(t) == .TSArrayType && c.parens(t) == 0 { t = c.n(t).a }
+        if t == 0 || c.kind(t) != .TSTypeReference || c.parens(t) != 0 || c.kind(c.n(t).a) != .Identifier { continue }
+        for o in c.list(c.n(outer).a) { if c.same_name(c.n(o).a, c.n(t).a) { return true } }
+    }
+    false
+}
+
+/// The text of the last block comment that belongs to what starts at an offset.
+priv fn leading_block(c: Cx, start: u32) -> Option<[u8]> {
+    let t = c.tok_from(start)
+    let from = if t == 0 { 0 } else { c.tok(t - 1).end }
+    let (a, b) = c.comments(from, start)
+    let i = b
+    while i > a {
+        i -= 1
+        let x = c.comment(i)
+        if !x.block { continue }
+        // On the line of the token before, with a line break after it, a comment belongs to that token.
+        if from > 0 && !spans_lines(c.src(from, x.start)) && spans_lines(c.src(x.end, start)) { return .None }
+        return .Some(c.comment_text(i))
+    }
+    .None
+}
+
+/// What two overloads could become.
+priv enum Unify {
+    Same,
+    /// One parameter differs.
+    Union(u32, u32),
+    /// One signature has a parameter more.
+    Extra(u32),
+}
+
+priv struct UnifyOptions { names: bool, docs: bool }
+
+/// The name a parameter binds, or empty for a pattern.
+priv fn Cx.param_name(c: Cx, p: u32) -> Vec<u8> {
+    let id = c.ts_param_binding(p)
+    if c.kind(id) == .RestElement { id = c.n(id).a }
+    if c.kind(id) == .Identifier { c.name(id) } else { [] }
+}
+
+priv fn unify(c: Cx, x: Overload, y: Overload, outer: u32, o: UnifyOptions) -> Option<Unify> {
+    let a = c.list(c.n(x.node).b)
+    let b = c.list(c.n(y.node).b)
+    let shared = std.num.min(a.len(), b.len())
+    if !c.same_type(c.signature_return(x.node), c.signature_return(y.node)) { return .None }
+    if !c.same_type_params(c.ts_type_params(x.node), c.ts_type_params(y.node)) { return .None }
+    if o.names {
+        for i in 0..shared { if param_role(c, a[i]) == param_role(c, b[i]) && !same(c.param_name(a[i]), c.param_name(b[i])) { return .None } }
+    }
+    if o.docs {
+        let p = leading_block(c, x.start)
+        let q = leading_block(c, y.start)
+        if p is .Some(s) && q is .Some(t) { if !same(s, t) { return .None } } else if p is .Some(_) || q is .Some(_) { return .None }
+    }
+    if uses_outer_type(c, x.node, outer) != uses_outer_type(c, y.node, outer) { return .None }
+    let this_a = a.len() > 0 && param_role(c, a[0]) == P_THIS
+    let this_b = b.len() > 0 && param_role(c, b[0]) == P_THIS
+    if this_a != this_b { return .None }
+    for list in [a, b] {
+        if list.len() == 0 { continue }
+        let t = c.param_type(list[0])
+        if t != 0 && c.ts_is_keyword(t, "void") && c.parens(t) == 0 { return .None }
+    }
+    if a.len() == b.len() {
+        let at = a.len()
+        for i in 0..a.len() {
+            if c.same_param(a[i], b[i]) { continue }
+            if at < a.len() { return .None }
+            at = i
+        }
+        if at == a.len() { return .Some(.Same) }
+        return if c.same_sigils(a[at], b[at]) && param_role(c, a[at]) != P_REST { .Some(.Union(a[at], b[at])) } else { .None }
+    }
+    let longer = if a.len() > b.len() { a } else { b }
+    let shorter = if a.len() > b.len() { b } else { a }
+    for i in shared + 1..longer.len() { if param_role(c, longer[i]) != P_REST && !c.is_optional_param(longer[i]) { return .None } }
+    for i in 0..shared { if !c.same_type(c.param_type(a[i]), c.param_type(b[i])) { return .None } }
+    if shared > 0 && param_role(c, shorter[shared - 1]) == P_REST { return .None }
+    .Some(.Extra(longer[longer.len() - 1]))
+}
+
+priv fn union_member_text(c: Cx, t: u32) -> str {
+    if c.kind(t) is .TSConditionalType | .TSConstructorType | .TSFunctionType { "(${c.show(t)})" } else { c.show(t) }
+}
+
+/// The union of two parameters' types, nested unions flattened and repeats left out.
+priv fn union_text(c: Cx, a: u32, b: u32) -> str {
+    if a == 0 || b == 0 { return if a + b == 0 { "" } else { union_member_text(c, a + b) } }
+    let stack: Vec<u32> = [b, a]
+    let seen: Map<Vec<u8>, bool> = []
+    let out = ""
+    while (try stack.pop()).ok() is .Some(t) {
+        if c.kind(t) == .TSUnionType {
+            let members = c.list(c.n(t).a)
+            let i = members.len()
+            while i > 0 {
+                i -= 1
+                stack.push(members[i])
+            }
+            continue
+        }
+        let key = to_vec(c.text(t))
+        if seen.lookup(key) is .Some(_) { continue }
+        seen.insert(key, true)
+        if !out.is_empty() { out.push(" | ") }
+        out.push(union_member_text(c, t))
+    }
+    out
+}
+
+priv fn report_overloads(c: Cx, s: Overloads, outer: u32, o: UnifyOptions, mut out: Out) {
+    for g in s.groups {
+        let lead = if g.len() == 2 { "These overloads can be combined into one signature" } else { "This overload can be combined with another overload into one signature" }
+        for i in 0..g.len() {
+            for j in i + 1..g.len() {
+                let .Some(u) = unify(c, g[i], g[j], outer, o) else { continue }
+                match u {
+                    .Same => out.node(c.n(g[j].node), "$lead with identical parameters."),
+                    .Union(p, q) => out.span(c.ts_param_start(q), c.n(q).end, "$lead taking `${union_text(c, c.param_type(p), c.param_type(q))}`."),
+                    .Extra(p) => {
+                        let what = if param_role(c, p) == P_REST { "a rest" } else { "an optional" }
+                        out.span(c.ts_param_start(p), c.n(p).end, "$lead with $what parameter.")
+                    },
+                }
+            }
+        }
+    }
+}
+
+pub fn typescript_unified_signatures(c: Cx, opts: Opts, mut out: Out) {
+    if !c.opts.ts { return }
+    let o = UnifyOptions { names: opts.flag("ignoreDifferentlyNamedParameters", false), docs: opts.flag("ignoreOverloadsWithDifferentJSDoc", false) }
+    if c.all(.TSDeclareFunction).len() > 1 {
+        for k in [K.Program, K.TSModuleBlock] {
+            for n in c.all(k) {
+                let found = Overloads {}
+                for s in c.list(c.n(n).a) {
+                    let (f, key) = declared_overload(c, s)
+                    if f == 0 { continue }
+                    let id = c.n(f).a
+                    if id != 0 { found.add(c.name(id), f, c.n(s).start) } else if key != "" { found.add(to_vec(key), f, c.n(s).start) }
+                }
+                report_overloads(c, found, 0, o, mut out)
+            }
+        }
+    }
+    for k in [K.TSInterfaceBody, K.TSTypeLiteral] {
+        for n in c.all(k) {
+            let members = c.list(c.n(n).a)
+            if members.len() < 2 { continue }
+            let found = Overloads {}
+            for m in members {
+                let x = c.n(m)
+                match x.kind {
+                    .TSCallSignatureDeclaration => found.add(to_vec("()"), m, x.start),
+                    .TSConstructSignatureDeclaration => found.add(to_vec("new"), m, x.start),
+                    .TSMethodSignature if x.flags & (GET | SET) == 0 => found.add(member_key(c, m), m, x.start),
+                    _ => (),
+                }
+            }
+            report_overloads(c, found, if k == .TSInterfaceBody { c.n(c.up(n)).c } else { 0 }, o, mut out)
+        }
+    }
+    if c.all(.TSEmptyBodyFunctionExpression).len() < 2 { return }
+    for n in c.all(.ClassDeclaration) {
+        let found = Overloads {}
+        for m in c.list(c.n(c.n(n).c).a) {
+            let x = c.n(m)
+            if x.kind != .MethodDefinition || c.n(x.b).c != 0 || x.flags & (GET | SET) != 0 { continue }
+            found.add(member_key(c, m), x.b, x.start)
+        }
+        report_overloads(c, found, c.ts_type_params(n), o, mut out)
+    }
+}

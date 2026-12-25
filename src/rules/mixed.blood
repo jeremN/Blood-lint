@@ -1,0 +1,151 @@
+/// Questions the promise, node and oxc rules share.
+namespace bloodlint
+
+/// The member expression an expression is, looking through wrappers and an optional chain, or 0.
+pub fn mixed_member(c: Cx, n: u32) -> u32 {
+    let m = c.skip_chain(c.inner(n))
+    if c.kind(m) == .MemberExpression { m } else { 0 }
+}
+
+/// Whether an expression has a kind as written, with no parentheses around it.
+pub fn mixed_plain(c: Cx, n: u32, k: K) -> bool { c.kind(n) == k && c.parens(n) == 0 }
+
+/// Where an identifier's name is in a list, or the list's length.
+pub fn mixed_name_at(c: Cx, id: u32, names: [str]) -> u64 {
+    if c.n(id).flags & ESCAPED != 0 {
+        let name = c.name(id)
+        for i in 0..names.len() { if same(name, names[i]) { return i } }
+        return names.len()
+    }
+    let raw = c.t.name_raw(id)
+    for i in 0..names.len() { if same(raw, names[i]) { return i } }
+    names.len()
+}
+
+/// Where a member's property name is in a list, or the list's length.
+pub fn mixed_prop_at(c: Cx, m: u32, names: [str]) -> u64 {
+    let x = c.n(m)
+    if x.flags & COMPUTED == 0 { return if c.kind(x.b) == .Identifier { mixed_name_at(c, x.b, names) } else { names.len() } }
+    if mixed_prop(c, m) is .Some(name) { for i in 0..names.len() { if same(name, names[i]) { return i } } }
+    names.len()
+}
+
+/// The property a member reads, when its spelling says it.
+pub fn mixed_prop(c: Cx, m: u32) -> Option<Vec<u8>> {
+    let x = c.n(m)
+    let k = c.kind(x.b)
+    if x.flags & COMPUTED == 0 { return if k == .Identifier { .Some(c.name(x.b)) } else { .None } }
+    if !(k is .StringLit | .RegExpLit | .TemplateLiteral) || c.parens(x.b) != 0 { return .None }
+    c.static_str(x.b)
+}
+
+/// Whether an expression is a name, wrappers aside.
+pub fn mixed_is_id(c: Cx, n: u32, name: [u8]) -> bool {
+    let id = c.inner(n)
+    c.kind(id) == .Identifier && c.is_id(id, name)
+}
+
+/// Whether an identifier refers to nothing declared in the file.
+pub fn mixed_unresolved(c: Cx, id: u32) -> bool {
+    c.kind(id) == .Identifier && c.ref_of(id) != NO && c.var_of(id) == NO
+}
+
+/// Whether an identifier refers to a global that isn't turned off.
+pub fn mixed_global(c: Cx, id: u32) -> bool {
+    mixed_unresolved(c, id) && (c.globals.len() == 0 || (c.globals.lookup(c.name(id)) ?? 1) != 0)
+}
+
+/// The node declaring what an identifier refers to, or 0.
+pub fn mixed_decl(c: Cx, id: u32) -> u32 {
+    let v = c.var_of(id)
+    if v == NO { return 0 }
+    let defs = c.defs(v)
+    if defs.len() == 0 { 0 } else { c.def(defs[0]).node }
+}
+
+/// A function's parameters without a leading `this` and a trailing rest, as positions in its list.
+pub fn mixed_params(c: Cx, f: u32) -> (u32, u32) {
+    let list = c.n(f).b
+    let from: u32 = 0
+    let to = c.len(list)
+    if to != 0 && c.kind(c.item(list, 0)) == .Identifier && c.is_id(c.item(list, 0), "this") { from = 1 }
+    if to > from && c.kind(c.item(list, to - 1)) == .RestElement { to -= 1 }
+    (from, to)
+}
+
+/// The identifier a parameter binds, or 0 for a pattern.
+pub fn mixed_param_id(c: Cx, param: u32) -> u32 {
+    let at = param
+    if c.kind(at) == .TSParameterProperty { at = c.n(at).a }
+    if c.kind(at) == .AssignmentPattern { at = c.n(at).a }
+    if c.kind(at) == .Identifier { at } else { 0 }
+}
+
+/// The identifier a function's first parameter binds, or 0.
+pub fn mixed_first_param(c: Cx, f: u32) -> u32 {
+    let (from, to) = mixed_params(c, f)
+    if from == to { 0 } else { mixed_param_id(c, c.item(c.n(f).b, from)) }
+}
+
+/// Whether a node is an argument of a call as it stands, without parentheses or wrappers.
+pub fn mixed_is_argument(c: Cx, n: u32) -> bool {
+    let up = c.up(n)
+    c.kind(up) == .CallExpression && c.n(up).a != n && c.parens(n) == 0
+}
+
+/// Whether a node is a function expression or arrow function written plainly.
+pub fn mixed_is_fn(c: Cx, n: u32) -> bool { c.kind(n) is .FunctionExpression | .ArrowFunctionExpression && c.parens(n) == 0 }
+
+pub const MIXED_FUNCTIONS: [K; 5] = [
+    .FunctionDeclaration, .FunctionExpression, .ArrowFunctionExpression, .TSDeclareFunction, .TSEmptyBodyFunctionExpression,
+]
+
+/// Whether a call's callee is a plain or member callee with a name, and it's in a list.
+pub fn mixed_callee_in(c: Cx, callee: u32, names: [str]) -> bool {
+    if c.parens(callee) != 0 { return false }
+    match c.kind(callee) {
+        .Identifier => mixed_name_at(c, callee, names) < names.len(),
+        .MemberExpression => mixed_prop_at(c, callee, names) < names.len(),
+        _ => false,
+    }
+}
+
+/// Whether a call is to one of some methods, on any object, with a number of arguments between two bounds.
+pub fn mixed_method_call(c: Cx, call: u32, names: [str], min: u32, max: u32) -> bool {
+    let x = c.n(call)
+    let count = c.len(x.b)
+    if count < min || count > max { return false }
+    let m = mixed_member(c, x.a)
+    m != 0 && mixed_prop_at(c, m, names) < names.len()
+}
+
+/// The place of the first node that starts at or after an offset, in a list in source order.
+pub fn mixed_first_from(c: Cx, nodes: [u32], at: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = nodes.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if c.n(nodes[mid]).start < at { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// A name with its lone surrogates written as `\ud800`.
+pub fn mixed_shown(name: [u8]) -> str {
+    if name.is_valid_utf8() { return show(name) }
+    let out: Vec<u8> = Vec.with_capacity(name.len() + 8)
+    let i: u64 = 0
+    while i < name.len() {
+        if name[i] == 0xED && i + 2 < name.len() && name[i + 1] >= 0xA0 {
+            let unit = 0xD000 + (name[i + 1] & 0x3F).to_u32() * 64 + (name[i + 2] & 0x3F).to_u32()
+            out.push('\\')
+            out.push('u')
+            for shift in [12u32, 8, 4, 0] { out.push("0123456789abcdef".byte((unit >> shift & 15).to_u64())) }
+            i += 3
+            continue
+        }
+        out.push(name[i])
+        i += 1
+    }
+    show(out)
+}
