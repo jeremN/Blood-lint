@@ -1,0 +1,92 @@
+/// The rules bloodlint knows, and the options they read.
+namespace bloodlint
+
+pub struct Rule {
+    pub name: str
+    pub run: fn(Cx, Opts, mut Out) -> ()
+    /// Part of ESLint's recommended set.
+    pub recommended: bool = false
+}
+
+/// A rule's options: what follows the severity in a configuration.
+pub struct Opts { pub v: std.json.Value }
+
+/// The first object among the options that has a key.
+pub fn Opts.get(o: Opts, key: str) -> Option<view std.json.Value> {
+    for i in 0..o.v.len() {
+        if o.v.at_view(i) is .Some(x) {
+            if x.is_object() && x.get_view(key) is .Some(found) { return .Some(found) }
+        }
+    }
+    .None
+}
+
+pub fn Opts.has(o: Opts, key: str) -> bool { o.get(key) is .Some(_) }
+
+pub fn Opts.flag(o: Opts, key: str, default: bool) -> bool {
+    if o.get(key) is .Some(x) { x.as_bool() ?? default } else { default }
+}
+
+pub fn Opts.num(o: Opts, key: str, default: u64) -> u64 {
+    if o.get(key) is .Some(x) { x.as_u64() ?? default } else { default }
+}
+
+pub fn Opts.text(o: Opts, key: str, default: str) -> str {
+    if o.get(key) is .Some(x) { x.as_str() ?? default.clone() } else { default.clone() }
+}
+
+/// The strings of a list option; other items are left out.
+pub fn Opts.names(o: Opts, key: str) -> Vec<str> {
+    if o.get(key) is .Some(x) { strings(x) } else { [] }
+}
+
+pub fn strings(x: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..x.len() {
+        if x.at_view(i) is .Some(item) {
+            if item.as_str() is .Some(s) { out.push(s) }
+        }
+    }
+    out
+}
+
+/// The option at a position, when it's a string: `["error", "always"]`.
+pub fn Opts.mode(o: Opts, at: u64, default: str) -> str {
+    if o.v.at_view(at) is .Some(x) { x.as_str() ?? default.clone() } else { default.clone() }
+}
+
+pub fn rules() -> Vec<Rule> {
+    [
+        Rule { name: "for-direction", run: for_direction, recommended: true },
+        Rule { name: "no-async-promise-executor", run: no_async_promise_executor, recommended: true },
+        Rule { name: "no-case-declarations", run: no_case_declarations, recommended: true },
+        Rule { name: "no-class-assign", run: no_class_assign, recommended: true },
+        Rule { name: "no-compare-neg-zero", run: no_compare_neg_zero, recommended: true },
+        Rule { name: "no-cond-assign", run: no_cond_assign, recommended: true },
+        Rule { name: "no-const-assign", run: no_const_assign, recommended: true },
+        Rule { name: "no-debugger", run: no_debugger, recommended: true },
+        Rule { name: "no-delete-var", run: no_delete_var, recommended: true },
+        Rule { name: "no-dupe-keys", run: no_dupe_keys, recommended: true },
+        Rule { name: "no-duplicate-case", run: no_duplicate_case, recommended: true },
+        Rule { name: "no-empty", run: no_empty, recommended: true },
+        Rule { name: "no-empty-pattern", run: no_empty_pattern, recommended: true },
+        Rule { name: "no-empty-static-block", run: no_empty_static_block, recommended: true },
+        Rule { name: "no-ex-assign", run: no_ex_assign, recommended: true },
+        Rule { name: "no-func-assign", run: no_func_assign, recommended: true },
+        Rule { name: "no-global-assign", run: no_global_assign, recommended: true },
+        Rule { name: "no-prototype-builtins", run: no_prototype_builtins, recommended: true },
+        Rule { name: "no-self-assign", run: no_self_assign, recommended: true },
+        Rule { name: "no-setter-return", run: no_setter_return, recommended: true },
+        Rule { name: "no-shadow-restricted-names", run: no_shadow_restricted_names, recommended: true },
+        Rule { name: "no-sparse-arrays", run: no_sparse_arrays, recommended: true },
+        Rule { name: "no-unsafe-finally", run: no_unsafe_finally, recommended: true },
+        Rule { name: "no-unsafe-negation", run: no_unsafe_negation, recommended: true },
+        Rule { name: "no-unsafe-optional-chaining", run: no_unsafe_optional_chaining, recommended: true },
+        Rule { name: "no-unused-labels", run: no_unused_labels, recommended: true },
+        Rule { name: "no-useless-catch", run: no_useless_catch, recommended: true },
+        Rule { name: "no-with", run: no_with, recommended: true },
+        Rule { name: "require-yield", run: require_yield, recommended: true },
+        Rule { name: "use-isnan", run: use_isnan, recommended: true },
+        Rule { name: "valid-typeof", run: valid_typeof, recommended: true },
+    ]
+}

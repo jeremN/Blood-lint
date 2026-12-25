@@ -1,0 +1,620 @@
+/// ESLint's recommended rules that look at one construct at a time.
+namespace bloodlint
+
+pub fn no_debugger(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.DebuggerStatement) { out.node(c.n(i), "Unexpected 'debugger' statement.") }
+}
+
+pub fn no_with(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.WithStatement) { out.tok(c.tok(c.first(i)), "Unexpected use of 'with' statement.") }
+}
+
+pub fn no_delete_var(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.UnaryExpression) {
+        let x = c.n(i)
+        if x.op == .Delete && c.kind(x.a) == .Identifier { out.node(x, "Variables should not be deleted.") }
+    }
+}
+
+pub fn no_empty_static_block(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.StaticBlock) {
+        let x = c.n(i)
+        let open = c.tok(c.first(i) + 1)
+        if c.len(x.a) == 0 && !c.has_comment(open.end, x.end) { out.span(open.start, x.end, "Unexpected empty static block.") }
+    }
+}
+
+pub fn no_empty_pattern(c: Cx, o: Opts, mut out: Out) {
+    let as_params = o.flag("allowObjectPatternsAsParameters", false)
+    for i in c.all(.ArrayPattern) {
+        if c.len(c.n(i).a) == 0 { out.node(c.n(i), "Unexpected empty array pattern.") }
+    }
+    for i in c.all(.ObjectPattern) {
+        let x = c.n(i)
+        if c.len(x.a) > 0 { continue }
+        if as_params {
+            let up = c.n(x.parent)
+            if is_function(up.kind) { continue }
+            if up.kind == .AssignmentPattern && is_function(c.kind(up.parent)) && c.kind(up.b) == .ObjectExpression && c.len(c.n(up.b).a) == 0 { continue }
+        }
+        out.node(x, "Unexpected empty object pattern.")
+    }
+}
+
+pub fn no_empty(c: Cx, o: Opts, mut out: Out) {
+    let allow_catch = o.flag("allowEmptyCatch", false)
+    for i in c.all(.BlockStatement) {
+        let x = c.n(i)
+        if c.len(x.a) != 0 || is_function(c.kind(x.parent)) || allow_catch && c.kind(x.parent) == .CatchClause { continue }
+        if !c.has_comment(x.start, x.end) { out.node(x, "Empty block statement.") }
+    }
+    for i in c.all(.SwitchStatement) {
+        let x = c.n(i)
+        if c.len(x.b) != 0 { continue }
+        let open = c.tok(c.find(c.after(x.a), .LBrace))
+        if !c.has_comment(open.end, x.end) { out.span(open.start, x.end, "Empty switch statement.") }
+    }
+}
+
+pub fn no_dupe_keys(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.ObjectExpression) {
+        let props = c.list(c.n(i).a)
+        if props.len() < 2 { continue }
+        // Which accessors each name already has: 1 get, 2 set, 3 both, as a plain value has.
+        let seen: Map<Vec<u8>, u32> = []
+        for p in props {
+            let x = c.n(p)
+            if x.kind != .Property { continue }
+            if c.static_name(p) is .Some(name) {
+                let what: u32 = if x.flags & GET != 0 { 1 } else if x.flags & SET != 0 { 2 } else { 3 }
+                if what == 3 && x.flags & (COMPUTED | SHORTHAND | METHOD) == 0 && same(name, "__proto__") { continue }
+                let had = seen.lookup(name) ?? 0
+                if had & what != 0 { out.node(c.n(x.a), "Duplicate key '${show(name)}'.") }
+                seen.insert(move name, had | what)
+            }
+        }
+    }
+}
+
+pub fn no_duplicate_case(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.SwitchStatement) {
+        let cases = c.list(c.n(i).b)
+        for j in 1..cases.len() {
+            let label = c.n(cases[j]).a
+            if label == 0 { continue }
+            for k in 0..j {
+                let other = c.n(cases[k]).a
+                if other != 0 && c.kind(other) == c.kind(label) && c.same_tokens(other, label) {
+                    out.node(c.n(cases[j]), "Duplicate case label.")
+                    break
+                }
+            }
+        }
+    }
+}
+
+pub fn no_compare_neg_zero(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.BinaryExpression) {
+        let x = c.n(i)
+        if x.op is .Gt | .Ge | .Lt | .Le | .EqEq | .EqEqEq | .NotEq | .NotEqEq && (is_neg_zero(c, x.a) || is_neg_zero(c, x.b)) {
+            out.node(x, "Do not use the '${op_text(x.op)}' operator to compare against -0.")
+        }
+    }
+}
+
+priv fn is_neg_zero(c: Cx, n: u32) -> bool {
+    let x = c.n(n)
+    x.kind == .UnaryExpression && x.op == .Minus && c.kind(x.a) == .NumberLit && c.num_value(x.a) == 0.0
+}
+
+pub fn no_unsafe_negation(c: Cx, o: Opts, mut out: Out) {
+    let ordering = o.flag("enforceForOrderingRelations", false)
+    for i in c.all(.BinaryExpression) {
+        let x = c.n(i)
+        let relevant = x.op is .In | .Instanceof || ordering && x.op is .Lt | .Gt | .Le | .Ge
+        if relevant && c.kind(x.a) == .UnaryExpression && c.n(x.a).op == .Bang && !c.in_parens(x.a) {
+            out.node(c.n(x.a), "Unexpected negating the left operand of '${op_text(x.op)}' operator.")
+        }
+    }
+}
+
+pub fn no_unsafe_finally(c: Cx, o: Opts, mut out: Out) {
+    if c.all(.TryStatement).len() == 0 { return }
+    for k in [K.ReturnStatement, K.ThrowStatement, K.BreakStatement, K.ContinueStatement] {
+        for i in c.all(k) {
+            if leaves_finally(c, i) { out.node(c.n(i), "Unsafe usage of ${k_name(k)}.") }
+        }
+    }
+}
+
+priv fn k_name(k: K) -> str { "$k".replace("K.", "") }
+
+priv fn leaves_finally(c: Cx, n: u32) -> bool {
+    let x = c.n(n)
+    let label = if x.kind is .BreakStatement | .ContinueStatement { x.a } else { 0 }
+    let inside_label = false
+    let at = n
+    loop {
+        let k = c.kind(at)
+        if k is .Program | .FunctionDeclaration | .FunctionExpression | .ArrowFunctionExpression | .ClassDeclaration | .ClassExpression { return false }
+        if label == 0 && (x.kind == .BreakStatement && (is_loop(k) || k == .SwitchStatement) || x.kind == .ContinueStatement && is_loop(k)) { return false }
+        let up = c.up(at)
+        let u = c.n(up)
+        if label != 0 && u.kind is .LabeledStatement | .BreakStatement | .ContinueStatement && u.a != 0 && c.same_name(u.a, label) { inside_label = true }
+        if u.kind == .TryStatement {
+            if x.kind == .ThrowStatement && u.a == at && u.b != 0 { return false }
+            if u.c == at { return !(label != 0 && inside_label) }
+        }
+        at = up
+    }
+}
+
+pub fn no_unused_labels(c: Cx, o: Opts, mut out: Out) {
+    let labels = c.all(.LabeledStatement)
+    if labels.len() == 0 { return }
+    let used: Vec<bool> = Vec.filled<bool>(labels.len(), false)
+    for k in [K.BreakStatement, K.ContinueStatement] {
+        for i in c.all(k) {
+            let label = c.n(i).a
+            if label == 0 { continue }
+            let at = c.up(i)
+            while at != 0 {
+                if c.kind(at) == .LabeledStatement && c.same_name(c.n(at).a, label) {
+                    for j in 0..labels.len() { if labels[j] == at { used[j] = true } }
+                    break
+                }
+                at = c.up(at)
+            }
+        }
+    }
+    for j in 0..labels.len() {
+        if used[j] { continue }
+        let x = c.n(labels[j])
+        out.node(c.n(x.a), "'${show(c.name(x.a))}:' is defined but never used.")
+        if label_can_go(c, labels[j]) { out.fix(x.start, c.n(x.b).start, "") }
+    }
+}
+
+priv fn label_can_go(c: Cx, n: u32) -> bool {
+    let x = c.n(n)
+    let body = c.n(x.b)
+    if c.has_comment(c.n(x.a).end, body.start) { return false }
+    let up = x.parent
+    while c.kind(up) == .LabeledStatement { up = c.up(up) }
+    if c.kind(up) == .Program || c.kind(up) == .BlockStatement && is_function(c.kind(c.up(up))) {
+        // Without its label, a string would become a directive.
+        if body.kind == .ExpressionStatement && (c.kind(body.a) == .StringLit || c.is_static_template(body.a)) { return false }
+    }
+    let prev = c.before(n)
+    if prev == NO || c.tok(prev).kind is .Colon | .Semi | .LBrace { return true }
+    let first = c.t.src[body.start.to_u64()]
+    !(first == '(' || first == '[' || first == '-' || first == '+' || first == '/' || first == '`')
+}
+
+pub fn no_useless_catch(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.CatchClause) {
+        let x = c.n(i)
+        let body = c.n(x.b).a
+        if x.a == 0 || c.kind(x.a) != .Identifier || c.len(body) == 0 { continue }
+        let first = c.n(c.item(body, 0))
+        if first.kind != .ThrowStatement || c.kind(first.a) != .Identifier || !c.same_name(first.a, x.a) { continue }
+        if c.n(x.parent).c != 0 { out.node(x, "Unnecessary catch clause.") } else { out.node(c.n(x.parent), "Unnecessary try/catch wrapper.") }
+    }
+}
+
+pub fn no_case_declarations(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.SwitchCase) {
+        for s in c.list(c.n(i).b) {
+            let x = c.n(s)
+            if x.kind is .FunctionDeclaration | .ClassDeclaration || x.kind == .VariableDeclaration && x.flags & (LET | CONST | USING) != 0 {
+                out.node(x, "Unexpected lexical declaration in case block.")
+            }
+        }
+    }
+}
+
+pub fn no_async_promise_executor(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.NewExpression) {
+        let x = c.n(i)
+        if !c.is_id(x.a, "Promise") || c.len(x.b) == 0 { continue }
+        let f = c.item(x.b, 0)
+        if is_function(c.kind(f)) && c.n(f).flags & ASYNC != 0 && c.is_global(x.a) {
+            out.tok(c.tok(c.first(f)), "Promise executor functions should not be async.")
+        }
+    }
+}
+
+pub fn no_sparse_arrays(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.ArrayExpression) {
+        let items = c.list(c.n(i).a)
+        let at = c.first(i)
+        for j in 0..items.len() {
+            if j + 1 == items.len() && items[j] != 0 { break }
+            at = c.find(if items[j] != 0 { c.after(items[j]) } else { at + 1 }, .Comma)
+            if items[j] == 0 { out.tok(c.tok(at), "Unexpected comma in middle of array.") }
+        }
+    }
+}
+
+pub fn no_cond_assign(c: Cx, o: Opts, mut out: Out) {
+    if o.mode(0, "except-parens") == "always" {
+        for i in c.all(.AssignmentExpression) {
+            let at = i
+            while at != 0 {
+                let up = c.up(at)
+                let k = c.kind(up)
+                if test_of(c, up) == at && at != 0 {
+                    let what = match k {
+                        .DoWhileStatement => "a 'do...while' statement",
+                        .ForStatement => "a 'for' statement",
+                        .IfStatement => "an 'if' statement",
+                        .WhileStatement => "a 'while' statement",
+                        _ => "ConditionalExpression",
+                    }
+                    out.node(c.n(i), "Unexpected assignment within $what.")
+                    break
+                }
+                if is_function(k) { break }
+                at = up
+            }
+        }
+        return
+    }
+    for k in [K.IfStatement, K.WhileStatement, K.DoWhileStatement, K.ForStatement, K.ConditionalExpression] {
+        for i in c.all(k) {
+            let cond = test_of(c, i)
+            if cond == 0 || c.kind(cond) != .AssignmentExpression { continue }
+            let ok = c.in_parens(cond)
+            if ok && k != .ForStatement {
+                let before = c.before(cond)
+                ok = before > 0 && c.tok_is(before - 1, .LParen) && c.tok_is(c.after(cond) + 1, .RParen)
+            }
+            if !ok { out.node(c.n(cond), "Expected a conditional expression and instead saw an assignment.") }
+        }
+    }
+}
+
+/// The condition of a statement or expression that has one, or 0.
+pub fn test_of(c: Cx, n: u32) -> u32 {
+    let x = c.n(n)
+    match x.kind {
+        .IfStatement | .WhileStatement | .ConditionalExpression => x.a,
+        .DoWhileStatement | .ForStatement => x.b,
+        _ => 0,
+    }
+}
+
+pub fn no_self_assign(c: Cx, o: Opts, mut out: Out) {
+    let props = o.flag("props", true)
+    for i in c.all(.AssignmentExpression) {
+        let x = c.n(i)
+        if x.op is .Eq | .AndAndEq | .OrOrEq | .QQEq { self_assign(c, x.a, x.b, props, mut out) }
+    }
+}
+
+priv fn self_assign(c: Cx, left: u32, right: u32, props: bool, mut out: Out) {
+    if left == 0 || right == 0 { return }
+    let l = c.n(left)
+    let r = c.n(right)
+    let hit = false
+    match l.kind {
+        .Identifier => { hit = r.kind == .Identifier && c.same_name(left, right) },
+        .ArrayPattern => {
+            if r.kind != .ArrayExpression { return }
+            let ls = c.list(l.a)
+            let rs = c.list(r.a)
+            for i in 0..if ls.len() < rs.len() { ls.len() } else { rs.len() } {
+                if ls[i] != 0 && c.kind(ls[i]) == .RestElement && i + 1 < rs.len() { break }
+                self_assign(c, ls[i], rs[i], props, mut out)
+                if rs[i] != 0 && c.kind(rs[i]) == .SpreadElement { break }
+            }
+        },
+        .RestElement => { if r.kind == .SpreadElement { self_assign(c, l.a, r.a, props, mut out) } },
+        .ObjectPattern => {
+            if r.kind != .ObjectExpression { return }
+            let rs = c.list(r.a)
+            let from: u64 = 0
+            for j in 0..rs.len() { if c.kind(rs[j]) == .SpreadElement { from = j + 1 } }
+            for p in c.list(l.a) {
+                for j in from..rs.len() { self_assign(c, p, rs[j], props, mut out) }
+            }
+        },
+        .Property => {
+            if r.kind != .Property || r.flags & (GET | SET | METHOD) != 0 { return }
+            if c.static_name(left) is .Some(a) {
+                if c.static_name(right) is .Some(b) {
+                    if a.eq(b) { self_assign(c, l.b, r.b, props, mut out) }
+                }
+            }
+        },
+        _ => {
+            hit = props && c.kind(c.skip_chain(left)) == .MemberExpression && c.kind(c.skip_chain(right)) == .MemberExpression
+                && c.same_ref(left, right, true)
+        },
+    }
+    if hit {
+        let name = std.bytes.Bytes.with_capacity(32)
+        let raw = c.text(right)
+        for i in 0..raw.len() { if !is_space_at(raw, i) { name.push_byte(raw[i]) } }
+        out.node(r, "'${show(name.view_of())}' is assigned to itself.")
+    }
+}
+
+priv fn is_space_at(b: [u8], i: u64) -> bool { b[i] == ' ' || b[i] >= 9 && b[i] <= 13 }
+
+/// Reports every reassignment of the variables that a kind of node declares.
+priv fn reassigned(c: Cx, n: u32, before: str, after: str, mut out: Out) {
+    for v in c.declared(n) {
+        for i in c.modifying(v) {
+            if after == "" { out.node(c.n(i), before) } else { out.node(c.n(i), "$before${show(c.name(i))}$after") }
+        }
+    }
+}
+
+pub fn no_ex_assign(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.CatchClause) { reassigned(c, i, "Do not assign to the exception parameter.", "", mut out) }
+}
+
+pub fn no_class_assign(c: Cx, o: Opts, mut out: Out) {
+    for k in [K.ClassDeclaration, K.ClassExpression] {
+        for i in c.all(k) { reassigned(c, i, "'", "' is a class.", mut out) }
+    }
+}
+
+pub fn no_const_assign(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.VariableDeclaration) {
+        if c.n(i).flags & (CONST | USING) != 0 { reassigned(c, i, "'", "' is constant.", mut out) }
+    }
+}
+
+pub fn no_func_assign(c: Cx, o: Opts, mut out: Out) {
+    for k in [K.FunctionDeclaration, K.FunctionExpression] {
+        for i in c.all(k) {
+            for v in c.declared(i) {
+                if c.def(c.defs(v)[0]).kind != .FunctionName { continue }
+                for w in c.modifying(v) { out.node(c.n(w), "'${show(c.name(w))}' is a function.") }
+            }
+        }
+    }
+}
+
+pub fn no_global_assign(c: Cx, o: Opts, mut out: Out) {
+    let exceptions = o.names("exceptions")
+    let last: u32 = 0
+    for r in c.s.refs {
+        if r.flags & WRITE == 0 || r.flags & INIT != 0 || r.ident == last { continue }
+        if r.var != NO && (c.var(r.var).scope != 0) { continue }
+        let name = c.name(r.ident)
+        if c.global(name) == 1 && !one_of(name, exceptions) {
+            out.node(c.n(r.ident), "Read-only global '${show(name)}' should not be modified.")
+            last = r.ident
+        }
+    }
+}
+
+pub fn no_shadow_restricted_names(c: Cx, o: Opts, mut out: Out) {
+    let global_this = o.flag("reportGlobalThis", true)
+    for v in 0..c.s.vars.len().to_u32() {
+        let x = c.var(v)
+        if x.defs == 0 { continue }
+        let name = c.var_name(v)
+        if !(one_of(name, ["undefined", "NaN", "Infinity", "arguments", "eval"]) || global_this && same(name, "globalThis")) { continue }
+        if same(name, "undefined") {
+            let safe = true
+            for r in c.refs(v) { if c.ref_at(r).flags & WRITE != 0 { safe = false } }
+            for d in c.defs(v) {
+                let n = c.n(c.def(d).node)
+                if n.kind != .VariableDeclarator || n.b != 0 { safe = false }
+            }
+            if safe { continue }
+        }
+        let relevant = false
+        for d in c.defs(v) { if c.def(d).kind is .Variable | .Parameter | .FunctionName | .ClassName | .CatchClause | .ImportBinding { relevant = true } }
+        if !relevant { continue }
+        for d in c.defs(v) {
+            // A class's name is defined twice: around the class and inside it.
+            if c.def(d).kind == .ClassName && c.kind(c.def(d).node) == .ClassDeclaration && c.s.scopes[x.scope.to_u64()].kind == .Class { continue }
+            out.node(c.n(c.def(d).name), "Shadowing of global property '${show(name)}'.")
+        }
+    }
+}
+
+const UNSAFE_CHAIN: str = "Unsafe usage of optional chaining. If it short-circuits with 'undefined' the evaluation will throw TypeError."
+
+pub fn no_unsafe_optional_chaining(c: Cx, o: Opts, mut out: Out) {
+    if c.all(.ChainExpression).len() == 0 { return }
+    let arithmetic = o.flag("disallowArithmeticOperators", false)
+    for k in [K.AssignmentExpression, K.AssignmentPattern, K.ClassDeclaration, K.ClassExpression, K.CallExpression, K.NewExpression,
+        K.VariableDeclarator, K.MemberExpression, K.TaggedTemplateExpression, K.ForOfStatement, K.SpreadElement, K.YieldExpression,
+        K.BinaryExpression, K.WithStatement, K.UnaryExpression] {
+        for i in c.all(k) {
+            let x = c.n(i)
+            let at = match k {
+                .AssignmentExpression | .AssignmentPattern | .VariableDeclarator => if c.kind(x.a) is .ObjectPattern | .ArrayPattern { x.b } else { 0 },
+                .ClassDeclaration | .ClassExpression | .ForOfStatement => x.b,
+                .CallExpression | .MemberExpression => if x.flags & OPTIONAL == 0 { x.a } else { 0 },
+                .SpreadElement => if c.kind(x.parent) != .ObjectExpression { x.a } else { 0 },
+                .YieldExpression => if x.flags & GENERATOR != 0 { x.a } else { 0 },
+                .BinaryExpression => if x.op is .In | .Instanceof { x.b } else { 0 },
+                .UnaryExpression => 0,
+                _ => x.a,
+            }
+            short_circuit(c, at, UNSAFE_CHAIN, mut out)
+            if !arithmetic { continue }
+            let math = "Unsafe arithmetic operation on optional chaining. It can result in NaN."
+            if k is .BinaryExpression | .UnaryExpression && x.op is .Plus | .Minus | .Star | .Slash | .Percent | .StarStar {
+                short_circuit(c, x.a, math, mut out)
+                if k == .BinaryExpression { short_circuit(c, x.b, math, mut out) }
+            } else if k == .AssignmentExpression && x.op is .PlusEq | .MinusEq | .StarEq | .SlashEq | .PercentEq | .StarStarEq {
+                short_circuit(c, x.b, math, mut out)
+            }
+        }
+    }
+}
+
+/// Reports the optional chains whose `undefined` would become this expression's value.
+priv fn short_circuit(c: Cx, n: u32, msg: str, mut out: Out) {
+    if n == 0 { return }
+    let x = c.n(n)
+    match x.kind {
+        .LogicalExpression => {
+            if x.op == .AmpAmp { short_circuit(c, x.a, msg, mut out) }
+            short_circuit(c, x.b, msg, mut out)
+        },
+        .SequenceExpression => short_circuit(c, c.item(x.a, c.len(x.a) - 1), msg, mut out),
+        .ConditionalExpression => {
+            short_circuit(c, x.b, msg, mut out)
+            short_circuit(c, x.c, msg, mut out)
+        },
+        .AwaitExpression => short_circuit(c, x.a, msg, mut out),
+        .ChainExpression => out.node(x, msg),
+        _ => {},
+    }
+}
+
+pub fn no_prototype_builtins(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.CallExpression) {
+        let callee = c.skip_chain(c.n(i).a)
+        if c.kind(callee) != .MemberExpression { continue }
+        for p in ["hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable"] {
+            if c.name_is(callee, p) { out.node(c.n(c.n(callee).b), "Do not access Object.prototype method '$p' from target object.") }
+        }
+    }
+}
+
+pub fn no_setter_return(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.ReturnStatement) {
+        if c.n(i).a != 0 && is_setter(c, c.fn_around(i)) { out.node(c.n(i), "Setter cannot return a value.") }
+    }
+    for i in c.all(.ArrowFunctionExpression) {
+        let x = c.n(i)
+        if x.flags & EXPR_BODY != 0 && is_setter(c, i) { out.node(c.n(x.c), "Setter cannot return a value.") }
+    }
+}
+
+priv fn is_setter(c: Cx, f: u32) -> bool {
+    if f == 0 { return false }
+    let up = c.up(f)
+    let x = c.n(up)
+    if !(x.kind is .Property | .MethodDefinition) || x.b != f { return false }
+    if x.flags & SET != 0 { return true }
+    x.kind == .Property && c.name_is(up, "set") && c.kind(x.parent) == .ObjectExpression && c.is_descriptor(x.parent)
+}
+
+pub fn require_yield(c: Cx, o: Opts, mut out: Out) {
+    for k in [K.FunctionDeclaration, K.FunctionExpression] {
+        for i in c.all(k) {
+            let x = c.n(i)
+            if x.flags & GENERATOR == 0 || c.len(c.n(x.c).a) == 0 { continue }
+            let found = false
+            for y in c.all(.YieldExpression) { if c.inside(y, i) && c.generator_around(y) == i { found = true } }
+            if !found {
+                let (a, b) = c.func_head(i)
+                out.span(a, b, "This generator function does not have 'yield'.")
+            }
+        }
+    }
+}
+
+priv fn Cx.generator_around(c: Cx, n: u32) -> u32 {
+    let f = c.fn_around(n)
+    while f != 0 && c.n(f).flags & GENERATOR == 0 { f = c.fn_around(f) }
+    f
+}
+
+pub fn use_isnan(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.BinaryExpression) {
+        let x = c.n(i)
+        if x.op is .Lt | .Gt | .Le | .Ge | .EqEq | .EqEqEq | .NotEq | .NotEqEq && (is_nan(c, x.a) || is_nan(c, x.b)) {
+            out.node(x, "Use the isNaN function to compare with NaN.")
+        }
+    }
+    if o.flag("enforceForSwitchCase", true) {
+        for i in c.all(.SwitchStatement) {
+            if is_nan(c, c.n(i).a) { out.node(c.n(i), "'switch(NaN)' can never match a case clause. Use Number.isNaN instead of the switch.") }
+        }
+        for i in c.all(.SwitchCase) {
+            if is_nan(c, c.n(i).a) { out.node(c.n(i), "'case NaN' can never match. Use Number.isNaN before the switch.") }
+        }
+    }
+    if o.flag("enforceForIndexOf", false) {
+        for i in c.all(.CallExpression) {
+            let x = c.n(i)
+            let callee = c.skip_chain(x.a)
+            let args = c.len(x.b)
+            if c.kind(callee) != .MemberExpression || args == 0 || args > 2 || !is_nan(c, c.item(x.b, 0)) { continue }
+            for m in ["indexOf", "lastIndexOf"] {
+                if c.name_is(callee, m) { out.node(x, "Array prototype method '$m' cannot find NaN.") }
+            }
+        }
+    }
+}
+
+priv fn is_nan(c: Cx, n: u32) -> bool {
+    if n == 0 { return false }
+    let x = c.n(n)
+    let at = if x.kind == .SequenceExpression { c.item(x.a, c.len(x.a) - 1) } else { n }
+    if c.is_id(at, "NaN") { return c.is_global(at) }
+    c.is_member(at, "Number", "NaN") && c.is_global(c.n(c.skip_chain(at)).a)
+}
+
+pub fn valid_typeof(c: Cx, o: Opts, mut out: Out) {
+    let strict = o.flag("requireStringLiterals", false)
+    for i in c.all(.UnaryExpression) {
+        if c.n(i).op != .Typeof { continue }
+        let up = c.n(c.up(i))
+        if up.kind != .BinaryExpression || !(up.op is .EqEq | .EqEqEq | .NotEq | .NotEqEq) { continue }
+        let other = if up.a == i { up.b } else { up.a }
+        let x = c.n(other)
+        if is_literal(x.kind) || c.is_static_template(other) {
+            let known = false
+            if x.kind is .StringLit | .TemplateLiteral && c.static_str(other) is .Some(s) {
+                known = one_of(s, ["symbol", "undefined", "object", "boolean", "number", "string", "function", "bigint"])
+            }
+            if !known { out.node(x, "Invalid typeof comparison value.") }
+        } else if c.is_id(other, "undefined") && c.is_global(other) {
+            out.node(x, if strict { "Typeof comparisons should be to string literals." } else { "Invalid typeof comparison value." })
+        } else if strict && !(x.kind == .UnaryExpression && x.op == .Typeof) {
+            out.node(x, "Typeof comparisons should be to string literals.")
+        }
+    }
+}
+
+pub fn for_direction(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.ForStatement) {
+        let x = c.n(i)
+        if x.b == 0 || x.c == 0 || c.kind(x.b) != .BinaryExpression { continue }
+        let cond = c.n(x.b)
+        let up = cond.op is .Lt | .Le
+        if !up && !(cond.op is .Gt | .Ge) { continue }
+        for counter in [cond.a, cond.b] {
+            if c.kind(counter) != .Identifier { continue }
+            let wrong: i32 = if up == (counter == cond.a) { -1 } else { 1 }
+            let writes: Vec<u32> = []
+            counter_writes(c, x.c, counter, mut writes)
+            if writes.len() == 1 && direction(c, writes[0]) == wrong {
+                out.span(x.start, c.tok(c.before(x.d)).end, "The update clause in this loop moves the variable in the wrong direction.")
+            }
+        }
+    }
+}
+
+priv fn counter_writes(c: Cx, n: u32, counter: u32, mut out: Vec<u32>) {
+    let x = c.n(n)
+    if x.kind == .SequenceExpression {
+        for e in c.list(x.a) { counter_writes(c, e, counter, mut out) }
+    } else if x.kind is .UpdateExpression | .AssignmentExpression && c.kind(x.a) == .Identifier && c.same_name(x.a, counter) {
+        out.push(n)
+    }
+}
+
+/// Which way an update moves its variable: 1 up, -1 down, 0 unknown.
+priv fn direction(c: Cx, n: u32) -> i32 {
+    let x = c.n(n)
+    if x.kind == .UpdateExpression { return if x.op == .PlusPlus { 1 } else { -1 } }
+    if !(x.op is .PlusEq | .MinusEq) { return 0 }
+    let .Some(v) = c.value(x.b) else { return 0 }
+    let by = if v is .Big(s) { if s[0] == '-' { -1.0 } else if same(s, "0") { 0.0 } else { 1.0 } } else if v is .Num(_) | .Bool(_) { v.number() ?? 0.0 } else { 0.0 }
+    let sign: i32 = if by > 0.0 { 1 } else if by < 0.0 { -1 } else { 0 }
+    if x.op == .PlusEq { sign } else { 0 - sign }
+}

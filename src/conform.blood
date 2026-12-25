@@ -1,0 +1,107 @@
+/// Runs recorded ESLint test cases, for `test/conform.mjs` to compare with what ESLint reported.
+namespace bloodlint
+
+/// Reads one JSON case per line and answers each with a line of `[line, column, endLine, endColumn, message, fix]` arrays.
+pub fn conform() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+    let data = input.view_of()
+    let all = rules()
+    let out = std.bytes.Bytes.with_capacity(1 << 20)
+    let at: u64 = 0
+    while at < data.len() {
+        let end = at
+        while end < data.len() && data[end] != '\n' { end += 1 }
+        if end > at { run_case(data[at..end], all, mut out) }
+        out.push_byte('\n')
+        at = end + 1
+    }
+    std.sys.Stdio.write_out(out)?
+}
+
+priv fn run_case(line: [u8], all: Vec<Rule>, mut out: std.bytes.Bytes) {
+    try {
+        let v = std.json.Value.parse_bytes(line)?
+        let name = v.get("rule")?.as_str() ?? ""
+        for r in 0..all.len() {
+            if all[r].name != name { continue }
+            let lo = v.get("lo")?
+            let code = to_vec(v.get("code")?.as_str() ?? "")
+            let lang = case_lang(v, lo)
+            let t = parse(move code, lang.opts)?
+            let (t2, s) = bind(move t, lang.opts)
+            let c = Cx.new(move t2, move s, lang)
+            let rep = Out {}
+            let run = all[r].run
+            run(c, Opts { v: v.get("options")? }, mut rep)
+            write_reports(c, rep, mut out)
+            return
+        }
+        out.push_str("null")
+    } catch {
+        SyntaxError { at, msg } => out.push_str("\"syntax error at $at: $msg\""),
+        std.json.Bad { .. } | NotFound { .. } => out.push_str("\"bad case\""),
+    }
+}
+
+priv fn case_lang(v: std.json.Value, lo: std.json.Value) -> Lang {
+    let kind = if lo.get_view("sourceType") is .Some(x) { x.as_str() ?? "module" } else { "module" }
+    let ts = if v.get_view("lang") is .Some(x) { x.as_str() ?? "" } else { "" } == "ts"
+    let ecma: u32 = 2026
+    if lo.get_view("ecmaVersion") is .Some(x) {
+        if x.as_u64() is .Some(n) { ecma = if n >= 6 && n < 1000 { n.to_u32() + 2009 } else { n.to_u32() } }
+    }
+    let lang = Lang {
+        ecma,
+        opts: Options { ts, jsx: truthy(v, "jsx") || feature(lo, "jsx"), module: kind == "module", commonjs: kind == "commonjs" || feature(lo, "globalReturn") },
+    }
+    if lo.get_view("globals") is .Some(g) { add_globals(g, mut lang) }
+    if kind == "commonjs" {
+        for n in ["global", "module", "require"] { lang.globals.insert(to_vec(n), 1) }
+        lang.globals.insert(to_vec("exports"), 2)
+    }
+    lang
+}
+
+pub fn truthy(v: std.json.Value, key: str) -> bool {
+    if v.get_view(key) is .Some(x) { x.as_bool() ?? false } else { false }
+}
+
+priv fn feature(lo: std.json.Value, key: str) -> bool {
+    if lo.get_view("ecmaFeatures") is .Some(f) { truthy(f, key) } else { false }
+}
+
+/// Adds a configuration's `globals` object.
+pub fn add_globals(g: std.json.Value, mut lang: Lang) {
+    if g is std.json.Value.Object { keys, values } {
+        for i in 0..keys.len() {
+            let v = values[i]
+            let mode: u8 = if v.as_bool() is .Some(b) { if b { 2 } else { 1 } } else { global_mode(v.as_str() ?? "") }
+            lang.globals.insert(to_vec(keys[i]), mode)
+        }
+    }
+}
+
+/// Writes the reports in ESLint's order: by position, then in the order they were made.
+priv fn write_reports(c: Cx, move rep: Out, mut out: std.bytes.Bytes) {
+    let list = rep.list
+    list.sort_by { a, b => a.start.cmp(b.start) }
+    out.push_byte('[')
+    let first = true
+    for r in list {
+        if !first { out.push_byte(',') }
+        first = false
+        let (line, col) = position(c.t.src, c.lines, r.start)
+        out.push_str("[$line,$col,")
+        if r.end == NO { out.push_str("0,0,") } else {
+            let (to_line, to_col) = position(c.t.src, c.lines, r.end)
+            out.push_str("$to_line,$to_col,")
+        }
+        out.push_str(std.json.encode(r.msg))
+        if r.fix is .Some(f) {
+            out.push_str(",${utf16_len(c.src(0, f.start))},${utf16_len(c.src(0, f.end))},")
+            out.push_str(std.json.encode(f.text))
+        }
+        out.push_byte(']')
+    }
+    out.push_byte(']')
+}

@@ -4,7 +4,8 @@
 /// the empty list. Each kind's slots are described next to it, `[x]` marking a list.
 namespace bloodlint
 
-@derive(Copy, Eq, Show)
+@repr(u8)
+@derive(Copy, Eq, Show, std.arena.Ordinal)
 pub enum K {
     None,
     Program, // [body]
@@ -105,6 +106,11 @@ pub enum K {
     TSExternalModuleReference, TSExportAssignment, TSNamespaceExportDeclaration, // expr
     TSParameterProperty, // param, -, -, [decorators]
 }
+
+@inline
+pub fn K.index(k: K) -> u64 { std.arena.Ordinal.index(k) }
+
+pub const KINDS: u64 = 160
 
 pub const ASYNC: u32 = 1
 pub const GENERATOR: u32 = 2

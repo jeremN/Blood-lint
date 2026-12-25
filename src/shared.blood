@@ -1,0 +1,440 @@
+/// Questions several rules ask, ported from ESLint's `ast-utils`.
+namespace bloodlint
+
+pub fn Cx.line_of(c: Cx, at: u32) -> u32 {
+    let lo: u64 = 0
+    let hi = c.lines.len()
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if c.lines[mid] <= at { lo = mid } else { hi = mid }
+    }
+    lo.to_u32()
+}
+
+/// Whether two offsets, in order, sit on one line.
+pub fn Cx.same_line(c: Cx, a: u32, b: u32) -> bool {
+    if b < a { return c.same_line(b, a) }
+    let line = c.line_of(a).to_u64() + 1
+    line >= c.lines.len() || c.lines[line] > b
+}
+
+/// The deepest node around an offset: `getNodeByRangeIndex`.
+pub fn Cx.node_at(c: Cx, at: u32) -> u32 {
+    let n = c.t.root
+    let kids: Vec<u32> = []
+    loop {
+        kids.clear()
+        c.t.children(n, mut kids)
+        let next: u32 = 0
+        for k in kids { if c.n(k).start <= at && at < c.n(k).end { next = k } }
+        if next == 0 { break n }
+        n = next
+    }
+}
+
+/// Whether ESLint calls a token a keyword; `null`, `true` and `false` aren't.
+pub fn Cx.is_keyword(c: Cx, i: u32) -> bool {
+    let k = c.tok(i)
+    k.kind == .Name && !k.flag && is_keyword(c.src(k.start, k.end))
+}
+
+pub fn is_keyword(w: [u8]) -> bool {
+    one_of(w, ["break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else",
+        "export", "extends", "finally", "for", "function", "if", "import", "in", "instanceof", "let", "new", "return",
+        "static", "super", "switch", "this", "throw", "try", "typeof", "var", "void", "while", "with", "yield"])
+}
+
+pub fn Cx.tok_eq(c: Cx, i: u32, word: [u8]) -> bool { i != NO && c.tok(i).kind != .Eof && same(c.tok_text(i), word) }
+
+/// How tightly an expression binds; a comma binds at 0, a primary at 20.
+pub fn Cx.precedence(c: Cx, n: u32) -> u32 {
+    let x = c.n(n)
+    match x.kind {
+        .SequenceExpression => 0,
+        .AssignmentExpression | .ArrowFunctionExpression | .YieldExpression => 1,
+        .ConditionalExpression => 3,
+        .LogicalExpression | .BinaryExpression => op_precedence(x.op),
+        .UnaryExpression | .AwaitExpression => 16,
+        .UpdateExpression => 17,
+        .CallExpression | .ChainExpression | .ImportExpression => 18,
+        .NewExpression => 19,
+        _ => 20,
+    }
+}
+
+pub fn op_precedence(op: T) -> u32 {
+    match op {
+        .PipePipe | .QQ => 4,
+        .AmpAmp => 5,
+        .Pipe => 6,
+        .Caret => 7,
+        .Amp => 8,
+        .EqEq | .NotEq | .EqEqEq | .NotEqEq => 9,
+        .Lt | .Le | .Gt | .Ge | .In | .Instanceof => 10,
+        .Shl | .Shr | .UShr => 11,
+        .Plus | .Minus => 12,
+        .Star | .Slash | .Percent => 13,
+        .StarStar => 15,
+        _ => 16,
+    }
+}
+
+/// `method 'foo'`, `async arrow function` and the like: `getFunctionNameWithKind`.
+pub fn Cx.func_label(c: Cx, n: u32) -> str {
+    let x = c.n(n)
+    let up = c.n(x.parent)
+    let member = up.kind is .MethodDefinition | .PropertyDefinition | .AccessorProperty
+    let private = member && up.flags & COMPUTED == 0 && c.kind(up.a) == .PrivateIdentifier
+    let out = ""
+    if member && up.flags & STATIC != 0 || x.kind is .TSMethodSignature | .TSPropertySignature && up.flags & STATIC != 0 { out.push("static ") }
+    if private { out.push("private ") }
+    if x.flags & ASYNC != 0 { out.push("async ") }
+    if x.flags & GENERATOR != 0 { out.push("generator ") }
+    let named: u32 = 0
+    if up.kind is .Property | .MethodDefinition {
+        if up.flags & CTOR != 0 { return "constructor" }
+        out.push(if up.flags & GET != 0 { "getter" } else if up.flags & SET != 0 { "setter" } else { "method" })
+        named = x.parent
+    } else if x.kind == .TSMethodSignature {
+        out.push(if x.flags & GET != 0 { "getter" } else if x.flags & SET != 0 { "setter" } else { "method" })
+        named = n
+    } else if up.kind is .PropertyDefinition | .AccessorProperty {
+        out.push("method")
+        named = x.parent
+    } else {
+        out.push(if x.kind == .ArrowFunctionExpression { "arrow function" } else { "function" })
+    }
+    if named != 0 {
+        if private {
+            out.push(" #${show(c.name(up.a))}")
+            return out
+        }
+        if c.static_name(named) is .Some(name) {
+            out.push(" '${show(name)}'")
+            return out
+        }
+    }
+    if x.a != 0 && x.kind != .TSMethodSignature { out.push(" '${show(c.name(x.a))}'") }
+    out
+}
+
+/// Whether two tokens' text may touch without becoming something else: `canTokensBeAdjacent`.
+pub fn can_touch(left: [u8], right: [u8]) -> bool {
+    if left.len() == 0 || right.len() == 0 { return true }
+    let a = left[left.len() - 1]
+    let b = right[0]
+    let word_a = is_id_part(a)
+    let word_b = is_id_part(b) || b == '\\'
+    if word_a && word_b { return false }
+    // A number before a dot would swallow it.
+    if b == '.' && is_digit(a) { return !(right.len() > 1 && is_digit(right[1])) || !is_digit(left[0]) }
+    if a == '+' && b == '+' || a == '-' && b == '-' { return false }
+    if a == '/' && left.len() == 1 && (b == '/' || b == '*') { return false }
+    true
+}
+
+/// Whether inserting `(`, `[`, a template or another continuing token at the start of the statement at `n` needs a
+/// semicolon first: `needsPrecedingSemicolon`.
+pub fn Cx.needs_semicolon(c: Cx, n: u32) -> bool {
+    let i = c.before(n)
+    if i == NO { return false }
+    let k = c.tok(i)
+    if k.kind is .Colon | .Semi | .LBrace | .Arrow | .PlusPlus | .MinusMinus { return false }
+    let at = c.node_at(k.start)
+    let x = c.n(at)
+    let up = c.n(x.parent)
+    if up.kind is .PropertyDefinition | .AccessorProperty && up.a == at { return false }
+    if x.kind is .PropertyDefinition | .AccessorProperty && k.kind == .RBrack { return false }
+    if x.kind == .TSDeclareFunction || up.kind == .TSImportEqualsDeclaration || c.kind(up.parent) == .TSImportEqualsDeclaration { return false }
+    if x.kind is .TSAsExpression | .TSSatisfiesExpression | .TSTypeAliasDeclaration | .TSTypeAnnotation { return false }
+    let t = at
+    while t != 0 {
+        let u = c.n(c.up(t))
+        if u.kind is .TSAsExpression | .TSSatisfiesExpression && u.b == t || u.kind == .TSTypeAliasDeclaration && u.c == t || u.kind == .TSTypeAnnotation && u.a == t { return false }
+        t = c.up(t)
+    }
+    if k.kind == .RParen {
+        return !(x.kind is .DoWhileStatement | .ForInStatement | .ForOfStatement | .ForStatement | .IfStatement | .WhileStatement | .WithStatement)
+    }
+    if k.kind == .RBrace {
+        return x.kind == .BlockStatement && up.kind == .FunctionExpression && c.kind(up.parent) != .MethodDefinition
+            || x.kind == .ClassBody && up.kind == .ClassExpression || x.kind == .ObjectExpression
+    }
+    if k.kind == .Name && !one_of(c.src(k.start, k.end), ["null", "true", "false"]) {
+        if up.kind == .VariableDeclarator && up.b == 0 { return false }
+        if up.kind is .BreakStatement | .ContinueStatement { return false }
+        let word = c.src(k.start, k.end)
+        let own = if word.eq("break") { x.kind == .BreakStatement } else if word.eq("continue") { x.kind == .ContinueStatement }
+            else if word.eq("debugger") { x.kind == .DebuggerStatement } else if word.eq("do") { x.kind == .DoWhileStatement }
+            else if word.eq("else") { x.kind == .IfStatement } else if word.eq("return") { x.kind == .ReturnStatement }
+            else if word.eq("yield") { x.kind == .YieldExpression } else { false }
+        return !own
+    }
+    if k.kind == .Str { return !(up.kind is .ExportAllDeclaration | .ExportNamedDeclaration | .ImportDeclaration) }
+    true
+}
+
+pub fn Cx.starts_statement(c: Cx, n: u32) -> bool {
+    let start = c.n(n).start
+    let at = c.up(n)
+    while at != 0 && c.n(at).start == start {
+        if c.kind(at) == .ExpressionStatement { return true }
+        at = c.up(at)
+    }
+    false
+}
+
+pub fn Cx.is_top_statement(c: Cx, n: u32) -> bool {
+    let up = c.up(n)
+    c.kind(n) == .ExpressionStatement
+        && (c.kind(up) is .Program | .TSModuleBlock || c.kind(up) == .BlockStatement && is_function(c.kind(c.up(up))))
+}
+
+pub fn Cx.is_directive(c: Cx, n: u32) -> bool { c.kind(n) == .ExpressionStatement && c.n(n).flags & DIRECTIVE != 0 }
+
+pub fn Cx.is_callee(c: Cx, n: u32) -> bool { c.kind(c.up(n)) == .CallExpression && c.n(c.up(n)).a == n }
+
+pub fn Cx.in_loop(c: Cx, n: u32) -> bool {
+    let at = n
+    while at != 0 && !is_function(c.kind(at)) {
+        if is_loop(c.kind(at)) { return true }
+        at = c.up(at)
+    }
+    false
+}
+
+pub fn Cx.is_nullish(c: Cx, n: u32) -> bool { c.kind(n) == .NullLit || c.is_id(n, "undefined") || c.kind(n) == .UnaryExpression && c.n(n).op == .Void }
+
+/// `as`, `satisfies`, `!`, `<T>x` and `f<T>`, which change nothing at run time.
+pub fn is_ts_wrapper(k: K) -> bool {
+    k is .TSAsExpression | .TSSatisfiesExpression | .TSTypeAssertion | .TSNonNullExpression | .TSInstantiationExpression
+}
+
+pub fn Cx.unwrap_ts(c: Cx, n: u32) -> u32 {
+    let at = n
+    while is_ts_wrapper(c.kind(at)) { at = if c.kind(at) == .TSTypeAssertion { c.n(at).b } else { c.n(at).a } }
+    at
+}
+
+pub fn Cx.wrapped_ts(c: Cx, n: u32) -> u32 {
+    let at = n
+    while is_ts_wrapper(c.kind(c.up(at))) { at = c.up(at) }
+    at
+}
+
+/// Whether evaluating an expression could give an error object: `couldBeError`.
+pub fn Cx.could_be_error(c: Cx, n: u32) -> bool {
+    let x = c.n(n)
+    match x.kind {
+        .Identifier | .CallExpression | .NewExpression | .MemberExpression | .TaggedTemplateExpression | .YieldExpression
+        | .AwaitExpression | .ChainExpression => true,
+        .AssignmentExpression => match x.op {
+            .Eq | .AndAndEq => c.could_be_error(x.b),
+            .OrOrEq | .QQEq => c.could_be_error(x.a) || c.could_be_error(x.b),
+            _ => false,
+        },
+        .SequenceExpression => c.could_be_error(c.item(x.a, c.len(x.a) - 1)),
+        .LogicalExpression => c.could_be_error(x.b) || x.op != .AmpAmp && c.could_be_error(x.a),
+        .ConditionalExpression => c.could_be_error(x.b) || c.could_be_error(x.c),
+        _ => false,
+    }
+}
+
+/// The truthiness of a literal.
+pub fn Cx.is_truthy(c: Cx, n: u32) -> bool {
+    match c.kind(n) {
+        .NullLit => false,
+        .BoolLit => c.text(n).len() == 4,
+        .NumberLit => c.num_value(n) != 0.0 && c.num_value(n) == c.num_value(n),
+        .BigIntLit => !same(c.bigint_value(n), "0"),
+        .StringLit => c.n(n).end - c.n(n).start > 2 && c.str_value(n).len() > 0,
+        _ => true,
+    }
+}
+
+pub fn Cx.is_logical_identity(c: Cx, n: u32, op: T) -> bool {
+    let x = c.n(n)
+    if is_literal(x.kind) { return op == .PipePipe && c.is_truthy(n) || op == .AmpAmp && !c.is_truthy(n) }
+    match x.kind {
+        .UnaryExpression => op == .AmpAmp && x.op == .Void,
+        .LogicalExpression => op == x.op && (c.is_logical_identity(x.a, op) || c.is_logical_identity(x.b, op)),
+        .AssignmentExpression => (x.op == .OrOrEq && op == .PipePipe || x.op == .AndAndEq && op == .AmpAmp) && c.is_logical_identity(x.b, op),
+        _ => false,
+    }
+}
+
+/// Whether an expression always has the same value, or, in a boolean position, the same truthiness: `isConstant`.
+pub fn Cx.is_constant(c: Cx, n: u32, boolean: bool) -> bool {
+    if n == 0 { return true }
+    let x = c.n(n)
+    if is_literal(x.kind) { return true }
+    match x.kind {
+        .ArrowFunctionExpression | .FunctionExpression | .ClassExpression | .ObjectExpression => true,
+        .TemplateLiteral => {
+            if boolean {
+                for q in c.list(x.a) { if (c.cooked(q) ?? []).len() > 0 { return true } }
+            }
+            for e in c.list(x.b) { if !c.is_constant(e, false) { return false } }
+            true
+        },
+        .ArrayExpression => {
+            if !boolean { for e in c.list(x.a) { if !c.is_constant(e, false) { return false } } }
+            true
+        },
+        .UnaryExpression => x.op == .Void || x.op == .Typeof && boolean || c.is_constant(x.a, x.op == .Bang),
+        .BinaryExpression => x.op != .In && c.is_constant(x.a, false) && c.is_constant(x.b, false),
+        .LogicalExpression => {
+            let l = c.is_constant(x.a, boolean)
+            let r = c.is_constant(x.b, boolean)
+            l && r || l && c.is_logical_identity(x.a, x.op) || boolean && r && c.is_logical_identity(x.b, x.op)
+        },
+        .NewExpression => boolean,
+        .AssignmentExpression => {
+            if x.op == .Eq { return c.is_constant(x.b, boolean) }
+            boolean && (x.op == .OrOrEq && c.is_logical_identity(x.b, .PipePipe) || x.op == .AndAndEq && c.is_logical_identity(x.b, .AmpAmp))
+        },
+        .SequenceExpression => c.is_constant(c.item(x.a, c.len(x.a) - 1), boolean),
+        .SpreadElement => c.is_constant(x.a, boolean),
+        .CallExpression => c.is_id(x.a, "Boolean") && (c.len(x.b) == 0 || c.is_constant(c.item(x.b, 0), true)) && c.is_global(x.a),
+        .Identifier => c.is_id(n, "undefined") && c.is_global(n),
+        _ => false,
+    }
+}
+
+pub fn is_upper_start(name: [u8]) -> bool {
+    // ESLint asks whether the first character differs from its lower case.
+    name.len() > 0 && (name[0] >= 'A' && name[0] <= 'Z' || name[0] >= 0xC3 && name[0] < 0xE0 && upper_two(name))
+}
+
+priv fn upper_two(name: [u8]) -> bool {
+    let v = (name[0] & 0x1F).to_u32() << 6 | (peek(name, 1) & 0x3F).to_u32()
+    v >= 0xC0 && v <= 0xDE && v != 0xD7 || v >= 0x391 && v <= 0x3AB || v >= 0x400 && v <= 0x42F
+}
+
+/// The comment ending just before a node, when nothing but space separates them; or `NO`.
+pub fn Cx.comment_before(c: Cx, n: u32) -> u32 {
+    let start = c.n(n).start
+    let prev = c.before(n)
+    let from = if prev == NO { 0 } else { c.tok(prev).end }
+    let (a, b) = c.comments(from, start)
+    if a == b { NO } else { b - 1 }
+}
+
+pub fn Cx.comment(c: Cx, i: u32) -> Comment { c.t.comments[i.to_u64()] }
+
+/// A comment's text without its delimiters.
+pub fn Cx.comment_text(c: Cx, i: u32) -> [u8] {
+    let x = c.comment(i)
+    let lead: u32 = if c.src(x.start, x.start + 1).eq("<") { 4 } else if c.src(x.start, x.start + 1).eq("-") { 3 } else { 2 }
+    c.src(x.start + lead, if x.block { x.end - 2 } else { x.end })
+}
+
+priv fn Cx.find_jsdoc(c: Cx, n: u32) -> u32 {
+    let i = c.comment_before(n)
+    if i == NO || !c.comment(i).block || !c.comment_text(i).starts_with("*") { return NO }
+    if c.line_of(c.n(n).start) - c.line_of(c.comment(i).end) > 1 { NO } else { i }
+}
+
+/// The JSDoc comment ESLint ties to a function or class, or `NO`: `getJSDocComment`.
+pub fn Cx.jsdoc_of(c: Cx, n: u32) -> u32 {
+    let k = c.kind(n)
+    let up = c.up(n)
+    if k is .ClassDeclaration | .FunctionDeclaration { return c.find_jsdoc(if is_export(c.kind(up)) { up } else { n }) }
+    if k == .ClassExpression { return c.find_jsdoc(c.up(up)) }
+    if !(k is .ArrowFunctionExpression | .FunctionExpression) { return NO }
+    if !(c.kind(up) is .CallExpression | .NewExpression) {
+        let at = up
+        while at != 0 && c.comment_before(at) == NO && !(c.kind(at) is .MethodDefinition | .Property | .FunctionDeclaration | .FunctionExpression
+            | .ArrowFunctionExpression | .TSDeclareFunction | .TSEmptyBodyFunctionExpression | .TSFunctionType) { at = c.up(at) }
+        if at != 0 && !(c.kind(at) is .FunctionDeclaration | .Program) { return c.find_jsdoc(at) }
+    }
+    c.find_jsdoc(n)
+}
+
+pub fn is_export(k: K) -> bool { k is .ExportNamedDeclaration | .ExportDefaultDeclaration | .ExportAllDeclaration }
+
+/// Whether a comment names its function's `this`: `/^[\s*]*@this/m`.
+priv fn says_this(text: [u8]) -> bool {
+    let fresh = true
+    let i: u64 = 0
+    while i < text.len() {
+        if fresh && text[i] == '@' && text[i..].starts_with("@this") { return true }
+        if text[i] == '\n' { fresh = true } else if !(text[i] == ' ' || text[i] == '*' || text[i] >= 9 && text[i] <= 13) { fresh = false }
+        i += 1
+    }
+    false
+}
+
+pub fn Cx.has_this_tag(c: Cx, n: u32) -> bool {
+    let doc = c.jsdoc_of(n)
+    if doc != NO && says_this(c.comment_text(doc)) { return true }
+    let prev = c.before(n)
+    let (a, b) = c.comments(if prev == NO { 0 } else { c.tok(prev).end }, c.n(n).start)
+    for i in a..b { if says_this(c.comment_text(i)) { return true } }
+    false
+}
+
+/// Whether nothing gives a function its own `this`: `isDefaultThisBinding`.
+pub fn Cx.is_default_this(c: Cx, n: u32, cap_is_constructor: bool) -> bool {
+    let x = c.n(n)
+    let up = c.n(x.parent)
+    if up.kind is .PropertyDefinition | .AccessorProperty && up.b == n || x.kind == .StaticBlock { return false }
+    if x.kind is .FunctionDeclaration | .FunctionExpression {
+        for p in c.list(x.b) { if c.is_id(p, "this") { return false } }
+    }
+    let anonymous = x.a == 0
+    if cap_is_constructor && !anonymous && is_upper_start(c.name(x.a)) || c.has_this_tag(n) { return false }
+    let at = n
+    while at != 0 {
+        let parent = c.up(at)
+        let p = c.n(parent)
+        if is_ts_wrapper(p.kind) || p.kind is .LogicalExpression | .ConditionalExpression | .ChainExpression {
+            at = parent
+            continue
+        }
+        match p.kind {
+            .ReturnStatement | .ArrowFunctionExpression => {
+                if p.kind == .ArrowFunctionExpression && p.c != at { return true }
+                let f = if p.kind == .ReturnStatement { c.fn_around(parent) } else { parent }
+                if f == 0 { return true }
+                let callee = c.wrapped_ts(f)
+                if !c.is_callee(callee) { return true }
+                at = c.up(callee)
+            },
+            .Property | .PropertyDefinition | .MethodDefinition | .AccessorProperty => return p.b != at,
+            .AssignmentExpression | .AssignmentPattern => {
+                let left = c.unwrap_ts(p.a)
+                if c.kind(left) == .MemberExpression { return false }
+                return !(cap_is_constructor && anonymous && c.kind(left) == .Identifier && is_upper_start(c.name(left)))
+            },
+            .VariableDeclarator => return !(cap_is_constructor && anonymous && p.b == at && c.kind(p.a) == .Identifier && is_upper_start(c.name(p.a))),
+            .MemberExpression => {
+                if p.a != at || !(c.name_is(parent, "bind") || c.name_is(parent, "call") || c.name_is(parent, "apply")) { return true }
+                let callee = c.wrapped_ts(if c.kind(p.parent) == .ChainExpression { p.parent } else { parent })
+                if !c.is_callee(callee) { return true }
+                let args = c.n(c.up(callee)).b
+                return !(c.len(args) >= 1 && !c.is_nullish(c.unwrap_ts(c.item(args, 0))))
+            },
+            .CallExpression => {
+                let callee = c.unwrap_ts(p.a)
+                let args = c.list(p.b)
+                if c.is_member(callee, "Reflect", "apply") { return args.len() != 3 || args[0] != at || c.is_nullish(c.unwrap_ts(args[1])) }
+                if c.is_member(callee, "Array", "from") || c.is_member(callee, "Array", "fromAsync") {
+                    return args.len() != 3 || args[1] != at || c.is_nullish(c.unwrap_ts(args[2]))
+                }
+                let m = c.skip_chain(callee)
+                if c.kind(m) == .MemberExpression {
+                    for name in ["every", "filter", "find", "findIndex", "findLast", "findLastIndex", "flatMap", "forEach", "map", "some"] {
+                        if c.name_is(m, name) { return args.len() != 2 || args[0] != at || c.is_nullish(c.unwrap_ts(args[1])) }
+                    }
+                }
+                if c.is_member(callee, "JSON", "parse") || c.is_member(callee, "JSON", "stringify") {
+                    return !c.is_global(c.n(m).a) || args.len() < 2 || args[1] != at
+                }
+                return true
+            },
+            _ => return true,
+        }
+    }
+    true
+}

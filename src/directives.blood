@@ -1,0 +1,85 @@
+/// Comments that configure the linter: `/* global a, b:writable */` and `/* exported a */`.
+namespace bloodlint
+
+/// A name a `global` comment declares.
+pub struct InlineGlobal { pub name: Vec<u8>, pub mode: u8, pub comment: u32 }
+
+pub fn is_blank(b: u8) -> bool { b == ' ' || b >= 9 && b <= 13 }
+
+pub fn trim(b: [u8]) -> [u8] {
+    let from: u64 = 0
+    let to = b.len()
+    while from < to && is_blank(b[from]) { from += 1 }
+    while to > from && is_blank(b[to - 1]) { to -= 1 }
+    b[from..to]
+}
+
+/// A directive comment's text without its ` -- reason`.
+pub fn without_reason(text: [u8]) -> [u8] {
+    let i: u64 = 0
+    while i + 3 < text.len() {
+        if is_blank(text[i]) && text[i + 1] == '-' && text[i + 2] == '-' {
+            let j = i + 3
+            while j < text.len() && text[j] == '-' { j += 1 }
+            if j < text.len() && is_blank(text[j]) { return trim(text[..i]) }
+        }
+        i += 1
+    }
+    trim(text)
+}
+
+/// Where the text after a directive's name starts, when a (trimmed) text opens with that name as a whole word; else 0.
+pub fn after_word(text: [u8], word: [u8]) -> u64 {
+    if !text.starts_with(word) || text.len() > word.len() && !is_blank(text[word.len()]) { 0 } else { word.len() }
+}
+
+/// Reads the file's `global` and `exported` comments.
+pub fn read_directives(t: Ast, mut globals: Vec<InlineGlobal>, mut exported: Vec<Vec<u8>>) {
+    for i in 0..t.comments.len() {
+        let x = t.comments[i]
+        if !x.block { continue }
+        let text = without_reason(t.src[x.start.to_u64() + 2..x.end.to_u64() - 2])
+        let word = std.num.max<u64>(after_word(text, "global"), after_word(text, "globals"))
+        if word == 0 {
+            word = after_word(text, "exported")
+            if word > 0 {
+                let rest = text[word..]
+                let at: u64 = 0
+                while at < rest.len() {
+                    let end = at
+                    while end < rest.len() && rest[end] != ',' { end += 1 }
+                    let name = trim(rest[at..end])
+                    if name.len() >= 2 && (name[0] == '"' || name[0] == '\'') && name[name.len() - 1] == name[0] { name = name[1..name.len() - 1] }
+                    if name.len() > 0 { exported.push(to_vec(name)) }
+                    at = end + 1
+                }
+            }
+            continue
+        }
+        let names = text[word..]
+        let at: u64 = 0
+        while at < names.len() {
+            if is_blank(names[at]) || names[at] == ',' {
+                at += 1
+                continue
+            }
+            let from = at
+            while at < names.len() && !is_blank(names[at]) && names[at] != ',' && names[at] != ':' { at += 1 }
+            let name = to_vec(names[from..at])
+            let mode: u8 = 1
+            let colon = at
+            while colon < names.len() && is_blank(names[colon]) { colon += 1 }
+            if colon < names.len() && names[colon] == ':' {
+                at = colon + 1
+                while at < names.len() && is_blank(names[at]) { at += 1 }
+                let v = at
+                while at < names.len() && !is_blank(names[at]) && names[at] != ',' { at += 1 }
+                mode = global_mode(names[v..at])
+            }
+            globals.push(InlineGlobal { name: move name, mode, comment: i.to_u32() })
+        }
+    }
+}
+
+/// A global's setting: 0 off, 1 readonly, 2 writable.
+pub fn global_mode(s: [u8]) -> u8 { if s.eq("off") { 0 } else if one_of(s, ["writable", "writeable", "true"]) { 2 } else { 1 } }

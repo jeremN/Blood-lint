@@ -1,0 +1,596 @@
+/// What a rule sees: one parsed file with its scopes, indexed for quick questions, and the reports it adds.
+///
+/// Token positions are indices into `t.toks`; `NO` means there is none.
+namespace bloodlint
+
+pub const NO: u32 = 0xFFFFFFFF
+
+pub struct Fix { pub start: u32, pub end: u32, pub text: str }
+
+pub struct Report {
+    pub rule: u32
+    pub start: u32
+    /// `NO` when ESLint gives only a start position.
+    pub end: u32
+    pub msg: str
+    pub fix: Option<Fix> = .None
+}
+
+pub struct Out {
+    pub rule: u32 = 0
+    pub list: Vec<Report> = []
+}
+
+pub fn Out.span(mut o: Out, start: u32, end: u32, msg: str) {
+    o.list.push(Report { rule: o.rule, start, end, msg: msg.clone() })
+}
+
+pub fn Out.node(mut o: Out, n: Node, msg: str) { o.span(n.start, n.end, msg) }
+
+pub fn Out.tok(mut o: Out, k: Tok, msg: str) { o.span(k.start, k.end, msg) }
+
+/// Gives the latest report a fix.
+pub fn Out.fix(mut o: Out, start: u32, end: u32, text: str) {
+    let last = o.list.len() - 1
+    o.list[last].fix = .Some(Fix { start, end, text: text.clone() })
+}
+
+/// The files' language settings that change what rules report.
+pub struct Lang {
+    /// The ECMAScript edition's year; 3 and 5 stay as they are.
+    pub ecma: u32 = 2026
+    pub opts: Options
+    /// Configured globals: 0 off, 1 readonly, 2 writable.
+    pub globals: Map<Vec<u8>, u8> = []
+}
+
+pub struct Cx {
+    pub t: Ast
+    pub s: Scopes
+    pub ecma: u32
+    pub opts: Options
+    pub globals: Map<Vec<u8>, u8>
+    /// The names `global` comments declare, and those `exported` comments mark as used.
+    pub inline_globals: Vec<InlineGlobal>
+    pub exported: Vec<Vec<u8>>
+    /// Where each line starts.
+    pub lines: Vec<u32>
+    /// Every reachable node, grouped by kind and in source order within one; `kind_at[k]` starts kind `k`.
+    priv by_kind: Vec<u32>
+    priv kind_at: Vec<u32>
+    /// The scope each node opens, plus one. A node opening two keeps the outer in `outer_scope`.
+    priv inner_scope: Vec<u32>
+    /// The first reference made through each identifier, plus one; more follow through `next_ref`.
+    priv ref_head: Vec<u32>
+    priv next_ref: Vec<u32>
+    priv def_head: Vec<u32>
+    priv next_def: Vec<u32>
+}
+
+pub fn to_vec(b: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    out.push_bytes(b)
+    out.into_vec()
+}
+
+/// Bytes as printable text.
+pub fn show(b: [u8]) -> str { std.text.from_utf8_lossy(b) }
+
+@inline
+pub fn same(a: [u8], b: [u8]) -> bool { a.eq(b) }
+
+pub fn has_byte(b: [u8], x: u8) -> bool {
+    for y in b { if y == x { return true } }
+    false
+}
+
+pub fn one_of(x: [u8], names: [str]) -> bool {
+    for n in names { if x.eq(n) { return true } }
+    false
+}
+
+const ES3: [str; 35] = ["Array", "Boolean", "constructor", "Date", "decodeURI", "decodeURIComponent", "encodeURI",
+    "encodeURIComponent", "Error", "escape", "eval", "EvalError", "Function", "hasOwnProperty", "Infinity", "isFinite",
+    "isNaN", "isPrototypeOf", "Math", "NaN", "Number", "Object", "parseFloat", "parseInt", "propertyIsEnumerable",
+    "RangeError", "ReferenceError", "RegExp", "String", "SyntaxError", "toLocaleString", "toString", "TypeError",
+    "undefined", "unescape"]
+const ES3_MORE: [str; 2] = ["URIError", "valueOf"]
+const ES2015: [str; 20] = ["ArrayBuffer", "DataView", "Float32Array", "Float64Array", "Int16Array", "Int32Array",
+    "Int8Array", "Intl", "Map", "Promise", "Proxy", "Reflect", "Set", "Symbol", "Uint16Array", "Uint32Array",
+    "Uint8Array", "Uint8ClampedArray", "WeakMap", "WeakSet"]
+
+/// The edition that added a builtin global, or 0 for a name that isn't one.
+pub fn builtin_since(name: [u8]) -> u32 {
+    if one_of(name, ES3) || one_of(name, ES3_MORE) { 3 }
+    else if name.eq("JSON") { 5 }
+    else if one_of(name, ES2015) { 2015 }
+    else if one_of(name, ["Atomics", "SharedArrayBuffer"]) { 2017 }
+    else if one_of(name, ["BigInt", "BigInt64Array", "BigUint64Array", "globalThis"]) { 2020 }
+    else if one_of(name, ["AggregateError", "FinalizationRegistry", "WeakRef"]) { 2021 }
+    else if one_of(name, ["Float16Array", "Iterator"]) { 2025 }
+    else if one_of(name, ["AsyncDisposableStack", "DisposableStack", "SuppressedError", "Temporal"]) { 2026 }
+    else { 0 }
+}
+
+pub fn Cx.new(move t: Ast, move s: Scopes, lang: Lang) -> Cx {
+    let n = t.nodes.len()
+    let order: Vec<u32> = Vec.with_capacity(n)
+    let kind_at: Vec<u32> = Vec.filled<u32>(KINDS + 1, 0)
+    let stack: Vec<u32> = [t.root]
+    let kids: Vec<u32> = []
+    while (try stack.pop()).ok() is .Some(x) {
+        order.push(x)
+        kind_at[t.nodes[x.to_u64()].kind.index() + 1] += 1
+        kids.clear()
+        t.children(x, mut kids)
+        let i = kids.len()
+        while i > 0 {
+            i -= 1
+            stack.push(kids[i])
+        }
+    }
+    for k in 0..KINDS { kind_at[k + 1] += kind_at[k] }
+    let fill = kind_at.clone()
+    let by_kind: Vec<u32> = Vec.filled<u32>(order.len(), 0)
+    for x in order {
+        let k = t.nodes[x.to_u64()].kind.index()
+        by_kind[fill[k].to_u64()] = x
+        fill[k] += 1
+    }
+    let inner_scope: Vec<u32> = Vec.filled<u32>(n, 0)
+    for i in 0..s.scopes.len() {
+        if s.scopes[i].kind != .FunctionName { inner_scope[s.scopes[i].node.to_u64()] = i.to_u32() + 1 }
+    }
+    let ref_head: Vec<u32> = Vec.filled<u32>(n, 0)
+    let next_ref: Vec<u32> = Vec.filled<u32>(s.refs.len(), 0)
+    let i = s.refs.len()
+    while i > 0 {
+        i -= 1
+        let at = s.refs[i].ident.to_u64()
+        next_ref[i] = ref_head[at]
+        ref_head[at] = i.to_u32() + 1
+    }
+    let def_head: Vec<u32> = Vec.filled<u32>(n, 0)
+    let next_def: Vec<u32> = Vec.filled<u32>(s.defs.len(), 0)
+    i = s.defs.len()
+    while i > 0 {
+        i -= 1
+        let at = s.defs[i].node.to_u64()
+        next_def[i] = def_head[at]
+        def_head[at] = i.to_u32() + 1
+    }
+    let opts = lang.opts
+    let globals = lang.globals.clone()
+    let inline_globals: Vec<InlineGlobal> = []
+    let exported: Vec<Vec<u8>> = []
+    read_directives(t, mut inline_globals, mut exported)
+    for g in inline_globals { globals.insert(g.name.clone(), g.mode) }
+    let lines = line_starts(t.src)
+    Cx {
+        t: move t, s: move s, ecma: lang.ecma, opts, globals: move globals, inline_globals: move inline_globals,
+        exported: move exported, lines: move lines, by_kind: move by_kind,
+        kind_at: move kind_at, inner_scope: move inner_scope, ref_head: move ref_head, next_ref: move next_ref,
+        def_head: move def_head, next_def: move next_def,
+    }
+}
+
+/// Every node of a kind, in source order.
+@inline
+pub fn Cx.all(c: Cx, k: K) -> [u32] {
+    let i = k.index()
+    c.by_kind[c.kind_at[i].to_u64()..c.kind_at[i + 1].to_u64()]
+}
+
+@inline
+pub fn Cx.n(c: Cx, i: u32) -> Node { c.t.nodes[i.to_u64()] }
+
+@inline
+pub fn Cx.kind(c: Cx, i: u32) -> K { c.t.nodes[i.to_u64()].kind }
+
+@inline
+pub fn Cx.up(c: Cx, i: u32) -> u32 { c.t.nodes[i.to_u64()].parent }
+
+@inline
+pub fn Cx.len(c: Cx, list: u32) -> u32 { c.t.lists[list.to_u64()] }
+
+@inline
+pub fn Cx.item(c: Cx, list: u32, i: u32) -> u32 { c.t.lists[(list + 1 + i).to_u64()] }
+
+/// A list's nodes; an array hole is 0.
+@inline
+pub fn Cx.list(c: Cx, list: u32) -> [u32] {
+    let at = list.to_u64()
+    c.t.lists[at + 1..at + 1 + c.t.lists[at].to_u64()]
+}
+
+@inline
+pub fn Cx.text(c: Cx, i: u32) -> [u8] { c.t.text(i) }
+
+@inline
+pub fn Cx.src(c: Cx, start: u32, end: u32) -> [u8] { c.t.src[start.to_u64()..end.to_u64()] }
+
+/// A node's source, for a message or a fix.
+pub fn Cx.show(c: Cx, i: u32) -> str { show(c.t.text(i)) }
+
+/// The name an identifier, private name (without `#`) or JSX name spells.
+pub fn Cx.name(c: Cx, i: u32) -> Vec<u8> {
+    let x = c.n(i)
+    let raw = c.t.name_raw(i)
+    if x.kind == .PrivateIdentifier { raw = raw[1..] }
+    if x.flags & ESCAPED != 0 { decode_name(raw) } else { to_vec(raw) }
+}
+
+pub fn Cx.is_id(c: Cx, i: u32, name: [u8]) -> bool {
+    let x = c.n(i)
+    if x.kind != .Identifier { return false }
+    if x.flags & ESCAPED != 0 { same(decode_name(c.t.name_raw(i)), name) } else { c.t.name_raw(i).eq(name) }
+}
+
+pub fn Cx.same_name(c: Cx, a: u32, b: u32) -> bool {
+    if (c.n(a).flags | c.n(b).flags) & ESCAPED == 0 { c.t.name_raw(a).eq(c.t.name_raw(b)) } else { c.name(a).eq(c.name(b)) }
+}
+
+// Tokens and comments
+
+/// The first token starting at or after an offset; `toks.len()` when none does.
+pub fn Cx.tok_from(c: Cx, at: u32) -> u32 {
+    let lo: u64 = 0
+    let hi = c.t.toks.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if c.t.toks[mid].start < at { lo = mid + 1 } else { hi = mid }
+    }
+    lo.to_u32()
+}
+
+@inline
+pub fn Cx.tok(c: Cx, i: u32) -> Tok {
+    if i.to_u64() < c.t.toks.len() { c.t.toks[i.to_u64()] } else { Tok { kind: .Eof, start: c.t.src.len().to_u32(), end: c.t.src.len().to_u32() } }
+}
+
+@inline
+pub fn Cx.first(c: Cx, n: u32) -> u32 { c.tok_from(c.n(n).start) }
+
+@inline
+pub fn Cx.last(c: Cx, n: u32) -> u32 { c.tok_from(c.n(n).end) - 1 }
+
+/// The token before a node, or `NO`.
+pub fn Cx.before(c: Cx, n: u32) -> u32 {
+    let i = c.first(n)
+    if i == 0 { NO } else { i - 1 }
+}
+
+/// The token after a node; past the last one, `tok` answers `.Eof`.
+@inline
+pub fn Cx.after(c: Cx, n: u32) -> u32 { c.tok_from(c.n(n).end) }
+
+pub fn Cx.tok_text(c: Cx, i: u32) -> [u8] {
+    let k = c.tok(i)
+    c.src(k.start, k.end)
+}
+
+pub fn Cx.tok_is(c: Cx, i: u32, kind: T) -> bool { i != NO && c.tok(i).kind == kind }
+
+/// The first token of a kind from `i` on.
+pub fn Cx.find(c: Cx, i: u32, kind: T) -> u32 {
+    let at = i
+    while c.tok(at).kind != kind && c.tok(at).kind != .Eof { at += 1 }
+    at
+}
+
+/// The closest token of a kind at or before `i`.
+pub fn Cx.find_back(c: Cx, i: u32, kind: T) -> u32 {
+    let at = i
+    while c.tok(at).kind != kind {
+        if at == 0 { return NO }
+        at -= 1
+    }
+    at
+}
+
+/// The comments between two offsets, as a range of indices into `t.comments`.
+pub fn Cx.comments(c: Cx, start: u32, end: u32) -> (u32, u32) {
+    let lo: u64 = 0
+    let hi = c.t.comments.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if c.t.comments[mid].start < start { lo = mid + 1 } else { hi = mid }
+    }
+    let to = lo
+    while to < c.t.comments.len() && c.t.comments[to].end <= end { to += 1 }
+    (lo.to_u32(), to.to_u32())
+}
+
+pub fn Cx.has_comment(c: Cx, start: u32, end: u32) -> bool {
+    let (a, b) = c.comments(start, end)
+    a != b
+}
+
+/// ESLint's `isParenthesised`, which also says yes for a call's only argument.
+pub fn Cx.in_parens(c: Cx, n: u32) -> bool { c.tok_is(c.before(n), .LParen) && c.tok_is(c.after(n), .RParen) }
+
+pub fn Cx.same_tokens(c: Cx, a: u32, b: u32) -> bool {
+    let i = c.first(a)
+    let j = c.first(b)
+    let to = c.after(a)
+    if to - i != c.after(b) - j { return false }
+    while i < to {
+        if c.tok(i).kind != c.tok(j).kind || !c.tok_text(i).eq(c.tok_text(j)) { return false }
+        i += 1
+        j += 1
+    }
+    true
+}
+
+// Shapes
+
+pub fn is_function(k: K) -> bool { k is .FunctionDeclaration | .FunctionExpression | .ArrowFunctionExpression }
+
+pub fn is_loop(k: K) -> bool { k is .ForStatement | .ForInStatement | .ForOfStatement | .WhileStatement | .DoWhileStatement }
+
+pub fn is_literal(k: K) -> bool { k is .NumberLit | .StringLit | .BoolLit | .NullLit | .RegExpLit | .BigIntLit }
+
+pub fn Cx.skip_chain(c: Cx, n: u32) -> u32 { if c.kind(n) == .ChainExpression { c.n(n).a } else { n } }
+
+/// A template with no `${}`.
+pub fn Cx.is_static_template(c: Cx, n: u32) -> bool { c.kind(n) == .TemplateLiteral && c.len(c.n(n).b) == 0 }
+
+/// What a property name or literal is as a string: ESLint's `getStaticStringValue`.
+pub fn Cx.static_str(c: Cx, n: u32) -> Option<Vec<u8>> {
+    match c.kind(n) {
+        .StringLit => .Some(c.str_value(n)),
+        .NumberLit => .Some(to_vec(js_number(c.num_value(n)))),
+        .BoolLit | .NullLit | .RegExpLit => .Some(to_vec(c.text(n))),
+        .BigIntLit => .Some(c.bigint_value(n)),
+        .TemplateLiteral => if c.is_static_template(n) { c.cooked(c.item(c.n(n).a, 0)) } else { .None },
+        _ => .None,
+    }
+}
+
+/// The node naming a member or property.
+pub fn Cx.key_of(c: Cx, n: u32) -> u32 {
+    match c.kind(n) {
+        .ChainExpression => c.key_of(c.n(n).a),
+        .Property | .PropertyDefinition | .MethodDefinition | .AccessorProperty | .TSPropertySignature | .TSMethodSignature => c.n(n).a,
+        .MemberExpression => c.n(n).b,
+        _ => 0,
+    }
+}
+
+/// The property name a member, property or class member has, when it's known: `getStaticPropertyName`.
+pub fn Cx.static_name(c: Cx, n: u32) -> Option<Vec<u8>> {
+    let key = c.key_of(n)
+    if key == 0 { return .None }
+    let owner = if c.kind(n) == .ChainExpression { c.n(n).a } else { n }
+    if c.kind(key) == .Identifier && c.n(owner).flags & COMPUTED == 0 { return .Some(c.name(key)) }
+    c.static_str(key)
+}
+
+pub fn Cx.name_is(c: Cx, n: u32, name: [u8]) -> bool {
+    let key = c.key_of(n)
+    if key == 0 { return false }
+    if c.kind(key) == .Identifier {
+        let owner = if c.kind(n) == .ChainExpression { c.n(n).a } else { n }
+        return c.n(owner).flags & COMPUTED == 0 && c.is_id(key, name)
+    }
+    if c.static_str(key) is .Some(s) { same(s, name) } else { false }
+}
+
+/// Whether `n` reads `object.property`, the object being a plain name.
+pub fn Cx.is_member(c: Cx, n: u32, object: [u8], property: [u8]) -> bool {
+    let m = c.skip_chain(n)
+    c.kind(m) == .MemberExpression && c.is_id(c.n(m).a, object) && c.name_is(m, property)
+}
+
+/// ESLint's `isSameReference`; `loose` also matches `a.b` with `a["b"]`.
+pub fn Cx.same_ref(c: Cx, a: u32, b: u32, loose: bool) -> bool {
+    let x = c.n(a)
+    let y = c.n(b)
+    if x.kind == .ChainExpression { return c.same_ref(x.a, if y.kind == .ChainExpression { y.a } else { b }, loose) }
+    if y.kind == .ChainExpression { return c.same_ref(a, y.a, loose) }
+    if x.kind != y.kind { return false }
+    match x.kind {
+        .Super | .ThisExpression => true,
+        .Identifier | .PrivateIdentifier => c.same_name(a, b),
+        .StringLit => c.str_value(a).eq(c.str_value(b)),
+        .NumberLit => c.num_value(a) == c.num_value(b),
+        .BigIntLit => c.bigint_value(a).eq(c.bigint_value(b)),
+        .BoolLit | .NullLit | .RegExpLit => c.text(a).eq(c.text(b)),
+        .MemberExpression => {
+            if loose {
+                if c.static_name(a) is .Some(p) {
+                    if c.static_name(b) is .Some(q) { return p.eq(q) && c.same_ref(x.a, y.a, loose) }
+                    return false
+                }
+            }
+            (x.flags ^ y.flags) & COMPUTED == 0 && c.same_ref(x.a, y.a, loose) && c.same_ref(x.b, y.b, loose)
+        },
+        _ => false,
+    }
+}
+
+/// The range ESLint highlights for a function: `getFunctionHeadLoc`.
+pub fn Cx.func_head(c: Cx, n: u32) -> (u32, u32) {
+    let x = c.n(n)
+    let up = c.up(n)
+    if c.kind(up) is .Property | .MethodDefinition | .PropertyDefinition | .AccessorProperty | .TSPropertySignature | .TSMethodSignature {
+        return (c.n(up).start, c.tok(c.params_paren(n)).start)
+    }
+    if x.kind is .ArrowFunctionExpression | .TSFunctionType {
+        let k = c.tok(c.find_back(c.before(if x.kind == .TSFunctionType { c.n(x.c).a } else { x.c }), .Arrow))
+        return (k.start, k.end)
+    }
+    (x.start, c.tok(c.params_paren(n)).start)
+}
+
+/// The `(` opening a function's parameters; for `x => y`, the parameter itself.
+pub fn Cx.params_paren(c: Cx, n: u32) -> u32 {
+    let x = c.n(n)
+    if x.kind == .ArrowFunctionExpression && c.len(x.b) == 1 {
+        let first = c.first(c.item(x.b, 0))
+        if first == 0 || c.tok(first - 1).kind != .LParen || c.tok(first - 1).start < x.start { return first }
+        return first - 1
+    }
+    let from = if x.a != 0 { c.after(x.a) } else { c.first(n) }
+    c.find(from, .LParen)
+}
+
+/// The nearest function around a node, or 0.
+pub fn Cx.fn_around(c: Cx, n: u32) -> u32 {
+    let at = c.up(n)
+    while at != 0 && !is_function(c.kind(at)) { at = c.up(at) }
+    at
+}
+
+pub fn Cx.inside(c: Cx, n: u32, outer: u32) -> bool { c.n(n).start >= c.n(outer).start && c.n(n).end <= c.n(outer).end }
+
+// Names and scopes
+
+/// ESLint's `getScope`: the innermost scope a node opens or sits in.
+pub fn Cx.scope_of(c: Cx, n: u32) -> u32 {
+    if n == c.t.root { return 0 }
+    let at = n
+    while at != 0 {
+        let s = c.inner_scope[at.to_u64()]
+        if s != 0 { return s - 1 }
+        at = c.up(at)
+    }
+    0
+}
+
+/// The scope a node opens, or `NO`.
+pub fn Cx.scope_opened(c: Cx, n: u32) -> u32 { c.inner_scope[n.to_u64()].wrapping_sub(1) }
+
+/// The index of a name some identifier in the file spells, or 0.
+pub fn Cx.sym(c: Cx, name: [u8]) -> u32 {
+    if (try c.s.syms.index_of_slice(name)).ok() is .Some(i) { i.to_u32() + 1 } else { 0 }
+}
+
+/// The variable of a name in one scope, or `NO`.
+pub fn Cx.var_in(c: Cx, scope: u32, sym: u32) -> u32 { c.s.index.lookup(scope.to_u64() << 32 | sym.to_u64()) ?? NO }
+
+/// Whether a name is a global that ESLint knows about, and whether it may be written: 0 no, 1 readonly, 2 writable.
+pub fn Cx.global(c: Cx, name: [u8]) -> u8 {
+    if (try c.globals.index_of_slice(name)).ok() is .Some(i) { return c.globals.lookup(to_vec(name)) ?? 0 }
+    let since = builtin_since(name)
+    if since != 0 && since <= c.ecma { 1 } else { 0 }
+}
+
+/// The first reference an identifier makes, or `NO`.
+@inline
+pub fn Cx.ref_of(c: Cx, ident: u32) -> u32 { c.ref_head[ident.to_u64()].wrapping_sub(1) }
+
+pub fn Cx.ref_after(c: Cx, r: u32) -> u32 { c.next_ref[r.to_u64()].wrapping_sub(1) }
+
+/// The variable an identifier refers to, or `NO`; configured globals have no variable.
+pub fn Cx.var_of(c: Cx, ident: u32) -> u32 {
+    let r = c.ref_of(ident)
+    if r == NO { NO } else { c.s.refs[r.to_u64()].var }
+}
+
+/// Whether an identifier refers to a known global nobody redeclared: `isGlobalReference`.
+pub fn Cx.is_global(c: Cx, ident: u32) -> bool {
+    if ident == 0 || c.kind(ident) != .Identifier || c.ref_of(ident) == NO || c.var_of(ident) != NO { return false }
+    c.global(c.name(ident)) != 0
+}
+
+/// Whether `name` read at `n` would mean a known global.
+pub fn Cx.sees_global(c: Cx, n: u32, name: [u8]) -> bool { c.global(name) != 0 && c.lookup(n, name) == NO }
+
+/// The variable `name` means at `n`, or `NO`.
+pub fn Cx.lookup(c: Cx, n: u32, name: [u8]) -> u32 {
+    let sym = c.sym(name)
+    if sym == 0 { return NO }
+    let s = c.scope_of(n)
+    loop {
+        let v = c.var_in(s, sym)
+        if v != NO { break v }
+        if s == 0 { break NO }
+        s = c.s.scopes[s.to_u64()].up
+    }
+}
+
+pub fn Cx.var(c: Cx, v: u32) -> Var { c.s.vars[v.to_u64()] }
+
+pub fn Cx.var_name(c: Cx, v: u32) -> [u8] { c.s.names[c.s.vars[v.to_u64()].sym.to_u64()] }
+
+/// A variable's definitions and references, as indices into `s.defs` and `s.refs`.
+pub fn Cx.defs(c: Cx, v: u32) -> [u32] {
+    let x = c.s.vars[v.to_u64()]
+    c.s.defs_by_var[x.def_at.to_u64()..(x.def_at + x.defs).to_u64()]
+}
+
+pub fn Cx.refs(c: Cx, v: u32) -> [u32] {
+    let x = c.s.vars[v.to_u64()]
+    c.s.refs_by_var[x.ref_at.to_u64()..(x.ref_at + x.refs).to_u64()]
+}
+
+pub fn Cx.def(c: Cx, d: u32) -> Def { c.s.defs[d.to_u64()] }
+
+pub fn Cx.ref_at(c: Cx, r: u32) -> Ref { c.s.refs[r.to_u64()] }
+
+/// The variables a node declares: `getDeclaredVariables`.
+pub fn Cx.declared(c: Cx, n: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if c.kind(n) is .VariableDeclaration | .ImportDeclaration {
+        for d in c.list(c.n(n).a) { c.add_declared(d, mut out) }
+    } else {
+        c.add_declared(n, mut out)
+    }
+    out
+}
+
+priv fn Cx.add_declared(c: Cx, n: u32, mut out: Vec<u32>) {
+    let d = c.def_head[n.to_u64()]
+    while d != 0 {
+        let v = c.s.defs[(d - 1).to_u64()].var
+        let seen = false
+        for o in out { if o == v { seen = true } }
+        if !seen { out.push(v) }
+        d = c.next_def[(d - 1).to_u64()]
+    }
+}
+
+/// The references that assign to a variable after it's declared, once per identifier: `getModifyingReferences`.
+pub fn Cx.modifying(c: Cx, v: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let last: u32 = 0
+    for r in c.refs(v) {
+        let x = c.s.refs[r.to_u64()]
+        if x.flags & INIT == 0 && x.flags & WRITE != 0 && x.ident != last { out.push(x.ident) }
+        last = x.ident
+    }
+    out
+}
+
+/// An operator as it's written.
+pub fn op_text(op: T) -> str {
+    match op {
+        .Lt => "<", .Gt => ">", .Le => "<=", .Ge => ">=", .EqEq => "==", .NotEq => "!=", .EqEqEq => "===",
+        .NotEqEq => "!==", .Plus => "+", .Minus => "-", .Star => "*", .Slash => "/", .Percent => "%", .StarStar => "**",
+        .PlusPlus => "++", .MinusMinus => "--", .Shl => "<<", .Shr => ">>", .UShr => ">>>", .Amp => "&", .Pipe => "|",
+        .Caret => "^", .Bang => "!", .Tilde => "~", .AmpAmp => "&&", .PipePipe => "||", .QQ => "??", .Eq => "=",
+        .PlusEq => "+=", .MinusEq => "-=", .StarEq => "*=", .SlashEq => "/=", .PercentEq => "%=", .StarStarEq => "**=",
+        .ShlEq => "<<=", .ShrEq => ">>=", .UShrEq => ">>>=", .AmpEq => "&=", .PipeEq => "|=", .CaretEq => "^=",
+        .AndAndEq => "&&=", .OrOrEq => "||=", .QQEq => "??=", .In => "in", .Instanceof => "instanceof",
+        .Typeof => "typeof", .Void => "void", .Delete => "delete", .Keyof => "keyof", .Unique => "unique",
+        .Readonly => "readonly", _ => "",
+    }
+}
+
+/// Whether `n` is argument `at` of a call to a method of a global object.
+pub fn Cx.is_global_call_arg(c: Cx, n: u32, object: str, method: str, at: u32) -> bool {
+    let call = c.up(n)
+    let x = c.n(call)
+    if x.kind != .CallExpression || c.len(x.b) <= at || c.item(x.b, at) != n || !c.is_member(x.a, object, method) { return false }
+    c.is_global(c.n(c.skip_chain(x.a)).a)
+}
+
+/// Whether an object literal describes a property, as in `Object.defineProperty(o, "x", {..})`.
+pub fn Cx.is_descriptor(c: Cx, n: u32) -> bool {
+    if c.is_global_call_arg(n, "Object", "defineProperty", 2) || c.is_global_call_arg(n, "Reflect", "defineProperty", 2) { return true }
+    let up = c.up(n)
+    let object = c.up(up)
+    c.kind(up) == .Property && c.n(up).b == n && c.kind(object) == .ObjectExpression
+        && (c.is_global_call_arg(object, "Object", "create", 1) || c.is_global_call_arg(object, "Object", "defineProperties", 1))
+}

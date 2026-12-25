@@ -1,0 +1,20 @@
+// Compares bloodlint's reports with the ones ESLint gave for the same cases, rule by rule.
+// usage: node test/conform.mjs CASES.jsonl [RULE...] [--show N]
+import {spawnSync} from 'child_process'; import fs from 'fs';
+const args=process.argv.slice(3), at=args.indexOf('--show'), show=at<0?3:+args.splice(at,2)[1], only=new Set(args);
+const lines=fs.readFileSync(process.argv[2],'utf8').split('\n').filter(l=>l&&(!only.size||only.has(l.slice(9,l.indexOf('"',9)))));
+const cases=lines.map(l=>JSON.parse(l)); const t0=performance.now();
+const run=spawnSync(process.env.BLOODLINT||'dist/bloodlint',['--conform'],{input:lines.join('\n')+'\n',maxBuffer:1<<30}); const ms=performance.now()-t0;
+if(run.status!==0){console.log('bloodlint exited with',run.status??run.signal,String(run.stderr).slice(0,2000));process.exitCode=1}
+const got=run.stdout.toString().split('\n'), stat={};
+const key=m=>[m[0],m[1],m[2],m[3],m[4],m[5]??'',m[6]??'',m[7]??''].join('\u0001');
+cases.forEach((c,i)=>{ const s=stat[c.rule]??={ok:0,bad:[],n:0}; if(got[i]==='null'){s.none=true;return} s.n++;
+  let g;try{g=JSON.parse(got[i])}catch{g=got[i]||'no output'}
+  const want=c.expect.map(e=>[e.line,e.column,e.endLine??0,e.endColumn??0,e.message,...(e.fix?[...e.fix.range,e.fix.text]:[])]);
+  if(Array.isArray(g)&&g.map(key).sort().join('\n')===want.map(key).sort().join('\n'))s.ok++; else s.bad.push({c,g,want}); });
+let done=0,all=0,pass=0,total=0; for(const[r,s]of Object.entries(stat).sort()){ all++; if(s.none)continue; total+=s.n; pass+=s.ok; if(!s.bad.length){done++;continue}
+  console.log(`\n#### ${r}: ${s.ok}/${s.n}`); for(const b of s.bad.slice(0,show)){const j=x=>JSON.stringify(x), W=b.want.map(j),G=Array.isArray(b.g)?b.g.map(j):[b.g];
+    console.log('--',b.c.lang,b.c.filename,j(b.c.options),j(b.c.lo),b.c.settings?j(b.c.settings):'','\n'+b.c.code.slice(0,700)); for(const w of W)if(!G.includes(w))console.log('  want',w.slice(0,400)); for(const g of G)if(!W.includes(g))console.log('  got ',String(g).slice(0,400));} }
+const have=Object.values(stat).filter(s=>!s.none).length;
+console.log(`\n${done}/${have} rules agree with ESLint on every case; ${pass}/${total} cases; ${all-have} rules missing; ${ms.toFixed(0)} ms`);
+if(pass!==total)process.exitCode=1;

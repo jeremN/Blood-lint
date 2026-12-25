@@ -1,0 +1,472 @@
+/// Works out constant expressions the way `@eslint-community/eslint-utils`' `getStaticValue` does.
+namespace bloodlint
+
+pub enum Val {
+    Undefined, Null, Regex,
+    Bool(bool),
+    Num(f64),
+    Big(Vec<u8>),
+    Str(Vec<u8>),
+    List(Vec<Val>),
+    /// A builtin function or object, by its path: `String`, `Math`, `String.raw`.
+    Builtin(Vec<u8>),
+    /// An object whose contents nothing asks for.
+    Object,
+}
+
+const DEEP: u32 = 200
+
+/// The value of an expression, when it's known without running anything.
+pub fn Cx.value(c: Cx, n: u32) -> Option<Val> { c.eval(n, 0) }
+
+/// The value as `String(x)` gives it: `getStringIfConstant`.
+pub fn Cx.string_if_constant(c: Cx, n: u32) -> Option<Vec<u8>> {
+    if c.kind(n) is .RegExpLit | .BigIntLit { return c.static_str(n) }
+    if c.value(n) is .Some(v) { v.text() } else { .None }
+}
+
+pub fn Val.text(v: Val) -> Option<Vec<u8>> {
+    match v {
+        .Undefined => .Some(to_vec("undefined")),
+        .Null => .Some(to_vec("null")),
+        .Bool(b) => .Some(to_vec(if b { "true" } else { "false" })),
+        .Num(x) => .Some(to_vec(js_number(x))),
+        .Big(s) | .Str(s) => .Some(s.clone()),
+        .List(items) => {
+            let out: Vec<u8> = []
+            for i in 0..items.len() {
+                if i > 0 { out.push(',') }
+                if items[i] is .Undefined | .Null { continue }
+                let .Some(s) = items[i].text() else { return .None }
+                for b in s { out.push(b) }
+            }
+            .Some(move out)
+        },
+        .Object => .Some(to_vec("[object Object]")),
+        .Regex | .Builtin(_) => .None,
+    }
+}
+
+pub fn Val.truthy(v: Val) -> bool {
+    match v {
+        .Undefined | .Null => false,
+        .Bool(b) => b,
+        .Num(x) => x != 0.0 && x == x,
+        .Big(s) => !same(s, "0"),
+        .Str(s) => s.len() > 0,
+        _ => true,
+    }
+}
+
+/// `Number(x)`; `.None` where JavaScript throws or this doesn't try.
+pub fn Val.number(v: Val) -> Option<f64> {
+    match v {
+        .Undefined => .Some(nan()),
+        .Null => .Some(0.0),
+        .Bool(b) => .Some(if b { 1.0 } else { 0.0 }),
+        .Num(x) => .Some(x),
+        .Str(s) => .Some(string_number(s)),
+        .List(items) => {
+            let .Some(s) = v.text() else { return .None }
+            .Some(string_number(s))
+        },
+        .Object => .Some(nan()),
+        _ => .None,
+    }
+}
+
+pub fn nan() -> f64 { 0.0 / 0.0 }
+
+priv fn string_number(raw: [u8]) -> f64 {
+    let s = trim(raw)
+    if s.len() == 0 { return 0.0 }
+    let neg = s[0] == '-'
+    let body = if neg || s[0] == '+' { s[1..] } else { s }
+    if body.eq("Infinity") { return if neg { 0.0 - 1.0 / 0.0 } else { 1.0 / 0.0 } }
+    let based = body.len() > 2 && body[0] == '0' && ((body[1] | 32) == 'x' || (body[1] | 32) == 'o' || (body[1] | 32) == 'b')
+    if based && body.len() < s.len() { return nan() }
+    let seen = false
+    for i in 0..body.len() {
+        let b = body[i]
+        let ok = is_digit(b) || based && (i < 2 || is_hex(b))
+            || !based && (b == '.' || (b | 32) == 'e' && seen || (b == '-' || b == '+') && i > 0 && (body[i - 1] | 32) == 'e')
+        if !ok { return nan() }
+        if is_digit(b) { seen = true }
+    }
+    if !seen { return nan() }
+    let x = number(body)
+    if neg { 0.0 - x } else { x }
+}
+
+priv fn to_int32(x: f64) -> i32 {
+    if x != x || x == 1.0 / 0.0 || x == 0.0 - 1.0 / 0.0 { return 0 }
+    let two32 = 4294967296.0
+    let a = if x < 0.0 { 0.0 - x } else { x }
+    let whole = a.floor()
+    let low = (whole - (whole / two32).floor() * two32).to_u64().to_u32().to_i32()
+    if x < 0.0 { 0i32.wrapping_sub(low) } else { low }
+}
+
+priv fn Cx.eval(c: Cx, n: u32, depth: u32) -> Option<Val> {
+    if n == 0 || depth > DEEP { return .None }
+    let x = c.n(n)
+    let d = depth + 1
+    if is_ts_wrapper(x.kind) { return c.eval(if x.kind == .TSTypeAssertion { x.b } else { x.a }, d) }
+    match x.kind {
+        .StringLit => .Some(.Str(c.str_value(n))),
+        .NumberLit => .Some(.Num(c.num_value(n))),
+        .BoolLit => .Some(.Bool(c.text(n).len() == 4)),
+        .NullLit => .Some(.Null),
+        .BigIntLit => .Some(.Big(c.bigint_value(n))),
+        .RegExpLit => .Some(.Regex),
+        .ExpressionStatement | .ChainExpression => c.eval(x.a, d),
+        .SequenceExpression => c.eval(c.item(x.a, c.len(x.a) - 1), d),
+        .AssignmentExpression => if x.op == .Eq { c.eval(x.b, d) } else { .None },
+        .ConditionalExpression => {
+            let .Some(cond) = c.eval(x.a, d) else { return .None }
+            c.eval(if cond.truthy() { x.b } else { x.c }, d)
+        },
+        .LogicalExpression => {
+            let .Some(left) = c.eval(x.a, d) else { return .None }
+            let done = match x.op { .PipePipe => left.truthy(), .AmpAmp => !left.truthy(), _ => !(left is .Undefined | .Null) }
+            if done { .Some(move left) } else { c.eval(x.b, d) }
+        },
+        .TemplateLiteral => {
+            let out = c.cooked(c.item(x.a, 0)) ?? []
+            for i in 0..c.len(x.b) {
+                let .Some(v) = c.eval(c.item(x.b, i), d) else { return .None }
+                let .Some(s) = v.text() else { return .None }
+                for b in s { out.push(b) }
+                for b in c.cooked(c.item(x.a, i + 1)) ?? [] { out.push(b) }
+            }
+            .Some(.Str(move out))
+        },
+        .TaggedTemplateExpression => {
+            if !(c.eval(x.a, d) is .Some(.Builtin(tag)) && same(tag, "String.raw")) { return .None }
+            let q = c.n(x.b)
+            let out = to_vec(c.chunk(c.item(q.a, 0)))
+            for i in 0..c.len(q.b) {
+                let .Some(v) = c.eval(c.item(q.b, i), d) else { return .None }
+                let .Some(s) = v.text() else { return .None }
+                for b in s { out.push(b) }
+                for b in c.chunk(c.item(q.a, i + 1)) { out.push(b) }
+            }
+            .Some(.Str(move out))
+        },
+        .ArrayExpression => {
+            let .Some(items) = c.eval_list(x.a, d) else { return .None }
+            .Some(.List(move items))
+        },
+        .ObjectExpression => {
+            for p in c.list(x.a) {
+                let y = c.n(p)
+                if y.kind == .Property && y.flags & (GET | SET) != 0 { return .None }
+                if y.flags & COMPUTED != 0 && c.eval(y.a, d) is .None { return .None }
+                if c.eval(if y.kind == .Property { y.b } else { y.a }, d) is .None { return .None }
+            }
+            .Some(.Object)
+        },
+        .UnaryExpression => c.eval_unary(x, d),
+        .BinaryExpression => c.eval_binary(x, d),
+        .Identifier => c.eval_name(n, d),
+        .MemberExpression => {
+            if c.kind(x.b) == .PrivateIdentifier { return .None }
+            let .Some(object) = c.eval(x.a, d) else { return .None }
+            if object is .Undefined | .Null { return if x.flags & OPTIONAL != 0 { .Some(.Undefined) } else { .None } }
+            let .Some(name) = c.eval_key(n, d) else { return .None }
+            member(object, name)
+        },
+        .CallExpression | .NewExpression => {
+            let .Some(args) = c.eval_list(x.b, d) else { return .None }
+            let callee = c.n(x.a)
+            if x.kind == .CallExpression && callee.kind == .MemberExpression {
+                if c.kind(callee.b) == .PrivateIdentifier { return .None }
+                let .Some(object) = c.eval(callee.a, d) else { return .None }
+                if object is .Undefined | .Null { return if (x.flags | callee.flags) & OPTIONAL != 0 { .Some(.Undefined) } else { .None } }
+                let .Some(name) = c.eval_key(x.a, d) else { return .None }
+                return call_method(object, name, args)
+            }
+            let .Some(f) = c.eval(x.a, d) else { return .None }
+            if f is .Undefined | .Null { return if x.flags & OPTIONAL != 0 { .Some(.Undefined) } else { .None } }
+            if f is .Builtin(name) { call_builtin(name, args, x.kind == .NewExpression) } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+priv fn Cx.eval_list(c: Cx, list: u32, d: u32) -> Option<Vec<Val>> {
+    let out: Vec<Val> = []
+    for e in c.list(list) {
+        if e == 0 {
+            out.push(.Undefined)
+        } else if c.kind(e) == .SpreadElement {
+            let .Some(.List(items)) = c.eval(c.n(e).a, d) else { return .None }
+            for v in move items { out.push(move v) }
+        } else {
+            let .Some(v) = c.eval(e, d) else { return .None }
+            out.push(move v)
+        }
+    }
+    .Some(move out)
+}
+
+/// The property a member expression reads: `getStaticPropertyNameValue`.
+priv fn Cx.eval_key(c: Cx, n: u32, d: u32) -> Option<Vec<u8>> {
+    let x = c.n(n)
+    if x.flags & COMPUTED == 0 { return .Some(c.name(x.b)) }
+    if c.eval(x.b, d) is .Some(v) { v.text() } else { .None }
+}
+
+const BUILTINS: [str; 26] = ["Array", "BigInt", "Boolean", "Date", "decodeURI", "decodeURIComponent", "encodeURI",
+    "encodeURIComponent", "escape", "Function", "isFinite", "isNaN", "JSON", "Map", "Math", "Number", "Object",
+    "parseFloat", "parseInt", "Promise", "Proxy", "Reflect", "RegExp", "Set", "String", "Symbol"]
+
+priv fn Cx.eval_name(c: Cx, n: u32, d: u32) -> Option<Val> {
+    let name = c.name(n)
+    let v = c.var_of(n)
+    if v == NO {
+        if c.global(name) == 0 { return .None }
+        if same(name, "undefined") { return .Some(.Undefined) }
+        if same(name, "NaN") { return .Some(.Num(nan())) }
+        if same(name, "Infinity") { return .Some(.Num(1.0 / 0.0)) }
+        return if one_of(name, BUILTINS) { .Some(.Builtin(move name)) } else { .None }
+    }
+    let defs = c.defs(v)
+    if defs.len() != 1 { return .None }
+    let def = c.def(defs[0])
+    if def.kind != .Variable || c.kind(def.node) != .VariableDeclarator || c.kind(c.n(def.node).a) != .Identifier { return .None }
+    if c.n(c.up(def.node)).flags & CONST == 0 && !c.is_effectively_const(v) { return .None }
+    let .Some(value) = c.eval(c.n(def.node).b, d) else { return .None }
+    if value is .List(_) | .Object | .Regex && c.is_mutated(v) { return .None }
+    .Some(move value)
+}
+
+/// Written once, by its declaration.
+pub fn Cx.is_effectively_const(c: Cx, v: u32) -> bool {
+    let inits: u32 = 0
+    for r in c.refs(v) {
+        let f = c.ref_at(r).flags
+        if f & INIT != 0 { inits += 1 } else if f & WRITE != 0 { return false }
+    }
+    inits == 1
+}
+
+priv fn Cx.is_mutated(c: Cx, v: u32) -> bool {
+    for r in c.refs(v) {
+        let at = c.ref_at(r).ident
+        while c.kind(c.up(at)) == .MemberExpression { at = c.up(at) }
+        let up = c.n(c.up(at))
+        if up.kind is .AssignmentExpression | .UpdateExpression && up.a == at { return true }
+        if up.kind == .CallExpression && up.a == at && c.kind(at) == .MemberExpression {
+            if c.static_name(at) is .Some(m) {
+                if one_of(m, ["copyWithin", "fill", "pop", "push", "reverse", "shift", "sort", "splice", "unshift"]) { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn Cx.eval_unary(c: Cx, x: Node, d: u32) -> Option<Val> {
+    if x.op == .Delete { return .None }
+    if x.op == .Void { return .Some(.Undefined) }
+    let .Some(v) = c.eval(x.a, d) else { return .None }
+    if v is .Big(s) && x.op == .Minus {
+        if same(s, "0") { return .Some(.Big(s.clone())) }
+        if s[0] == '-' { return .Some(.Big(to_vec(s[1..]))) }
+        let out: Vec<u8> = ['-']
+        for b in s { out.push(b) }
+        return .Some(.Big(move out))
+    }
+    match x.op {
+        .Bang => .Some(.Bool(!v.truthy())),
+        .Typeof => .Some(.Str(to_vec(match v {
+            .Undefined => "undefined",
+            .Bool(_) => "boolean",
+            .Num(_) => "number",
+            .Big(_) => "bigint",
+            .Str(_) => "string",
+            .Builtin(name) => if one_of(name, ["Math", "JSON", "Reflect"]) { "object" } else { "function" },
+            _ => "object",
+        }))),
+        _ => {
+            let .Some(a) = v.number() else { return .None }
+            match x.op {
+                .Minus => .Some(.Num(0.0 - a)),
+                .Plus => .Some(.Num(a)),
+                .Tilde => .Some(.Num((~to_int32(a)).to_f64())),
+                _ => .None,
+            }
+        },
+    }
+}
+
+/// `===`; `.None` when it depends on identity.
+pub fn Val.same_as(a: Val, b: Val) -> Option<bool> {
+    match a {
+        .Undefined => .Some(b is .Undefined),
+        .Null => .Some(b is .Null),
+        .Bool(x) => .Some(if b is .Bool(y) { x == y } else { false }),
+        .Num(x) => .Some(if b is .Num(y) { x == y } else { false }),
+        .Str(x) => .Some(if b is .Str(y) { x.eq(y) } else { false }),
+        .Big(x) => .Some(if b is .Big(y) { x.eq(y) } else { false }),
+        .Builtin(x) => .Some(if b is .Builtin(y) { x.eq(y) } else { false }),
+        _ => .Some(false),
+    }
+}
+
+priv fn Cx.eval_binary(c: Cx, x: Node, d: u32) -> Option<Val> {
+    if x.op is .In | .Instanceof { return .None }
+    let .Some(l) = c.eval(x.a, d) else { return .None }
+    let .Some(r) = c.eval(x.b, d) else { return .None }
+    if x.op is .EqEqEq | .NotEqEq | .EqEq | .NotEq {
+        let .Some(strict) = l.same_as(r) else { return .None }
+        let eq = strict
+        if x.op is .EqEq | .NotEq && !strict {
+            let (ln, rn) = (l is .Undefined | .Null, r is .Undefined | .Null)
+            if ln || rn { eq = ln && rn } else if l is .Bool(_) | .Num(_) | .Str(_) && r is .Bool(_) | .Num(_) | .Str(_) && !(l is .Str(_) && r is .Str(_)) {
+                eq = (l.number() ?? 0.0) == (r.number() ?? 0.0)
+            } else if !(l is .Str(_) && r is .Str(_)) { return .None }
+        }
+        return .Some(.Bool(eq == (x.op is .EqEqEq | .EqEq)))
+    }
+    if l is .Big(_) || r is .Big(_) { return .None }
+    if x.op == .Plus && (l is .Str(_) | .List(_) | .Object || r is .Str(_) | .List(_) | .Object) {
+        let .Some(out) = l.text() else { return .None }
+        let .Some(more) = r.text() else { return .None }
+        for b in more { out.push(b) }
+        return .Some(.Str(move out))
+    }
+    if x.op is .Lt | .Le | .Gt | .Ge && l is .Str(a) && r is .Str(b) {
+        let o = std.text.from_utf8_lossy(a).cmp(std.text.from_utf8_lossy(b))
+        return .Some(.Bool(match x.op { .Lt => o is .Less, .Le => !(o is .Greater), .Gt => o is .Greater, _ => !(o is .Less) }))
+    }
+    let .Some(a) = l.number() else { return .None }
+    let .Some(b) = r.number() else { return .None }
+    match x.op {
+        .Lt => .Some(.Bool(a < b)),
+        .Le => .Some(.Bool(a <= b)),
+        .Gt => .Some(.Bool(a > b)),
+        .Ge => .Some(.Bool(a >= b)),
+        .Plus => .Some(.Num(a + b)),
+        .Minus => .Some(.Num(a - b)),
+        .Star => .Some(.Num(a * b)),
+        .Slash => .Some(.Num(a / b)),
+        .Percent => .Some(.Num(a % b)),
+        .StarStar => .Some(.Num(a.pow(b))),
+        .Amp => .Some(.Num((to_int32(a) & to_int32(b)).to_f64())),
+        .Pipe => .Some(.Num((to_int32(a) | to_int32(b)).to_f64())),
+        .Caret => .Some(.Num((to_int32(a) ^ to_int32(b)).to_f64())),
+        .Shl => .Some(.Num((to_int32(a).to_u32() << (to_int32(b).to_u32() & 31)).to_i32().to_f64())),
+        .Shr => .Some(.Num((to_int32(a) >> (to_int32(b) & 31)).to_f64())),
+        .UShr => .Some(.Num((to_int32(a).to_u32() >> (to_int32(b).to_u32() & 31)).to_f64())),
+        _ => .None,
+    }
+}
+
+/// `object.name`, for the few properties worth knowing.
+priv fn member(object: Val, name: [u8]) -> Option<Val> {
+    match object {
+        .Builtin(path) => {
+            if same(path, "Math") {
+                if name.eq("PI") { return .Some(.Num(3.141592653589793)) }
+                if name.eq("E") { return .Some(.Num(2.718281828459045)) }
+            }
+            if same(path, "Number") {
+                if name.eq("NaN") { return .Some(.Num(nan())) }
+                if name.eq("POSITIVE_INFINITY") { return .Some(.Num(1.0 / 0.0)) }
+                if name.eq("NEGATIVE_INFINITY") { return .Some(.Num(0.0 - 1.0 / 0.0)) }
+                if name.eq("MAX_SAFE_INTEGER") { return .Some(.Num(9007199254740991.0)) }
+                if name.eq("MIN_SAFE_INTEGER") { return .Some(.Num(0.0 - 9007199254740991.0)) }
+                if one_of(name, ["parseInt", "parseFloat"]) { return .Some(.Builtin(to_vec(name))) }
+            }
+            if same(path, "String") && name.eq("raw") { return .Some(.Builtin(to_vec("String.raw"))) }
+            .None
+        },
+        .Str(s) => {
+            if name.eq("length") { return .Some(.Num(utf16_len(s).to_f64())) }
+            .None
+        },
+        .List(items) => {
+            if name.eq("length") { return .Some(.Num(items.len().to_f64())) }
+            let at = array_index(name)
+            if at == NO { return .None }
+            .Some(if at.to_u64() < items.len() { items[at.to_u64()].clone() } else { .Undefined })
+        },
+        _ => .None,
+    }
+}
+
+priv fn array_index(name: [u8]) -> u32 {
+    if name.len() == 0 || name.len() > 9 || name[0] == '0' && name.len() > 1 { return NO }
+    let v: u32 = 0
+    for b in name {
+        if !is_digit(b) { return NO }
+        v = v * 10 + (b - '0').to_u32()
+    }
+    v
+}
+
+priv fn call_method(object: Val, name: [u8], args: Vec<Val>) -> Option<Val> {
+    match object {
+        .Str(s) => {
+            if name.eq("toString") && args.len() == 0 { return .Some(.Str(s.clone())) }
+            if name.eq("concat") {
+                let out = s.clone()
+                for a in args {
+                    let .Some(t) = a.text() else { return .None }
+                    for b in t { out.push(b) }
+                }
+                return .Some(.Str(move out))
+            }
+            if one_of(name, ["toUpperCase", "toLowerCase"]) {
+                let out: Vec<u8> = []
+                for b in s {
+                    if b >= 128 { return .None }
+                    out.push(if name.eq("toUpperCase") && b >= 'a' && b <= 'z' { b - 32 } else if name.eq("toLowerCase") && b >= 'A' && b <= 'Z' { b + 32 } else { b })
+                }
+                return .Some(.Str(move out))
+            }
+            if name.eq("trim") { return .Some(.Str(to_vec(trim(s)))) }
+            .None
+        },
+        .List(items) => {
+            if !name.eq("join") { return .None }
+            let gap = if args.len() == 0 || args[0] is .Undefined { to_vec(",") } else { args[0].text() ?? [] }
+            let out: Vec<u8> = []
+            for i in 0..items.len() {
+                if i > 0 { for b in gap { out.push(b) } }
+                if items[i] is .Undefined | .Null { continue }
+                let .Some(t) = items[i].text() else { return .None }
+                for b in t { out.push(b) }
+            }
+            .Some(.Str(move out))
+        },
+        .Num(x) => if name.eq("toString") && args.len() == 0 { .Some(.Str(to_vec(js_number(x)))) } else { .None },
+        .Builtin(path) => {
+            if same(path, "Object") && one_of(name, ["freeze", "seal", "preventExtensions"]) && args.len() > 0 { return .Some(args[0].clone()) }
+            if same(path, "Number") && one_of(name, ["parseInt", "parseFloat"]) { return call_builtin(name, args, false) }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn call_builtin(name: [u8], args: Vec<Val>, new: bool) -> Option<Val> {
+    if new { return if name.eq("RegExp") { .Some(.Regex) } else if one_of(name, ["Object", "Map", "Set", "Date"]) { .Some(.Object) } else { .None } }
+    if name.eq("String") { return if args.len() == 0 { .Some(.Str([])) } else if args[0].text() is .Some(s) { .Some(.Str(move s)) } else { .None } }
+    if name.eq("Boolean") { return .Some(.Bool(args.len() > 0 && args[0].truthy())) }
+    if name.eq("Number") { return if args.len() == 0 { .Some(.Num(0.0)) } else if args[0].number() is .Some(x) { .Some(.Num(x)) } else { .None } }
+    if name.eq("RegExp") { return .Some(.Regex) }
+    if name.eq("isNaN") && args.len() == 1 { return if args[0].number() is .Some(x) { .Some(.Bool(x != x)) } else { .None } }
+    if name.eq("parseInt") && args.len() == 1 {
+        let .Some(s) = args[0].text() else { return .None }
+        let i: u64 = 0
+        let v: f64 = 0.0
+        while i < s.len() && is_digit(s[i]) {
+            v = v * 10.0 + hex(s[i]).to_f64()
+            i += 1
+        }
+        return if i == s.len() && i > 0 { .Some(.Num(v)) } else { .None }
+    }
+    .None
+}

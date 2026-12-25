@@ -1,0 +1,363 @@
+/// The values literals stand for, as JavaScript computes them, and positions as ESLint counts them.
+namespace bloodlint
+
+/// Appends a code point; a lone surrogate keeps its own three-byte form, so distinct strings stay distinct.
+priv fn push_code(mut out: Vec<u8>, c: u32) {
+    if c >= 0xD800 && c <= 0xDFFF {
+        // The second half of a pair joins the first.
+        let n = out.len()
+        if c >= 0xDC00 && n >= 3 && out[n - 3] == 0xED && out[n - 2] >= 0xA0 && out[n - 2] < 0xB0 {
+            let hi = 0xD000 | (out[n - 2] & 0x3F).to_u32() << 6 | (out[n - 1] & 0x3F).to_u32()
+            out.truncate(n - 3)
+            let _ = out.push_scalar(0x10000 + ((hi - 0xD800) << 10) + (c - 0xDC00))
+            return
+        }
+        out.push(0xED)
+        out.push((0x80 | (c >> 6) & 0x3F).to_u8())
+        out.push((0x80 | c & 0x3F).to_u8())
+    } else {
+        let _ = out.push_scalar(c)
+    }
+}
+
+/// Decodes the escapes between a string's or template chunk's delimiters; `.None` for one a template can't cook.
+pub fn cook(raw: [u8], template: bool) -> Option<Vec<u8>> {
+    let out: Vec<u8> = Vec.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = raw[i]
+        i += 1
+        if c == '\r' && template {
+            out.push('\n')
+            if peek(raw, i) == '\n' { i += 1 }
+            continue
+        }
+        if c != '\\' {
+            out.push(c)
+            continue
+        }
+        let e = peek(raw, i)
+        i += 1
+        match e {
+            'n' => out.push('\n'),
+            't' => out.push('\t'),
+            'r' => out.push('\r'),
+            'b' => out.push(8),
+            'f' => out.push(12),
+            'v' => out.push(11),
+            '\r' => { if peek(raw, i) == '\n' { i += 1 } },
+            '\n' => {},
+            'x' => {
+                if i + 2 > raw.len() || !is_hex(raw[i]) || !is_hex(raw[i + 1]) { return .None }
+                push_code(mut out, hex(raw[i]) * 16 + hex(raw[i + 1]))
+                i += 2
+            },
+            'u' => {
+                let v: u32 = 0
+                let from = i
+                if peek(raw, i) == '{' {
+                    i += 1
+                    while is_hex(peek(raw, i)) && v < 0x110000 {
+                        v = v * 16 + hex(raw[i])
+                        i += 1
+                    }
+                    if peek(raw, i) != '}' || i == from + 1 || v > 0x10FFFF { return .None }
+                    i += 1
+                } else {
+                    while i < from + 4 {
+                        if !is_hex(peek(raw, i)) { return .None }
+                        v = v * 16 + hex(raw[i])
+                        i += 1
+                    }
+                }
+                push_code(mut out, v)
+            },
+            _ => {
+                if e == 0xE2 && peek(raw, i) == 0x80 && peek(raw, i + 1) & 0xFE == 0xA8 {
+                    i += 2
+                } else if e >= '0' && e <= '7' {
+                    let more = is_digit(peek(raw, i))
+                    if template && (e != '0' || more) { return .None }
+                    let v = hex(e)
+                    let left: u32 = if e <= '3' { 2 } else { 1 }
+                    while left > 0 && peek(raw, i) >= '0' && peek(raw, i) <= '7' {
+                        v = v * 8 + hex(raw[i])
+                        i += 1
+                        left -= 1
+                    }
+                    push_code(mut out, v)
+                } else if template && (e == '8' || e == '9') {
+                    return .None
+                } else {
+                    out.push(e)
+                }
+            },
+        }
+    }
+    .Some(move out)
+}
+
+pub fn is_hex(c: u8) -> bool { is_digit(c) || ((c | 32) >= 'a' && (c | 32) <= 'f') }
+
+pub fn Cx.str_value(c: Cx, n: u32) -> Vec<u8> {
+    let x = c.n(n)
+    let raw = c.src(x.start + 1, x.end - 1)
+    if !has_byte(raw, '\\') { return to_vec(raw) }
+    cook(raw, false) ?? []
+}
+
+/// The source between a template chunk's delimiters.
+pub fn Cx.chunk(c: Cx, n: u32) -> [u8] {
+    let x = c.n(n)
+    c.src(x.start + 1, x.end - if x.flags & TAIL != 0 { 1 } else { 2 })
+}
+
+pub fn Cx.cooked(c: Cx, n: u32) -> Option<Vec<u8>> { cook(c.chunk(n), true) }
+
+/// A numeric literal's digits without separators.
+priv fn digits(raw: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(raw.len())
+    for b in raw { if b != '_' { out.push(b) } }
+    out
+}
+
+pub fn Cx.num_value(c: Cx, n: u32) -> f64 { number(c.text(n)) }
+
+/// The value of a number as written in source.
+pub fn number(raw: [u8]) -> f64 {
+    let d = digits(raw)
+    let radix: u32 = 10
+    let from: u64 = 0
+    if d.len() > 1 && d[0] == '0' {
+        match d[1] | 32 {
+            'x' => { radix = 16 },
+            'o' => { radix = 8 },
+            'b' => { radix = 2 },
+            _ => {},
+        }
+        if radix != 10 {
+            from = 2
+        } else if is_digit(d[1]) {
+            // Legacy octal, unless an 8 or 9 makes it decimal.
+            let octal = true
+            for b in d { if b < '0' || b > '7' { octal = false } }
+            if octal {
+                radix = 8
+                from = 1
+            }
+        }
+    }
+    if radix == 10 {
+        let at: u64 = 0
+        while at + 1 < d.len() && d[at] == '0' && is_digit(d[at + 1]) { at += 1 }
+        let text: Vec<u8> = []
+        if d[at] == '.' { text.push('0') }
+        for i in at..d.len() {
+            // `1.` and `1.e3` are JavaScript, but not everyone's idea of a float.
+            if d[i] == '.' && !is_digit(peek(d, i + 1)) { continue }
+            text.push(d[i])
+        }
+        return std.num.parse_f64_bytes(text) ?? 0.0
+    }
+    radix_value(d[from..], radix)
+}
+
+/// Rounds a binary-radix integer to the nearest double, ties to even.
+priv fn radix_value(d: [u8], radix: u32) -> f64 {
+    let bits: u32 = if radix == 16 { 4 } else if radix == 8 { 3 } else { 1 }
+    let acc: u64 = 0
+    let shift: u32 = 0
+    let sticky = false
+    for b in d {
+        let v = hex(b)
+        let k = bits
+        while k > 0 {
+            k -= 1
+            let bit = (v >> k) & 1
+            if acc < (1 << 55) {
+                acc = acc << 1 | bit.to_u64()
+            } else {
+                shift += 1
+                if bit != 0 { sticky = true }
+            }
+        }
+    }
+    if sticky { acc |= 1 }
+    let out = acc.to_f64()
+    for i in 0..shift { out = out * 2.0 }
+    out
+}
+
+/// `String(x)` for a number.
+pub fn js_number(x: f64) -> str {
+    if x != x { return "NaN" }
+    if x == 0.0 { return "0" }
+    let plain = ""
+    plain.push_f64_shortest_compact(x)
+    let b: [u8] = plain
+    let out = std.bytes.Bytes.with_capacity(24)
+    let i: u64 = 0
+    if b[0] == '-' {
+        out.push_byte('-')
+        i = 1
+    }
+    if b[i] == 'i' {
+        out.push_str("Infinity")
+        return show(out.view_of())
+    }
+    // Take the spelling apart into digits and the position of the point, then lay it out JavaScript's way.
+    let d: Vec<u8> = []
+    let point: i64 = -1
+    let exp: i64 = 0
+    while i < b.len() {
+        if b[i] == '.' {
+            point = d.len().to_i64()
+        } else if b[i] == 'e' {
+            let neg = b[i + 1] == '-'
+            if neg || b[i + 1] == '+' { i += 1 }
+            i += 1
+            while i < b.len() {
+                exp = exp * 10 + (b[i] - '0').to_i64()
+                i += 1
+            }
+            if neg { exp = 0 - exp }
+            break
+        } else {
+            d.push(b[i])
+        }
+        i += 1
+    }
+    if point < 0 { point = d.len().to_i64() }
+    let lead: u64 = 0
+    while lead + 1 < d.len() && d[lead] == '0' { lead += 1 }
+    let e = point + exp - lead.to_i64()
+    let to = d.len()
+    while to > lead + 1 && d[to - 1] == '0' { to -= 1 }
+    let s = d[lead..to]
+    let k = s.len().to_i64()
+    if k <= e && e <= 21 {
+        out.push_bytes(s)
+        for z in 0..(e - k) { out.push_byte('0') }
+    } else if e > 0 && e <= 21 {
+        out.push_bytes(s[..e.to_u64()])
+        out.push_byte('.')
+        out.push_bytes(s[e.to_u64()..])
+    } else if e > -6 && e <= 0 {
+        out.push_str("0.")
+        for z in e..0 { out.push_byte('0') }
+        out.push_bytes(s)
+    } else {
+        out.push_bytes(s[..1])
+        if k > 1 {
+            out.push_byte('.')
+            out.push_bytes(s[1..])
+        }
+        out.push_byte('e')
+        out.push_byte(if e > 0 { '+' } else { '-' })
+        out.push_u64((if e > 0 { e - 1 } else { 1 - e }).to_u64())
+    }
+    show(out.view_of())
+}
+
+/// A BigInt literal's value in decimal.
+pub fn Cx.bigint_value(c: Cx, n: u32) -> Vec<u8> {
+    let d = digits(c.text(n))
+    let to = d.len() - 1
+    let radix: u32 = 10
+    if to > 1 && d[0] == '0' {
+        match d[1] | 32 {
+            'x' => { radix = 16 },
+            'o' => { radix = 8 },
+            'b' => { radix = 2 },
+            _ => {},
+        }
+    }
+    if radix == 10 { return to_vec(d[..to]) }
+    // Decimal digits, lowest first.
+    let acc: Vec<u8> = [0]
+    for b in d[2..to] {
+        let carry = hex(b)
+        for v in mut acc {
+            let x = v.to_u32() * radix + carry
+            v = (x % 10).to_u8()
+            carry = x / 10
+        }
+        while carry > 0 {
+            acc.push((carry % 10).to_u8())
+            carry = carry / 10
+        }
+    }
+    let out: Vec<u8> = []
+    let i = acc.len()
+    while i > 0 {
+        i -= 1
+        out.push(acc[i] + '0')
+    }
+    out
+}
+
+/// Where each line starts, breaking where ESLint does.
+pub fn line_starts(src: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(src.len() / 32 + 1)
+    out.push(0)
+    let i: u64 = 0
+    while i < src.len() {
+        let b = src[i]
+        i += 1
+        if b == '\n' {
+            out.push(i.to_u32())
+        } else if b == '\r' {
+            if peek(src, i) == '\n' { i += 1 }
+            out.push(i.to_u32())
+        } else if b == 0xE2 && peek(src, i) == 0x80 && peek(src, i + 1) & 0xFE == 0xA8 {
+            i += 2
+            out.push(i.to_u32())
+        }
+    }
+    out
+}
+
+/// How many UTF-16 units a piece of source takes.
+pub fn utf16_len(b: [u8]) -> u32 {
+    let n: u32 = 0
+    for x in b {
+        if x & 0xC0 != 0x80 { n += 1 }
+        if x >= 0xF0 { n += 1 }
+    }
+    n
+}
+
+/// The one-based line and column of an offset, in UTF-16 units.
+pub fn position(src: [u8], lines: [u32], at: u32) -> (u32, u32) {
+    let lo: u64 = 0
+    let hi = lines.len()
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if lines[mid] <= at { lo = mid } else { hi = mid }
+    }
+    (lo.to_u32() + 1, utf16_len(src[lines[lo].to_u64()..at.to_u64()]) + 1)
+}
+
+test "numbers print as JavaScript prints them" {
+    assert js_number(number(b"1e21")) == "1e+21"
+    assert js_number(number(b"1e20")) == "100000000000000000000"
+    assert js_number(number(b".5")) == "0.5"
+    assert js_number(number(b"5.")) == "5"
+    assert js_number(number(b"0.000001")) == "0.000001"
+    assert js_number(number(b"1.25e-7")) == "1.25e-7"
+    assert js_number(number(b"123.456")) == "123.456"
+    assert js_number(number(b"0x1_F")) == "31"
+    assert js_number(number(b"010")) == "8"
+    assert js_number(number(b"089")) == "89"
+    assert js_number(number(b"0xFFFFFFFFFFFFFFFFF")) == "295147905179352830000"
+    assert js_number(number(b"9007199254740993")) == "9007199254740992"
+    assert js_number(number(b"1.7976931348623157e309")) == "Infinity"
+}
+
+test "strings decode their escapes" {
+    assert same(cook(r"\x41\u{1F600}\u0042\101\n", false) ?? [], "A😀BA\n")
+    assert same(cook(r"\uD83D\uDE00", false) ?? [], "😀")
+    assert !(cook(r"\uD83D", false) ?? []).eq(cook(r"\uD83E", false) ?? [])
+    assert cook(r"\1", true) is .None
+    assert cook(r"\u{110000}", true) is .None
+}

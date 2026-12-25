@@ -74,6 +74,8 @@ pub struct Scopes {
     pub refs_by_var: Vec<u32>
     /// Every distinct identifier name, and each node's index into it (0 for nodes that aren't names).
     pub names: Vec<Vec<u8>>
+    /// Each name's index into `names`, less one.
+    pub syms: Map<Vec<u8>, u32>
     pub sym_of: Vec<u32>
     /// `scope << 32 | sym` to variable.
     pub index: Map<u64, u32>
@@ -82,7 +84,6 @@ pub struct Scopes {
 priv struct Binder {
     t: Ast
     s: Scopes
-    syms: Map<Vec<u8>, u32>
     cur: u32
     ts: bool
     /// The defaults around the pattern being walked, outermost first; each one writes to its names.
@@ -123,6 +124,22 @@ pub fn decode_name(raw: [u8]) -> Vec<u8> {
     out
 }
 
+/// The source spelling of a name: an annotated binding spans its type, and a string's quotes don't count.
+pub fn Ast.name_raw(t: Ast, n: u32) -> [u8] {
+    let x = t.nodes[n.to_u64()]
+    let from = x.start.to_u64()
+    let to = x.end.to_u64()
+    if x.kind == .Identifier && x.a != 0 || x.flags & OPTIONAL != 0 || x.kind == .Identifier && x.d != 0 {
+        // An annotated binding spans its type, so find where the name itself stops.
+        to = from
+        while to < x.end.to_u64() && (is_id_part(t.src[to]) || t.src[to] == '\\') && wide_space(t.src, to).0 == 0 { to += 1 }
+    } else if x.kind == .StringLit {
+        from += 1
+        to -= 1
+    }
+    t.src[from..to]
+}
+
 pub fn hex(c: u8) -> u32 {
     if is_digit(c) { (c - '0').to_u32() } else if (c | 32) >= 'a' && (c | 32) <= 'f' { ((c | 32) - 'a').to_u32() + 10 } else { 0 }
 }
@@ -133,22 +150,12 @@ priv fn Binder.sym(mut b: Binder, n: u32) -> u32 {
     let known = b.s.sym_of[n.to_u64()]
     if known != 0 { return known }
     let x = b.node(n)
-    let from = x.start.to_u64()
-    let to = x.end.to_u64()
-    if x.kind == .Identifier && x.a != 0 || x.flags & OPTIONAL != 0 || x.kind == .Identifier && x.d != 0 {
-        // An annotated binding spans its type, so find where the name itself stops.
-        to = from
-        while to < x.end.to_u64() && (is_id_part(b.t.src[to]) || b.t.src[to] == '\\') && wide_space(b.t.src, to).0 == 0 { to += 1 }
-    } else if x.kind == .StringLit {
-        from += 1
-        to -= 1
-    }
-    let raw = b.t.src[from..to]
+    let raw = b.t.name_raw(n)
     let id: u32 = 0
     if x.flags & ESCAPED != 0 {
-        id = intern(mut b.syms, mut b.s.names, decode_name(raw))
+        id = intern(mut b.s.syms, mut b.s.names, decode_name(raw))
     } else {
-        id = intern(mut b.syms, mut b.s.names, raw)
+        id = intern(mut b.s.syms, mut b.s.names, raw)
     }
     b.s.sym_of[n.to_u64()] = id
     id
@@ -334,7 +341,7 @@ priv fn Binder.function(mut b: Binder, n: u32) {
         if body.kind == .BlockStatement && b.has_use_strict(body.a) { b.s.scopes[f.to_u64()].strict = true }
     }
     if x.kind != .ArrowFunctionExpression {
-        let a = intern(mut b.syms, mut b.s.names, b"arguments")
+        let a = intern(mut b.s.syms, mut b.s.names, b"arguments")
         let v = b.var_in(f, a)
         b.s.vars[v.to_u64()].is_value = true
         b.s.vars[v.to_u64()].is_type = b.ts
@@ -431,7 +438,7 @@ priv fn Binder.jsx_name(mut b: Binder, n: u32) {
 /// TypeScript's classic JSX compiles to `React.createElement`, so JSX uses an imported `React`.
 priv fn Binder.jsx_pragma(mut b: Binder) {
     if !b.ts || b.pragma_done { return }
-    let sym = intern(mut b.syms, mut b.s.names, b"React")
+    let sym = intern(mut b.s.syms, mut b.s.names, b"React")
     let s = b.cur
     loop {
         if b.s.index.lookup(s.to_u64() << 32 | sym.to_u64()) is .Some(v) {
@@ -746,17 +753,17 @@ pub fn bind(move t: Ast, opts: Options) -> (Ast, Scopes) {
     let b = Binder {
         t: move t,
         s: Scopes {
-            scopes: [], vars: [], defs: [], refs: [], defs_by_var: [], refs_by_var: [], names: [[]],
+            scopes: [], vars: [], defs: [], refs: [], defs_by_var: [], refs_by_var: [], names: [[]], syms: [],
             sym_of: Vec.filled<u32>(n, 0), index: [],
         },
-        syms: [], cur: 0, ts: opts.ts, defaults: [], pragma_done: false, body_at: [0],
+        cur: 0, ts: opts.ts, defaults: [], pragma_done: false, body_at: [0],
     }
     let root = b.t.root
     let body = b.node(root).a
     b.s.scopes.push(Scope { kind: .Global, node: root, up: 0, strict: b.has_use_strict(body) && !opts.commonjs })
     if opts.commonjs {
         let _ = b.open(.Function, root)
-        let a = intern(mut b.syms, mut b.s.names, b"arguments")
+        let a = intern(mut b.s.syms, mut b.s.names, b"arguments")
         let v = b.var_in(b.cur, a)
         b.s.vars[v.to_u64()].is_value = true
         if b.has_use_strict(body) { b.s.scopes[1].strict = true }
