@@ -343,7 +343,6 @@ priv fn u3_plain_pattern(c: Cx, n: u32) -> Option<Vec<u8>> {
     let re = parse_regexp(pattern, has_byte(flags, 'u'), has_byte(flags, 'v'))
     if !re.ok() || re.n(re.n(0).first).next != 0 { return .None }
     let out: Vec<u8> = []
-    let whole = true
     let at = re.n(re.n(0).first).first
     while at != 0 {
         let x = re.n(at)

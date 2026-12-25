@@ -181,7 +181,6 @@ priv fn key_group(c: Cx, group: [u32], lines: KeySpace, on: KeyAlign, aligned: K
 }
 
 pub fn key_spacing(c: Cx, o: Opts, mut out: Out) {
-    let none = std.json.Value.Null
     let one = KeyLines { space: KeySpace { before: 0, after: 1, minimum: false }, align: .None }
     let many = one
     let align: Option<(KeyAlign, KeySpace)> = .None

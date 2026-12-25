@@ -8,7 +8,6 @@ pub fn unicorn_prefer_negative_index(c: Cx, _o: Opts, mut out: Out) {
         let object = c.n(x.a).a
         let m = x.a
         let borrowed = c.is_plain_member(object) && c.prop_in(x.a, ["call", "apply"])
-        let spread = false
         if borrowed {
             m = object
             object = c.item(x.b, 0)

@@ -290,7 +290,6 @@ priv fn without_breaks(text: [u8]) -> Vec<u8> {
 /// Checks the operator before `right`, the first that isn't a parenthesis.
 priv fn BreakRules.check(r: BreakRules, c: Cx, right: u32, mut out: Out) {
     let i = c.first(right)
-    let next = i
     while i > 0 && c.tok(i - 1).kind == .LParen { i -= 1 }
     if i < 2 { return }
     i -= 1

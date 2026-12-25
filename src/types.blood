@@ -630,7 +630,7 @@ priv fn Parser.type_alias(mut p: Parser, s: u32, flags: u32) -> u32 fails { Synt
     p.add(.TSTypeAliasDeclaration, s, a: id, b: tp, c: ty, flags: flags)
 }
 
-priv fn Parser.interface(mut p: Parser, s: u32, flags: u32) -> u32 fails { SyntaxError } {
+pub fn Parser.interface(mut p: Parser, s: u32, flags: u32) -> u32 fails { SyntaxError } {
     p.advance()?
     let id = p.name()?
     let tp: u32 = if p.at(.Lt) { p.type_params(true)? } else { 0 }

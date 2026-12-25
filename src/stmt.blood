@@ -923,7 +923,9 @@ priv fn Parser.export(mut p: Parser, move decos: Vec<u32>) -> u32 fails { Syntax
             if p.w == .Async && w == .Function && !t.nl {
                 p.advance()?
                 d = p.function(ds, true, ASYNC)?
-            } else if p.opts.ts && ((p.w == .Abstract && w == .Class) || (p.w == .Interface && t.kind == .Name && !t.nl)) {
+            } else if p.opts.ts && p.w == .Interface && t.kind == .Name {
+                d = p.interface(ds, 0)?
+            } else if p.opts.ts && p.w == .Abstract && w == .Class && !t.nl {
                 d = p.ts_statement(ds, 0)? ?? 0
             } else {
                 p.nameless = false

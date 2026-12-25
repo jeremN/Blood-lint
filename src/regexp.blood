@@ -685,7 +685,6 @@ priv fn RParser.char_value(mut p: RParser) -> bool fails { RegExpError } {
 
 /// Reads what follows `\u`.
 priv fn RParser.unicode_escape(mut p: RParser, u: bool) -> bool fails { RegExpError } {
-    let at = p.at
     if p.hex_digits(4) {
         let lead = p.value
         let after = p.at
