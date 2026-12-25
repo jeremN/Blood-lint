@@ -476,6 +476,15 @@ priv fn Binder.visit(mut b: Binder, n: u32) {
         .FunctionDeclaration | .FunctionExpression | .ArrowFunctionExpression | .TSDeclareFunction
         | .TSEmptyBodyFunctionExpression => b.function(n),
         .ClassDeclaration | .ClassExpression => b.class(n),
+        .IfStatement => {
+            let at = n
+            while b.t.nodes[at.to_u64()].kind == .IfStatement {
+                b.visit(b.node(at).a)
+                b.visit(b.node(at).b)
+                at = b.node(at).c
+            }
+            b.visit(at)
+        }
         .BlockStatement => {
             let outer = b.open(.Block, n)
             b.each(x.a)

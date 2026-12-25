@@ -32,3 +32,9 @@ test "comments and line breaks" {
 test "strings, templates and private names" {
     assert kinds(r"'a\'b' `x${ #p ''")? == "Str Template Private Str"
 }
+
+test "characters outside ASCII are checked in names" {
+    assert kinds("caf\u{e9} \u{e9}t\u{e9}")? == "Name Name"
+    let got = try { kinds("a \u{20ac}")? } catch { SyntaxError { at, msg } => "$at $msg" }
+    assert got == "2 Unexpected character '\u{20ac}'"
+}

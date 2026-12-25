@@ -15,6 +15,8 @@ pub struct Options {
     pub implied_strict: bool = false
     /// ECMAScript 5 or older, where blocks have no scope of their own.
     pub es5: bool = false
+    /// An edition before 2016, when a function with defaults could still have a `use strict`.
+    pub es2015: bool = false
     /// `commonjs` because the parser option `globalReturn` says so.
     pub global_return: bool = false
 }
@@ -30,8 +32,7 @@ pub struct Parser {
     pub nodes: Vec<Node>
     pub lists: Vec<u32>
     pub toks: Vec<Tok>
-    pub in_async: bool
-    pub in_generator: bool
+    pub cx: Ctx
     pub no_in: bool
     /// Inside `( .. )` that may turn out to be parameters, so `a?` can mean "optional".
     pub cover: bool
@@ -40,10 +41,31 @@ pub struct Parser {
     pub no_conditional_type: bool
     pub ambient: bool
     pub depth: u32
+    pub early: Early
+    pub pending: Pending
+    /// The expression about to be read may turn into a pattern, so its errors wait in `pending`.
+    pub maybe_pattern: bool
+    /// Where the expression that may be an arrow function starts.
+    pub arrow_at: u32
+    /// The first `yield`, `await` and name `await` since the function or parenthesis opened, or 0.
+    pub yield_at: u32
+    pub await_at: u32
+    pub await_name_at: u32
+    pub statement_at: u32
+    /// TypeScript only. Object literals with an `a = 1` in them, which must turn out to be patterns.
+    pub defaults: Vec<u32>
+    /// TypeScript only. Reading a destructuring declaration, where `yield` and `await` are names.
+    pub binding: bool
+    /// TypeScript only. The next declaration may go without a name.
+    pub nameless: bool
+    /// TypeScript only. A decorated or `public` parameter of the function read last, or 0.
+    pub marked_param: u32
+    /// TypeScript only. The operand about to be read follows an `@`.
+    pub in_decorator: bool
 }
 
 @derive(Copy)
-pub struct Mark { at: u64, tok: Tok, w: W, prev_end: u32, nodes: u64, lists: u64, toks: u64, comments: u64, depth: u32 }
+pub struct Mark { at: u64, tok: Tok, w: W, prev_end: u32, nodes: u64, lists: u64, toks: u64, comments: u64, depth: u32, cx: Ctx }
 
 pub const MAX_DEPTH: u32 = 1200
 
@@ -52,7 +74,7 @@ pub fn Parser.fault(p: Parser, msg: str) -> SyntaxError { SyntaxError { at: p.to
 pub fn Parser.mark(p: Parser) -> Mark {
     Mark {
         at: p.lx.at, tok: p.tok, w: p.w, prev_end: p.prev_end, nodes: p.nodes.len(), lists: p.lists.len(),
-        toks: p.toks.len(), comments: p.lx.comments.len(), depth: p.depth,
+        toks: p.toks.len(), comments: p.lx.comments.len(), depth: p.depth, cx: p.cx,
     }
 }
 
@@ -62,17 +84,36 @@ pub fn Parser.reset(mut p: Parser, m: Mark) {
     p.w = m.w
     p.prev_end = m.prev_end
     p.depth = m.depth
+    p.cx = m.cx
     p.nodes.truncate(m.nodes)
     p.lists.truncate(m.lists)
     p.toks.truncate(m.toks)
     p.lx.comments.truncate(m.comments)
+    while p.defaults.len() > 0 && p.defaults[p.defaults.len() - 1].to_u64() >= m.nodes { p.defaults.truncate(p.defaults.len() - 1) }
 }
 
+@inline
 priv fn Parser.classify(mut p: Parser) {
-    p.w = if p.tok.kind == .Name && !p.tok.flag { word(p.src[p.tok.start.to_u64()..p.tok.end.to_u64()]) } else { .None }
+    if p.tok.kind != .Name {
+        p.w = .None
+    } else if !p.tok.flag {
+        p.w = word(p.src[p.tok.start.to_u64()..p.tok.end.to_u64()])
+    } else {
+        p.w = p.escaped_word()
+    }
 }
+
+/// Both parsers read an escaped keyword as that keyword and then complain about the escape;
+/// TypeScript does so for words such as `let` too, unless they're names.
+priv fn Parser.escaped_word(p: Parser) -> W {
+    let w = p.spelled()
+    if p.opts.ts || w.is_keyword() && w != .In && w != .Instanceof { w } else { .None }
+}
+
+priv fn Parser.escaped_keyword(p: Parser) -> SyntaxError { p.raise(p.tok.start, "Escape sequence in keyword ${show(decode_name(p.token_text()))}") }
 
 /// Accepts the current token without reading the one after it.
+@inline
 pub fn Parser.take(mut p: Parser) {
     p.toks.push(p.tok)
     p.prev_end = p.tok.end
@@ -84,15 +125,23 @@ pub fn Parser.load(mut p: Parser) fails { SyntaxError } {
 }
 
 pub fn Parser.advance(mut p: Parser) fails { SyntaxError } {
+    if p.tok.flag && p.w != .None { fail p.escaped_keyword() }
     p.take()
     p.load()?
 }
 
+pub fn Parser.token_text(p: Parser) -> [u8] { p.src[p.tok.start.to_u64()..p.tok.end.to_u64()] }
+
 /// The token after the current one, and its word.
-pub fn Parser.peek(mut p: Parser) -> (Tok, W) fails { SyntaxError } {
+pub fn Parser.peek(mut p: Parser) -> (Tok, W) fails { SyntaxError } { p.peek_from(p.lx.at.to_u32())? }
+
+/// The token at or after `from`, and its word. An unreadable one passes for the end of the file, to
+/// be reported when the parser gets there.
+pub fn Parser.peek_from(mut p: Parser, from: u32) -> (Tok, W) fails { SyntaxError } {
     let at = p.lx.at
     let n = p.lx.comments.len()
-    let t = p.lx.next(p.src)?
+    p.lx.at = from.to_u64()
+    let t: Tok = try { p.lx.next(p.src)? } catch { SyntaxError { at, .. } => Tok { kind: .Eof, start: at, end: at } }
     p.lx.at = at
     p.lx.comments.truncate(n)
     let w: W = if t.kind == .Name && !t.flag { word(p.src[t.start.to_u64()..t.end.to_u64()]) } else { .None }
@@ -124,12 +173,12 @@ pub fn Parser.eat_word(mut p: Parser, w: W) -> bool fails { SyntaxError } {
 }
 
 pub fn Parser.expect(mut p: Parser, k: T) fails { SyntaxError } {
-    if p.tok.kind != k { fail p.fault("Unexpected token") }
+    if p.tok.kind != k { fail p.unexpected() }
     p.advance()?
 }
 
 pub fn Parser.expect_word(mut p: Parser, w: W) fails { SyntaxError } {
-    if p.w != w { fail p.fault("Unexpected token") }
+    if p.w != w { fail p.unexpected() }
     p.advance()?
 }
 
@@ -171,32 +220,41 @@ pub fn Parser.kind(p: Parser, n: u32) -> K { p.nodes[n.to_u64()].kind }
 
 pub fn Parser.semicolon(mut p: Parser) fails { SyntaxError } {
     if p.eat(.Semi)? || p.at(.RBrace) || p.at(.Eof) || p.tok.nl { return }
-    fail p.fault("Unexpected token")
+    fail p.unexpected()
 }
 
 /// Whether the current token can name a binding here.
 pub fn Parser.is_ident(p: Parser) -> bool {
-    p.tok.kind == .Name && !p.w.is_reserved() && !(p.w == .Await && p.in_async) && !(p.w == .Yield && p.in_generator)
+    p.tok.kind == .Name && !p.w.is_reserved() && (p.opts.ts || !(p.w == .Await && p.cx.can_await) && !(p.w == .Yield && p.cx.in_generator))
 }
 
 pub fn Parser.name(mut p: Parser) -> u32 fails { SyntaxError } {
-    if !p.is_ident() { fail p.fault("Unexpected token") }
-    p.word_name()?
+    if p.opts.ts && !p.is_ident() { fail p.unexpected() }
+    if p.opts.ts || p.w == .None && !p.tok.flag { return p.word_name()? }
+    let w = p.spelled()
+    let n = p.word_name()?
+    p.check_unreserved(n, w)?
+    if w == .Await && p.await_name_at == 0 { p.await_name_at = p.nodes[n.to_u64()].start }
+    n
 }
 
 /// An identifier that may be a reserved word, as property names may.
 pub fn Parser.word_name(mut p: Parser) -> u32 fails { SyntaxError } {
-    if p.tok.kind != .Name { fail p.fault("Unexpected token") }
+    if p.tok.kind != .Name { fail p.unexpected() }
     let s = p.tok.start
     let esc = if p.tok.flag { ESCAPED } else { 0 }
-    p.advance()?
+    // Not `advance`, which rejects escaped keywords: as a name they're fine.
+    p.take()
+    p.load()?
     p.add(.Identifier, s, flags: esc)
 }
 
 pub fn Parser.private_name(mut p: Parser) -> u32 fails { SyntaxError } {
     let s = p.tok.start
     p.expect(.Private)?
-    p.leaf(.PrivateIdentifier, s)
+    let n = p.leaf(.PrivateIdentifier, s)
+    p.use_private(n)?
+    n
 }
 
 pub fn Parser.string(mut p: Parser) -> u32 fails { SyntaxError } {
@@ -205,12 +263,16 @@ pub fn Parser.string(mut p: Parser) -> u32 fails { SyntaxError } {
     p.leaf(.StringLit, s)
 }
 
-pub fn Parser.expr(mut p: Parser) -> u32 fails { SyntaxError } {
+pub fn Parser.expr(mut p: Parser) -> u32 fails { SyntaxError } { p.js_expr(true)? }
+
+/// An expression, commas included; `own` is as for `js_assign`, and TypeScript ignores it.
+pub fn Parser.js_expr(mut p: Parser, own: bool) -> u32 fails { SyntaxError } {
     let s = p.tok.start
-    let first = p.assign()?
+    let first = if own { p.assign()? } else { p.js_assign(false)? }
     if !p.at(.Comma) { return first }
     let items: Vec<u32> = [first]
-    while p.eat(.Comma)? { items.push(p.assign()?) }
+    while p.eat(.Comma)? { items.push(if own { p.assign()? } else { p.js_assign(false)? }) }
+    if p.opts.ts { for e in items { p.check_private_operand(e)? } }
     let l = p.list(items)
     p.add(.SequenceExpression, s, a: l)
 }
@@ -240,7 +302,7 @@ pub fn Parser.fresh_assign(mut p: Parser) -> u32 fails { SyntaxError } {
     e
 }
 
-priv fn is_assign_op(k: T) -> bool {
+pub fn is_assign_op(k: T) -> bool {
     match k {
         .Eq | .PlusEq | .MinusEq | .StarEq | .SlashEq | .PercentEq | .StarStarEq | .ShlEq | .ShrEq | .UShrEq | .AmpEq
         | .PipeEq | .CaretEq | .AndAndEq | .OrOrEq | .QQEq => true,
@@ -249,17 +311,20 @@ priv fn is_assign_op(k: T) -> bool {
 }
 
 pub fn Parser.assign(mut p: Parser) -> u32 fails { SyntaxError } {
+    if !p.opts.ts { return p.js_assign(true)? }
     let s = p.tok.start
-    if p.w == .Yield && p.in_generator { return p.yield_expr()? }
+    if p.w == .Yield && (p.cx.in_generator || p.takes_operand()?) { return p.yield_expr()? }
+    p.arrow_at = s
     let single_param = p.is_ident()
     let is_async = p.w == .Async
+    let first_flag = p.tok.flag
     if single_param {
         let (next, nw) = if is_async { p.peek()? } else { (p.tok, W.None) }
-        if is_async && next.kind == .Name && !next.nl && !nw.is_reserved() && nw != .As && nw != .Satisfies && nw != .Of {
+        if is_async && !first_flag && next.kind == .Name && !next.nl && !nw.is_reserved() && nw != .As && nw != .Satisfies {
             let m = p.mark()
             p.advance()?
             let param = p.name()?
-            if p.at(.Arrow) {
+            if p.at(.Arrow) && !p.tok.nl {
                 let l = p.list([param])
                 return p.arrow_body(s, l, 0, 0, true)?
             }
@@ -268,79 +333,88 @@ pub fn Parser.assign(mut p: Parser) -> u32 fails { SyntaxError } {
     }
     let first_tok = p.tok
     let left = p.conditional()?
-    if p.at(.Arrow) && single_param && p.kind(left) == .Identifier && p.prev_end == first_tok.end && !p.tok.nl {
+    if p.at(.Arrow) && single_param && p.kind(left) == .Identifier && p.prev_end == first_tok.end {
         let l = p.list([left])
         return p.arrow_body(s, l, 0, 0, false)?
     }
     if !is_assign_op(p.tok.kind) { return left }
     let op = p.tok.kind
-    if op == .Eq { p.to_pattern(left, false)? }
-    p.check_target(left)?
+    p.check_assigned(left, s)?
+    if p.nodes[left.to_u64()].start == s && p.kind(left) is .ArrayExpression | .ObjectExpression { p.to_pattern(left, false)? }
     p.advance()?
     let right = p.assign()?
+    p.check_private_operand(right)?
     p.add(.AssignmentExpression, s, a: left, b: right, op: op)
 }
 
-pub fn Parser.check_target(p: Parser, n: u32) fails { SyntaxError } {
-    match p.kind(n) {
-        .Identifier | .MemberExpression | .ArrayPattern | .ObjectPattern | .TSAsExpression | .TSSatisfiesExpression
-        | .TSNonNullExpression | .TSTypeAssertion => (),
-        // Annex B: `f() = 1` parses in sloppy code and throws when it runs.
-        .CallExpression if !p.opts.module => (),
-        _ => fail SyntaxError { at: p.nodes[n.to_u64()].start, msg: "Assigning to rvalue" },
-    }
+pub fn Parser.check_target(mut p: Parser, n: u32) fails { SyntaxError } {
+    if !p.opts.ts { return p.check_simple(n, .Assign)? }
+    if !p.is_reference(n) { fail p.raise(p.nodes[n.to_u64()].start, "Invalid left-hand side expression in unary operation") }
 }
 
-priv fn Parser.yield_expr(mut p: Parser) -> u32 fails { SyntaxError } {
+pub fn Parser.yield_expr(mut p: Parser) -> u32 fails { SyntaxError } {
     let s = p.tok.start
+    if p.yield_at == 0 { p.yield_at = s }
     p.advance()?
     if p.tok.nl { return p.leaf(.YieldExpression, s) }
     let star = p.eat(.Star)?
     let arg: u32 = 0
-    let ends = p.tok.kind is .RParen | .RBrack | .RBrace | .Comma | .Semi | .Colon | .Eof
-    if star || !(ends || p.w == .In || p.w == .Of) { arg = p.assign()? }
+    let ends = p.tok.kind is .RParen | .RBrack | .RBrace | .Comma | .Semi | .Colon | .Eof || p.w == .In || p.w == .Of && !p.opts.ts
+    if star || (if p.opts.ts { !ends } else { p.starts_expr() }) { arg = p.assign()? }
     p.add(.YieldExpression, s, a: arg, flags: if star { GENERATOR } else { 0 })
 }
 
-/// Turns an expression read under the cover grammar into the pattern it stood for.
+/// Turns an expression read under TypeScript's cover grammar into the pattern it stood for.
 pub fn Parser.to_pattern(mut p: Parser, n: u32, binding: bool) fails { SyntaxError } {
     if n == 0 { return }
     let x = p.nodes[n.to_u64()]
     match x.kind {
         .Identifier | .ArrayPattern | .ObjectPattern | .RestElement | .AssignmentPattern | .TSParameterProperty => (),
-        .MemberExpression | .TSAsExpression | .TSSatisfiesExpression | .TSNonNullExpression | .TSTypeAssertion if !binding => (),
+        .YieldExpression if binding && x.a == 0 => p.nodes[n.to_u64()].kind = .Identifier,
+        _ if !binding && p.is_reference(n) => (),
         .ArrayExpression | .ObjectExpression => {
             p.nodes[n.to_u64()].kind = if x.kind == .ArrayExpression { .ArrayPattern } else { .ObjectPattern }
             for i in 0..p.lists[x.a.to_u64()] {
-                p.to_pattern(p.lists[(x.a + 1 + i).to_u64()], binding)?
+                let item = p.lists[(x.a + 1 + i).to_u64()]
+                p.check_element(item, binding)?
+                if binding && x.kind == .ObjectExpression && p.kind(item) == .SpreadElement {
+                    let arg = p.nodes[p.nodes[item.to_u64()].a.to_u64()]
+                    if arg.kind != .Identifier && (arg.kind != .AssignmentExpression || p.kind(arg.a) != .Identifier) { fail p.unexpected() }
+                }
+                p.to_pattern(item, binding)?
+                if x.kind == .ArrayExpression && !binding && p.kind(item) == .RestElement && p.kind(p.nodes[item.to_u64()].a) == .AssignmentPattern {
+                    fail p.raise(p.nodes[item.to_u64()].start, "A rest element cannot have an initializer.")
+                }
             }
         }
         .Property => {
             if x.flags & (GET | SET | METHOD) != 0 { fail SyntaxError { at: x.start, msg: "Unexpected token" } }
+            p.check_element(x.b, binding)?
             p.to_pattern(x.b, binding)?
         }
         .SpreadElement => {
             p.nodes[n.to_u64()].kind = .RestElement
+            p.check_element(x.a, binding)?
             p.to_pattern(x.a, binding)?
+            // TypeScript's tree has no place for `...a = 1`'s default.
+            if binding && p.kind(x.a) == .AssignmentPattern { p.nodes[n.to_u64()].a = p.nodes[x.a.to_u64()].a }
         }
         .AssignmentExpression => {
             if x.op != .Eq { fail SyntaxError { at: x.start, msg: "Unexpected token" } }
             p.nodes[n.to_u64()].kind = .AssignmentPattern
             p.nodes[n.to_u64()].op = .Eof
+            if p.nodes[x.a.to_u64()].start != x.start && (binding || !p.is_reference(x.a)) { fail p.raise(x.start, BAD_TARGET) }
             p.to_pattern(x.a, binding)?
         }
-        _ => if binding || !(x.kind == .CallExpression && !p.opts.module) {
-            fail SyntaxError { at: x.start, msg: "Assigning to rvalue" }
-        },
+        _ => fail SyntaxError { at: x.start, msg: "Assigning to rvalue" },
     }
 }
 
 /// Reads `=> body` and builds the arrow. `params` is a list of patterns already converted.
 pub fn Parser.arrow_body(mut p: Parser, s: u32, params: u32, type_params: u32, ret: u32, is_async: bool) -> u32 fails { SyntaxError } {
     p.expect(.Arrow)?
-    let (a, g) = (p.in_async, p.in_generator)
-    p.in_async = is_async
-    p.in_generator = false
+    let cx = p.cx
+    p.cx = cx.function(is_async, false, true)
     let flags = if is_async { ASYNC } else { 0 }
     let body: u32 = 0
     if p.at(.LBrace) {
@@ -352,8 +426,7 @@ pub fn Parser.arrow_body(mut p: Parser, s: u32, params: u32, type_params: u32, r
         body = p.assign()?
         p.cover = cover
     }
-    p.in_async = a
-    p.in_generator = g
+    p.cx = cx
     let d = p.type_list(type_params, ret)
     p.add(.ArrowFunctionExpression, s, b: params, c: body, d: d, flags: flags)
 }
@@ -363,10 +436,10 @@ pub fn Parser.type_list(mut p: Parser, a: u32, b: u32) -> u32 {
     if a == 0 && b == 0 { 0 } else { p.list([a, b]) }
 }
 
-priv fn Parser.conditional(mut p: Parser) -> u32 fails { SyntaxError } {
+pub fn Parser.conditional(mut p: Parser) -> u32 fails { SyntaxError } {
     let s = p.tok.start
     let cond = p.binary(0)?
-    if p.is_bare_arrow(cond, s) { return cond }
+    if p.is_bare_arrow(cond, s) || !p.opts.ts && p.pending.bad_expr() { return cond }
     if !p.at(.Question) { return cond }
     if p.cover && p.opts.ts {
         let (t, _) = p.peek()?
@@ -389,7 +462,7 @@ priv fn Parser.conditional(mut p: Parser) -> u32 fails { SyntaxError } {
 /// Binding strength of the current token as a binary operator, or 0.
 priv fn Parser.precedence(p: Parser) -> u32 {
     match p.tok.kind {
-        .QQ => 1,
+        .QQ => if p.opts.ts { 2 } else { 1 },
         .PipePipe => 2,
         .AmpAmp => 3,
         .Pipe => 4,
@@ -420,12 +493,15 @@ priv fn Parser.is_bare_arrow(p: Parser, n: u32, s: u32) -> bool {
 priv fn Parser.binary(mut p: Parser, min: u32) -> u32 fails { SyntaxError } {
     let s = p.tok.start
     let left: u32 = 0
-    if p.at(.Private) {
+    let js = !p.opts.ts
+    let maybe_pattern = p.maybe_pattern
+    if p.at(.Private) && js {
+        if (p.no_in || p.early.classes.len() == 0) { fail p.unexpected() }
         left = p.private_name()?
-        if p.w != .In { fail p.fault("Unexpected token") }
+        if p.w != .In { fail p.unexpected() }
     } else {
         left = p.unary()?
-        if p.is_bare_arrow(left, s) { return left }
+        if p.is_bare_arrow(left, s) || js && maybe_pattern && p.pending.bad_expr() { return left }
     }
     loop {
         let prec = p.precedence()
@@ -439,11 +515,19 @@ priv fn Parser.binary(mut p: Parser, min: u32) -> u32 fails { SyntaxError } {
             continue
         }
         p.enter()?
-        // `**` groups to the right.
-        let right = p.binary(if prec == 12 { 11 } else { prec })?
+        p.maybe_pattern = false
+        if !js && op != .In { p.check_private_operand(left)? }
+        // `**` groups to the right, and in JavaScript `??` stops at `&&` for the error below.
+        let right = p.binary(if prec == 12 { 11 } else if js && op == .QQ { 3 } else { prec })?
         p.depth -= 1
+        if !js { p.check_private_operand(right)? } else if p.kind(right) == .PrivateIdentifier {
+            fail p.raise(p.nodes[right.to_u64()].start, "Private identifier can only be left side of binary expression")
+        }
         let k: K = if prec <= 3 { .LogicalExpression } else { .BinaryExpression }
         left = p.add(k, s, a: left, b: right, op: op)
+        if js && prec <= 3 && (if op == .QQ { p.at(.PipePipe) || p.at(.AmpAmp) } else { p.at(.QQ) }) {
+            fail p.fault("Logical expressions and coalesce expressions cannot be mixed. Wrap either by parentheses")
+        }
     }
     left
 }
@@ -457,6 +541,8 @@ priv fn Parser.const_type(mut p: Parser) -> u32 fails { SyntaxError } {
 
 priv fn Parser.unary(mut p: Parser) -> u32 fails { SyntaxError } {
     let s = p.tok.start
+    let js = !p.opts.ts
+    let maybe_pattern = p.maybe_pattern
     let op: T = match p.tok.kind {
         .Bang | .Tilde | .Plus | .Minus | .PlusPlus | .MinusMinus => p.tok.kind,
         .Name => match p.w { .Typeof => .Typeof, .Void => .Void, .Delete => .Delete, _ => .Eof },
@@ -465,19 +551,27 @@ priv fn Parser.unary(mut p: Parser) -> u32 fails { SyntaxError } {
     if op != .Eof {
         p.enter()?
         p.advance()?
+        p.maybe_pattern = false
         let arg = p.unary()?
         p.depth -= 1
-        if op == .PlusPlus || op == .MinusMinus {
+        let update = op == .PlusPlus || op == .MinusMinus
+        if !update { p.no_power()? }
+        if js && maybe_pattern && p.pending.bad_expr() { p.check_expr()? }
+        if update {
             p.check_target(arg)?
             return p.add(.UpdateExpression, s, a: arg, flags: PREFIX, op: op)
         }
+        if js && op == .Delete { p.check_delete(s, arg)? }
         return p.add(.UnaryExpression, s, a: arg, flags: PREFIX, op: op)
     }
-    if p.w == .Await && p.in_async {
+    if p.w == .Await && (p.cx.can_await || !js && p.takes_operand()?) {
+        if p.await_at == 0 { p.await_at = s }
         p.enter()?
         p.advance()?
+        p.maybe_pattern = false
         let arg = p.unary()?
         p.depth -= 1
+        p.no_power()?
         return p.add(.AwaitExpression, s, a: arg)
     }
     if p.at(.Lt) && p.opts.ts && !p.opts.jsx {
@@ -486,16 +580,35 @@ priv fn Parser.unary(mut p: Parser) -> u32 fails { SyntaxError } {
         let ty = if p.w == .Const { p.const_type()? } else { p.ts_type()? }
         p.expect_gt()?
         let arg = p.unary()?
+        p.no_power()?
         return p.add(.TSTypeAssertion, s, a: ty, b: arg)
     }
     let e = p.postfix()?
-    if (p.at(.PlusPlus) || p.at(.MinusMinus)) && !p.tok.nl {
+    if js && maybe_pattern && p.pending.bad_expr() { return e }
+    while (p.at(.PlusPlus) || p.at(.MinusMinus)) && !p.tok.nl {
         let k = p.tok.kind
         p.check_target(e)?
         p.advance()?
-        return p.add(.UpdateExpression, s, a: e, op: k)
+        e = p.add(.UpdateExpression, s, a: e, op: k)
     }
     e
+}
+
+/// Rejects `-a ** b`, which needs parentheses.
+priv fn Parser.no_power(mut p: Parser) fails { SyntaxError } {
+    if !p.at(.StarStar) { return }
+    let t = p.tok
+    p.advance()?
+    fail p.unexpected_token(t)
+}
+
+priv fn Parser.check_delete(p: Parser, s: u32, arg: u32) fails { SyntaxError } {
+    let x = p.nodes[arg.to_u64()]
+    if p.lx.strict && x.kind == .Identifier { fail p.raise(s, "Deleting local variable in strict mode") }
+    if x.kind == .ChainExpression { x = p.nodes[x.a.to_u64()] }
+    if x.kind == .MemberExpression && p.kind(x.b) == .PrivateIdentifier && x.flags & COMPUTED == 0 {
+        fail p.raise(s, "Private fields can not be deleted")
+    }
 }
 
 /// `<T>(x: T) => ..`, or `.None` with nothing consumed when this `<` starts something else.
@@ -503,16 +616,25 @@ priv fn Parser.generic_arrow(mut p: Parser) -> Option<u32> fails { SyntaxError }
     let m = p.mark()
     let s = p.tok.start
     let got: Option<u32> = try {
-        let tp = p.type_params()?
+        let tp = p.type_params(false)?
         if p.at(.LParen) { .Some(p.paren(s, false, tp, true)?) } else { .None }
     } catch { SyntaxError { .. } => .None }
     if got is .None { p.reset(m) }
     got
 }
 
-priv fn Parser.postfix(mut p: Parser) -> u32 fails { SyntaxError } {
+pub fn Parser.postfix(mut p: Parser) -> u32 fails { SyntaxError } {
     let s = p.tok.start
     p.enter()?
+    let decorates = p.in_decorator
+    p.in_decorator = false
+    // Only these can hold an error that a pattern would excuse.
+    let waits = p.maybe_pattern && !p.opts.ts && (p.tok.kind is .LParen | .LBrack | .LBrace || p.w == .Async)
+    let was = p.pending
+    if waits {
+        p.pending.proto = NOWHERE
+        p.pending.shorthand = NOWHERE
+    }
     let e: u32 = 0
     if p.w == .New {
         e = p.new_expr()?
@@ -523,26 +645,55 @@ priv fn Parser.postfix(mut p: Parser) -> u32 fails { SyntaxError } {
             return e
         }
     }
+    p.in_decorator = decorates
     let r = p.tail(s, e, true)?
     p.depth -= 1
+    if waits {
+        if r != e {
+            // A member or call can be assigned to, whatever its first part was.
+            p.check_expr()?
+            p.pending = Pending { paren_assign: was.paren_assign, paren_bind: was.paren_bind, trailing: was.trailing }
+        }
+        if was.proto != NOWHERE { p.pending.proto = was.proto }
+        if was.shorthand != NOWHERE { p.pending.shorthand = was.shorthand }
+    }
     r
 }
+
+priv const PRIVATE_CHAIN: str = "An optional chain cannot contain private identifiers."
+priv const CHAIN_TAG: str = "Optional chaining cannot appear in the tag of tagged template expressions"
 
 /// Member accesses, calls and templates after `e`. `calls` is off for the callee of `new`.
 pub fn Parser.tail(mut p: Parser, s: u32, start: u32, calls: bool) -> u32 fails { SyntaxError } {
     let e = start
     let chain = false
+    // The last `a<T>`, which can't be followed by a property.
+    let typed = NOWHERE
+    let decorates = p.in_decorator
+    p.in_decorator = false
     loop {
         match p.tok.kind {
             .Dot => {
                 p.advance()?
-                let name = if p.at(.Private) { p.private_name()? } else { p.word_name()? }
+                if e == typed { fail p.raise(p.prev_end, "An instantiation expression cannot be followed by a property access.") }
+                if chain && p.at(.Private) && p.opts.ts { fail p.fault(PRIVATE_CHAIN) }
+                let name = if p.at(.Private) && (p.opts.ts || p.kind(e) != .Super) { p.private_name()? } else { p.word_name()? }
                 e = p.add(.MemberExpression, s, a: e, b: name)
             }
-            .QDot if calls => {
+            .QDot => {
+                let at = p.tok.start
+                let tagged = chain
                 chain = true
                 p.advance()?
+                if !calls { fail p.raise(at, "Optional chaining cannot appear in the callee of new expressions") }
                 match p.tok.kind {
+                    .Template if !p.opts.ts || tagged => fail p.fault(CHAIN_TAG),
+                    .Template => {
+                        let q = p.template(true)?
+                        e = p.add(.TaggedTemplateExpression, s, a: e, b: q)
+                        chain = false
+                    }
+                    .Private if p.opts.ts => fail p.fault(PRIVATE_CHAIN),
                     .LParen => {
                         let args = p.args()?
                         e = p.add(.CallExpression, s, a: e, b: args, flags: OPTIONAL)
@@ -559,12 +710,13 @@ pub fn Parser.tail(mut p: Parser, s: u32, start: u32, calls: bool) -> u32 fails 
                         e = p.add(.CallExpression, s, a: e, b: args, c: ta, flags: OPTIONAL)
                     }
                     _ => {
+                        if e == typed { fail p.raise(p.prev_end, "An instantiation expression cannot be followed by a property access.") }
                         let name = if p.at(.Private) { p.private_name()? } else { p.word_name()? }
                         e = p.add(.MemberExpression, s, a: e, b: name, flags: OPTIONAL)
                     }
                 }
             }
-            .LBrack => {
+            .LBrack if !decorates => {
                 p.advance()?
                 let i = p.fresh_expr()?
                 p.expect(.RBrack)?
@@ -575,7 +727,8 @@ pub fn Parser.tail(mut p: Parser, s: u32, start: u32, calls: bool) -> u32 fails 
                 e = p.add(.CallExpression, s, a: e, b: args)
             }
             .Template => {
-                let q = p.template()?
+                if chain { fail p.fault(CHAIN_TAG) }
+                let q = p.template(true)?
                 e = p.add(.TaggedTemplateExpression, s, a: e, b: q)
             }
             .Bang if p.opts.ts && !p.tok.nl => {
@@ -593,7 +746,7 @@ pub fn Parser.tail(mut p: Parser, s: u32, start: u32, calls: bool) -> u32 fails 
                     let args = p.args()?
                     e = p.add(.CallExpression, s, a: e, b: args, c: ta)
                 } else if p.at(.Template) {
-                    let q = p.template()?
+                    let q = p.template(true)?
                     e = p.add(.TaggedTemplateExpression, s, a: e, b: q, c: ta)
                 } else {
                     if chain {
@@ -604,6 +757,7 @@ pub fn Parser.tail(mut p: Parser, s: u32, start: u32, calls: bool) -> u32 fails 
                         chain = false
                     }
                     e = p.add(.TSInstantiationExpression, s, a: e, b: ta)
+                    typed = e
                 }
             }
             _ => break,
@@ -614,10 +768,7 @@ pub fn Parser.tail(mut p: Parser, s: u32, start: u32, calls: bool) -> u32 fails 
 
 /// Type arguments after an expression, or 0 when what follows shows `<` was a comparison.
 priv fn Parser.expr_type_args(mut p: Parser) -> u32 fails { SyntaxError } {
-    let ta = p.type_args()?
-    // `a < b >= c` and `a < b >> c` close no list: the `>` has to stand alone.
-    let end = p.nodes[ta.to_u64()].end.to_u64()
-    if end < p.src.len() && (p.src[end] == '=' || p.src[end] == '>') { return 0 }
+    let ta = p.angle_types(true)?
     let ok = match p.tok.kind {
         .LParen | .Template => true,
         .Lt | .Gt | .Plus | .Minus => false,
@@ -630,6 +781,15 @@ priv fn Parser.expr_type_args(mut p: Parser) -> u32 fails { SyntaxError } {
 }
 
 pub fn Parser.args(mut p: Parser) -> u32 fails { SyntaxError } {
+    if !p.opts.ts {
+        let was = p.pending
+        p.pending = Pending {}
+        p.advance()?
+        let items = p.js_items(.RParen, false)?
+        p.check_expr()?
+        p.pending = was
+        return p.list(items)
+    }
     p.expect(.LParen)?
     let items: Vec<u32> = []
     while !p.at(.RParen) {
@@ -649,18 +809,31 @@ priv fn Parser.spread_or_assign(mut p: Parser) -> u32 fails { SyntaxError } {
 
 priv fn Parser.new_expr(mut p: Parser) -> u32 fails { SyntaxError } {
     let s = p.tok.start
-    let meta = p.word_name()?
-    if p.eat(.Dot)? {
+    p.advance()?
+    if p.at(.Dot) {
+        let meta = p.leaf(.Identifier, s)
+        p.advance()?
+        let escaped = p.tok.flag
         let prop = p.word_name()?
+        if !p.opts.ts {
+            if !p.is_named(prop, b"target") { fail p.raise(p.nodes[prop.to_u64()].start, "The only valid meta property for new is 'new.target'") }
+            if escaped { fail p.raise(s, "'new.target' must not contain escaped characters") }
+            if !p.cx.new_target { fail p.raise(s, "'new.target' can only be used in functions and class static block") }
+        }
         return p.add(.MetaProperty, s, a: meta, b: prop)
     }
-    // The `new` identifier above was only a guess at `new.target`.
-    let _ = p.nodes.pop() ?? Node { kind: .None, start: 0, end: 0 }
     let cs = p.tok.start
     p.enter()?
-    let callee = if p.w == .New { p.new_expr()? } else { p.primary()? }
+    p.maybe_pattern = false
+    if p.w == .Import && p.opts.ts { fail p.unexpected() }
+    let callee: u32 = if p.w == .Super && p.opts.ts { p.advance()?; p.leaf(.Super, cs) } else if p.w == .New { p.new_expr()? } else if p.w == .Async && p.opts.ts && p.peek()?.1 != .Function { p.name()? } else if p.w == .Import && !p.opts.ts { p.js_import_expr(true)? } else { p.primary()? }
     callee = p.tail(cs, callee, false)?
     p.depth -= 1
+    if !p.opts.ts {
+        if p.kind(callee) == .Super { fail p.raise(cs, "Invalid use of 'super'") }
+        let args: u32 = if p.eat(.LParen)? { p.list(p.js_items(.RParen, true)?) } else { 0 }
+        return p.add(.NewExpression, s, a: callee, b: args)
+    }
     let ta: u32 = 0
     if p.kind(callee) == .TSInstantiationExpression && p.nodes[callee.to_u64()].end == p.prev_end && p.toks[p.toks.len() - 1].kind != .RParen {
         ta = p.nodes[callee.to_u64()].b
@@ -670,13 +843,15 @@ priv fn Parser.new_expr(mut p: Parser) -> u32 fails { SyntaxError } {
     p.add(.NewExpression, s, a: callee, b: args, c: ta)
 }
 
-pub fn Parser.template(mut p: Parser) -> u32 fails { SyntaxError } {
+/// A template literal; a `tagged` one may hold escapes that don't mean anything.
+pub fn Parser.template(mut p: Parser, tagged: bool) -> u32 fails { SyntaxError } {
     let s = p.tok.start
     let quasis: Vec<u32> = []
     let exprs: Vec<u32> = []
     loop {
-        if !p.at(.Template) { fail p.fault("Unexpected token") }
+        if !p.at(.Template) { fail p.unexpected() }
         let (from, tail) = (p.tok.start, p.tok.flag)
+        p.check_chunk(tagged)?
         p.advance()?
         let q = p.add(.TemplateElement, from, flags: if tail { TAIL } else { 0 })
         quasis.push(q)
@@ -689,28 +864,57 @@ pub fn Parser.template(mut p: Parser) -> u32 fails { SyntaxError } {
     p.add(.TemplateLiteral, s, a: a, b: b)
 }
 
+/// Reports a template chunk that never ends, or that needs a tag to excuse its escapes.
+pub fn Parser.check_chunk(p: Parser, tagged: bool) fails { SyntaxError } {
+    let from = p.tok.start.to_u64() + 1
+    let end = p.tok.end.to_u64()
+    if end > p.src.len() {
+        fail SyntaxError { at: from.to_u32(), msg: if from == p.src.len() { "Unterminated template literal" } else { "Unterminated template" } }
+    }
+    if tagged || p.src.view_of().find_byte(from, end, '\\') >= end { return }
+    let to = end - if p.tok.flag { 1 } else { 2 }
+    if cook(p.src[from..to], true) is .None { fail SyntaxError { at: from.to_u32(), msg: "Bad escape sequence in untagged template literal" } }
+}
+
 pub fn Parser.resume_template(mut p: Parser) fails { SyntaxError } {
-    if !p.at(.RBrace) { fail p.fault("Unexpected token") }
-    let (end, tail) = template_end(p.src, p.tok.start.to_u64())?
+    if !p.at(.RBrace) { fail p.unexpected() }
+    let (end, tail) = template_end(p.src, p.tok.start.to_u64())
     p.rescan(.Template, end, tail)
 }
 
 pub fn Parser.primary(mut p: Parser) -> u32 fails { SyntaxError } {
     let s = p.tok.start
+    let own = !p.maybe_pattern
     match p.tok.kind {
         .Name => p.name_expr()?,
         .Num => { p.advance()?; p.leaf(.NumberLit, s) }
         .BigInt => { p.advance()?; p.leaf(.BigIntLit, s) }
         .Str => p.string()?,
-        .Template => p.template()?,
+        .Template => p.template(false)?,
+        .LParen if !p.opts.ts => p.js_paren()?,
+        .LBrack if !p.opts.ts => {
+            p.advance()?
+            let l = p.list(p.js_items(.RBrack, own)?)
+            p.add(.ArrayExpression, s, a: l)
+        }
+        .LBrace if !p.opts.ts => p.js_object(false, own)?,
+        .Private if p.opts.ts => p.private_name()?,
         .LParen => p.paren(s, false, 0, false)?,
         .LBrack => p.array()?,
         .LBrace => p.object()?,
         .Slash | .SlashEq => {
-            let end = regex_end(p.src, s.to_u64())?
+            let end = regex_end(p.src, s.to_u64(), p.opts.ts)?
             p.rescan(.Regex, end, false)
             p.advance()?
             p.leaf(.RegExpLit, s)
+        }
+        .Lt | .Le | .Shl | .ShlEq if p.opts.jsx && !p.opts.ts => {
+            // `<!--` in a module isn't a tag, and neither is what follows `await` to acorn-jsx.
+            let last = p.toks.len()
+            let compares = last > 0 && std.bytes.eq(cut_span(p.src, p.toks[last - 1].start, p.toks[last - 1].end), b"await")
+            if compares || peek(p.src, s.to_u64() + 1) == '!' { fail p.unexpected() }
+            p.rescan(.Lt, s.to_u64() + 1, false)
+            p.lone_jsx()?
         }
         .Lt if p.opts.jsx => {
             if p.opts.ts {
@@ -726,7 +930,7 @@ pub fn Parser.primary(mut p: Parser) -> u32 fails { SyntaxError } {
             let decos = p.decorators()?
             p.class(s, false, move decos, 0)?
         }
-        _ => fail p.fault("Unexpected token"),
+        _ => fail p.unexpected(),
     }
 }
 
@@ -750,9 +954,23 @@ priv fn Parser.name_expr(mut p: Parser) -> u32 fails { SyntaxError } {
     let s = p.tok.start
     match p.w {
         .This => { p.advance()?; p.leaf(.ThisExpression, s) }
-        .Super => { p.advance()?; p.leaf(.Super, s) }
+        .Super => {
+            if !p.opts.ts && !p.cx.super_member { fail p.fault("'super' keyword outside a method") }
+            p.advance()?
+            if !p.opts.ts {
+                if p.at(.LParen) && !p.cx.super_call { fail p.raise(s, "super() call outside constructor of a subclass") }
+            }
+            if !(p.tok.kind is .Dot | .LBrack | .LParen) { fail p.unexpected() }
+            p.leaf(.Super, s)
+        }
         .Null => { p.advance()?; p.leaf(.NullLit, s) }
         .True | .False => { p.advance()?; p.leaf(.BoolLit, s) }
+        .Function if !p.opts.ts => p.js_function(s, .FunctionExpression, 0, false, false)?,
+        .Class if !p.opts.ts => p.js_class(s, false, true)?,
+        .Import if !p.opts.ts => p.js_import_expr(false)?,
+        _ if !p.opts.ts => p.js_name_expr()?,
+        .Yield if p.cx.in_generator => fail p.unexpected(),
+        .Await if p.cx.can_await => fail p.unexpected(),
         .Function => p.function(s, false, 0)?,
         .Class => p.class(s, false, [], 0)?,
         .Import => p.import_expr()?,
@@ -770,7 +988,7 @@ priv fn Parser.name_expr(mut p: Parser) -> u32 fails { SyntaxError } {
                 let m = p.mark()
                 p.advance()?
                 let got: Option<u32> = try {
-                    let tp = p.type_params()?
+                    let tp = p.type_params(false)?
                     if p.at(.LParen) { .Some(p.paren(s, true, tp, true)?) } else { .None }
                 } catch { SyntaxError { .. } => .None }
                 if got is .Some(f) { return f }
@@ -784,13 +1002,15 @@ priv fn Parser.name_expr(mut p: Parser) -> u32 fails { SyntaxError } {
 
 priv fn Parser.import_expr(mut p: Parser) -> u32 fails { SyntaxError } {
     let s = p.tok.start
+    if p.tok.flag { fail p.fault("Keywords cannot contain escape characters.") }
     let meta = p.word_name()?
     if p.eat(.Dot)? {
         let prop = p.word_name()?
-        if !p.at(.LParen) || std.bytes.eq(p.text(prop), b"meta") { return p.add(.MetaProperty, s, a: meta, b: prop) }
+        if p.is_named(prop, b"meta") { return p.add(.MetaProperty, s, a: meta, b: prop) }
+        if !p.is_named(prop, b"defer") || !p.at(.LParen) { fail p.raise(s, "'${show(p.text(prop))}' is not a valid meta-property for keyword 'import'.") }
     }
     p.expect(.LParen)?
-    let src = p.fresh_assign()?
+    let src = p.spread_or_assign()?
     let opts: u32 = 0
     if p.eat(.Comma)? && !p.at(.RParen) {
         opts = p.fresh_assign()?
@@ -806,13 +1026,13 @@ pub fn Parser.text(p: Parser, n: u32) -> [u8] {
 }
 
 /// What `( .. )` held, read under the cover grammar.
-priv struct Cover { items: Vec<u32>, must_arrow: bool, trailing: bool, spread: bool, start: u32, end: u32 }
+priv struct Cover { items: Vec<u32>, must_arrow: bool, trailing: bool, spread: bool, start: u32, end: u32, inner_paren: bool }
 
 priv fn Parser.cover_items(mut p: Parser) -> Cover fails { SyntaxError } {
     let (no_in, cover, cons) = (p.no_in, p.cover, p.consequent)
     p.no_in = false
     p.consequent = false
-    let c = Cover { items: [], must_arrow: false, trailing: false, spread: false, start: 0, end: 0 }
+    let c = Cover { items: [], must_arrow: false, trailing: false, spread: false, start: 0, end: 0, inner_paren: false }
     p.expect(.LParen)?
     c.start = p.tok.start
     while !p.at(.RParen) {
@@ -820,13 +1040,16 @@ priv fn Parser.cover_items(mut p: Parser) -> Cover fails { SyntaxError } {
         let s = p.tok.start
         c.trailing = false
         let rest = p.eat(.Ellipsis)?
+        let es = p.tok.start
         let e = p.assign()?
+        if p.nodes[e.to_u64()].start != es { c.inner_paren = true }
         if rest {
             c.spread = true
             e = p.add(.SpreadElement, s, a: e)
         }
         if p.opts.ts && (p.at(.Colon) || p.at(.Question)) {
             c.must_arrow = true
+            if p.kind(e) == .AssignmentExpression { fail p.unexpected() }
             if p.eat(.Question)? {
                 p.nodes[e.to_u64()].flags |= OPTIONAL
                 p.nodes[e.to_u64()].end = p.prev_end
@@ -861,9 +1084,10 @@ pub fn Parser.annotate(mut p: Parser, n: u32, ty: u32) {
 
 /// `( .. )`: a parenthesized expression, or an arrow's parameters.
 priv fn Parser.paren(mut p: Parser, s: u32, is_async: bool, type_params: u32, arrow_only: bool) -> u32 fails { SyntaxError } {
+    let may = p.arrow_at == s
     let c = p.cover_items()?
-    if p.arrow_after(s, c, is_async, type_params)? is .Some(f) { return f }
-    if arrow_only || c.must_arrow || c.trailing || c.spread || c.items.len() == 0 { fail p.fault("Unexpected token") }
+    if may && p.arrow_after(s, c, is_async, type_params)? is .Some(f) { return f }
+    if arrow_only || c.must_arrow || c.trailing || c.spread || c.items.len() == 0 { fail p.unexpected() }
     if c.items.len() == 1 { return c.items[0] }
     let l = p.list(c.items)
     let n = p.add(.SequenceExpression, c.start, a: l)
@@ -873,7 +1097,7 @@ priv fn Parser.paren(mut p: Parser, s: u32, is_async: bool, type_params: u32, ar
 
 /// The arrow function whose parameters were just read, if `=>` or `: type =>` follows.
 priv fn Parser.arrow_after(mut p: Parser, s: u32, c: Cover, is_async: bool, type_params: u32) -> Option<u32> fails { SyntaxError } {
-    if p.at(.Arrow) && !p.tok.nl {
+    if p.at(.Arrow) {
         let l = p.params_from(c)?
         return .Some(p.arrow_body(s, l, type_params, 0, is_async)?)
     }
@@ -881,7 +1105,7 @@ priv fn Parser.arrow_after(mut p: Parser, s: u32, c: Cover, is_async: bool, type
     let m = p.mark()
     let ambiguous = p.consequent
     let ret: u32 = try { p.return_type()? } catch { SyntaxError { .. } => 0 }
-    if ret == 0 || !p.at(.Arrow) || p.tok.nl {
+    if ret == 0 || !p.at(.Arrow) {
         p.reset(m)
         return .None
     }
@@ -900,15 +1124,28 @@ priv fn Parser.arrow_after(mut p: Parser, s: u32, c: Cover, is_async: bool, type
 }
 
 priv fn Parser.params_from(mut p: Parser, c: Cover) -> u32 fails { SyntaxError } {
-    for e in c.items { p.to_pattern(e, true)? }
+    if c.inner_paren { fail p.unexpected() }
+    if c.items.len() > 0 && p.kind(c.items[0]) == .YieldExpression { fail p.unexpected() }
+    for e in c.items {
+        if p.kind(e) == .ThisExpression { p.nodes[e.to_u64()].kind = .Identifier }
+        p.to_pattern(e, true)?
+    }
     p.list(c.items)
 }
 
 /// `async( .. )`: a call, or an async arrow.
 priv fn Parser.async_call(mut p: Parser, s: u32, callee: u32) -> u32 fails { SyntaxError } {
+    let may = p.arrow_at == s
     let c = p.cover_items()?
-    if p.arrow_after(s, c, true, 0)? is .Some(f) { return f }
-    if c.must_arrow { fail p.fault("Unexpected token") }
+    if may {
+        if p.arrow_after(s, c, true, 0)? is .Some(f) {
+            if p.src[s.to_u64()] == '\\' { fail p.raise(s, "Keywords cannot contain escape characters.") }
+            return f
+        }
+        // TypeScript takes `async(...a)` for the start of an arrow function.
+        if c.items.len() > 0 && p.kind(c.items[0]) == .SpreadElement { fail p.unexpected() }
+    }
+    if c.must_arrow { fail p.unexpected() }
     let l = p.list(c.items)
     p.add(.CallExpression, s, a: callee, b: l)
 }
@@ -934,17 +1171,25 @@ pub fn Parser.object(mut p: Parser) -> u32 fails { SyntaxError } {
     let s = p.tok.start
     p.advance()?
     let items: Vec<u32> = []
+    let has_default = false
     while !p.at(.RBrace) {
-        if p.at(.Ellipsis) { items.push(p.spread_or_assign()?) } else { items.push(p.property()?) }
+        if p.at(.Ellipsis) { items.push(p.spread_or_assign()?) } else {
+            let n = p.property()?
+            if p.nodes[n.to_u64()].flags & SHORTHAND != 0 && p.kind(p.nodes[n.to_u64()].b) == .AssignmentPattern { has_default = true }
+            items.push(n)
+        }
         if !p.eat(.Comma)? { break }
     }
     p.expect(.RBrace)?
     let l = p.list(items)
-    p.add(.ObjectExpression, s, a: l)
+    let n = p.add(.ObjectExpression, s, a: l)
+    if has_default { p.defaults.push(n) }
+    n
 }
 
-/// A property key, and `COMPUTED` when it's in brackets.
-pub fn Parser.key(mut p: Parser) -> (u32, u32) fails { SyntaxError } {
+/// A property key, and `COMPUTED` when it's in brackets. TypeScript reads commas there in object
+/// literals (`commas`).
+pub fn Parser.key(mut p: Parser, commas: bool) -> (u32, u32) fails { SyntaxError } {
     let s = p.tok.start
     match p.tok.kind {
         .Str => (p.string()?, 0),
@@ -953,7 +1198,7 @@ pub fn Parser.key(mut p: Parser) -> (u32, u32) fails { SyntaxError } {
         .Private => (p.private_name()?, 0),
         .LBrack => {
             p.advance()?
-            let e = p.fresh_assign()?
+            let e = if commas { p.fresh_expr()? } else { p.fresh_assign()? }
             p.expect(.RBrack)?
             (e, COMPUTED)
         }
@@ -985,19 +1230,21 @@ priv fn Parser.property(mut p: Parser) -> u32 fails { SyntaxError } {
             p.advance()?
         }
     }
-    let can_shorten = p.is_ident()
-    let (key, computed) = p.key()?
+    let can_shorten = p.is_ident() && (p.binding || !(p.w == .Await && p.cx.can_await) && !(p.w == .Yield && p.cx.in_generator))
+    let (key, computed) = p.key(true)?
     flags |= computed
     if flags & (GET | SET) != 0 || fn_flags != 0 || p.at(.LParen) || (p.at(.Lt) && p.opts.ts) {
         if flags & (GET | SET) == 0 { flags |= METHOD }
         let f = p.method(fn_flags)?
+        if p.marked_param != 0 { fail p.raise(p.marked_param, BAD_PARAM) }
+        if p.kind(f) == .TSEmptyBodyFunctionExpression { fail p.unexpected() }
         return p.add(.Property, s, a: key, b: f, flags: flags)
     }
     if p.eat(.Colon)? {
         let v = p.fresh_assign()?
         return p.add(.Property, s, a: key, b: v, flags: flags)
     }
-    if !can_shorten { fail p.fault("Unexpected token") }
+    if !can_shorten { fail p.unexpected() }
     // Shorthand: the value is its own node, so a pattern can annotate or rename it.
     let copy = p.nodes[key.to_u64()]
     let v = p.nodes.len().to_u32()

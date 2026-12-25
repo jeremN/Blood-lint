@@ -11,7 +11,7 @@ pub enum W {
     Let, Static, Yield, Await, Async, Of, Get, Set, As, Satisfies, Type, Interface, Namespace, Module, Declare,
     Abstract, Public, Private, Protected, Readonly, Override, Keyof, Unique, Infer, Is, Asserts, Accessor, Using,
     From, Out, Global, Any, Unknown, Never, String, Number, Boolean, Symbol, Object, Bigint, Undefined, Intrinsic,
-    Implements, Require, Constructor, Target, Meta, Assert, Defer, Source,
+    Implements, Require, Constructor, Target, Meta, Assert, Defer, Source, Package, Eval, Arguments,
 }
 
 pub fn W.is_reserved(w: W) -> bool {
@@ -22,6 +22,14 @@ pub fn W.is_reserved(w: W) -> bool {
         | .With => true,
         _ => false,
     }
+}
+
+/// Whether espree reads the word as a keyword token; `enum` is only a reserved name to it.
+pub fn W.is_keyword(w: W) -> bool { w != .None && w != .Enum && w.is_reserved() }
+
+/// Names strict mode reserves.
+pub fn W.is_strict_reserved(w: W) -> bool {
+    w is .Implements | .Interface | .Let | .Package | .Private | .Protected | .Public | .Static | .Yield
 }
 
 priv fn pick(s: [u8], text: [u8], w: W) -> W { if std.bytes.eq(s, text) { w } else { .None } }
@@ -37,6 +45,7 @@ pub fn word(s: [u8]) -> W {
             6 => pick(s, b"assert", .Assert),
             7 => pick(s, b"asserts", .Asserts),
             8 => if c == 'b' { pick(s, b"abstract", .Abstract) } else { pick(s, b"accessor", .Accessor) },
+            9 => pick(s, b"arguments", .Arguments),
             _ => .None,
         },
         'b' => if c == 'r' { pick(s, b"break", .Break) } else if c == 'o' { pick(s, b"boolean", .Boolean) } else { pick(s, b"bigint", .Bigint) },
@@ -56,7 +65,7 @@ pub fn word(s: [u8]) -> W {
             _ => .None,
         },
         'e' => match s.len() {
-            4 => if c == 'l' { pick(s, b"else", .Else) } else { pick(s, b"enum", .Enum) },
+            4 => if c == 'l' { pick(s, b"else", .Else) } else if c == 'v' { pick(s, b"eval", .Eval) } else { pick(s, b"enum", .Enum) },
             6 => pick(s, b"export", .Export),
             7 => pick(s, b"extends", .Extends),
             _ => .None,
@@ -74,7 +83,7 @@ pub fn word(s: [u8]) -> W {
             2 => if c == 'f' { .If } else if c == 'n' { .In } else if c == 's' { .Is } else { .None },
             5 => pick(s, b"infer", .Infer),
             6 => pick(s, b"import", .Import),
-            9 => if s[2] == 't' { pick(s, b"interface", .Interface) } else { pick(s, b"intrinsic", .Intrinsic) },
+            9 => if s[3] == 'e' { pick(s, b"interface", .Interface) } else { pick(s, b"intrinsic", .Intrinsic) },
             10 => if c == 'm' { pick(s, b"implements", .Implements) } else { pick(s, b"instanceof", .Instanceof) },
             _ => .None,
         },
@@ -96,7 +105,7 @@ pub fn word(s: [u8]) -> W {
             8 => pick(s, b"override", .Override),
             _ => .None,
         },
-        'p' => if c == 'u' { pick(s, b"public", .Public) } else if s.len() == 7 { pick(s, b"private", .Private) } else { pick(s, b"protected", .Protected) },
+        'p' => if c == 'u' { pick(s, b"public", .Public) } else if c == 'a' { pick(s, b"package", .Package) } else if s.len() == 7 { pick(s, b"private", .Private) } else { pick(s, b"protected", .Protected) },
         'r' => if s.len() == 6 { pick(s, b"return", .Return) } else if s.len() == 7 { pick(s, b"require", .Require) } else { pick(s, b"readonly", .Readonly) },
         's' => match s.len() {
             3 => pick(s, b"set", .Set),

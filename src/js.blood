@@ -1,0 +1,1001 @@
+/// The parts of JavaScript's grammar where espree is strict and TypeScript's parser isn't: patterns,
+/// parentheses, objects, functions, class members, loop heads and module declarations.
+namespace bloodlint
+
+/// An assignment expression. With `own` its errors are raised at the end; otherwise they stay in
+/// `p.pending`, because the expression around it may become a pattern.
+pub fn Parser.js_assign(mut p: Parser, own: bool) -> u32 fails { SyntaxError } {
+    if own {
+        let was = p.pending
+        p.pending = Pending {}
+        let e = p.assign_inner(true)?
+        p.pending = was
+        return e
+    }
+    p.assign_inner(false)?
+}
+
+priv fn Parser.assign_inner(mut p: Parser, own: bool) -> u32 fails { SyntaxError } {
+    if p.w == .Yield && p.cx.in_generator { return p.yield_expr()? }
+    let was = p.pending
+    if !own {
+        p.pending.paren_assign = NOWHERE
+        p.pending.trailing = NOWHERE
+    }
+    let s = p.tok.start
+    if p.at(.LParen) || p.at(.Name) { p.arrow_at = s }
+    p.maybe_pattern = true
+    let left = p.conditional()?
+    let op = p.tok.kind
+    if !is_assign_op(op) {
+        if own {
+            if p.pending.bad_expr() { p.check_expr()? }
+            return left
+        }
+        if was.paren_assign != NOWHERE { p.pending.paren_assign = was.paren_assign }
+        if was.trailing != NOWHERE { p.pending.trailing = was.trailing }
+        return left
+    }
+    if op == .Eq { p.to_target(left)? }
+    if !own {
+        let at = p.nodes[left.to_u64()].start
+        p.pending.paren_assign = NOWHERE
+        p.pending.trailing = NOWHERE
+        if p.pending.shorthand >= at { p.pending.shorthand = NOWHERE }
+        if p.pending.proto >= at { p.pending.proto = NOWHERE }
+    }
+    if op == .Eq { p.check_lval(left, .Assign, false)? } else { p.check_simple(left, .Assign)? }
+    p.advance()?
+    let right = p.js_assign(true)?
+    if !own {
+        if was.proto != NOWHERE { p.pending.proto = was.proto }
+        if was.trailing != NOWHERE { p.pending.trailing = was.trailing }
+        if was.paren_assign != NOWHERE { p.pending.paren_assign = was.paren_assign }
+    }
+    p.add(.AssignmentExpression, s, a: left, b: right, op: op)
+}
+
+/// Turns the left side of `=`, `in` or `of` into the pattern it stands for.
+priv fn Parser.to_target(mut p: Parser, n: u32) fails { SyntaxError } {
+    if p.kind(n) is .ObjectExpression | .ArrayExpression { p.check_pattern(false)? }
+    p.js_pattern(n, false)?
+    // Only an element or a parameter can have a default.
+    if p.kind(n) == .AssignmentPattern { fail p.raise(p.nodes[n.to_u64()].start, "Assigning to rvalue") }
+}
+
+/// Turns an expression into a pattern, or says why it isn't one: acorn's `toAssignable`.
+priv fn Parser.js_pattern(mut p: Parser, n: u32, binding: bool) fails { SyntaxError } {
+    if n == 0 { return }
+    let i = n.to_u64()
+    let x = p.nodes[i]
+    match x.kind {
+        .Identifier => if p.cx.in_async && p.is_named(n, b"await") {
+            fail p.raise(x.start, "Cannot use 'await' as identifier inside an async function")
+        },
+        .ObjectPattern | .ArrayPattern | .AssignmentPattern | .RestElement => (),
+        .ObjectExpression | .ArrayExpression => {
+            let object = x.kind == .ObjectExpression
+            p.nodes[i].kind = if object { .ObjectPattern } else { .ArrayPattern }
+            for j in 0..p.lists[x.a.to_u64()] {
+                let item = p.lists[(x.a + 1 + j).to_u64()]
+                p.js_pattern(item, binding)?
+                if object && p.kind(item) == .RestElement {
+                    let arg = p.nodes[item.to_u64()].a
+                    if p.kind(arg) is .ArrayPattern | .ObjectPattern { fail p.raise(p.nodes[arg.to_u64()].start, "Unexpected token") }
+                }
+            }
+        }
+        .Property => {
+            if x.flags & (GET | SET) != 0 { fail p.raise(p.nodes[x.a.to_u64()].start, "Object pattern can't contain getter or setter") }
+            p.js_pattern(x.b, binding)?
+        }
+        .SpreadElement => {
+            p.nodes[i].kind = .RestElement
+            p.js_pattern(x.a, binding)?
+            if p.kind(x.a) == .AssignmentPattern { fail p.raise(p.nodes[x.a.to_u64()].start, "Rest elements cannot have a default value") }
+        }
+        .AssignmentExpression => {
+            if x.op != .Eq { fail p.raise(p.nodes[x.a.to_u64()].end, "Only '=' operator can be used for specifying default value.") }
+            p.nodes[i].kind = .AssignmentPattern
+            p.nodes[i].op = .Eof
+            p.js_pattern(x.a, binding)?
+        }
+        .ChainExpression => fail p.raise(x.start, "Optional chaining cannot appear in left-hand side"),
+        .MemberExpression if !binding => (),
+        _ => fail p.raise(x.start, "Assigning to rvalue"),
+    }
+}
+
+/// Expressions between brackets or parentheses, up to and including `close`.
+pub fn Parser.js_items(mut p: Parser, close: T, own: bool) -> Vec<u32> fails { SyntaxError } {
+    let out: Vec<u32> = []
+    let no_in = p.no_in
+    p.no_in = false
+    let first = true
+    while !p.eat(close)? {
+        if !first {
+            p.expect(.Comma)?
+            if p.eat(close)? { break }
+        }
+        first = false
+        if p.at(.Comma) && close == .RBrack {
+            out.push(0)
+        } else if p.at(.Ellipsis) {
+            out.push(p.js_spread(own)?)
+        } else {
+            out.push(p.js_assign(own)?)
+        }
+    }
+    p.no_in = no_in
+    out
+}
+
+priv fn Parser.js_spread(mut p: Parser, own: bool) -> u32 fails { SyntaxError } {
+    let s = p.tok.start
+    p.advance()?
+    let e = p.js_assign(own)?
+    if !own && p.at(.Comma) && p.pending.trailing == NOWHERE { p.pending.trailing = p.tok.start }
+    p.add(.SpreadElement, s, a: e)
+}
+
+/// `( .. )`: a parenthesized expression, or an arrow function when `=>` follows.
+pub fn Parser.js_paren(mut p: Parser) -> u32 fails { SyntaxError } {
+    let s = p.tok.start
+    let can_arrow = p.arrow_at == s
+    let maybe_pattern = p.maybe_pattern
+    let (was, no_in, yield_at, await_at) = (p.pending, p.no_in, p.yield_at, p.await_at)
+    p.pending = Pending {}
+    p.no_in = false
+    p.yield_at = 0
+    p.await_at = 0
+    p.advance()?
+    let inner = p.tok.start
+    let items: Vec<u32> = []
+    let trailing = false
+    let spread: Option<Tok> = .None
+    while !p.at(.RParen) {
+        if items.len() > 0 {
+            p.expect(.Comma)?
+            if p.at(.RParen) {
+                trailing = true
+                break
+            }
+        }
+        if p.at(.Ellipsis) {
+            spread = .Some(p.tok)
+            items.push(p.rest_binding()?)
+            break
+        }
+        items.push(p.js_assign(false)?)
+    }
+    let end = p.prev_end
+    let close = p.tok
+    p.expect(.RParen)?
+    p.no_in = no_in
+    let e: u32 = 0
+    if can_arrow && !p.tok.nl && p.eat(.Arrow)? {
+        p.check_pattern(true)?
+        p.check_defaults()?
+        p.yield_at = yield_at
+        p.await_at = await_at
+        e = p.js_arrow(s, items, false)?
+    } else {
+        if items.len() == 0 || trailing { fail p.unexpected_token(close) }
+        if spread is .Some(t) { fail p.unexpected_token(t) }
+        p.check_expr()?
+        if yield_at != 0 { p.yield_at = yield_at }
+        if await_at != 0 { p.await_at = await_at }
+        e = items[0]
+        if items.len() > 1 {
+            let l = p.list(items)
+            e = p.add(.SequenceExpression, inner, a: l)
+            p.nodes[e.to_u64()].end = end
+        }
+    }
+    p.pending = was
+    if maybe_pattern {
+        if p.pending.paren_assign == NOWHERE && !(p.kind(e) is .Identifier | .MemberExpression) { p.pending.paren_assign = s }
+        if p.pending.paren_bind == NOWHERE { p.pending.paren_bind = s }
+    }
+    e
+}
+
+/// `async( .. )` where an arrow function could start: a call, or an async arrow.
+priv fn Parser.js_async_call(mut p: Parser, s: u32, callee: u32) -> u32 fails { SyntaxError } {
+    let (was, yield_at, await_at, name_at) = (p.pending, p.yield_at, p.await_at, p.await_name_at)
+    p.pending = Pending {}
+    p.yield_at = 0
+    p.await_at = 0
+    p.await_name_at = 0
+    p.advance()?
+    let items = p.js_items(.RParen, false)?
+    if !p.tok.nl && p.eat(.Arrow)? {
+        p.check_pattern(true)?
+        p.check_defaults()?
+        if p.await_name_at != 0 { fail p.raise(p.await_name_at, "Cannot use 'await' as identifier inside an async function") }
+        p.pending = was
+        p.yield_at = yield_at
+        p.await_at = await_at
+        p.await_name_at = name_at
+        return p.js_arrow(s, items, true)?
+    }
+    p.check_expr()?
+    p.pending = was
+    if yield_at != 0 { p.yield_at = yield_at }
+    if await_at != 0 { p.await_at = await_at }
+    if name_at != 0 { p.await_name_at = name_at }
+    let l = p.list(items)
+    p.add(.CallExpression, s, a: callee, b: l)
+}
+
+/// An arrow function from after its `=>`.
+priv fn Parser.js_arrow(mut p: Parser, s: u32, items: Vec<u32>, is_async: bool) -> u32 fails { SyntaxError } {
+    let f = p.enter_function(is_async, false, true)
+    for e in items { p.js_pattern(e, true)? }
+    let params = p.list(items)
+    let flags = if is_async { ASYNC } else { 0 }
+    let body: u32 = 0
+    if p.at(.LBrace) {
+        body = p.js_body(s, 0, params, true)?
+    } else {
+        flags |= EXPR_BODY
+        // acorn-jsx forgets about the `for` around an arrow function.
+        let no_in = p.no_in
+        if p.opts.jsx { p.no_in = false }
+        body = p.js_assign(true)?
+        p.no_in = no_in
+        p.check_params(params, true)?
+    }
+    p.leave_function(f)
+    p.add(.ArrowFunctionExpression, s, b: params, c: body, flags: flags)
+}
+
+/// What `leave_function` puts back.
+@derive(Copy)
+priv struct Outer { cx: Ctx, yield_at: u32, await_at: u32, await_name_at: u32 }
+
+priv fn Parser.enter_function(mut p: Parser, is_async: bool, generator: bool, arrow: bool) -> Outer {
+    let f = Outer { cx: p.cx, yield_at: p.yield_at, await_at: p.await_at, await_name_at: p.await_name_at }
+    p.yield_at = 0
+    p.await_at = 0
+    p.await_name_at = 0
+    p.cx = p.cx.function(is_async, generator, arrow)
+    p.open_scope(FUNCTION_SCOPE)
+    f
+}
+
+priv fn Parser.leave_function(mut p: Parser, f: Outer) {
+    p.close_scope()
+    p.cx = f.cx
+    p.yield_at = f.yield_at
+    p.await_at = f.await_at
+    p.await_name_at = f.await_name_at
+}
+
+priv fn Parser.check_params(mut p: Parser, params: u32, unique: bool) fails { SyntaxError } {
+    for i in 0..p.lists[params.to_u64()] { p.check_lval(p.lists[(params + 1 + i).to_u64()], .Var, unique)? }
+}
+
+/// A function's `{ .. }`, whose directives decide how its parameters are checked. `special` marks
+/// arrows and methods, whose parameters never repeat a name.
+priv fn Parser.js_body(mut p: Parser, s: u32, id: u32, params: u32, special: bool) -> u32 fails { SyntaxError } {
+    let simple = true
+    for i in 0..p.lists[params.to_u64()] { if p.kind(p.lists[(params + 1 + i).to_u64()]) != .Identifier { simple = false } }
+    let strict = p.lx.strict
+    let turns = (!strict || !simple) && p.has_use_strict(p.tok.end)
+    if turns && !simple && !p.opts.es2015 { fail p.raise(s, "Illegal 'use strict' directive in function with non-simple parameter list") }
+    p.lx.strict = strict || turns
+    p.check_params(params, strict || turns || special || !simple)?
+    if p.lx.strict && id != 0 { p.bind_name(id, .Outside, false)? }
+    let no_in = p.no_in
+    p.no_in = false
+    p.cx.labels = p.early.labels.len().to_u32()
+    let bs = p.tok.start
+    p.expect(.LBrace)?
+    let body = p.statements(true)?
+    p.lx.strict = strict
+    p.no_in = no_in
+    p.expect(.RBrace)?
+    let l = p.list(body)
+    p.add(.BlockStatement, bs, a: l)
+}
+
+/// `function` and what follows. A declaration in the body of an `if` or a label is `hanging`: it
+/// declares nothing and can't be a generator. `nameless` allows `export default function () {}`.
+pub fn Parser.js_function(mut p: Parser, s: u32, kind: K, base: u32, hanging: bool, nameless: bool) -> u32 fails { SyntaxError } {
+    p.advance()?
+    let flags = base
+    if p.at(.Star) {
+        if hanging { fail p.unexpected() }
+        p.advance()?
+        flags |= GENERATOR
+    }
+    let decl = kind == .FunctionDeclaration
+    let named = p.at(.Name) && !p.w.is_keyword()
+    let id: u32 = 0
+    if decl && (named || !nameless) {
+        id = p.name()?
+        if !hanging { p.bind_name(id, p.function_bind(flags), false)? }
+    }
+    let f = p.enter_function(flags & ASYNC != 0, flags & GENERATOR != 0, false)
+    if !decl && named { id = p.name()? }
+    p.js_function_rest(s, id, kind, flags, false, f)?
+}
+
+/// Parameters and body, inside the function `f` was saved for.
+priv fn Parser.js_function_rest(mut p: Parser, s: u32, id: u32, kind: K, flags: u32, method: bool, f: Outer) -> u32 fails { SyntaxError } {
+    p.expect(.LParen)?
+    let items = p.binding_list(.RParen)?
+    p.check_defaults()?
+    let params = p.list(items)
+    let body = p.js_body(s, id, params, method)?
+    p.leave_function(f)
+    p.add(kind, s, a: id, b: params, c: body, flags: flags)
+}
+
+/// A method's function; `derived` when it's the constructor of a class with a parent.
+priv fn Parser.js_method(mut p: Parser, flags: u32, derived: bool) -> u32 fails { SyntaxError } {
+    let f = p.enter_function(flags & ASYNC != 0, flags & GENERATOR != 0, false)
+    p.cx.super_member = true
+    p.cx.super_call = derived
+    p.js_function_rest(p.tok.start, 0, .FunctionExpression, flags, true, f)?
+}
+
+/// Checks the number of parameters a getter or setter takes.
+priv fn Parser.check_accessor(p: Parser, f: u32, flags: u32) fails { SyntaxError } {
+    let x = p.nodes[f.to_u64()]
+    let n = p.lists[x.b.to_u64()]
+    if flags & GET != 0 && n != 0 { fail p.raise(x.start, "getter should have no params") }
+    if flags & SET == 0 { return }
+    if n != 1 { fail p.raise(x.start, "setter should have exactly one param") }
+    let only = p.nodes[p.lists[(x.b + 1).to_u64()].to_u64()]
+    if only.kind == .RestElement { fail p.raise(only.start, "Setter cannot use rest params") }
+}
+
+/// A name or destructuring pattern being declared.
+pub fn Parser.js_binding(mut p: Parser) -> u32 fails { SyntaxError } {
+    let s = p.tok.start
+    if p.at(.LBrace) { return p.js_object(true, true)? }
+    if !p.at(.LBrack) { return p.name()? }
+    p.enter()?
+    p.advance()?
+    let l = p.list(p.binding_list(.RBrack)?)
+    p.depth -= 1
+    p.add(.ArrayPattern, s, a: l)
+}
+
+priv fn Parser.rest_binding(mut p: Parser) -> u32 fails { SyntaxError } {
+    let s = p.tok.start
+    p.advance()?
+    let arg = p.js_binding()?
+    if p.at(.Comma) { fail p.fault("Comma is not permitted after the rest element") }
+    p.add(.RestElement, s, a: arg)
+}
+
+/// Bindings with defaults, up to and including `close`.
+priv fn Parser.binding_list(mut p: Parser, close: T) -> Vec<u32> fails { SyntaxError } {
+    let out: Vec<u32> = []
+    while !p.eat(close)? {
+        if out.len() > 0 {
+            p.expect(.Comma)?
+            if p.eat(close)? { break }
+        }
+        if p.at(.Comma) && close == .RBrack {
+            out.push(0)
+        } else if p.at(.Ellipsis) {
+            out.push(p.rest_binding()?)
+            p.expect(close)?
+            break
+        } else {
+            let s = p.tok.start
+            let left = p.js_binding()?
+            out.push(p.binding_default(s, left)?)
+        }
+    }
+    out
+}
+
+priv fn Parser.binding_default(mut p: Parser, s: u32, left: u32) -> u32 fails { SyntaxError } {
+    if !p.eat(.Eq)? { return left }
+    let no_in = p.no_in
+    p.no_in = false
+    let right = p.js_assign(true)?
+    p.no_in = no_in
+    p.add(.AssignmentPattern, s, a: left, b: right)
+}
+
+pub fn Parser.js_object(mut p: Parser, pattern: bool, own: bool) -> u32 fails { SyntaxError } {
+    let s = p.tok.start
+    let no_in = p.no_in
+    p.no_in = false
+    // An expression has been counted by `postfix`.
+    if pattern { p.enter()? }
+    p.advance()?
+    let items: Vec<u32> = []
+    let proto = false
+    while !p.eat(.RBrace)? {
+        if items.len() > 0 {
+            p.expect(.Comma)?
+            if p.eat(.RBrace)? { break }
+        }
+        let n = p.js_property(pattern, own)?
+        items.push(n)
+        let x = p.nodes[n.to_u64()]
+        if x.kind == .Property && !pattern && x.flags & (COMPUTED | METHOD | SHORTHAND | GET | SET) == 0 && p.is_named(x.a, b"__proto__") {
+            let at = p.nodes[x.a.to_u64()].start
+            if proto {
+                if own { fail p.raise(at, "Redefinition of __proto__ property") }
+                if p.pending.proto == NOWHERE { p.pending.proto = at }
+            }
+            proto = true
+        }
+    }
+    if pattern { p.depth -= 1 }
+    p.no_in = no_in
+    let l = p.list(items)
+    p.add(if pattern { .ObjectPattern } else { .ObjectExpression }, s, a: l)
+}
+
+/// A property name, and `COMPUTED` when it's in brackets.
+priv fn Parser.js_key(mut p: Parser) -> (u32, u32) fails { SyntaxError } {
+    if p.at(.Private) { fail p.unexpected() }
+    p.key(false)?
+}
+
+/// Removes the node for a word that turned out not to be a name.
+priv fn Parser.unread(mut p: Parser) { p.nodes.truncate(p.nodes.len() - 1) }
+
+priv fn Parser.js_property(mut p: Parser, pattern: bool, own: bool) -> u32 fails { SyntaxError } {
+    let s = p.tok.start
+    if p.at(.Ellipsis) {
+        if !pattern { return p.js_spread(own)? }
+        p.advance()?
+        let arg = p.name()?
+        if p.at(.Comma) { fail p.fault("Comma is not permitted after the rest element") }
+        return p.add(.RestElement, s, a: arg)
+    }
+    let fn_flags: u32 = if !pattern && p.eat(.Star)? { GENERATOR } else { 0 }
+    let escaped = p.at(.Name) && p.tok.flag
+    let w = p.spelled()
+    let (key, flags) = p.js_key()?
+    if w == .Async && !pattern && !escaped && fn_flags == 0 && !p.tok.nl
+        && p.tok.kind is .Name | .Num | .BigInt | .Str | .LBrack | .Star {
+        p.unread()
+        fn_flags = if p.eat(.Star)? { ASYNC | GENERATOR } else { ASYNC }
+        w = p.spelled()
+        let named = p.js_key()?
+        key = named.0
+        flags = named.1
+    }
+    if fn_flags != 0 && !p.at(.LParen) { fail p.unexpected() }
+    if p.eat(.Colon)? {
+        let v = if pattern {
+            let vs = p.tok.start
+            let left = p.js_binding()?
+            p.binding_default(vs, left)?
+        } else { p.js_assign(own)? }
+        return p.add(.Property, s, a: key, b: v, flags: flags)
+    }
+    if p.at(.LParen) && !pattern {
+        let f = p.js_method(fn_flags, false)?
+        return p.add(.Property, s, a: key, b: f, flags: flags | METHOD)
+    }
+    if (w == .Get || w == .Set) && !pattern && !escaped && !(p.tok.kind is .Comma | .RBrace | .Eq) {
+        p.unread()
+        let named = p.js_key()?
+        key = named.0
+        flags = named.1 | if w == .Get { GET } else { SET }
+        let f = p.js_method(0, false)?
+        p.check_accessor(f, flags)?
+        return p.add(.Property, s, a: key, b: f, flags: flags)
+    }
+    if flags & COMPUTED != 0 || p.kind(key) != .Identifier || p.at(.LParen) { fail p.unexpected() }
+    p.check_unreserved(key, w)?
+    if w == .Await && p.await_name_at == 0 { p.await_name_at = s }
+    // Shorthand: the value is its own node, so a pattern can rename it.
+    let v = p.nodes.len().to_u32()
+    p.nodes.push(p.nodes[key.to_u64()])
+    if pattern {
+        v = p.binding_default(s, v)?
+    } else if p.at(.Eq) && !own {
+        if p.pending.shorthand == NOWHERE { p.pending.shorthand = p.tok.start }
+        v = p.binding_default(s, v)?
+    }
+    p.add(.Property, s, a: key, b: v, flags: flags | SHORTHAND)
+}
+
+/// An expression that starts with a name: the name itself, or an arrow or async function.
+pub fn Parser.js_name_expr(mut p: Parser) -> u32 fails { SyntaxError } {
+    let s = p.tok.start
+    let can_arrow = p.arrow_at == s
+    let is_async = p.w == .Async
+    if p.w.is_keyword() { fail p.unexpected() }
+    let id = p.name()?
+    if p.tok.nl { return id }
+    if is_async && p.w == .Function {
+        p.unread()
+        return p.js_function(s, .FunctionExpression, ASYNC, false, false)?
+    }
+    if !can_arrow { return id }
+    if p.eat(.Arrow)? { return p.js_arrow(s, [id], false)? }
+    if !is_async { return id }
+    if p.at(.LParen) { return p.js_async_call(s, id)? }
+    if !p.at(.Name) || p.w.is_keyword() { return id }
+    p.unread()
+    let param = p.name()?
+    if p.tok.nl || !p.eat(.Arrow)? { fail p.unexpected() }
+    p.js_arrow(s, [param], true)?
+}
+
+/// Whether the current token can start an expression, for the operand `yield` may leave out.
+pub fn Parser.starts_expr(p: Parser) -> bool {
+    match p.tok.kind {
+        .Num | .BigInt | .Str | .Private | .Template | .LBrack | .LBrace | .LParen | .PlusPlus | .MinusMinus | .Bang | .Tilde
+        | .Plus | .Minus | .Slash | .SlashEq | .Lt => true,
+        .Name => !p.w.is_keyword() || p.w is .Function | .This | .Super | .Class | .Null | .True | .False | .New | .Import
+            | .Typeof | .Void | .Delete,
+        _ => false,
+    }
+}
+
+/// `import(..)` or `import.meta`; `callee` when it's what `new` applies to.
+pub fn Parser.js_import_expr(mut p: Parser, callee: bool) -> u32 fails { SyntaxError } {
+    let s = p.tok.start
+    p.advance()?
+    if p.at(.Dot) {
+        let meta = p.leaf(.Identifier, s)
+        p.advance()?
+        let escaped = p.tok.flag
+        let prop = p.word_name()?
+        if !p.is_named(prop, b"meta") {
+            fail p.raise(p.nodes[prop.to_u64()].start, "The only valid meta property for import is 'import.meta'")
+        }
+        if escaped { fail p.raise(s, "'import.meta' must not contain escaped characters") }
+        if !p.opts.module { fail p.raise(s, "Cannot use 'import.meta' outside a module") }
+        return p.add(.MetaProperty, s, a: meta, b: prop)
+    }
+    // acorn-jsx forgets about the `new` too.
+    if callee && !p.opts.jsx || !p.at(.LParen) { fail p.unexpected() }
+    let no_in = p.no_in
+    p.no_in = false
+    p.advance()?
+    let src = p.js_assign(true)?
+    let opts: u32 = 0
+    if !p.at(.RParen) {
+        p.expect(.Comma)?
+        if !p.at(.RParen) {
+            opts = p.js_assign(true)?
+            if !p.at(.RParen) { p.expect(.Comma)? }
+        }
+    }
+    p.expect(.RParen)?
+    p.no_in = no_in
+    p.add(.ImportExpression, s, a: src, b: opts)
+}
+
+/// Whether `let` starts a declaration here: acorn's `isLet`. In the body of an `if` or a loop only
+/// `let [` does, which is then an error.
+pub fn Parser.is_let(mut p: Parser, nested: bool) -> bool fails { SyntaxError } {
+    if p.w != .Let { return false }
+    let c = peek(p.src, p.peek()?.0.start.to_u64())
+    if c == '[' || c == '\\' { return true }
+    if nested { return false }
+    let (t, w) = p.peek()?
+    t.kind == .LBrace || t.kind == .Name && w != .In && w != .Instanceof
+}
+
+pub fn Parser.is_async_function(mut p: Parser) -> bool fails { SyntaxError } {
+    if p.w != .Async { return false }
+    let (t, w) = p.peek()?
+    w == .Function && !t.nl
+}
+
+/// The flags of a `using` or `await using` declaration starting here, or 0.
+pub fn Parser.using_kind(mut p: Parser, in_for: bool) -> u32 fails { SyntaxError } {
+    if p.w != .Using && p.w != .Await { return 0 }
+    let (t, w) = p.peek()?
+    let is_await = p.w == .Await
+    if is_await {
+        if w != .Using || t.nl { return 0 }
+        let after = p.peek_from(t.end)?
+        t = after.0
+        w = after.1
+    }
+    if t.kind != .Name || t.nl || w == .In || w == .Instanceof { return 0 }
+    // `for (using of of)` loops over `of`; `for (using of = x;;)` declares it.
+    if in_for && !is_await && w == .Of && p.peek_from(t.end)?.0.kind != .Eq { return 0 }
+    if is_await { USING | ASYNC } else { USING }
+}
+
+pub fn Parser.js_for(mut p: Parser) -> u32 fails { SyntaxError } {
+    let s = p.tok.start
+    p.advance()?
+    let await_tok: Option<Tok> = .None
+    if p.cx.can_await && p.w == .Await {
+        await_tok = .Some(p.tok)
+        p.advance()?
+    }
+    p.push_target(.Loop)
+    p.open_scope(0)
+    p.expect(.LParen)?
+    if p.at(.Semi) {
+        if await_tok is .Some(t) { fail p.unexpected_token(t) }
+        return p.for_rest(s, 0)?
+    }
+    let kind: Option<u32> = if p.w == .Var { .Some(0) } else if p.w == .Const { .Some(CONST) } else if p.is_let(false)? { .Some(LET) }
+        else { match p.using_kind(true)? { 0 => .None, k => .Some(k) } }
+    if kind is .Some(k) && k & ASYNC != 0 && !p.cx.can_await { fail p.raise(p.peek()?.0.start, "Await using cannot appear outside of async function") }
+    if kind is .Some(k) {
+        p.no_in = true
+        let init = p.variables(k)?
+        p.no_in = false
+        let x = p.nodes[init.to_u64()]
+        if (p.w == .In || p.w == .Of) && p.lists[x.a.to_u64()] == 1 {
+            let d = p.nodes[p.lists[(x.a + 1).to_u64()].to_u64()]
+            let of = p.w == .Of
+            if !of && k & USING != 0 && d.b == 0 { fail p.fault("Using declaration is not allowed in for-in loops") }
+            if !of && await_tok is .Some(t) { fail p.unexpected_token(t) }
+            p.advance()?
+            if d.b != 0 && (of || p.lx.strict || k != 0 || p.kind(d.a) != .Identifier) {
+                fail p.raise(x.start, if of { "for-of loop variable declaration may not have an initializer" } else { "for-in loop variable declaration may not have an initializer" })
+            }
+            return p.for_in(s, init, of, await_tok is .Some(_))?
+        }
+        if await_tok is .Some(t) { fail p.unexpected_token(t) }
+        return p.for_rest(s, init)?
+    }
+    let (starts_let, starts_async, from) = (p.w == .Let, p.w == .Async, p.tok.start)
+    let was = p.pending
+    p.pending = Pending {}
+    p.no_in = true
+    let init: u32 = 0
+    if await_tok is .Some(_) {
+        p.arrow_at = NOWHERE
+        p.maybe_pattern = true
+        init = p.postfix()?
+    } else {
+        init = p.js_expr(false)?
+    }
+    p.no_in = false
+    if p.w == .In || p.w == .Of {
+        let of = p.w == .Of
+        let x = p.nodes[init.to_u64()]
+        if await_tok is .Some(t) {
+            if !of { fail p.unexpected_token(t) }
+        } else if of && starts_async && x.kind == .Identifier && x.start == from {
+            fail p.unexpected()
+        }
+        if starts_let && of { fail p.raise(x.start, "The left-hand side of a for-of loop may not start with 'let'.") }
+        p.to_target(init)?
+        p.check_lval(init, .Assign, false)?
+        p.pending = was
+        p.advance()?
+        return p.for_in(s, init, of, await_tok is .Some(_))?
+    }
+    p.check_expr()?
+    p.pending = was
+    if await_tok is .Some(t) { fail p.unexpected_token(t) }
+    p.for_rest(s, init)?
+}
+
+/// The rest of a `for (;;)` loop, from its first `;`.
+priv fn Parser.for_rest(mut p: Parser, s: u32, init: u32) -> u32 fails { SyntaxError } {
+    p.expect(.Semi)?
+    let cond: u32 = if p.at(.Semi) { 0 } else { p.js_expr(true)? }
+    p.expect(.Semi)?
+    let step: u32 = if p.at(.RParen) { 0 } else { p.js_expr(true)? }
+    p.expect(.RParen)?
+    let body = p.statement(.Nested)?
+    p.close_scope()
+    p.pop_label()
+    p.add(.ForStatement, s, a: init, b: cond, c: step, d: body)
+}
+
+/// The rest of a `for`-`in` or `for`-`of` loop, from what it loops over.
+priv fn Parser.for_in(mut p: Parser, s: u32, init: u32, of: bool, is_await: bool) -> u32 fails { SyntaxError } {
+    let right = if of { p.js_assign(true)? } else { p.js_expr(true)? }
+    p.expect(.RParen)?
+    let body = p.statement(.Nested)?
+    p.close_scope()
+    p.pop_label()
+    p.add(if of { .ForOfStatement } else { .ForInStatement }, s, a: init, b: right, c: body, flags: if is_await { ASYNC } else { 0 })
+}
+
+/// `nameless` allows `export default class {}`.
+pub fn Parser.js_class(mut p: Parser, s: u32, decl: bool, nameless: bool) -> u32 fails { SyntaxError } {
+    p.advance()?
+    let (strict, no_in) = (p.lx.strict, p.no_in)
+    p.lx.strict = true
+    let id: u32 = 0
+    if p.at(.Name) && !p.w.is_keyword() {
+        id = p.name()?
+        p.bind_name(id, if decl { .Lexical } else { .Outside }, false)?
+    } else if decl && !nameless {
+        fail p.unexpected()
+    }
+    let sup: u32 = 0
+    if p.eat_word(.Extends)? {
+        p.no_in = false
+        p.maybe_pattern = false
+        sup = p.postfix()?
+    }
+    p.no_in = false
+    p.open_class()
+    let bs = p.tok.start
+    p.expect(.LBrace)?
+    let members: Vec<u32> = []
+    let ctor = false
+    while !p.at(.RBrace) {
+        if p.eat(.Semi)? { continue }
+        let n = p.js_member(sup != 0)?
+        members.push(n)
+        let x = p.nodes[n.to_u64()]
+        if x.flags & CTOR != 0 {
+            if ctor { fail p.raise(x.start, "Duplicate constructor in the same class") }
+            ctor = true
+        } else if x.kind != .StaticBlock && p.kind(x.a) == .PrivateIdentifier && x.flags & COMPUTED == 0 {
+            p.declare_private(x.a, x.flags)?
+        }
+    }
+    p.lx.strict = strict
+    p.no_in = no_in
+    p.advance()?
+    let l = p.list(members)
+    let body = p.add(.ClassBody, bs, a: l)
+    p.close_class()?
+    p.add(if decl { .ClassDeclaration } else { .ClassExpression }, s, a: id, b: sup, c: body)
+}
+
+/// Whether the current token can name a class member.
+priv fn Parser.starts_member(p: Parser) -> bool { p.tok.kind is .Name | .Private | .Num | .BigInt | .Str | .LBrack }
+
+/// A class member. Words such as `static` and `get` are modifiers only when a member's name follows.
+priv fn Parser.js_member(mut p: Parser, derived: bool) -> u32 fails { SyntaxError } {
+    let s = p.tok.start
+    let flags: u32 = 0
+    let fn_flags: u32 = 0
+    // The word that was itself the member's name.
+    let word: Option<Tok> = .None
+    if p.w == .Static {
+        let t = p.tok
+        p.advance()?
+        if p.at(.LBrace) { return p.js_static_block(s)? }
+        if p.starts_member() || p.at(.Star) { flags = STATIC } else { word = .Some(t) }
+    }
+    if p.w == .Async && word is .None {
+        let t = p.tok
+        p.advance()?
+        if (p.starts_member() || p.at(.Star)) && !p.tok.nl { fn_flags = ASYNC } else { word = .Some(t) }
+    }
+    if word is .None && p.eat(.Star)? { fn_flags |= GENERATOR }
+    if (p.w == .Get || p.w == .Set) && word is .None && fn_flags == 0 {
+        let (t, w) = (p.tok, p.w)
+        p.advance()?
+        if p.starts_member() { flags |= if w == .Get { GET } else { SET } } else { word = .Some(t) }
+    }
+    let key: u32 = 0
+    if word is .Some(t) {
+        key = p.nodes.len().to_u32()
+        p.nodes.push(Node { kind: .Identifier, start: t.start, end: t.end })
+    } else if p.at(.Private) {
+        if std.bytes.eq(name_value(p.src[(p.tok.start + 1).to_u64()..p.tok.end.to_u64()]), b"constructor") {
+            fail p.fault("Classes can't have an element named '#constructor'")
+        }
+        let ps = p.tok.start
+        p.advance()?
+        key = p.leaf(.PrivateIdentifier, ps)
+    } else {
+        let (k, computed) = p.js_key()?
+        key = k
+        flags |= computed
+    }
+    let ks = p.nodes[key.to_u64()].start
+    let ctor = flags & COMPUTED == 0 && p.is_named(key, b"constructor")
+    let prototype = flags & (COMPUTED | STATIC) == STATIC && p.is_named(key, b"prototype")
+    if p.at(.LParen) || fn_flags != 0 || flags & (GET | SET) != 0 {
+        ctor = ctor && flags & STATIC == 0
+        if ctor {
+            if flags & (GET | SET) != 0 { fail p.raise(ks, "Constructor can't have get/set modifier") }
+            if fn_flags & GENERATOR != 0 { fail p.raise(ks, "Constructor can't be a generator") }
+            if fn_flags & ASYNC != 0 { fail p.raise(ks, "Constructor can't be an async method") }
+        } else if prototype {
+            fail p.raise(ks, "Classes may not have a static property named prototype")
+        }
+        if ctor { flags |= CTOR } else if flags & (GET | SET) == 0 { flags |= METHOD }
+        let f = p.js_method(fn_flags, ctor && derived)?
+        p.check_accessor(f, flags)?
+        return p.add(.MethodDefinition, s, a: key, b: f, flags: flags)
+    }
+    if ctor { fail p.raise(ks, "Classes can't have a field named 'constructor'") }
+    if prototype { fail p.raise(ks, "Classes can't have a static field named 'prototype'") }
+    let v: u32 = 0
+    if p.eat(.Eq)? {
+        let cx = p.cx
+        p.cx = Ctx { field_init: true, super_member: true, new_target: true, labels: cx.labels }
+        v = p.js_assign(true)?
+        p.cx = cx
+    }
+    p.semicolon()?
+    p.add(.PropertyDefinition, s, a: key, b: v, flags: flags)
+}
+
+priv fn Parser.js_static_block(mut p: Parser, s: u32) -> u32 fails { SyntaxError } {
+    p.advance()?
+    let cx = p.cx
+    p.cx = Ctx { static_block: true, super_member: true, new_target: true, labels: p.early.labels.len().to_u32() }
+    p.open_static_scope()
+    let body = p.statements(false)?
+    p.expect(.RBrace)?
+    p.close_scope()
+    p.cx = cx
+    let l = p.list(body)
+    p.add(.StaticBlock, s, a: l)
+}
+
+/// `with { type: "json" }` after a module's source.
+pub fn Parser.js_attributes(mut p: Parser) -> u32 fails { SyntaxError } {
+    if !p.eat_word(.With)? { return 0 }
+    p.expect(.LBrace)?
+    let out: Vec<u32> = []
+    while !p.eat(.RBrace)? {
+        if out.len() > 0 {
+            p.expect(.Comma)?
+            if p.eat(.RBrace)? { break }
+        }
+        let s = p.tok.start
+        let k = if p.at(.Str) { p.string()? } else { p.word_name()? }
+        p.expect(.Colon)?
+        if !p.at(.Str) { fail p.unexpected() }
+        let v = p.string()?
+        let name = name_value(p.text(k))
+        for x in out {
+            if std.bytes.eq(name_value(p.text(p.nodes[x.to_u64()].a)), name) { fail p.raise(s, "Duplicate attribute key '${show(name)}'") }
+        }
+        out.push(p.add(.ImportAttribute, s, a: k, b: v))
+    }
+    p.list(out)
+}
+
+/// The names in `{ a, b as c }` of an import (`import`) or export.
+pub fn Parser.js_specifiers(mut p: Parser, import: bool) -> u32 fails { SyntaxError } {
+    p.expect(.LBrace)?
+    let out: Vec<u32> = []
+    while !p.eat(.RBrace)? {
+        if out.len() > 0 {
+            p.expect(.Comma)?
+            if p.eat(.RBrace)? { break }
+        }
+        let s = p.tok.start
+        let w = p.spelled()
+        let first = p.js_module_name()?
+        let second: u32 = 0
+        if p.eat_word(.As)? {
+            second = if import { p.name()? } else { p.js_module_name()? }
+        } else {
+            if import { p.check_unreserved(first, w)? }
+            second = p.nodes.len().to_u32()
+            p.nodes.push(p.nodes[first.to_u64()])
+        }
+        if import {
+            p.check_simple(second, .Lexical)?
+        } else {
+            let x = p.nodes[second.to_u64()]
+            p.add_export(x.start, x.end, x.start)?
+        }
+        out.push(p.add(if import { .ImportSpecifier } else { .ExportSpecifier }, s, a: first, b: second))
+    }
+    p.list(out)
+}
+
+/// A name in an import or export list: any word, or a string without lone surrogates.
+pub fn Parser.js_module_name(mut p: Parser) -> u32 fails { SyntaxError } {
+    if !p.at(.Str) { return p.word_name()? }
+    let n = p.string()?
+    let v = name_value(p.text(n))
+    // `cook` keeps a lone surrogate as the three bytes from 0xED 0xA0 up.
+    for i in 1..v.len() {
+        if v[i - 1] == 0xED && v[i] >= 0xA0 { fail p.raise(p.nodes[n.to_u64()].start, "An export name cannot include a lone surrogate.") }
+    }
+    n
+}
+
+pub fn Parser.js_import(mut p: Parser) -> u32 fails { SyntaxError } {
+    let s = p.tok.start
+    p.advance()?
+    let specs: Vec<u32> = []
+    let bare = p.at(.Str)
+    if !bare {
+        let more = true
+        if p.at(.Name) && !p.w.is_keyword() {
+            let ds = p.tok.start
+            let id = p.name()?
+            p.check_simple(id, .Lexical)?
+            specs.push(p.add(.ImportDefaultSpecifier, ds, a: id))
+            more = p.eat(.Comma)?
+        }
+        if more && p.at(.Star) {
+            let ns = p.tok.start
+            p.advance()?
+            p.expect_word(.As)?
+            let id = p.name()?
+            p.check_simple(id, .Lexical)?
+            specs.push(p.add(.ImportNamespaceSpecifier, ns, a: id))
+        } else if more {
+            let named = p.js_specifiers(true)?
+            for i in 0..p.lists[named.to_u64()] { specs.push(p.lists[(named + 1 + i).to_u64()]) }
+        }
+        p.expect_word(.From)?
+        if !p.at(.Str) { fail p.unexpected() }
+    }
+    let src = p.string()?
+    let at = p.js_attributes()?
+    p.semicolon()?
+    let l = p.list(specs)
+    p.add(.ImportDeclaration, s, a: l, b: src, c: at)
+}
+
+pub fn Parser.js_export(mut p: Parser) -> u32 fails { SyntaxError } {
+    let es = p.tok.start
+    p.advance()?
+    if p.eat(.Star)? {
+        let name: u32 = 0
+        if p.eat_word(.As)? {
+            name = p.js_module_name()?
+            let x = p.nodes[name.to_u64()]
+            p.add_export(x.start, x.end, x.start)?
+        }
+        p.expect_word(.From)?
+        if !p.at(.Str) { fail p.unexpected() }
+        let src = p.string()?
+        let at = p.js_attributes()?
+        p.semicolon()?
+        return p.add(.ExportAllDeclaration, es, a: name, b: src, c: at)
+    }
+    if p.w == .Default {
+        let t = p.tok
+        p.advance()?
+        p.add_export(t.start, t.end, t.start)?
+        let ds = p.tok.start
+        let d: u32 = 0
+        if p.w == .Function {
+            d = p.js_function(ds, .FunctionDeclaration, 0, false, true)?
+        } else if p.w == .Class {
+            d = p.js_class(ds, true, true)?
+        } else if p.is_async_function()? {
+            p.advance()?
+            d = p.js_function(ds, .FunctionDeclaration, ASYNC, false, true)?
+        } else {
+            d = p.js_assign(true)?
+            p.semicolon()?
+        }
+        return p.add(.ExportDefaultDeclaration, es, a: d)
+    }
+    if p.w is .Var | .Const | .Class | .Function || p.is_let(false)? || p.is_async_function()? {
+        let d = p.statement(.Plain)?
+        let x = p.nodes[d.to_u64()]
+        if x.kind == .VariableDeclaration {
+            for i in 0..p.lists[x.a.to_u64()] { p.export_pattern(p.nodes[p.lists[(x.a + 1 + i).to_u64()].to_u64()].a)? }
+        } else {
+            p.export_pattern(x.a)?
+        }
+        return p.add(.ExportNamedDeclaration, es, a: d)
+    }
+    let specs = p.js_specifiers(false)?
+    let src: u32 = 0
+    let at: u32 = 0
+    if p.eat_word(.From)? {
+        if !p.at(.Str) { fail p.unexpected() }
+        src = p.string()?
+        at = p.js_attributes()?
+    } else {
+        for i in 0..p.lists[specs.to_u64()] {
+            let name = p.nodes[p.lists[(specs + 1 + i).to_u64()].to_u64()].a
+            let x = p.nodes[name.to_u64()]
+            if x.kind == .StringLit { fail p.raise(x.start, "A string literal cannot be used as an exported binding without `from`.") }
+            p.check_unreserved(name, word(decode_name(p.text(name))))?
+            p.use_export(name)
+        }
+    }
+    p.semicolon()?
+    p.add(.ExportNamedDeclaration, es, b: specs, c: src, d: at)
+}

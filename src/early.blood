@@ -1,0 +1,551 @@
+/// The state espree's parser keeps to reject programs that only look right: scopes, labels, private
+/// names, and errors that a pattern would excuse. Everything here follows acorn, order included,
+/// because the first error is the one reported. TypeScript's parser reports next to none of these,
+/// so for TypeScript the checks do nothing.
+namespace bloodlint
+
+pub const NOWHERE: u32 = 0xFFFFFFFF
+
+/// What the functions and classes around the current token allow.
+@derive(Copy)
+pub struct Ctx {
+    /// `await` is an operator here.
+    pub can_await: bool = false
+    /// Directly in an async function or a generator, where `await` or `yield` can't be a name.
+    pub in_async: bool = false
+    pub in_generator: bool = false
+    pub can_return: bool = false
+    /// Directly in a class's static block.
+    pub static_block: bool = false
+    /// In a class field's initializer, outside any function with its own `arguments`.
+    pub field_init: bool = false
+    pub super_member: bool = false
+    pub super_call: bool = false
+    pub new_target: bool = false
+    /// Labels before this index belong to an outer function.
+    pub labels: u32 = 0
+}
+
+/// Offsets of errors in an expression that won't matter if it turns out to be a pattern, or that will.
+@derive(Copy)
+pub struct Pending {
+    /// The `=` in `{ a = 1 }`.
+    pub shorthand: u32 = NOWHERE
+    /// A second `__proto__` key.
+    pub proto: u32 = NOWHERE
+    /// A comma after `...rest`.
+    pub trailing: u32 = NOWHERE
+    /// Parentheses around something that can't be assigned to, and around anything.
+    pub paren_assign: u32 = NOWHERE
+    pub paren_bind: u32 = NOWHERE
+}
+
+pub fn Pending.bad_expr(x: Pending) -> bool { x.shorthand != NOWHERE || x.proto != NOWHERE }
+
+/// How a name is bound: acorn's `BIND_*`. `Assign` declares nothing, and neither does `Outside`, the
+/// name of a function whose own body turned strict.
+@derive(Copy, Eq)
+pub enum Binding { Assign, Var, Lexical, Function, Catch, Outside }
+
+/// A span of source that spells a name, a string standing for one, or an identifier with escapes.
+@derive(Copy)
+priv struct Name { start: u32, end: u32, hash: u32, prev: u32, kind: u32 }
+
+/// Names in the order they were added, found by hash, newest first.
+pub struct Names { items: Vec<Name>, heads: Vec<u32> }
+
+/// What the entries of `lexicals` are.
+priv const LEXICAL: u32 = 0
+priv const FUNCTION: u32 = 1
+/// A function where functions behave as `var` does.
+priv const VAR_FUNCTION: u32 = 2
+priv const CATCH_PARAM: u32 = 3
+
+priv const VAR_SCOPE: u32 = 1
+pub const FUNCTION_SCOPE: u32 = 3
+priv const FUNCTIONS_ARE_VARS: u32 = 2
+pub const SWITCH_SCOPE: u32 = 4
+/// The top of a script, where `using` isn't allowed.
+priv const SCRIPT_SCOPE: u32 = 8
+
+@derive(Copy)
+priv struct DeclScope { flags: u32, lexicals: u64, vars: u64 }
+
+@derive(Copy, Eq)
+pub enum L { Plain, Loop, Switch }
+
+/// A label, or with an empty span the target a loop or `switch` is for a bare `break`.
+@derive(Copy)
+priv struct Label { start: u32, end: u32, kind: L, statement: u32 }
+
+@derive(Copy)
+priv struct Span { start: u32, end: u32 }
+
+@derive(Copy)
+priv struct ClassNames { declared: u64, used: u64 }
+
+pub struct Early {
+    scopes: Vec<DeclScope>
+    lexicals: Names
+    vars: Names
+    pub labels: Vec<Label>
+    pub classes: Vec<ClassNames>
+    privates: Names
+    private_uses: Vec<Span>
+    exports: Names
+    /// Local names in `export { .. }`, which have to be declared by the end of the module.
+    export_locals: Vec<Span>
+}
+
+pub fn Names.new() -> Names { Names { items: [], heads: [] } }
+
+pub fn Early.new() -> Early {
+    Early {
+        scopes: [], lexicals: Names.new(), vars: Names.new(), labels: [], classes: [], privates: Names.new(),
+        private_uses: [], exports: Names.new(), export_locals: [],
+    }
+}
+
+/// Whether the text spells its name directly, without quotes or escapes.
+priv fn is_plain(raw: [u8]) -> bool {
+    for c in raw { if c == '\\' || c == '"' || c == '\'' { return false } }
+    true
+}
+
+/// The name a span of source stands for.
+pub fn name_value(raw: [u8]) -> Vec<u8> {
+    if raw.len() >= 2 && (raw[0] == '"' || raw[0] == '\'') { cook(raw[1..raw.len() - 1], false) ?? [] } else { decode_name(raw) }
+}
+
+priv fn hash_bytes(raw: [u8]) -> u32 {
+    let h: u32 = 0x811C9DC5
+    for c in raw { h = (h ^ c.to_u32()).wrapping_mul(0x01000193) }
+    h ^ h >> 15
+}
+
+priv fn hash_name(raw: [u8]) -> u32 { if is_plain(raw) { hash_bytes(raw) } else { hash_bytes(name_value(raw)) } }
+
+priv fn same_value(a: [u8], b: [u8]) -> bool {
+    std.bytes.eq(a, b) || (!is_plain(a) || !is_plain(b)) && std.bytes.eq(name_value(a), name_value(b))
+}
+
+priv fn cut_span(src: [u8], start: u32, end: u32) -> [u8] { src[start.to_u64()..end.to_u64()] }
+
+priv fn Names.link(mut t: Names, i: u64) {
+    let slot = (t.items[i].hash & (t.heads.len() - 1).to_u32()).to_u64()
+    t.items[i].prev = t.heads[slot]
+    t.heads[slot] = i.to_u32() + 1
+}
+
+priv fn Names.push(mut t: Names, start: u32, end: u32, hash: u32, kind: u32) {
+    t.items.push(Name { start, end, hash, prev: 0, kind })
+    let n = t.items.len()
+    if n <= t.heads.len() {
+        t.link(n - 1)
+        return
+    }
+    let size = std.num.max<u64>(t.heads.len() * 4, 64)
+    t.heads.clear()
+    for _ in 0..size { t.heads.push(0) }
+    for i in 0..n { t.link(i) }
+}
+
+/// One more than the index of the newest entry with this name at or before `from`, itself such a
+/// number, or 0.
+priv fn Names.match_from(t: Names, src: [u8], start: u32, end: u32, hash: u32, from: u32) -> u32 {
+    let i = from
+    while i != 0 {
+        let x = t.items[(i - 1).to_u64()]
+        if x.hash == hash && same_value(cut_span(src, start, end), cut_span(src, x.start, x.end)) { break }
+        i = x.prev
+    }
+    i
+}
+
+priv fn Names.find(t: Names, src: [u8], start: u32, end: u32, hash: u32) -> u32 {
+    if t.items.len() == 0 { return 0 }
+    t.match_from(src, start, end, hash, t.heads[(hash & (t.heads.len() - 1).to_u32()).to_u64()])
+}
+
+/// Forgets every entry from index `len` on.
+priv fn Names.cut(mut t: Names, len: u64) {
+    while t.items.len() > len {
+        let x = t.items[t.items.len() - 1]
+        t.heads[(x.hash & (t.heads.len() - 1).to_u32()).to_u64()] = x.prev
+        t.items.truncate(t.items.len() - 1)
+    }
+}
+
+pub fn Parser.raise(p: Parser, at: u32, msg: str) -> SyntaxError { SyntaxError { at, msg: msg.clone() } }
+
+/// The error for a token the grammar has no place for, worded as espree does.
+pub fn Parser.unexpected(p: Parser) -> SyntaxError { p.unexpected_token(p.tok) }
+
+pub fn Parser.unexpected_token(p: Parser, t: Tok) -> SyntaxError {
+    if p.opts.ts || t.kind == .Eof { return p.raise(t.start, "Unexpected token") }
+    let regex: u64 = 0
+    if (t.kind == .Slash || t.kind == .SlashEq) && p.toks.len() > 0 && !p.toks[p.toks.len() - 1].kind.ends_value() {
+        // After the `<` of a tag, `/` closes one.
+        if !p.opts.jsx || p.toks[p.toks.len() - 1].kind != .Lt { regex = try { regex_end(p.src, t.start.to_u64(), false)? } catch { e => { return e } } }
+    }
+    let end = if regex > 0 { regex.to_u32() } else if t.kind == .Template { t.start + 1 } else { std.num.min<u32>(t.end, p.src.len().to_u32()) }
+    p.raise(t.start, "Unexpected token ${show(cut_span(p.src, t.start, end))}")
+}
+
+/// Whether the node is an uncomputed key, or name, that says `text`.
+pub fn Parser.is_named(p: Parser, n: u32, text: [u8]) -> bool {
+    let x = p.nodes[n.to_u64()]
+    if x.kind != .Identifier && x.kind != .StringLit { return false }
+    let raw = p.text(n)
+    if x.kind == .Identifier && x.flags & ESCAPED == 0 { std.bytes.eq(raw, text) } else { std.bytes.eq(name_value(raw), text) }
+}
+
+/// The word the current token spells once its escapes are read.
+pub fn Parser.spelled(p: Parser) -> W {
+    if p.tok.kind == .Name && p.tok.flag { word(decode_name(cut_span(p.src, p.tok.start, p.tok.end))) } else { p.w }
+}
+
+/// Rejects a word that can't be an identifier here: acorn's `checkUnreserved`.
+pub fn Parser.check_unreserved(p: Parser, n: u32, w: W) fails { SyntaxError } {
+    if w == .None { return }
+    let at = p.nodes[n.to_u64()].start
+    if w == .Yield && p.cx.in_generator { fail p.raise(at, "Cannot use 'yield' as identifier inside a generator") }
+    if w == .Await && p.cx.in_async { fail p.raise(at, "Cannot use 'await' as identifier inside an async function") }
+    let arguments = w == .Arguments && !(at == p.statement_at && p.at(.Colon))
+    if arguments && p.cx.field_init { fail p.raise(at, "Cannot use 'arguments' in class field initializer") }
+    let name = show(decode_name(p.text(n)))
+    if p.cx.static_block && (arguments || w == .Await) { fail p.raise(at, "Cannot use $name in class static initialization block") }
+    if w.is_keyword() { fail p.raise(at, "Unexpected keyword '$name'") }
+    if w == .Await && p.opts.module { fail p.raise(at, "Cannot use keyword 'await' outside an async function") }
+    if w == .Enum || p.lx.strict && w.is_strict_reserved() { fail p.raise(at, "The keyword '$name' is reserved") }
+}
+
+/// Raises the errors that only a pattern would have excused.
+pub fn Parser.check_expr(p: Parser) fails { SyntaxError } {
+    let x = p.pending
+    if x.shorthand != NOWHERE { fail p.raise(x.shorthand, "Shorthand property assignments are valid only in destructuring patterns") }
+    if x.proto != NOWHERE { fail p.raise(x.proto, "Redefinition of __proto__ property") }
+}
+
+/// Raises the errors that only matter in a pattern; `binding` for one that declares names.
+pub fn Parser.check_pattern(p: Parser, binding: bool) fails { SyntaxError } {
+    let x = p.pending
+    if x.trailing != NOWHERE { fail p.raise(x.trailing, "Comma is not permitted after the rest element") }
+    if binding && x.paren_bind != NOWHERE { fail p.raise(x.paren_bind, "Parenthesized pattern") }
+    if !binding && x.paren_assign != NOWHERE { fail p.raise(x.paren_assign, "Assigning to rvalue") }
+}
+
+pub fn Parser.check_defaults(p: Parser) fails { SyntaxError } {
+    if p.yield_at != 0 && (p.await_at == 0 || p.yield_at < p.await_at) { fail p.raise(p.yield_at, "Yield expression cannot be a default value") }
+    if p.await_at != 0 { fail p.raise(p.await_at, "Await expression cannot be a default value") }
+}
+
+/// Checks something assigned to or bound: acorn's `checkLValPattern`. With `params`, a name that an
+/// earlier parameter took is an error.
+pub fn Parser.check_lval(mut p: Parser, n: u32, how: Binding, params: bool) fails { SyntaxError } {
+    if n == 0 || p.opts.ts { return }
+    let x = p.nodes[n.to_u64()]
+    match x.kind {
+        .Identifier => p.bind_name(n, how, params)?,
+        .ObjectPattern | .ArrayPattern if x.a != 0 => {
+            for i in 0..p.lists[x.a.to_u64()] { p.check_lval(p.lists[(x.a + 1 + i).to_u64()], how, params)? }
+        }
+        .ObjectPattern | .ArrayPattern => (),
+        .Property => p.check_lval(x.b, how, params)?,
+        .AssignmentPattern | .RestElement => p.check_lval(x.a, how, params)?,
+        _ => p.check_simple(n, how)?,
+    }
+}
+
+/// Checks a target that can't be a pattern, as in `x++` or `x += 1`.
+pub fn Parser.check_simple(mut p: Parser, n: u32, how: Binding) fails { SyntaxError } {
+    let x = p.nodes[n.to_u64()]
+    match x.kind {
+        .Identifier => p.bind_name(n, how, false)?,
+        .ChainExpression => fail p.raise(x.start, "Optional chaining cannot appear in left-hand side"),
+        .MemberExpression => if how != .Assign { fail p.raise(x.start, "Binding member expression") },
+        _ => fail p.raise(x.start, if how == .Assign { "Assigning to rvalue" } else { "Binding rvalue" }),
+    }
+}
+
+pub fn Parser.bind_name(mut p: Parser, n: u32, how: Binding, params: bool) fails { SyntaxError } {
+    if p.opts.ts || how == .Assign && !p.lx.strict { return }
+    let x = p.nodes[n.to_u64()]
+    let raw = cut_span(p.src, x.start, x.end)
+    let w = if x.flags & ESCAPED != 0 { word(decode_name(raw)) } else { word(raw) }
+    if p.lx.strict && (w is .Eval | .Arguments || w.is_strict_reserved()) {
+        fail p.name_error(n, if how == .Assign { "Assigning to " } else { "Binding " }, " in strict mode")
+    }
+    if how == .Assign || how == .Outside { return }
+    if w == .Let && how == .Lexical { fail p.raise(x.start, "let is disallowed as a lexically bound name") }
+    let hash = if x.flags & ESCAPED != 0 { hash_name(raw) } else { hash_bytes(raw) }
+    let top = p.early.scopes[p.early.scopes.len() - 1]
+    let var_here = p.early.vars.find(p.src, x.start, x.end, hash).to_u64() > top.vars
+    if params && var_here { fail p.raise(x.start, "Argument name clash") }
+    let lexical = p.early.lexicals.find(p.src, x.start, x.end, hash)
+    let taken = false
+    if how == .Var {
+        // Every scope out to the function's own is in the way, whether or not it holds statements.
+        let i = p.early.scopes.len() - 1
+        while p.early.scopes[i].flags & VAR_SCOPE == 0 { i -= 1 }
+        let from = p.early.scopes[i].lexicals
+        while !taken && lexical.to_u64() > from {
+            let e = p.early.lexicals.items[(lexical - 1).to_u64()]
+            taken = e.kind == LEXICAL || e.kind == FUNCTION
+            lexical = p.early.lexicals.match_from(p.src, x.start, x.end, hash, e.prev)
+        }
+        if !var_here { p.early.vars.push(x.start, x.end, hash, 0) }
+    } else {
+        let here = lexical.to_u64() > top.lexicals
+        let as_var = top.flags & FUNCTIONS_ARE_VARS != 0
+        if how == .Function {
+            // Functions may repeat, and at a function's top level they may also repeat a `var`.
+            while !taken && lexical.to_u64() > top.lexicals {
+                let e = p.early.lexicals.items[(lexical - 1).to_u64()]
+                taken = e.kind == LEXICAL || e.kind == CATCH_PARAM
+                lexical = p.early.lexicals.match_from(p.src, x.start, x.end, hash, e.prev)
+            }
+            taken = taken || !as_var && var_here
+        } else if how == .Lexical {
+            taken = here || var_here
+        }
+        let kind = if how == .Lexical { LEXICAL } else if how == .Catch { CATCH_PARAM } else if as_var { VAR_FUNCTION } else { FUNCTION }
+        p.early.lexicals.push(x.start, x.end, hash, kind)
+    }
+    if taken { fail p.name_error(n, "Identifier '", "' has already been declared") }
+}
+
+/// An error about the identifier `n`, with its name between the two texts.
+priv fn Parser.name_error(p: Parser, n: u32, before: str, after: str) -> SyntaxError {
+    p.raise(p.nodes[n.to_u64()].start, "$before${show(decode_name(p.text(n)))}$after")
+}
+
+/// How a function declaration binds its name.
+pub fn Parser.function_bind(p: Parser, flags: u32) -> Binding {
+    if p.opts.ts || !p.lx.strict && flags & (ASYNC | GENERATOR) == 0 { return .Function }
+    if p.early.scopes[p.early.scopes.len() - 1].flags & FUNCTIONS_ARE_VARS != 0 { .Var } else { .Lexical }
+}
+
+pub fn Parser.open_scope(mut p: Parser, flags: u32) {
+    if p.opts.ts { return }
+    p.early.scopes.push(DeclScope { flags, lexicals: p.early.lexicals.items.len(), vars: p.early.vars.items.len() })
+}
+
+/// The scope of a static block, whose `var`s stay inside but whose functions count as lexical.
+pub fn Parser.open_static_scope(mut p: Parser) { p.open_scope(VAR_SCOPE) }
+
+pub fn Parser.close_scope(mut p: Parser) {
+    if p.opts.ts { return }
+    let x = p.early.scopes[p.early.scopes.len() - 1]
+    p.early.scopes.truncate(p.early.scopes.len() - 1)
+    p.early.lexicals.cut(x.lexicals)
+    if x.flags & VAR_SCOPE != 0 { p.early.vars.cut(x.vars) }
+}
+
+pub fn Parser.can_use_using(p: Parser) -> bool { p.early.scopes[p.early.scopes.len() - 1].flags & (SWITCH_SCOPE | SCRIPT_SCOPE) == 0 }
+
+/// Sets up the top level: `return` and `new.target` work in CommonJS, `await` in modules.
+pub fn Parser.start_early(mut p: Parser) {
+    let (module, cjs) = (p.opts.module, p.opts.commonjs)
+    p.cx = Ctx { can_await: module, can_return: cjs, new_target: cjs && !module }
+    if p.opts.ts { return }
+    p.open_scope(if module { VAR_SCOPE } else if cjs { FUNCTION_SCOPE } else { FUNCTION_SCOPE | SCRIPT_SCOPE })
+}
+
+/// The context inside a function; an arrow keeps `this`, `super` and `arguments` as they were.
+pub fn Ctx.function(c: Ctx, is_async: bool, generator: bool, arrow: bool) -> Ctx {
+    let x = if arrow { c } else { Ctx { new_target: true } }
+    x.can_await = is_async
+    x.in_async = is_async
+    x.in_generator = generator
+    x.can_return = true
+    x.static_block = false
+    x
+}
+
+/// Looks for `break` or `continue`'s target; `label` is 0 without one.
+pub fn Parser.check_jump(p: Parser, at: u32, label: u32, is_break: bool) fails { SyntaxError } {
+    if p.opts.ts { return }
+    for i in p.cx.labels.to_u64()..p.early.labels.len() {
+        let l = p.early.labels[i]
+        if label != 0 {
+            if l.end == 0 || !same_value(cut_span(p.src, l.start, l.end), p.text(label)) { continue }
+            if is_break { return }
+        }
+        if l.kind == .Loop || is_break && l.kind == .Switch { return }
+    }
+    fail p.raise(at, if is_break { "Unsyntactic break" } else { "Unsyntactic continue" })
+}
+
+pub fn Parser.push_target(mut p: Parser, kind: L) {
+    if !p.opts.ts { p.early.labels.push(Label { start: 0, end: 0, kind, statement: 0 }) }
+}
+
+pub fn Parser.pop_label(mut p: Parser) { if !p.opts.ts { p.early.labels.truncate(p.early.labels.len() - 1) } }
+
+/// Declares the label `name` for the statement at the current token; `s` is where its own began.
+pub fn Parser.push_label(mut p: Parser, name: u32, s: u32) fails { SyntaxError } {
+    if p.opts.ts { return }
+    let x = p.nodes[name.to_u64()]
+    for i in p.cx.labels.to_u64()..p.early.labels.len() {
+        let l = p.early.labels[i]
+        if l.end != 0 && same_value(cut_span(p.src, l.start, l.end), p.text(name)) {
+            fail p.raise(x.start, "Label '${show(decode_name(p.text(name)))}' is already declared")
+        }
+    }
+    let kind: L = if p.w is .For | .While | .Do { .Loop } else if p.w == .Switch { .Switch } else { .Plain }
+    // Labels of the same statement learn what it is, too.
+    let i = p.early.labels.len()
+    while i > p.cx.labels.to_u64() && p.early.labels[i - 1].statement == s && p.early.labels[i - 1].end != 0 {
+        i -= 1
+        p.early.labels[i].statement = p.tok.start
+        p.early.labels[i].kind = kind
+    }
+    p.early.labels.push(Label { start: x.start, end: x.end, kind, statement: p.tok.start })
+}
+
+pub fn Parser.open_class(mut p: Parser) {
+    p.early.classes.push(ClassNames { declared: p.early.privates.items.len(), used: p.early.private_uses.len() })
+}
+
+/// Checks the private names a class used; the ones it doesn't declare must belong to an outer class.
+pub fn Parser.close_class(mut p: Parser) fails { SyntaxError } {
+    let c = p.early.classes[p.early.classes.len() - 1]
+    p.early.classes.truncate(p.early.classes.len() - 1)
+    let kept = c.used
+    for i in c.used..p.early.private_uses.len() {
+        let u = p.early.private_uses[i]
+        let raw = cut_span(p.src, u.start + 1, u.end)
+        if p.early.privates.find(p.src, u.start + 1, u.end, hash_name(raw)).to_u64() > c.declared { continue }
+        if p.early.classes.len() == 0 { fail p.undeclared_private(u) }
+        p.early.private_uses[kept] = u
+        kept += 1
+    }
+    p.early.private_uses.truncate(kept)
+    p.early.privates.cut(c.declared)
+}
+
+priv fn Parser.undeclared_private(p: Parser, u: Span) -> SyntaxError {
+    p.raise(u.start, "Private field '#${show(decode_name(cut_span(p.src, u.start + 1, u.end)))}' must be declared in an enclosing class")
+}
+
+/// Notes a use of the private name `n`, for `close_class` to check.
+pub fn Parser.use_private(mut p: Parser, n: u32) fails { SyntaxError } {
+    if p.opts.ts { return }
+    let x = p.nodes[n.to_u64()]
+    let u = Span { start: x.start, end: x.end }
+    if p.early.classes.len() == 0 { fail p.undeclared_private(u) }
+    p.early.private_uses.push(u)
+}
+
+/// Declares the private member `n` of the current class; a getter and a setter can share a name.
+pub fn Parser.declare_private(mut p: Parser, n: u32, flags: u32) fails { SyntaxError } {
+    let x = p.nodes[n.to_u64()]
+    let raw = cut_span(p.src, x.start + 1, x.end)
+    let hash = hash_name(raw)
+    let half = flags & (GET | SET)
+    let kind = if half == 0 { 0 } else { half | flags & STATIC }
+    let found = p.early.privates.find(p.src, x.start + 1, x.end, hash).to_u64()
+    if found <= p.early.classes[p.early.classes.len() - 1].declared {
+        p.early.privates.push(x.start + 1, x.end, hash, kind)
+        return
+    }
+    let was = p.early.privates.items[found - 1].kind
+    if kind == 0 || was == 0 || was ^ kind != GET | SET {
+        fail p.raise(x.start, "Identifier '#${show(decode_name(raw))}' has already been declared")
+    }
+    p.early.privates.items[found - 1].kind = 0
+}
+
+/// Records an exported name, spelled by the source from `start` to `end`; the error goes to `at`.
+pub fn Parser.add_export(mut p: Parser, start: u32, end: u32, at: u32) fails { SyntaxError } {
+    let raw = cut_span(p.src, start, end)
+    let hash = hash_name(raw)
+    if p.early.exports.find(p.src, start, end, hash) != 0 { fail p.raise(at, "Duplicate export '${show(name_value(raw))}'") }
+    p.early.exports.push(start, end, hash, 0)
+}
+
+/// Exports every name a declaration's pattern binds.
+pub fn Parser.export_pattern(mut p: Parser, n: u32) fails { SyntaxError } {
+    if n == 0 { return }
+    let x = p.nodes[n.to_u64()]
+    match x.kind {
+        .Identifier => p.add_export(x.start, x.end, x.start)?,
+        .ObjectPattern | .ArrayPattern if x.a != 0 => {
+            for i in 0..p.lists[x.a.to_u64()] { p.export_pattern(p.lists[(x.a + 1 + i).to_u64()])? }
+        }
+        .Property => p.export_pattern(x.b)?,
+        .AssignmentPattern | .RestElement => p.export_pattern(x.a)?,
+        _ => (),
+    }
+}
+
+pub fn Parser.use_export(mut p: Parser, n: u32) {
+    let x = p.nodes[n.to_u64()]
+    p.early.export_locals.push(Span { start: x.start, end: x.end })
+}
+
+/// Checks that the module declared every local name it exports.
+pub fn Parser.check_exports(p: Parser) fails { SyntaxError } {
+    for i in 0..p.early.export_locals.len() {
+        let u = p.early.export_locals[i]
+        let raw = cut_span(p.src, u.start, u.end)
+        let hash = hash_name(raw)
+        if p.early.lexicals.find(p.src, u.start, u.end, hash) != 0 || p.early.vars.find(p.src, u.start, u.end, hash) != 0 { continue }
+        // Of several exports of one missing name, acorn remembers the last.
+        let at = u.start
+        for v in p.early.export_locals { if same_value(raw, cut_span(p.src, v.start, v.end)) { at = v.start } }
+        fail p.raise(at, "Export '${show(decode_name(raw))}' is not defined")
+    }
+}
+
+/// Whether directives from `from` on include `"use strict"`, told from the text alone as acorn does,
+/// so that the first token of the body already reads as strict.
+pub fn Parser.has_use_strict(mut p: Parser, from: u32) -> bool {
+    if p.opts.ts { return false }
+    let at = from.to_u64()
+    loop {
+        at = p.skip_trivia(at).0
+        let q = peek(p.src, at)
+        if q != '"' && q != '\'' { return false }
+        let i = at + 1
+        while i < p.src.len() && p.src[i] != q { i += if p.src[i] == '\\' { 2 } else { 1 } }
+        if i >= p.src.len() { return false }
+        let found = std.bytes.eq(p.src[at + 1..i], b"use strict")
+        let (next, nl) = p.skip_trivia(i + 1)
+        if found { return p.ends_directive(next, nl) }
+        at = if peek(p.src, next) == ';' { next + 1 } else { next }
+    }
+}
+
+/// Whether what comes after a directive's string at `at` leaves it a statement of its own.
+priv fn Parser.ends_directive(p: Parser, at: u64, nl: bool) -> bool {
+    let c = peek(p.src, at)
+    if at >= p.src.len() || c == ';' || c == '}' { return true }
+    if !nl { return false }
+    let d = peek(p.src, at + 1)
+    match c {
+        '(' | '`' | '.' | '[' | '/' | '*' | '%' | '<' | '>' | '=' | ',' | '?' | '^' | '&' => false,
+        '+' | '-' => d == c,
+        '!' => d != '=',
+        'i' => {
+            let end = at
+            while is_id_char(char_at(p.src, end).0, true) && end < p.src.len() { end += char_at(p.src, end).1 }
+            peek(p.src, end) == '\\' || !(word(p.src[at..end]) is .In | .Instanceof)
+        }
+        _ => true,
+    }
+}
+
+/// The offset past spaces and comments, and whether they held a line break.
+priv fn Parser.skip_trivia(mut p: Parser, from: u64) -> (u64, bool) {
+    let c = peek(p.src, from)
+    if c > ' ' && c < 128 && c != '/' && c != '<' && c != '-' { return (from, false) }
+    let (at, n) = (p.lx.at, p.lx.comments.len())
+    p.lx.at = from
+    let nl: bool = try { p.lx.trivia(p.src)? } catch { SyntaxError { .. } => false }
+    let end = p.lx.at
+    p.lx.at = at
+    p.lx.comments.truncate(n)
+    (end, nl)
+}

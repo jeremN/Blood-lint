@@ -1,0 +1,40 @@
+namespace bloodlint
+
+/// The error in `text` as `offset message`, or "" when it parses.
+priv fn error(text: str, opts: Options) -> str {
+    try { let _ = parse(std.bytes.of_str(text), opts)?; "" } catch { SyntaxError { at, msg } => "$at $msg" }
+}
+
+priv const MODULE: Options = Options { ts: false, jsx: true, module: true, commonjs: false }
+priv const SCRIPT: Options = Options { ts: false, jsx: true, module: false, commonjs: false }
+priv const CJS: Options = Options { ts: false, jsx: true, module: false, commonjs: true }
+priv const TS: Options = Options { ts: true, jsx: false, module: true, commonjs: false }
+
+test "declarations and jumps" {
+    assert error("let a; var a", SCRIPT) == "11 Identifier 'a' has already been declared"
+    assert error("var a; function a() {}", SCRIPT) == ""
+    assert error("return", SCRIPT) == "0 'return' outside of function"
+    assert error("return", CJS) == ""
+    assert error("a: { continue a }", SCRIPT) == "5 Unsyntactic continue"
+    assert error("export { a }", MODULE) == "9 Export 'a' is not defined"
+}
+
+test "patterns, strict mode and classes" {
+    assert error("({ a = 1 })", SCRIPT) == "5 Shorthand property assignments are valid only in destructuring patterns"
+    assert error("({ a = 1 } = {})", SCRIPT) == ""
+    assert error("1 = a", SCRIPT) == "0 Assigning to rvalue"
+    assert error("with (a) b", SCRIPT) == ""
+    assert error("with (a) b", MODULE) == "0 'with' in strict mode"
+    assert error("class A { b() { this.#c } }", MODULE) == "21 Private field '#c' must be declared in an enclosing class"
+    assert error("<a></b>", SCRIPT) == "3 Expected corresponding JSX closing tag for <a>"
+}
+
+test "typescript goes by its own rules" {
+    assert error("let a; var a", TS) == ""
+    assert error("const a = 1,;", TS) == ""
+    assert error("const a = (b)\n=> c", TS) == ""
+    assert error("declare global\n{ }", TS) == ""
+    assert error("class A { static\noverride\nget a() {} }", TS) == ""
+    assert error("({ a = 1 })", TS) != ""
+    assert error("class A { abstract a() {} }", TS) != ""
+}

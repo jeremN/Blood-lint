@@ -119,7 +119,7 @@ priv fn names_of_scripts(src: [u8], scripts: Vec<Script>, ecma: u32) -> Vec<Vec<
     let out: Vec<Vec<Vec<u8>>> = []
     for s in scripts {
         let names: Vec<Vec<u8>> = []
-        let opts = Options { ts: s.ts, jsx: s.jsx, module: true, commonjs: false, implied_strict: false, es5: ecma <= 5, global_return: false }
+        let opts = Options { ts: s.ts, jsx: s.jsx, module: true, commonjs: false, implied_strict: false, es5: ecma <= 5, es2015: ecma <= 2015, global_return: false }
         try {
             let (_, scopes) = bind(parse(to_vec(src[s.start.to_u64()..s.end.to_u64()]), opts)?, opts)
             for v in scopes.vars { if scopes.scopes[v.scope.to_u64()].kind is .Global | .Module { names.push(scopes.names[v.sym.to_u64()].clone()) } }
@@ -240,7 +240,7 @@ pub fn Linter.lint(l: Linter, src: Vec<u8>, path: str, set: Ruleset) -> Vec<Mess
         let s = scripts[at]
         let kind = if set.source_type is .Some(k) { if part { "module" } else { k.clone() } } else if s.module { "module" } else { "commonjs" }
         let lang = Lang {
-            ecma: set.ecma, opts: Options { ts: s.ts, jsx: s.jsx || (set.jsx ?? false) && !(ext == "ts" || ext == "mts" || ext == "cts"), module: kind == "module", commonjs: kind == "commonjs" || set.global_return, implied_strict: set.implied_strict, es5: set.ecma <= 5, global_return: set.global_return },
+            ecma: set.ecma, opts: Options { ts: s.ts, jsx: s.jsx || (set.jsx ?? false) && !(ext == "ts" || ext == "mts" || ext == "cts"), module: kind == "module", commonjs: kind == "commonjs" || set.global_return, implied_strict: set.implied_strict, es5: set.ecma <= 5, es2015: set.ecma <= 2015, global_return: set.global_return },
             dts: is_dts(path),
             globals: set.globals.clone(), envs: set.envs, used: if part { words_outside(src, s, ext == "svelte") } else { [] }, svelte: ext == "svelte", settings: set.settings.clone(), path: path.clone(), first: at == 0,
         }

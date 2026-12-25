@@ -55,6 +55,8 @@ pub struct RegExp {
     pub names: Vec<Vec<u8>>
     /// What's wrong with the pattern, or "".
     pub error: str
+    /// The error without the pattern before it.
+    pub why: str
 }
 
 pub fn RegExp.ok(r: RegExp) -> bool { r.error == "" }
@@ -74,9 +76,12 @@ pub fn RegExp.targets(r: RegExp, i: u32) -> Vec<u32> {
     out
 }
 
-pub fn parse_regexp(pattern: [u8], u: bool, v: bool) -> RegExp {
-    let p = RParser { src: to_vec(pattern), u: u || v, v, named: u || v }
-    let error = ""
+pub fn parse_regexp(pattern: [u8], u: bool, v: bool) -> RegExp { read_regexp(pattern, u, v, false) }
+
+/// `acorn` words errors the way the JavaScript parser does, rather than ESLint's regular expression library.
+pub fn read_regexp(pattern: [u8], u: bool, v: bool, acorn: bool) -> RegExp {
+    let p = RParser { src: to_vec(pattern), u: u || v, v, named: u || v, acorn }
+    let why = ""
     try {
         if u && v { fail RegExpError { msg: "Invalid regular expression flags" } }
         p.pattern()?
@@ -86,9 +91,10 @@ pub fn parse_regexp(pattern: [u8], u: bool, v: bool) -> RegExp {
             p.pattern()?
         }
     } catch {
-        RegExpError { msg } => { error = "Invalid regular expression: /${show(pattern)}/${if u { "u" } else { "" }}${if v { "v" } else { "" }}: $msg" },
+        RegExpError { msg } => { why = msg.clone() },
     }
-    RegExp { src: move p.src, nodes: move p.nodes, captures: move p.captures, names: move p.names, error }
+    let error = if why == "" { "" } else { "Invalid regular expression: /${show(pattern)}/${if u { "u" } else { "" }}${if v { "v" } else { "" }}: $why" }
+    RegExp { src: move p.src, nodes: move p.nodes, captures: move p.captures, names: move p.names, error, why }
 }
 
 priv struct RegExpError { msg: str }
@@ -103,6 +109,9 @@ priv struct Branch {
 
 priv struct RParser {
     src: Vec<u8>
+    acorn: bool
+    /// Whether a reference by number went past the last group; acorn says so at the end.
+    beyond: bool = false
     at: u64 = 0
     u: bool
     v: bool
@@ -304,6 +313,7 @@ priv fn RParser.pattern(mut p: RParser) fails { RegExpError } {
         fail bad("Unexpected character '${show(p.src[p.at..p.at + 1])}'")
     }
     p.close(n, 0)
+    if p.beyond { fail bad("Invalid escape") }
     for x in p.nodes {
         if x.kind == .Backref && x.name != NO {
             let found = false
@@ -359,7 +369,7 @@ priv fn RParser.enter(mut p: RParser) fails { RegExpError } {
 priv fn RParser.term(mut p: RParser) -> bool fails { RegExpError } {
     let (is_assertion, repeatable) = p.assertion()?
     if is_assertion {
-        if repeatable { let _ = p.quantifier(false)? }
+        if repeatable && p.quantifier(false)? && p.u { fail bad("Invalid quantifier") }
         return true
     }
     if !p.atom()? { return false }
@@ -392,7 +402,7 @@ priv fn RParser.assertion(mut p: RParser) -> (bool, bool) fails { RegExpError } 
     }
     let n = p.open(.Look, start, if behind { BEHIND } else { 0 } | if negated { NEGATED } else { 0 })
     p.group_rest(n)?
-    (true, !behind && !p.u)
+    (true, !behind && (!p.u || p.acorn))
 }
 
 /// Reads the alternatives and the `)` of a group already opened.
@@ -561,6 +571,11 @@ priv fn RParser.atom_escape(mut p: RParser) -> bool fails { RegExpError } {
             p.leaf(.Backref, start, v.to_u32(), 0)
             return true
         }
+        if p.u && p.acorn {
+            p.beyond = true
+            p.leaf(.Backref, start, 0, 0)
+            return true
+        }
         if p.u { fail bad("Invalid escape") }
         p.at = at
     }
@@ -572,7 +587,7 @@ priv fn RParser.atom_escape(mut p: RParser) -> bool fails { RegExpError } {
         p.nodes[p.nodes.len() - 1].name = name
         return true
     }
-    if p.u { fail bad("Invalid escape") }
+    if p.u { fail bad(if p.acorn && p.sees('c') { "Invalid unicode escape" } else { "Invalid escape" }) }
     false
 }
 

@@ -10,7 +10,7 @@ for(const l of fs.readFileSync(process.argv[2],'utf8').split('\n')){ if(!l)conti
   const k=[c.lang,st,jsx,ret,c.code].join('\0'); if(!seen.has(k))seen.set(k,{code:c.code,ts:c.lang==='ts',st,jsx,ret,rule:c.rule}); }
 const cases=[...seen.values()];
 const recs=cases.map(c=>{const b=Buffer.from(c.code),h=Buffer.alloc(5);h.writeUInt32LE(b.length);h[4]=(c.ts?1:0)|(c.jsx?2:0)|(c.st==='module'?4:0)|(c.ret?8:0);return Buffer.concat([h,b])});
-const t0=performance.now(); const out=execFileSync(process.env.BLOODLINT||'dist/bloodlint',['--dump-trees'],{input:Buffer.concat(recs),maxBuffer:1<<30}).toString().split('=\n'); const ms=performance.now()-t0;
+const t0=performance.now(); const out=execFileSync(process.env.BLOODLINT||'dist/bloodlint',['--dump-trees'],{input:Buffer.concat(recs),maxBuffer:1<<30}).toString().split(/^=\n/m); const ms=performance.now()-t0;
 const norm=t=>t.replace(/^TS(Any|Unknown|Never|String|Number|Boolean|Symbol|Object|BigInt|Undefined|Void|Null|Intrinsic)Keyword$/,'TSKeywordType').replace(/^TSAbstract/,'').replace(/^(Number|String|Bool|Null|RegExp|BigInt)Lit$/,'Literal');
 function expected(c){ let ast,keys=espreeKeys;
   if(c.ts){const r=tsp.parseForESLint(c.code,{range:true,tokens:true,comment:true,sourceType:c.st==='module'?'module':'script',ecmaFeatures:{jsx:c.jsx,globalReturn:c.ret}});ast=r.ast;keys=r.visitorKeys}

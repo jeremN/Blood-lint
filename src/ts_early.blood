@@ -1,0 +1,182 @@
+/// What typescript-eslint's parser rejects although TypeScript's grammar reads it.
+namespace bloodlint
+
+pub const BAD_TARGET: str = "The left-hand side of an assignment expression must be a variable or a property access."
+pub const BAD_PARAM: str = "A parameter property is only allowed in a constructor implementation."
+priv const ACCESS: u32 = PUBLIC | PRIVATE | PROTECTED
+
+/// Whether `await` or `yield` applies to what follows it even where it could be a name.
+pub fn Parser.takes_operand(mut p: Parser) -> bool fails { SyntaxError } {
+    let (t, _) = p.peek()?
+    !t.nl && t.kind is .Name | .Num | .BigInt | .Str
+}
+
+/// Whether `n` is a variable or a property access, type assertions aside.
+pub fn Parser.is_reference(p: Parser, n: u32) -> bool {
+    let x = p.nodes[n.to_u64()]
+    match x.kind {
+        .Identifier | .MemberExpression => true,
+        .TSAsExpression | .TSSatisfiesExpression | .TSNonNullExpression => p.is_reference(x.a),
+        .TSTypeAssertion => p.is_reference(x.b),
+        _ => false,
+    }
+}
+
+/// Rejects `a + b = 1`: only an operand can stand left of `=`. Any one will do, even a literal, and so
+/// will anything in parentheses. `s` is where the expression began, parentheses included.
+pub fn Parser.check_assigned(p: Parser, n: u32, s: u32) fails { SyntaxError } {
+    let x = p.nodes[n.to_u64()]
+    if x.kind == .TSInstantiationExpression { fail p.raise(x.start, BAD_TARGET) }
+    let operator = match x.kind {
+        .BinaryExpression | .LogicalExpression | .ConditionalExpression | .UnaryExpression | .UpdateExpression
+        | .AwaitExpression | .YieldExpression | .ArrowFunctionExpression | .TSAsExpression | .TSSatisfiesExpression
+        | .TSTypeAssertion => true,
+        _ => false,
+    }
+    if operator && x.start == s { fail p.unexpected() }
+    p.check_private_operand(n)?
+}
+
+/// Rejects `#a` as an operand anywhere but left of `in`.
+pub fn Parser.check_private_operand(p: Parser, n: u32) fails { SyntaxError } {
+    if p.kind(n) == .PrivateIdentifier {
+        fail p.raise(p.nodes[n.to_u64()].start, "Private identifiers are only allowed on the left-hand-side of an 'in' expression.")
+    }
+}
+
+/// Rejects a parenthesized element of a pattern, unless it's a plain reference being assigned.
+pub fn Parser.check_element(p: Parser, n: u32, binding: bool) fails { SyntaxError } {
+    if n == 0 || !binding && p.is_reference(n) { return }
+    let i = p.nodes[n.to_u64()].start.to_u64()
+    while i > 0 && p.src[i - 1] <= ' ' { i -= 1 }
+    if i > 0 && p.src[i - 1] == '(' { fail p.raise(p.nodes[n.to_u64()].start, BAD_TARGET) }
+}
+
+/// Rejects object literals with a default in them that never became patterns.
+pub fn Parser.check_defaults_used(p: Parser) fails { SyntaxError } {
+    for n in p.defaults {
+        if p.kind(n) == .ObjectExpression {
+            fail p.raise(p.nodes[n.to_u64()].start, "Did you mean to use a ':'? An '=' can only follow a property name when the containing object literal is part of a destructuring pattern.")
+        }
+    }
+}
+
+/// Checks a declarator's `!` and what `using` needs; a loop's variables go without a value.
+pub fn Parser.check_declarator(p: Parser, id: u32, init: u32, definite: bool, flags: u32, in_loop: bool) fails { SyntaxError } {
+    let x = p.nodes[id.to_u64()]
+    if definite {
+        if init != 0 { fail p.raise(x.start, "Declarations with initializers cannot also have definite assignment assertions.") }
+        if x.kind != .Identifier || x.a == 0 { fail p.raise(x.start, "Declarations with definite assignment assertions must also have type annotations.") }
+        if flags & (CONST | USING) != 0 { fail p.raise(x.start, "A definite assignment assertion '!' is not permitted in this context.") }
+    }
+    if flags & USING == 0 || in_loop { return }
+    let kind = if flags & ASYNC != 0 { "await using" } else { "using" }
+    if init == 0 { fail p.raise(x.start, "'$kind' declarations must be initialized.") }
+    if x.kind != .Identifier { fail p.raise(x.start, "'$kind' declarations may not have binding patterns.") }
+}
+
+/// Checks the variables of a `for .. in` or `for .. of`.
+pub fn Parser.check_loop_variables(p: Parser, n: u32, of: bool) fails { SyntaxError } {
+    let x = p.nodes[n.to_u64()]
+    let loop_name = if of { "for...of" } else { "for...in" }
+    if p.lists[x.a.to_u64()] != 1 { fail p.raise(x.start, "Only a single variable declaration is allowed in a '$loop_name' statement.") }
+    if !of && x.flags & USING != 0 { fail p.raise(x.start, "The left-hand side of a 'for...in' statement cannot be a 'using' declaration.") }
+    let d = p.nodes[p.lists[(x.a + 1).to_u64()].to_u64()]
+    if d.b != 0 { fail p.raise(d.start, "The variable declaration of a '$loop_name' statement cannot have an initializer.") }
+    let id = p.nodes[d.a.to_u64()]
+    if (if id.kind == .Identifier { id.a } else { id.b }) != 0 {
+        fail p.raise(d.start, "The variable declaration of a '$loop_name' statement cannot have a type annotation.")
+    }
+}
+
+/// Checks a declaration after `declare`, which describes something without defining it.
+pub fn Parser.check_declared(p: Parser, n: u32) fails { SyntaxError } {
+    let x = p.nodes[n.to_u64()]
+    match x.kind {
+        .ExpressionStatement => fail p.raise(x.start, "A variable declaration list must have at least one variable declarator."),
+        .FunctionDeclaration => fail p.raise(x.start, "An implementation cannot be declared in ambient contexts."),
+        .TSDeclareFunction => {
+            if x.flags & ASYNC != 0 { fail p.raise(x.start, "'async' modifier cannot be used in an ambient context.") }
+            if x.flags & GENERATOR != 0 { fail p.raise(x.start, "Generators are not allowed in an ambient context.") }
+        }
+        .VariableDeclaration => for i in 0..p.lists[x.a.to_u64()] {
+            let d = p.nodes[p.lists[(x.a + 1 + i).to_u64()].to_u64()]
+            let id = p.nodes[d.a.to_u64()]
+            let typed = (if id.kind == .Identifier { id.a } else { id.b }) != 0
+            if d.flags & DEFINITE != 0 { fail p.raise(d.start, "A definite assignment assertion '!' is not permitted in this context.") }
+            if d.b != 0 && (x.flags & CONST == 0 || typed) { fail p.raise(d.start, "Initializers are not permitted in ambient contexts.") }
+        }
+        _ => (),
+    }
+}
+
+/// Whether `n`, which has a decorator or a modifier, is a `this` parameter.
+priv fn Parser.is_this_param(p: Parser, n: u32) -> bool {
+    let x = p.nodes[n.to_u64()]
+    if x.d == 0 && x.kind != .TSParameterProperty { return false }
+    let id = if x.kind == .TSParameterProperty { p.nodes[x.a.to_u64()] } else { x }
+    id.kind == .Identifier && id.end >= id.start + 4 && std.bytes.eq(cut_span(p.src, id.start, id.start + 4), b"this") && !is_id_part(peek(p.src, id.start.to_u64() + 4))
+}
+
+/// Rejects a parameter whose decorator or modifier has no place where it is. `f` is the method's
+/// function, and `decl` says whether its class is a declaration.
+priv fn Parser.check_method_params(p: Parser, f: u32, ctor: bool, getter: bool, decl: bool) fails { SyntaxError } {
+    let x = p.nodes[f.to_u64()]
+    for i in 0..p.lists[x.b.to_u64()] {
+        let n = p.nodes[p.lists[(x.b + 1 + i).to_u64()].to_u64()]
+        if p.is_this_param(p.lists[(x.b + 1 + i).to_u64()]) { fail p.raise(n.start, "Neither decorators nor modifiers may be applied to 'this' parameters.") }
+        if n.d != 0 && (x.c == 0 || !decl || getter) { fail p.raise(n.start, "Decorators are not valid here.") }
+        if n.kind != .TSParameterProperty { continue }
+        if !ctor || x.c == 0 { fail p.raise(n.start, BAD_PARAM) }
+        let k = p.kind(n.a)
+        if k == .RestElement { fail p.raise(n.start, "A parameter property cannot be a rest parameter.") }
+        let id = if k == .AssignmentPattern { p.kind(p.nodes[n.a.to_u64()].a) } else { k }
+        if id is .ObjectPattern | .ArrayPattern { fail p.raise(n.start, "A parameter property may not be declared using a binding pattern.") }
+    }
+}
+
+/// What a class member looked like, for `check_member`.
+@derive(Copy)
+pub struct Member {
+    pub flags: u32
+    /// A constructor, `static` ones included.
+    pub ctor: bool
+    pub is_async: bool
+    pub accessor: bool
+    pub decorated: bool
+    /// The class is a declaration.
+    pub decl: bool
+}
+
+pub fn Parser.check_method(p: Parser, s: u32, m: Member, f: u32) fails { SyntaxError } {
+    let body = p.nodes[f.to_u64()].c != 0
+    let ctor = m.ctor
+    if m.flags & READONLY != 0 { fail p.raise(s, "'readonly' modifier can only appear on a property declaration or index signature.") }
+    if m.flags & DECLARE != 0 { fail p.raise(s, "'declare' modifier cannot appear on class elements of this kind.") }
+    if m.accessor { fail p.raise(s, "'accessor' modifier can only appear on a property declaration.") }
+    if m.is_async && (ctor || m.flags & (GET | SET) != 0) { fail p.raise(s, "'async' modifier cannot be used here.") }
+    if m.flags & ABSTRACT != 0 && (ctor || body) {
+        fail p.raise(s, if ctor { "'abstract' modifier can only appear on a class, method, or property declaration." } else { "A method cannot have an implementation because it is marked abstract." })
+    }
+    if m.decorated && (ctor || !body) { fail p.raise(s, "Decorators are not valid here.") }
+    if p.marked_param != 0 { p.check_method_params(f, ctor, m.flags & GET != 0, m.decl)? }
+}
+
+pub fn Parser.check_property(p: Parser, s: u32, m: Member, value: u32, ty: u32, named_ctor: bool) fails { SyntaxError } {
+    if m.flags & (GET | SET) != 0 { fail p.unexpected() }
+    if m.is_async { fail p.raise(s, "'async' modifier cannot be used here.") }
+    let is_abstract = m.flags & ABSTRACT != 0
+    if is_abstract && value != 0 { fail p.raise(p.nodes[value.to_u64()].start, "Abstract property cannot have an initializer.") }
+    if is_abstract && m.decorated && !m.decl { fail p.raise(s, "Decorators are not valid here.") }
+    if m.flags & DEFINITE != 0 {
+        if is_abstract { fail p.raise(s, "A definite assignment assertion '!' is not permitted in this context.") }
+        if ty == 0 { fail p.raise(s, "Declarations with definite assignment assertions must also have type annotations.") }
+        if value != 0 { fail p.raise(s, "Declarations with initializers cannot also have definite assignment assertions.") }
+    }
+    if named_ctor { fail p.raise(s, "Classes may not have a field named 'constructor'.") }
+}
+
+/// Rejects a second `public`, `private` or `protected`.
+pub fn Parser.check_access(p: Parser, seen: u32, next: u32) fails { SyntaxError } {
+    if next & ACCESS != 0 && seen & ACCESS != 0 { fail p.fault("Accessibility modifier already seen.") }
+}

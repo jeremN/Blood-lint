@@ -405,7 +405,7 @@ priv fn member(object: Val, name: [u8]) -> Option<Val> {
         .Str(s) => {
             if name.eq("length") { return .Some(.Num(utf16_len(s).to_f64())) }
             let at = array_index(name)
-            if at == NO { .None } else { .Some(char_at(s, at)) }
+            if at == NO { .None } else { .Some(eval_char_at(s, at)) }
         },
         .List(items) => {
             if name.eq("length") { return .Some(.Num(items.len().to_f64())) }
@@ -418,7 +418,7 @@ priv fn member(object: Val, name: [u8]) -> Option<Val> {
 }
 
 /// The UTF-16 unit of a string at an index.
-priv fn char_at(s: [u8], at: u32) -> Val {
+priv fn eval_char_at(s: [u8], at: u32) -> Val {
     let left = at
     let i: u64 = 0
     while i < s.len() {

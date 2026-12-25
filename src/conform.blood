@@ -93,7 +93,7 @@ priv fn case_lang(v: std.json.Value, lo: std.json.Value) -> Lang {
     let file = if v.get_view("filename") is .Some(x) { x.as_str() ?? "" } else { "" }
     let lang = Lang {
         ecma, dts: is_dts(file),
-        opts: Options { ts, jsx: truthy(v, "jsx") || feature(lo, "jsx"), module: kind == "module", commonjs: kind == "commonjs" || feature(lo, "globalReturn"), implied_strict: feature(lo, "impliedStrict"), es5: ecma <= 5, global_return: feature(lo, "globalReturn") },
+        opts: Options { ts, jsx: truthy(v, "jsx") || feature(lo, "jsx"), module: kind == "module", commonjs: kind == "commonjs" || feature(lo, "globalReturn"), implied_strict: feature(lo, "impliedStrict"), es5: ecma <= 5, es2015: ecma <= 2015, global_return: feature(lo, "globalReturn") },
     }
     if lo.get_view("globals") is .Some(g) { add_globals(g, mut lang) }
     if kind == "commonjs" {

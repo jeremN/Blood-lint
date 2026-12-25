@@ -12,11 +12,8 @@ pub fn Parser.jsx(mut p: Parser, outer: bool) -> u32 fails { SyntaxError } {
         p.take()
         let open = p.leaf(.JSXOpeningFragment, s)
         let kids = p.jsx_children()?
-        let cs = p.tok.start
-        p.expect(.Lt)?
-        p.expect(.Slash)?
-        p.jsx_close(outer)?
-        let close = p.leaf(.JSXClosingFragment, cs)
+        let (cs, cname) = p.jsx_closing(0, outer)?
+        let close = if cname == 0 { p.leaf(.JSXClosingFragment, cs) } else { 0 }
         let l = p.list(kids)
         p.depth -= 1
         return p.add(.JSXFragment, s, a: open, b: l, c: close)
@@ -39,27 +36,51 @@ pub fn Parser.jsx(mut p: Parser, outer: bool) -> u32 fails { SyntaxError } {
     p.take()
     let open = p.add(.JSXOpeningElement, s, a: name, b: al, c: ta)
     let kids = p.jsx_children()?
-    let cs = p.tok.start
-    p.expect(.Lt)?
-    p.expect(.Slash)?
-    let cname = p.jsx_name()?
-    if !p.same_name(name, cname) { fail SyntaxError { at: cs, msg: "Expected corresponding JSX closing tag" } }
-    p.jsx_close(outer)?
+    let (cs, cname) = p.jsx_closing(name, outer)?
     let close = p.add(.JSXClosingElement, cs, a: cname)
     let l = p.list(kids)
     p.depth -= 1
     p.add(.JSXElement, s, a: open, b: l, c: close)
 }
 
-/// Of an operator such as `>=` after a tag, as in `<a>=</a>`, only the first character is the tag's.
-priv fn Parser.split_gt(mut p: Parser) {
-    if p.tok.kind is .Ge | .Shr | .UShr | .ShrEq | .UShrEq { p.rescan(.Gt, (p.tok.start + 1).to_u64(), false) }
+/// The element at `<` in JavaScript code, which another one can't follow.
+pub fn Parser.lone_jsx(mut p: Parser) -> u32 fails { SyntaxError } {
+    let n = p.jsx(true)?
+    if p.at(.Lt) && !p.opts.ts { fail p.fault("Adjacent JSX elements must be wrapped in an enclosing tag") }
+    n
+}
+
+/// The closing tag of the element called `name`, or 0 for a fragment: where it starts and its own name.
+priv fn Parser.jsx_closing(mut p: Parser, name: u32, outer: bool) -> (u32, u32) fails { SyntaxError } {
+    let cs = p.tok.start
+    p.expect(.Lt)?
+    p.expect(.Slash)?
+    p.split_gt()
+    let own = if p.at(.Gt) { 0 } else { p.jsx_name()? }
+    p.jsx_close(outer)?
+    if (name == 0) != (own == 0) || name != 0 && !p.same_name(name, own) {
+        // acorn has read on by now.
+        if !outer { p.jsx_text_end(p.prev_end.to_u64())? }
+        let open = if name == 0 { "undefined" } else { p.jsx_qualified(name) }
+        fail p.raise(cs, "Expected corresponding JSX closing tag for <$open>")
+    }
+    (cs, own)
+}
+
+/// An element's name without the spaces it may hold.
+priv fn Parser.jsx_qualified(p: Parser, n: u32) -> str {
+    let x = p.nodes[n.to_u64()]
+    match x.kind {
+        .JSXMemberExpression => "${p.jsx_qualified(x.a)}.${p.jsx_qualified(x.b)}",
+        .JSXNamespacedName => "${p.jsx_qualified(x.a)}:${p.jsx_qualified(x.b)}",
+        _ => show(p.text(n)),
+    }
 }
 
 /// Accepts the final `>`. An inner element leaves the lexer right after it, for the text scanner.
 priv fn Parser.jsx_close(mut p: Parser, outer: bool) fails { SyntaxError } {
     p.split_gt()
-    if !p.at(.Gt) { fail p.fault("Unexpected token") }
+    if !p.at(.Gt) { fail p.unexpected() }
     p.take()
     p.lx.at = p.tok.end.to_u64()
     if outer { p.load()? }
@@ -72,6 +93,19 @@ priv fn Parser.same_name(p: Parser, a: u32, b: u32) -> bool {
     p.same_name(x.a, y.a) && p.same_name(x.b, y.b)
 }
 
+/// Where the text at `from` ends: at a `<` or `{`.
+priv fn Parser.jsx_text_end(p: Parser, from: u64) -> u64 fails { SyntaxError } {
+    let i = from
+    let n = p.src.len()
+    while i < n && p.src[i] != '<' && p.src[i] != '{' {
+        if p.src[i] == '>' { fail p.raise(i.to_u32(), "Unexpected token `>`. Did you mean `&gt;` or `{\">\"}`?") }
+        if p.src[i] == '}' { fail p.raise(i.to_u32(), "Unexpected token `}`. Did you mean `&rbrace;` or `{\"}\"}`?") }
+        i += 1
+    }
+    if i >= n && from < n { fail p.raise(from.to_u32(), "Unterminated JSX contents") }
+    i
+}
+
 /// Children up to the `<` of the closing tag, which becomes the current token.
 priv fn Parser.jsx_children(mut p: Parser) -> Vec<u32> fails { SyntaxError } {
     let out: Vec<u32> = []
@@ -79,22 +113,20 @@ priv fn Parser.jsx_children(mut p: Parser) -> Vec<u32> fails { SyntaxError } {
     loop {
         // The last token was `>` or `}`, and nothing after it has been read yet.
         let from = p.prev_end.to_u64()
-        let i = from
-        while i < n && p.src[i] != '<' && p.src[i] != '{' { i += 1 }
-        if i >= n { fail SyntaxError { at: from.to_u32(), msg: "Unterminated JSX contents" } }
+        let i = p.jsx_text_end(from)?
+        if i >= n { fail p.raise(n.to_u32(), "Unexpected token") }
         if i > from {
             p.tok = Tok { kind: .JsxText, start: from.to_u32(), end: i.to_u32() }
             p.take()
             out.push(p.leaf(.JSXText, from.to_u32()))
         }
-        p.lx.at = i
-        p.load()?
+        p.tok = Tok { kind: if p.src[i] == '{' { .LBrace } else { .Lt }, start: i.to_u32(), end: (i + 1).to_u32() }
+        p.w = .None
+        p.lx.at = i + 1
         if p.at(.LBrace) {
             out.push(p.jsx_container(true)?)
         } else {
-            if !p.at(.Lt) { p.rescan(.Lt, i + 1, false) }
-            let (t, _) = p.peek()?
-            if t.kind is .Slash | .SlashEq { break }
+            if p.peek()?.0.kind is .Slash | .SlashEq { break }
             out.push(p.jsx(false)?)
         }
     }
@@ -111,10 +143,10 @@ priv fn Parser.jsx_container(mut p: Parser, child: bool) -> u32 fails { SyntaxEr
         e = p.leaf(.JSXEmptyExpression, s + 1)
         p.nodes[e.to_u64()].end = p.tok.start
     } else {
-        if child && p.eat(.Ellipsis)? { kind = .JSXSpreadChild }
+        if child && p.opts.ts && p.eat(.Ellipsis)? { kind = .JSXSpreadChild }
         e = p.fresh_expr()?
     }
-    if !p.at(.RBrace) { fail p.fault("Unexpected token") }
+    if !p.at(.RBrace) { fail p.unexpected() }
     if child {
         p.take()
         p.lx.at = p.tok.end.to_u64()
@@ -126,10 +158,22 @@ priv fn Parser.jsx_container(mut p: Parser, child: bool) -> u32 fails { SyntaxEr
 
 /// One JSX identifier, which may hold dashes.
 priv fn Parser.jsx_ident(mut p: Parser) -> u32 fails { SyntaxError } {
-    if !p.at(.Name) { fail p.fault("Unexpected token") }
+    if !p.at(.Name) { fail p.unexpected() }
     let s = p.tok.start
     let e = p.tok.end.to_u64()
-    while is_word_at(p.src, e) || peek(p.src, e) == '-' { e += 1 }
+    loop {
+        let c = peek(p.src, e)
+        if !is_id_part(c) && c != '-' || c >= 128 && !is_id_char(char_at(p.src, e).0, true) { break }
+        e += char_at(p.src, e).1
+    }
+    if p.tok.flag {
+        // An escape isn't part of the name: the token it would start is the one that's unexpected.
+        let from = s.to_u64()
+        while from < e && p.src[from] != '\\' { from += 1 }
+        p.lx.at = from
+        p.load()?
+        fail p.unexpected()
+    }
     p.rescan(.Name, e, false)
     p.advance()?
     p.leaf(.JSXIdentifier, s)
@@ -140,6 +184,7 @@ priv fn Parser.jsx_name(mut p: Parser) -> u32 fails { SyntaxError } {
     let n = p.jsx_ident()?
     if p.eat(.Colon)? {
         let r = p.jsx_ident()?
+        if p.at(.Dot) && !p.opts.ts { fail p.unexpected() }
         return p.add(.JSXNamespacedName, s, a: n, b: r)
     }
     while p.eat(.Dot)? {
@@ -179,7 +224,18 @@ priv fn Parser.jsx_attribute(mut p: Parser) -> u32 fails { SyntaxError } {
     } else {
         p.load()?
         if nl { p.tok.nl = true }
-        v = if p.at(.LBrace) { p.jsx_container(false)? } else if p.at(.Lt) { p.jsx(true)? } else { fail p.fault("Unexpected token") }
+        if p.at(.LBrace) {
+            let at = p.tok.start
+            v = p.jsx_container(false)?
+            if p.kind(p.nodes[v.to_u64()].a) == .JSXEmptyExpression && !p.opts.ts {
+                fail p.raise(at, "JSX attributes must only be assigned a non-empty expression")
+            }
+        } else if p.at(.Lt) {
+            v = p.lone_jsx()?
+        } else {
+            if p.at(.Slash) || p.at(.SlashEq) { regex_end(p.src, i, false)? }
+            fail p.fault("JSX value should be either an expression or a quoted JSX text")
+        }
     }
     p.add(.JSXAttribute, s, a: n, b: v)
 }
