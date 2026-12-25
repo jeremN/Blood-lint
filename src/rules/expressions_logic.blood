@@ -1,0 +1,580 @@
+/// ESLint rules about constant conditions, coercions and logical assignments.
+namespace bloodlint
+
+// Constant conditions
+
+pub fn no_constant_condition(c: Cx, o: Opts, mut out: Out) {
+    let loops = true
+    let while_true = true
+    if o.get("checkLoops") is .Some(v) {
+        let mode = if v.as_bool() is .Some(b) { if b { "all" } else { "none" } } else { v.as_str() ?? "" }
+        loops = mode != "none"
+        while_true = mode == "allExceptWhileTrue"
+    }
+    for k in [K.ConditionalExpression, K.IfStatement] {
+        for i in c.all(k) {
+            let cond = c.n(i).a
+            if c.is_constant(cond, true) { out.node(c.n(cond), "Unexpected constant condition.") }
+        }
+    }
+    if !loops { return }
+    for k in [K.WhileStatement, K.DoWhileStatement, K.ForStatement] {
+        for i in c.all(k) {
+            let x = c.n(i)
+            let cond = if k == .WhileStatement { x.a } else { x.b }
+            if cond == 0 || while_true && k == .WhileStatement && c.kind(cond) == .BoolLit && c.is_truthy(cond) { continue }
+            if !c.is_constant(cond, true) { continue }
+            // A generator may leave its loop at any `yield`; one in a `for`'s first part runs before the loop does.
+            let from = if k == .ForStatement { c.n(cond).start } else { x.start }
+            let yields = false
+            for y in xp_within(c, .YieldExpression, from, x.end) { if c.fn_around(y) == c.fn_around(i) { yields = true } }
+            if !yields { out.node(c.n(cond), "Unexpected constant condition.") }
+        }
+    }
+}
+
+priv fn is_global_undefined(c: Cx, n: u32) -> bool { c.is_id(n, "undefined") && c.is_global(n) }
+
+/// `null`, the global `undefined` or `void x`.
+priv fn is_known_nullish(c: Cx, n: u32) -> bool {
+    let x = c.n(n)
+    x.kind == .NullLit || x.kind == .UnaryExpression && x.op == .Void || is_global_undefined(c, n)
+}
+
+priv fn is_global_call(c: Cx, x: Node, names: [str]) -> bool {
+    x.kind == .CallExpression && c.kind(x.a) == .Identifier && one_of(c.name(x.a), names) && c.is_global(x.a)
+}
+
+/// `Boolean()` or `Boolean(x)` with a constant `x`.
+priv fn is_constant_boolean_call(c: Cx, x: Node) -> bool {
+    is_global_call(c, x, ["Boolean"]) && (c.len(x.b) == 0 || c.is_constant(c.item(x.b, 0), true))
+}
+
+/// Whether an expression is always nullish or never is.
+priv fn has_constant_nullishness(c: Cx, n: u32, never: bool) -> bool {
+    if never && is_known_nullish(c, n) { return false }
+    let x = c.n(n)
+    if is_literal(x.kind) { return true }
+    match x.kind {
+        .ObjectExpression | .ArrayExpression | .ArrowFunctionExpression | .FunctionExpression | .ClassExpression | .NewExpression
+        | .TemplateLiteral | .UpdateExpression | .BinaryExpression | .UnaryExpression => true,
+        .CallExpression => is_global_call(c, x, ["Boolean", "String", "Number", "Symbol", "BigInt"]),
+        .LogicalExpression => x.op == .QQ && has_constant_nullishness(c, x.b, true),
+        .AssignmentExpression => if x.op == .Eq { has_constant_nullishness(c, x.b, never) } else { !is_logical_assign(x.op) },
+        .SequenceExpression => has_constant_nullishness(c, last_of(c, x), never),
+        .Identifier => is_global_undefined(c, n),
+        _ => false,
+    }
+}
+
+priv fn is_logical_assign(op: T) -> bool { op is .AndAndEq | .OrOrEq | .QQEq }
+
+priv fn last_of(c: Cx, sequence: Node) -> u32 { c.item(sequence.a, c.len(sequence.a) - 1) }
+
+/// `true`, `Boolean(1)`, `!1` and the like.
+priv fn is_static_boolean(c: Cx, n: u32) -> bool {
+    let x = c.n(n)
+    match x.kind {
+        .BoolLit => true,
+        .CallExpression => is_constant_boolean_call(c, x),
+        .UnaryExpression => x.op == .Bang && c.is_constant(x.a, true),
+        _ => false,
+    }
+}
+
+/// Whether `x == true` always gives the same answer.
+priv fn has_constant_loose_boolean(c: Cx, n: u32) -> bool {
+    let x = c.n(n)
+    if is_literal(x.kind) { return true }
+    match x.kind {
+        .ObjectExpression | .ClassExpression | .ArrowFunctionExpression | .FunctionExpression => true,
+        .ArrayExpression => {
+            let plain: u32 = 0
+            for e in c.list(x.a) { if e != 0 && c.kind(e) != .SpreadElement { plain += 1 } }
+            c.len(x.a) == 0 || plain > 1
+        },
+        .UnaryExpression => x.op is .Void | .Typeof || x.op == .Bang && c.is_constant(x.a, true),
+        .CallExpression => is_constant_boolean_call(c, x),
+        .Identifier => is_global_undefined(c, n),
+        .TemplateLiteral => c.len(x.b) == 0,
+        .AssignmentExpression => x.op == .Eq && has_constant_loose_boolean(c, x.b),
+        .SequenceExpression => has_constant_loose_boolean(c, last_of(c, x)),
+        _ => false,
+    }
+}
+
+/// Whether `x === true` always gives the same answer.
+priv fn has_constant_strict_boolean(c: Cx, n: u32) -> bool {
+    let x = c.n(n)
+    if is_literal(x.kind) { return true }
+    match x.kind {
+        .ObjectExpression | .ArrayExpression | .ArrowFunctionExpression | .FunctionExpression | .ClassExpression | .NewExpression
+        | .TemplateLiteral | .UpdateExpression => true,
+        .BinaryExpression => !xp_is_comparison(x.op) && !(x.op is .In | .Instanceof),
+        .UnaryExpression => x.op != .Delete && (x.op != .Bang || c.is_constant(x.a, true)),
+        .SequenceExpression => has_constant_strict_boolean(c, last_of(c, x)),
+        .Identifier => is_global_undefined(c, n),
+        .AssignmentExpression => if x.op == .Eq { has_constant_strict_boolean(c, x.b) } else { !is_logical_assign(x.op) },
+        .CallExpression => is_global_call(c, x, ["String", "Number", "BigInt", "Symbol"]) || is_constant_boolean_call(c, x),
+        _ => false,
+    }
+}
+
+/// Whether an expression makes a new object each time it runs.
+priv fn is_always_new(c: Cx, n: u32) -> bool {
+    let x = c.n(n)
+    match x.kind {
+        .ObjectExpression | .ArrayExpression | .ArrowFunctionExpression | .FunctionExpression | .ClassExpression | .RegExpLit => true,
+        .NewExpression => c.kind(x.a) == .Identifier && builtin_since(c.name(x.a)) != 0 && c.is_global(x.a),
+        .SequenceExpression => is_always_new(c, last_of(c, x)),
+        .AssignmentExpression => x.op == .Eq && is_always_new(c, x.b),
+        .ConditionalExpression => is_always_new(c, x.b) && is_always_new(c, x.c),
+        _ => false,
+    }
+}
+
+/// Whether comparing `b` to `a` always gives the same answer because of what `a` is.
+priv fn compares_constantly(c: Cx, a: u32, b: u32, strict: bool) -> bool {
+    is_known_nullish(c, a) && has_constant_nullishness(c, b, false)
+        || is_static_boolean(c, a) && (if strict { has_constant_strict_boolean(c, b) } else { has_constant_loose_boolean(c, b) })
+}
+
+priv fn is_static_value(c: Cx, n: u32) -> bool {
+    let x = c.n(n)
+    is_literal(x.kind) || c.is_static_template(n) || is_global_undefined(c, n)
+        || x.kind == .UnaryExpression && x.op is .Minus | .Plus | .Tilde && is_literal(c.kind(x.a))
+}
+
+pub fn no_constant_binary_expression(c: Cx, o: Opts, mut out: Out) {
+    let relational = o.flag("checkRelationalComparisons", false)
+    for i in c.all(.LogicalExpression) {
+        let x = c.n(i)
+        let property = if x.op == .QQ { if has_constant_nullishness(c, x.a, false) { "nullishness" } else { "" } }
+            else if c.is_constant(x.a, true) { "truthiness" } else { "" }
+        if property != "" { out.node(c.n(x.a), "Unexpected constant $property on the left-hand side of a `${op_text(x.op)}` expression.") }
+    }
+    for i in c.all(.BinaryExpression) {
+        let x = c.n(i)
+        let op = x.op
+        if op is .EqEq | .NotEq | .EqEqEq | .NotEqEq {
+            let strict = op is .EqEqEq | .NotEqEq
+            if compares_constantly(c, x.a, x.b, strict) {
+                out.node(c.n(x.b), "Unexpected constant binary expression. Compares constantly with the left-hand side of the `${op_text(op)}`.")
+            } else if compares_constantly(c, x.b, x.a, strict) {
+                out.node(c.n(x.a), "Unexpected constant binary expression. Compares constantly with the right-hand side of the `${op_text(op)}`.")
+            } else if strict {
+                let new = if is_always_new(c, x.a) { x.a } else if is_always_new(c, x.b) { x.b } else { 0 }
+                if new != 0 { out.node(c.n(new), "Unexpected comparison to newly constructed object. These two values can never be equal.") }
+            } else if is_always_new(c, x.a) && is_always_new(c, x.b) {
+                out.node(c.n(x.a), "Unexpected comparison of two newly constructed objects. These two values can never be equal.")
+            }
+        } else if relational && op is .Lt | .Le | .Gt | .Ge && is_static_value(c, x.a) && is_static_value(c, x.b) {
+            out.node(x, "Unexpected constant relational comparison. Both sides of the `${op_text(op)}` are literal values.")
+        }
+    }
+}
+
+// Coercions
+
+/// Whether parentheses of a node's own surround it, not counting those its parent's syntax asks for.
+priv fn has_own_parens(c: Cx, n: u32) -> bool {
+    if !c.in_parens(n) { return false }
+    let up = c.n(c.up(n))
+    let left = c.before(n)
+    match up.kind {
+        .CallExpression | .NewExpression => !(c.len(up.b) == 1 && c.item(up.b, 0) == n && left == c.find(c.after(up.a), .LParen)),
+        .IfStatement | .WhileStatement => up.a != n || left != c.first(c.up(n)) + 1,
+        .DoWhileStatement => up.b != n || left != c.find(c.after(up.a), .LParen),
+        _ => true,
+    }
+}
+
+/// `Boolean(..)` or `new Boolean(..)`.
+priv fn is_boolean_call(c: Cx, x: Node) -> bool {
+    x.kind is .CallExpression | .NewExpression && c.is_id(x.a, "Boolean") && c.is_global(x.a)
+}
+
+@derive(Copy)
+priv struct CastDepth { logical: bool, inner: bool }
+
+/// Whether only the truthiness of an expression matters where it stands.
+priv fn wants_boolean(c: Cx, n: u32, deep: CastDepth) -> bool {
+    let at = n
+    loop {
+        let up = c.up(at)
+        let x = c.n(up)
+        let passes = match x.kind {
+            .ChainExpression => true,
+            .LogicalExpression => if x.op == .QQ { deep.inner && x.b == at } else { deep.logical || deep.inner },
+            .ConditionalExpression => deep.inner && (x.b == at || x.c == at),
+            .SequenceExpression => deep.inner && last_of(c, x) == at,
+            _ => false,
+        }
+        if !passes {
+            return match x.kind {
+                .CallExpression | .NewExpression => c.len(x.b) > 0 && c.item(x.b, 0) == at && is_boolean_call(c, x),
+                .IfStatement | .WhileStatement | .ConditionalExpression => x.a == at,
+                .DoWhileStatement | .ForStatement => x.b == at,
+                .UnaryExpression => x.op == .Bang,
+                _ => false,
+            }
+        }
+        at = up
+    }
+}
+
+/// Whether `inner` needs parentheses to take the place of `n`.
+priv fn cast_needs_parens(c: Cx, n: u32, inner: u32) -> bool {
+    let up = c.up(n)
+    let x = c.n(up)
+    if x.kind == .ChainExpression { return cast_needs_parens(c, up, inner) }
+    if has_own_parens(c, n) { return false }
+    match x.kind {
+        .CallExpression | .NewExpression => c.kind(inner) == .SequenceExpression,
+        .ConditionalExpression => if x.a == n { c.precedence(inner) <= c.precedence(up) } else { c.precedence(inner) < 1 },
+        .UnaryExpression => c.precedence(inner) < c.precedence(up),
+        .LogicalExpression => {
+            if xp_is_and_or(c, inner) && x.op == .QQ || xp_is_coalesce(c, inner) && x.op != .QQ { return true }
+            if x.a == n { c.precedence(inner) < c.precedence(up) } else { c.precedence(inner) <= c.precedence(up) }
+        },
+        _ => false,
+    }
+}
+
+pub fn no_extra_boolean_cast(c: Cx, o: Opts, mut out: Out) {
+    let deep = CastDepth { logical: o.flag("enforceForLogicalOperands", false), inner: o.flag("enforceForInnerExpressions", false) }
+    for i in c.all(.UnaryExpression) {
+        let x = c.n(i)
+        let up = c.n(x.parent)
+        if x.op != .Bang || up.kind != .UnaryExpression || up.op != .Bang || !wants_boolean(c, x.parent, deep) { continue }
+        out.node(up, "Redundant double negation.")
+        if c.has_comment(up.start, up.end) { continue }
+        if cast_needs_parens(c, x.parent, x.a) {
+            out.fix(up.start, up.end, "(${c.show(x.a)})")
+        } else {
+            out.fix(up.start, up.end, "${xp_gap(c, x.parent, c.tok_text(c.first(x.a)))}${c.show(x.a)}")
+        }
+    }
+    for i in c.all(.CallExpression) {
+        let x = c.n(i)
+        if !is_boolean_call(c, x) || !wants_boolean(c, i, deep) { continue }
+        out.node(x, "Redundant Boolean call.")
+        let up = c.n(x.parent)
+        if c.len(x.b) == 0 {
+            if up.kind == .UnaryExpression && up.op == .Bang {
+                if !c.has_comment(up.start, up.end) { out.fix(up.start, up.end, "${xp_gap(c, x.parent, "true")}true") }
+            } else if !c.has_comment(x.start, x.end) {
+                out.fix(x.start, x.end, "false")
+            }
+        } else if c.len(x.b) == 1 {
+            let arg = c.item(x.b, 0)
+            if c.kind(arg) == .SpreadElement || c.has_comment(x.start, x.end) { continue }
+            out.fix(x.start, x.end, if cast_needs_parens(c, i, arg) { "(${c.show(arg)})" } else { c.show(arg) })
+        }
+    }
+}
+
+priv fn is_numeric(c: Cx, n: u32) -> bool {
+    let x = c.n(n)
+    x.kind == .NumberLit || x.kind == .CallExpression && (c.is_id(x.a, "Number") || c.is_id(x.a, "parseInt") || c.is_id(x.a, "parseFloat"))
+}
+
+priv fn is_number(c: Cx, n: u32, value: f64) -> bool { c.kind(n) == .NumberLit && c.num_value(n) == value }
+
+priv fn is_stringy(c: Cx, n: u32) -> bool {
+    let x = c.n(n)
+    x.kind is .StringLit | .TemplateLiteral || x.kind == .CallExpression && c.is_id(x.a, "String")
+}
+
+priv fn is_empty_text(c: Cx, n: u32) -> bool {
+    match c.kind(n) {
+        .StringLit => c.str_value(n).len() == 0,
+        .TemplateLiteral => c.is_static_template(n) && is_empty_chunk(c, c.item(c.n(n).a, 0)),
+        _ => false,
+    }
+}
+
+priv fn is_empty_chunk(c: Cx, n: u32) -> bool {
+    if c.cooked(n) is .Some(s) { s.len() == 0 } else { false }
+}
+
+/// A node's source, as an argument.
+priv fn operand_text(c: Cx, n: u32) -> str { if c.kind(n) == .SequenceExpression { "(${c.show(n)})" } else { c.show(n) } }
+
+priv fn report_coercion(c: Cx, n: u32, instead: str, mut out: Out) {
+    out.node(c.n(n), "Unexpected implicit coercion encountered. Use `$instead` instead.")
+}
+
+pub fn no_implicit_coercion(c: Cx, o: Opts, mut out: Out) {
+    let allow = o.names("allow")
+    let boolean = o.flag("boolean", true)
+    let number = o.flag("number", true)
+    let string = o.flag("string", true)
+    let bangs = boolean && !one_of("!!", allow)
+    let tilde = boolean && !one_of("~", allow)
+    let plus = number && !one_of("+", allow)
+    let minuses = number && !one_of("- -", allow)
+    let times = number && !one_of("*", allow)
+    let minus = number && !one_of("-", allow)
+    let concat = string && !one_of("+", allow)
+    for i in c.all(.UnaryExpression) {
+        let x = c.n(i)
+        let arg = c.n(x.a)
+        if bangs && x.op == .Bang && arg.kind == .UnaryExpression && arg.op == .Bang {
+            let instead = "Boolean(${operand_text(c, arg.a)})"
+            report_coercion(c, i, instead, mut out)
+            if c.sees_global(i, "Boolean") { out.fix(x.start, x.end, "${xp_gap(c, i, instead)}$instead") }
+        }
+        if tilde && x.op == .Tilde {
+            let call = c.n(c.skip_chain(x.a))
+            if call.kind == .CallExpression {
+                let callee = c.skip_chain(call.a)
+                if c.kind(callee) == .MemberExpression && (c.name_is(callee, "indexOf") || c.name_is(callee, "lastIndexOf")) {
+                    report_coercion(c, i, "${c.show(x.a)} ${if arg.kind == .ChainExpression { ">= 0" } else { "!== -1" }}", mut out)
+                }
+            }
+        }
+        if plus && x.op == .Plus && !is_numeric(c, x.a) { report_coercion(c, i, "Number(${operand_text(c, x.a)})", mut out) }
+        if minuses && x.op == .Minus && arg.kind == .UnaryExpression && arg.op == .Minus && !is_numeric(c, arg.a) {
+            report_coercion(c, i, "Number(${operand_text(c, arg.a)})", mut out)
+        }
+    }
+    for i in c.all(.BinaryExpression) {
+        let x = c.n(i)
+        if times && x.op == .Star && (is_number(c, x.a, 1.0) || is_number(c, x.b, 1.0)) {
+            let up = c.n(x.parent)
+            // `a * 1 / b` multiplies by a fraction.
+            let fraction = is_number(c, x.b, 1.0) && up.kind == .BinaryExpression && up.op == .Slash && up.a == i && !c.in_parens(i)
+            let what = if c.kind(x.b) != .BinaryExpression && !is_numeric(c, x.b) { x.b }
+                else if c.kind(x.a) != .BinaryExpression && !is_numeric(c, x.a) { x.a } else { 0 }
+            if !fraction && what != 0 { report_coercion(c, i, "Number(${operand_text(c, what)})", mut out) }
+        }
+        if minus && x.op == .Minus && is_number(c, x.b, 0.0) && !is_numeric(c, x.a) { report_coercion(c, i, "Number(${operand_text(c, x.a)})", mut out) }
+        if concat && x.op == .Plus {
+            let left = is_empty_text(c, x.a)
+            if left && !is_stringy(c, x.b) || is_empty_text(c, x.b) && !is_stringy(c, x.a) {
+                report_coercion(c, i, "String(${operand_text(c, if left { x.b } else { x.a })})", mut out)
+            }
+        }
+    }
+    if concat {
+        for i in c.all(.AssignmentExpression) {
+            let x = c.n(i)
+            if x.op == .PlusEq && is_empty_text(c, x.b) { report_coercion(c, i, "${c.show(x.a)} = String(${c.show(x.a)})", mut out) }
+        }
+    }
+    if o.flag("disallowTemplateShorthand", false) {
+        for i in c.all(.TemplateLiteral) {
+            let x = c.n(i)
+            if c.len(x.b) != 1 || c.kind(x.parent) == .TaggedTemplateExpression { continue }
+            let e = c.item(x.b, 0)
+            if is_empty_chunk(c, c.item(x.a, 0)) && is_empty_chunk(c, c.item(x.a, 1)) && !is_stringy(c, e) {
+                report_coercion(c, i, "String(${operand_text(c, e)})", mut out)
+            }
+        }
+    }
+}
+
+// Ternaries that an operator can replace
+
+pub fn no_unneeded_ternary(c: Cx, o: Opts, mut out: Out) {
+    let default_assignment = o.flag("defaultAssignment", true)
+    for i in c.all(.ConditionalExpression) {
+        let x = c.n(i)
+        if c.kind(x.b) == .BoolLit && c.kind(x.c) == .BoolLit {
+            out.node(x, "Unnecessary use of boolean literals in conditional expression.")
+            if xp_loses_comment(c, i, x.a) { continue }
+            let yes = c.is_truthy(x.b)
+            let no = c.is_truthy(x.c)
+            if yes == no {
+                if c.kind(x.a) == .Identifier { out.fix(x.start, x.end, "${xp_gap(c, i, c.text(x.b))}${c.show(x.b)}") }
+                continue
+            }
+            let cond = c.n(x.a)
+            let boolean = cond.kind == .BinaryExpression && (xp_is_comparison(cond.op) || cond.op is .In | .Instanceof) || cond.kind == .UnaryExpression && cond.op == .Bang
+            out.fix(x.start, x.end, if no { inverted(c, x.a) } else if boolean { xp_paren_text(c, x.a) } else { "!${inverted(c, x.a)}" })
+        } else if !default_assignment && c.kind(x.a) == .Identifier && c.kind(x.b) == .Identifier && c.same_name(x.a, x.b) {
+            out.node(x, "Unnecessary use of conditional expression for default assignment.")
+            if xp_loses_comment(c, i, x.c) { continue }
+            let wrap = (c.precedence(x.c) < op_precedence(.PipePipe) || xp_is_coalesce(c, x.c)) && !c.in_parens(x.c)
+            out.fix(x.start, x.end, "${xp_paren_text(c, x.a)} || ${if wrap { "(${c.show(x.c)})" } else { xp_paren_text(c, x.c) }}")
+        }
+    }
+}
+
+/// An expression that is true when `n` is falsy.
+priv fn inverted(c: Cx, n: u32) -> str {
+    let x = c.n(n)
+    let text = xp_paren_text(c, n)
+    if x.kind == .BinaryExpression && x.op is .EqEq | .NotEq | .EqEqEq | .NotEqEq {
+        let k = c.tok(xp_operator(c, x))
+        let (from, to) = xp_with_parens(c, n)
+        let op = match x.op {
+            .EqEq => "!=",
+            .NotEq => "==",
+            .EqEqEq => "!==",
+            _ => "===",
+        }
+        return "${show(c.src(from, k.start))}$op${show(c.src(k.end, to))}"
+    }
+    if c.precedence(n) < 16 { "!($text)" } else { "!$text" }
+}
+
+// Logical assignment
+
+pub fn logical_assignment_operators(c: Cx, o: Opts, mut out: Out) {
+    // Only sloppy code can have a `with`, whose object may turn any name into a getter.
+    let with = c.all(.WithStatement).len() > 0 && !c.s.scopes[0].strict
+    if o.mode(0, "always") == "never" {
+        for i in c.all(.AssignmentExpression) {
+            let x = c.n(i)
+            if is_logical_assign(x.op) { report_logical_assign(c, x, with, mut out) }
+        }
+        return
+    }
+    for i in c.all(.AssignmentExpression) {
+        let x = c.n(i)
+        if x.op == .Eq && c.kind(x.b) == .LogicalExpression { suggest_for_assignment(c, x, with, mut out) }
+    }
+    for i in c.all(.LogicalExpression) {
+        let x = c.n(i)
+        if c.kind(x.b) == .AssignmentExpression && c.n(x.b).op == .Eq { suggest_for_logical(c, i, with, mut out) }
+    }
+    if o.flag("enforceForIfStatements", false) {
+        for i in c.all(.IfStatement) { if c.n(i).c == 0 { suggest_for_if(c, i, with, mut out) } }
+    }
+}
+
+priv fn in_with_body(c: Cx, n: u32) -> bool {
+    let at = n
+    while at != 0 {
+        let up = c.up(at)
+        if c.kind(up) == .WithStatement && c.n(up).b == at { return true }
+        at = up
+    }
+    false
+}
+
+/// Whether reading a target can't run code, so that reading it once less changes nothing.
+priv fn is_plain_name(c: Cx, n: u32, with: bool) -> bool { c.kind(n) == .Identifier && !(with && in_with_body(c, n)) }
+
+/// Whether a target reads at most one property.
+priv fn reads_one_property(c: Cx, n: u32, with: bool) -> bool {
+    let x = c.n(n)
+    if with && in_with_body(c, n) { return x.kind == .Identifier }
+    x.kind == .MemberExpression && c.kind(x.a) is .Identifier | .Super | .ThisExpression
+        && (x.flags & COMPUTED == 0 || !(c.kind(x.b) is .MemberExpression | .ChainExpression))
+}
+
+/// `a ||= b` to `a = a || b`.
+priv fn report_logical_assign(c: Cx, x: Node, with: bool, mut out: Out) {
+    out.node(x, "Unexpected logical operator assignment (${op_text(x.op)}) shorthand.")
+    if !is_plain_name(c, x.a, with) || c.has_comment(x.start, x.end) { return }
+    let k = c.tok(xp_operator(c, x))
+    let op = c.src(k.start, k.end - 1)
+    let right = c.n(x.b)
+    let parts: Vec<Fix> = [Fix { start: k.start, end: k.end, text: "= ${c.show(x.a)} ${show(op)}" }]
+    let binds = op_precedence(if x.op == .AndAndEq { .AmpAmp } else { .PipePipe })
+    if !c.in_parens(x.b) && (c.precedence(x.b) <= binds || x.op == .QQEq && xp_is_and_or(c, x.b)) {
+        parts.push(Fix { start: right.start, end: right.start, text: "(" })
+        parts.push(Fix { start: right.end, end: right.end, text: ")" })
+    }
+    out.fixes(c, move parts)
+}
+
+/// `a = a || b` to `a ||= b`.
+priv fn suggest_for_assignment(c: Cx, x: Node, with: bool, mut out: Out) {
+    let op = c.n(x.b).op
+    let owner = x.b
+    let first = c.n(x.b).a
+    while c.kind(first) == .LogicalExpression && c.n(first).op == op && !c.in_parens(first) {
+        owner = first
+        first = c.n(first).a
+    }
+    if !c.same_ref(x.a, first, true) { return }
+    let name = op_text(op)
+    out.node(x, "Assignment (=) can be replaced with operator assignment ($name=).")
+    if !is_plain_name(c, x.a, with) || c.has_comment(x.start, x.end) { return }
+    let equals = c.tok(xp_operator(c, x)).start
+    let rest = c.tok(xp_operator(c, c.n(owner)) + 1).start
+    out.fixes(c, [Fix { start: equals, end: equals, text: name }, Fix { start: c.n(owner).start, end: rest, text: "" }])
+}
+
+/// `a || (a = b)` to `a ||= b`.
+priv fn suggest_for_logical(c: Cx, n: u32, with: bool, mut out: Out) {
+    let x = c.n(n)
+    let assign = c.n(x.b)
+    if !is_reference(c, x.a) || !c.same_ref(x.a, assign.a, true) { return }
+    let name = op_text(x.op)
+    out.node(x, "Logical expression can be replaced with an assignment ($name=).")
+    if !is_plain_name(c, x.a, with) && !reads_one_property(c, x.a, with) || c.has_comment(x.start, x.end) { return }
+    let around = c.precedence(x.parent)
+    let wrap = c.kind(x.parent) != .ExpressionStatement && (around == -1 || around > 1) && !c.in_parens(n)
+    let lead = ""
+    if (wrap || c.tok(c.first(x.b)).kind == .LParen) && c.starts_statement(n) && c.needs_semicolon(n) { lead.push(";") }
+    if wrap { lead.push("(") }
+    let equals = c.tok(xp_operator(c, assign)).start
+    out.fix(x.start, x.end, "$lead${show(c.src(assign.start, equals))}$name${show(c.src(equals, assign.end))}${if wrap { ")" } else { "" }}")
+}
+
+/// A name or property, but not `undefined`.
+priv fn is_reference(c: Cx, n: u32) -> bool {
+    c.kind(n) == .MemberExpression || c.kind(n) == .Identifier && !c.is_id(n, "undefined")
+}
+
+priv fn is_undefined_value(c: Cx, n: u32) -> bool {
+    let x = c.n(n)
+    is_global_undefined(c, n) || x.kind == .UnaryExpression && x.op == .Void && is_number(c, x.a, 0.0)
+}
+
+/// What a condition tests the existence of, and the operator that tests the same.
+priv fn existence(c: Cx, cond: u32) -> (u32, T) {
+    let x = c.n(cond)
+    let negated = x.kind == .UnaryExpression && x.op == .Bang
+    let base = if negated { x.a } else { cond }
+    let y = c.n(base)
+    let plain: T = if negated { .PipePipe } else { .AmpAmp }
+    if is_reference(c, base) { return (base, plain) }
+    if y.kind == .UnaryExpression && y.op == .Bang && is_reference(c, y.a) { return (y.a, .AmpAmp) }
+    if y.kind == .CallExpression && c.len(y.b) == 1 && is_reference(c, c.item(y.b, 0)) && is_boolean_call(c, y) { return (c.item(y.b, 0), plain) }
+    if x.kind == .BinaryExpression && x.op == .EqEq {
+        let left = is_reference(c, x.a)
+        let what = if left { x.a } else { x.b }
+        let other = if left { x.b } else { x.a }
+        if is_reference(c, what) && (c.kind(other) == .NullLit || is_undefined_value(c, other)) { return (what, .QQ) }
+    }
+    if x.kind == .LogicalExpression && x.op == .PipePipe {
+        let l = c.n(x.a)
+        let r = c.n(x.b)
+        if l.kind == .BinaryExpression && l.op == .EqEqEq && r.kind == .BinaryExpression && r.op == .EqEqEq {
+            let (a, p) = if is_reference(c, l.a) { (l.a, l.b) } else { (l.b, l.a) }
+            let (b, q) = if is_reference(c, r.a) { (r.a, r.b) } else { (r.b, r.a) }
+            if c.same_ref(a, b, true) && (c.kind(p) == .NullLit && is_undefined_value(c, q) || is_undefined_value(c, p) && c.kind(q) == .NullLit) { return (a, .QQ) }
+        }
+    }
+    (0, .Eof)
+}
+
+/// `if (a) a = b` to `a &&= b`.
+priv fn suggest_for_if(c: Cx, n: u32, with: bool, mut out: Out) {
+    let x = c.n(n)
+    let block = c.kind(x.b) == .BlockStatement
+    if block && c.len(c.n(x.b).a) != 1 { return }
+    let body = if block { c.item(c.n(x.b).a, 0) } else { x.b }
+    let assign = c.n(c.n(body).a)
+    if c.kind(body) != .ExpressionStatement || assign.kind != .AssignmentExpression || assign.op != .Eq { return }
+    let (what, op) = existence(c, x.a)
+    if what == 0 || !c.same_ref(what, assign.a, true) { return }
+    let name = op_text(op)
+    out.node(x, "'if' statement can be replaced with a logical operator assignment with operator $name=.")
+    if !is_plain_name(c, what, with) && (c.kind(x.a) == .LogicalExpression || !reads_one_property(c, what, with)) { return }
+    if c.has_comment(x.start, x.end) { return }
+    let prev = c.before(n)
+    let first = c.first(body)
+    let word = c.tok(first).kind == .Name && !one_of(c.tok_text(first), ["null", "true", "false"])
+    if prev != NO && !(c.tok(prev).kind is .Semi | .LBrace) && !word { return }
+    let s = c.n(body)
+    let equals = c.tok(xp_operator(c, assign)).start
+    let next = c.tok(c.after(c.n(body).a)).kind
+    out.fix(x.start, x.end, "${show(c.src(s.start, equals))}$name${show(c.src(equals, s.end))}${if block && next != .Eof && next != .Semi { ";" } else { "" }}")
+}

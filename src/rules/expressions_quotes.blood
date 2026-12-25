@@ -1,0 +1,334 @@
+/// ESLint rules about quotes, property names and dots.
+namespace bloodlint
+
+/// The words ESLint's `dot-notation` and `quote-props` call keywords: ECMAScript 3's.
+priv fn is_es3_word(w: [u8]) -> bool {
+    one_of(w, ["abstract", "boolean", "break", "byte", "case", "catch", "char", "class", "const", "continue", "debugger",
+        "default", "delete", "do", "double", "else", "enum", "export", "extends", "false", "final", "finally", "float", "for",
+        "function", "goto", "if", "implements", "import", "in", "instanceof", "int", "interface", "long", "native", "new",
+        "null", "package", "private", "protected", "public", "return", "short", "static", "super", "switch", "synchronized",
+        "this", "throw", "throws", "transient", "true", "try", "typeof", "var", "void", "volatile", "while", "with"])
+}
+
+/// `/^[a-zA-Z_$][\w$]*$/`
+priv fn is_ascii_name(w: [u8]) -> bool {
+    if w.len() == 0 || is_digit(w[0]) { return false }
+    for b in w { if b >= 128 || !is_id_part(b) { return false } }
+    true
+}
+
+pub fn dot_notation(c: Cx, o: Opts, mut out: Out) {
+    let keywords = o.flag("allowKeywords", true)
+    let pattern = o.text("allowPattern", "")
+    let allow: Option<JsRegex> = if pattern != "" { option_regex(pattern, "u", mut out) } else { .None }
+    for i in c.all(.MemberExpression) {
+        let x = c.n(i)
+        let p = c.n(x.b)
+        if x.flags & COMPUTED == 0 {
+            if keywords || p.kind != .Identifier { continue }
+            let name = c.name(x.b)
+            if !is_es3_word(name) { continue }
+            out.node(p, ".${show(name)} is a syntax error.")
+            let dot = c.tok(c.before(x.b))
+            let optional = x.flags & OPTIONAL != 0
+            if c.is_id(x.a, "let") && !optional || c.has_comment(dot.end, p.start) { continue }
+            let parts: Vec<Fix> = [Fix { start: p.start, end: p.end, text: "[\"${show(name)}\"]" }]
+            if !optional { parts.push(Fix { start: dot.start, end: dot.end, text: "" }) }
+            out.fixes(c, move parts)
+            continue
+        }
+        if !(p.kind is .StringLit | .BoolLit | .NullLit | .TemplateLiteral) { continue }
+        let .Some(name) = c.static_str(x.b) else { continue }
+        if !is_ascii_name(name) || !keywords && is_es3_word(name) { continue }
+        if allow is .Some(a) { if a.test(name) { continue } }
+        let text = show(name)
+        let shown = if p.kind == .StringLit { "\"$text\"" } else if p.kind == .TemplateLiteral { "`$text`" } else { text.clone() }
+        out.node(p, "[$shown] is better written in dot notation.")
+        let open = c.tok(c.find(c.after(x.a), .LBrack))
+        if c.has_comment(open.end, x.end) { continue }
+        let next = c.after(i)
+        let dot = if x.flags & OPTIONAL != 0 { "" } else if is_plain_integer(c, x.a) { " ." } else { "." }
+        let gap = if c.tok(next).kind != .Eof && c.tok(next).start == x.end && !can_touch(name, c.tok_text(next)) { " " } else { "" }
+        out.fix(open.start, x.end, "$dot$text$gap")
+    }
+}
+
+/// A number that a dot would join: `/^(?:0|0[0-7]*[89]\d*|[1-9](?:_?\d)*)$/`.
+priv fn is_plain_integer(c: Cx, n: u32) -> bool {
+    if c.kind(n) != .NumberLit { return false }
+    let raw = c.text(n)
+    let high = false
+    for b in raw {
+        if !is_digit(b) && b != '_' { return false }
+        if b == '8' || b == '9' { high = true }
+    }
+    raw[0] != '0' || raw.len() == 1 || high && !has_byte(raw, '_')
+}
+
+pub fn no_useless_computed_key(c: Cx, o: Opts, mut out: Out) {
+    let kinds: Vec<K> = [.Property]
+    if o.flag("enforceForClassMembers", true) {
+        kinds.push(.MethodDefinition)
+        kinds.push(.PropertyDefinition)
+    }
+    for k in kinds {
+        for i in c.all(k) {
+            let x = c.n(i)
+            let key = c.n(x.a)
+            if x.flags & COMPUTED == 0 || x.flags & ABSTRACT != 0 || !(key.kind is .StringLit | .NumberLit) { continue }
+            if key.kind == .StringLit && means_more_uncomputed(c, x, c.str_value(x.a)) { continue }
+            out.node(x, "Unnecessarily computed property [${c.show(x.a)}] found.")
+            let left = c.find_back(c.before(x.a), .LBrack)
+            let open = c.tok(left)
+            let close = c.tok(c.find(c.after(x.a), .RBrack))
+            if c.has_comment(open.end, close.start) { continue }
+            let glued = left > 0 && c.tok(left - 1).end == open.start && !can_touch(c.tok_text(left - 1), c.text(x.a))
+            out.fix(open.start, close.end, "${if glued { " " } else { "" }}${c.show(x.a)}")
+        }
+    }
+}
+
+/// Names that do something special when they aren't computed.
+priv fn means_more_uncomputed(c: Cx, x: Node, name: [u8]) -> bool {
+    let is_static = x.flags & STATIC != 0
+    match x.kind {
+        .Property => c.kind(x.parent) == .ObjectExpression && same(name, "__proto__"),
+        .PropertyDefinition => same(name, "constructor") || is_static && same(name, "prototype"),
+        _ => same(name, if is_static { "prototype" } else { "constructor" }),
+    }
+}
+
+// Quotes
+
+pub fn quotes(c: Cx, o: Opts, mut out: Out) {
+    let mode = o.mode(0, "double")
+    let backtick = mode == "backtick"
+    let quote: u8 = if backtick { '`' } else if mode == "single" { '\'' } else { '"' }
+    let other: u8 = if quote == '"' { '\'' } else { '"' }
+    let avoid_escape = o.mode(1, "") == "avoid-escape" || o.flag("avoidEscape", false)
+    let msg = "Strings must use ${if backtick { "backtick" } else if quote == '"' { "doublequote" } else { "singlequote" }}."
+    for i in c.all(.StringLit) {
+        let x = c.n(i)
+        let raw = c.text(i)
+        if raw[0] == quote || c.kind(x.parent) == .JSXAttribute || avoid_escape && raw[0] == other && has_byte(raw, quote) || backtick && must_be_plain(c, i) { continue }
+        out.node(x, msg)
+        if !backtick || !has_octal_escape(raw) { out.fix(x.start, x.end, requoted(raw, quote)) }
+    }
+    if backtick || o.flag("allowTemplateLiterals", false) { return }
+    for i in c.all(.TemplateLiteral) {
+        let x = c.n(i)
+        if c.len(x.b) != 0 || c.kind(x.parent) == .TaggedTemplateExpression && c.n(x.parent).b == i || has_line_break(c.chunk(c.item(x.a, 0))) { continue }
+        out.node(x, msg)
+        // At the top of a body, a string could become a directive.
+        if !c.is_top_statement(x.parent) || c.in_parens(i) { out.fix(x.start, x.end, requoted(c.text(i), quote)) }
+    }
+}
+
+/// Whether a string stands where a template can't.
+priv fn must_be_plain(c: Cx, n: u32) -> bool {
+    let up = c.up(n)
+    let x = c.n(up)
+    match x.kind {
+        .ExpressionStatement => {
+            if c.in_parens(n) || !c.is_top_statement(up) { return false }
+            for s in c.list(c.n(x.parent).a) {
+                if s == up { return true }
+                let e = c.n(s).a
+                if c.kind(s) != .ExpressionStatement || c.kind(e) != .StringLit || c.in_parens(e) { return false }
+            }
+            false
+        },
+        .Property | .PropertyDefinition | .MethodDefinition => x.a == n && x.flags & (COMPUTED | ABSTRACT) == 0,
+        .ImportDeclaration => x.b == n,
+        .ExportNamedDeclaration => x.c == n,
+        .ImportSpecifier => x.a == n,
+        .ExportAllDeclaration | .ExportSpecifier => x.a == n || x.b == n,
+        _ => false,
+    }
+}
+
+/// `\1`, `\8` or `\00`, which templates don't allow.
+priv fn has_octal_escape(raw: [u8]) -> bool {
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw[i] == '\\' {
+            let b = peek(raw, i + 1)
+            if b >= '1' && b <= '9' || b == '0' && is_digit(peek(raw, i + 2)) { return true }
+            i += 1
+        }
+        i += 1
+    }
+    false
+}
+
+/// Whether a template's text holds a line break that isn't escaped.
+priv fn has_line_break(raw: [u8]) -> bool {
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw[i]
+        if b == '\\' {
+            i += if peek(raw, i + 1) == '\r' && peek(raw, i + 2) == '\n' { 3 } else if peek(raw, i + 1) >= 128 && wide_space(raw, i + 1).1 { 4 } else { 2 }
+            continue
+        }
+        if b == '\n' || b == '\r' || b == 0xE2 && wide_space(raw, i).1 { return true }
+        i += 1
+    }
+    false
+}
+
+/// A string or template written with another quote.
+priv fn requoted(raw: [u8], quote: u8) -> str {
+    let old = raw[0]
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 8)
+    out.push_byte(quote)
+    let end = raw.len() - 1
+    let i: u64 = 1
+    while i < end {
+        let b = raw[i]
+        if b == '\\' && i + 1 < end {
+            let e = raw[i + 1]
+            let brace = e == '$' && i + 2 < end && raw[i + 2] == '{'
+            if !(e == old || old == '`' && brace) { out.push_byte(b) }
+            out.push_byte(e)
+            i += 2
+            if brace {
+                out.push_byte('{')
+                i += 1
+            } else if e == '\r' && i < end && raw[i] == '\n' {
+                out.push_byte('\n')
+                i += 1
+            }
+            continue
+        }
+        if b == quote || quote == '`' && b == '$' && raw[i + 1] == '{' { out.push_byte('\\') }
+        if old == '`' && (b == '\n' || b == '\r') {
+            out.push_str("\\n")
+            i += if b == '\r' && raw[i + 1] == '\n' { 2 } else { 1 }
+            continue
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.push_byte(quote)
+    show(out.view_of())
+}
+
+// Quoted properties
+
+/// What a string would be without its quotes: 0 not one token, 1 a word, 2 a number that reads back the same.
+priv fn unquoted_kind(s: [u8]) -> u8 {
+    if s.len() == 0 { return 0 }
+    if is_digit(s[0]) {
+        for b in s { if !is_digit(b) && b != '.' && b != 'e' && b != '+' && b != '-' { return 0 } }
+        return if same(js_number(number(s)), s) { 2 } else { 0 }
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] < 128 {
+            if !is_id_part(s[i]) { return 0 }
+            i += 1
+            continue
+        }
+        let .Some(d) = (try std.bytes.decode_utf8_at(s, i)).ok() else { return 0 }
+        // ESLint reads these as ECMAScript 5, whose names stay below U+10000.
+        if d.c > 0xFFFF || !(std.text.is_alphabetic(d.c) || i > 0 && (std.text.is_alphanumeric(d.c) || is_mark(d.c))) { return 0 }
+        i += d.len
+    }
+    1
+}
+
+/// A character that combines with the one before it, or joins its neighbours.
+priv fn is_mark(x: std.text.Char) -> bool {
+    std.text.char_width(x) == 0 && !(x == 0xAD || x == 0x200B || x == 0x200E || x == 0x200F || x >= 0x2028 && x <= 0x206F || x == 0xFEFF)
+}
+
+/// A property's name as its key's value prints.
+priv fn key_text(c: Cx, key: u32) -> str {
+    match c.kind(key) {
+        .StringLit => show(c.str_value(key)),
+        .NumberLit => js_number(c.num_value(key)),
+        .BigIntLit => show(c.bigint_value(key)),
+        _ => show(c.name(key)),
+    }
+}
+
+priv fn add_quotes(c: Cx, key: u32, mut out: Out) {
+    out.fix(c.n(key).start, c.n(key).end, if c.kind(key) == .StringLit { c.show(key) } else { "\"${key_text(c, key)}\"" })
+}
+
+pub fn quote_props(c: Cx, o: Opts, mut out: Out) {
+    let mode = o.mode(0, "always")
+    let keywords = o.flag("keywords", false)
+    if mode == "consistent" || mode == "consistent-as-needed" {
+        for i in c.all(.ObjectExpression) { check_quote_mix(c, i, mode == "consistent-as-needed", keywords, mut out) }
+        return
+    }
+    let unnecessary = o.flag("unnecessary", true)
+    let numbers = o.flag("numbers", false)
+    for i in c.all(.Property) {
+        let x = c.n(i)
+        if x.flags & (METHOD | COMPUTED | SHORTHAND) != 0 { continue }
+        let key = c.n(x.a)
+        if mode == "always" {
+            if key.kind != .StringLit {
+                out.node(x, "Unquoted property '${key_text(c, x.a)}' found.")
+                add_quotes(c, x.a, mut out)
+            }
+            continue
+        }
+        if key.kind == .StringLit {
+            if !unnecessary { continue }
+            let s = c.str_value(x.a)
+            let kind = unquoted_kind(s)
+            if kind == 0 || kind == 2 && numbers || keywords && is_es3_word(s) { continue }
+            out.node(x, "Unnecessarily quoted property '${show(s)}' found.")
+            out.fix(key.start, key.end, show(s))
+        } else if keywords && key.kind == .Identifier && is_es3_word(c.name(x.a)) {
+            out.node(x, "Unquoted reserved word '${key_text(c, x.a)}' used as key.")
+            add_quotes(c, x.a, mut out)
+        } else if numbers && key.kind is .NumberLit | .BigIntLit {
+            out.node(x, "Unquoted number literal '${key_text(c, x.a)}' used as key.")
+            add_quotes(c, x.a, mut out)
+        }
+    }
+}
+
+priv fn check_quote_mix(c: Cx, n: u32, as_needed: bool, keywords: bool, mut out: Out) {
+    let props = c.list(c.n(n).a)
+    let quoted: u32 = 0
+    let bare: u32 = 0
+    let needed = false
+    let word: u32 = 0
+    for p in props {
+        let x = c.n(p)
+        if !has_plain_key(x) { continue }
+        if c.kind(x.a) == .StringLit {
+            quoted += 1
+            if as_needed && !needed {
+                let s = c.str_value(x.a)
+                needed = unquoted_kind(s) == 0 || keywords && is_es3_word(s)
+            }
+        } else {
+            bare += 1
+            if keywords && as_needed && c.kind(x.a) == .Identifier && is_es3_word(c.name(x.a)) {
+                needed = true
+                word = x.a
+            }
+        }
+    }
+    let unquote = as_needed && quoted > 0 && !needed
+    if !unquote && (bare == 0 || word == 0 && quoted == 0) { return }
+    for p in props {
+        let x = c.n(p)
+        if !has_plain_key(x) || (c.kind(x.a) == .StringLit) != unquote { continue }
+        if unquote {
+            out.node(x, "Properties shouldn't be quoted as all quotes are redundant.")
+            out.fix(c.n(x.a).start, c.n(x.a).end, key_text(c, x.a))
+        } else {
+            out.node(x, if word != 0 { "Properties should be quoted as '${key_text(c, word)}' is a reserved word." } else { "Inconsistently quoted property '${key_text(c, x.a)}' found." })
+            add_quotes(c, x.a, mut out)
+        }
+    }
+}
+
+priv fn has_plain_key(x: Node) -> bool { x.kind == .Property && x.flags & (METHOD | COMPUTED | SHORTHAND) == 0 }

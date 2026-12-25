@@ -351,7 +351,7 @@ priv fn is_block_like(c: Cx, n: u32) -> bool {
     let at = c.last(n)
     while at > 0 && c.tok(at).kind == .Semi && c.tok(at).start > x.start { at -= 1 }
     let k = c.tok(at)
-    k.kind == .RBrace && k.start >= x.start && c.kind(c.node_at_in(n, k.start)) is .BlockStatement | .SwitchStatement
+    k.kind == .RBrace && k.start >= x.start && c.kind(c.node_in(n, k.start)) is .BlockStatement | .SwitchStatement
 }
 
 pub fn padding_line_between_statements(c: Cx, o: Opts, mut out: Out) {

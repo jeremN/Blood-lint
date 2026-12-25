@@ -62,7 +62,7 @@ pub fn object_curly_spacing(c: Cx, o: Opts, mut out: Out) {
             if gap_broken(c, prev.end, c.tok(close).start) { continue }
             let flip = false
             if prev.com == NO && (arrays && c.tok(prev.tok).kind == .RBrack || objects && c.tok(prev.tok).kind == .RBrace) {
-                let owner = c.kind(c.node_at_in(i, prev.start))
+                let owner = c.kind(c.node_in(i, prev.start))
                 flip = arrays && owner == .ArrayExpression || objects && is_object_like(owner)
             }
             check_closing(c, mut out, prev.end, c.tok(close), spaced != flip, "A space is required before '}'.", "There should be no space before '}'.")

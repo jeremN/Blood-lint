@@ -665,7 +665,7 @@ priv fn Parser.module(mut p: Parser, s: u32, flags: u32) -> u32 fails { SyntaxEr
     let body: u32 = 0
     let bs = p.tok.start
     if p.eat(.LBrace)? {
-        let items = p.statements(false)?
+        let items = p.statements(true)?
         p.expect(.RBrace)?
         let l = p.list(items)
         body = p.add(.TSModuleBlock, bs, a: l)

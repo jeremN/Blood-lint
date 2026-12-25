@@ -19,11 +19,11 @@ pub fn Cx.same_line(c: Cx, a: u32, b: u32) -> bool {
 }
 
 /// The deepest node around an offset: `getNodeByRangeIndex`.
-pub fn Cx.node_at(c: Cx, at: u32) -> u32 { c.node_at_in(c.t.root, at) }
+pub fn Cx.node_at(c: Cx, at: u32) -> u32 { c.node_in(c.t.root, at) }
 
-/// The deepest node around an offset that lies within `n`.
-pub fn Cx.node_at_in(c: Cx, n: u32, at: u32) -> u32 {
-    let deepest = n
+/// The deepest node around an offset, looking no further than one node.
+pub fn Cx.node_in(c: Cx, outer: u32, at: u32) -> u32 {
+    let deepest = outer
     loop {
         let next = c.child_at(deepest, at)
         if next == 0 { break deepest }
@@ -79,8 +79,8 @@ pub fn is_keyword(w: [u8]) -> bool {
 
 pub fn Cx.tok_eq(c: Cx, i: u32, word: [u8]) -> bool { i != NO && c.tok(i).kind != .Eof && same(c.tok_text(i), word) }
 
-/// How tightly an expression binds; a comma binds at 0, a primary at 20.
-pub fn Cx.precedence(c: Cx, n: u32) -> u32 {
+/// How tightly an expression binds: a comma at 0, a primary at 20, and anything of TypeScript's at -1.
+pub fn Cx.precedence(c: Cx, n: u32) -> i32 {
     let x = c.n(n)
     match x.kind {
         .SequenceExpression => 0,
@@ -91,12 +91,11 @@ pub fn Cx.precedence(c: Cx, n: u32) -> u32 {
         .UpdateExpression => 17,
         .CallExpression | .ChainExpression | .ImportExpression => 18,
         .NewExpression => 19,
-        // ESLint puts TypeScript's nodes below everything, so that rules keep the parentheses around them.
-        k => if k.index() >= K.TSTypeAnnotation.index() { 0 } else { 20 },
+        _ => if x.kind.index() >= K.Decorator.index() { -1 } else { 20 },
     }
 }
 
-pub fn op_precedence(op: T) -> u32 {
+pub fn op_precedence(op: T) -> i32 {
     match op {
         .PipePipe | .QQ => 4,
         .AmpAmp => 5,
@@ -154,19 +153,38 @@ pub fn Cx.func_label(c: Cx, n: u32) -> str {
     out
 }
 
-/// Whether two tokens' text may touch without becoming something else: `canTokensBeAdjacent`.
+priv enum TouchKind { Word, Num, Str, Regex, Private, Punct, Block, Line }
+
+priv fn touch_kind(text: [u8]) -> TouchKind {
+    let a = text[0]
+    let b = peek(text, 1)
+    if is_digit(a) || a == '.' && is_digit(b) { return .Num }
+    if is_id_start(a) || a == '\\' { return .Word }
+    if a == '"' || a == '\'' || a == '`' || a == '}' && text.len() > 1 { return .Str }
+    if a == '#' { return .Private }
+    if a == '/' {
+        if b == '/' { return .Line }
+        if b == '*' { return .Block }
+        if text.len() > 1 && !text.eq("/=") { return .Regex }
+    }
+    .Punct
+}
+
+/// Whether a token may touch the token or comment that starts `right` without becoming something else:
+/// `canTokensBeAdjacent`.
 pub fn can_touch(left: [u8], right: [u8]) -> bool {
     if left.len() == 0 || right.len() == 0 { return true }
-    let a = left[left.len() - 1]
-    let b = right[0]
-    let word_a = is_id_part(a)
-    let word_b = is_id_part(b) || b == '\\'
-    if word_a && word_b { return false }
-    // A number before a dot would swallow it.
-    if b == '.' && is_digit(a) { return !(right.len() > 1 && is_digit(right[1])) || !is_digit(left[0]) }
-    if a == '+' && b == '+' || a == '-' && b == '-' { return false }
-    if a == '/' && left.len() == 1 && (b == '/' || b == '*') { return false }
-    true
+    let a = touch_kind(left)
+    let b = touch_kind(right)
+    if a is .Punct && b is .Punct {
+        let plus = (left.eq("+") || left.eq("++")) && right[0] == '+' && !right.starts_with("+=")
+        let minus = (left.eq("-") || left.eq("--")) && right[0] == '-' && !right.starts_with("-=")
+        return !(plus || minus)
+    }
+    if a is .Punct { return !left.eq("/") || !(b is .Block | .Line | .Regex) }
+    if b is .Punct || a is .Str || b is .Str { return true }
+    if b is .Num && right[0] == '.' && !(a is .Num) { return true }
+    a is .Block || b is .Block | .Line | .Private
 }
 
 /// Whether inserting `(`, `[`, a template or another continuing token at the start of the statement at `n` needs a
@@ -226,7 +244,8 @@ pub fn Cx.is_top_statement(c: Cx, n: u32) -> bool {
         && (c.kind(up) is .Program | .TSModuleBlock || c.kind(up) == .BlockStatement && is_function(c.kind(c.up(up))))
 }
 
-pub fn Cx.is_directive(c: Cx, n: u32) -> bool { c.kind(n) == .ExpressionStatement && c.n(n).flags & DIRECTIVE != 0 }
+/// Whether a statement is a directive, which ECMAScript 3 didn't have.
+pub fn Cx.is_directive(c: Cx, n: u32) -> bool { c.kind(n) == .ExpressionStatement && c.n(n).flags & DIRECTIVE != 0 && c.ecma != 3 }
 
 pub fn Cx.is_callee(c: Cx, n: u32) -> bool { c.kind(c.up(n)) == .CallExpression && c.n(c.up(n)).a == n }
 

@@ -2,6 +2,7 @@ accessor-pairs accessor_pairs
 array-bracket-newline array_bracket_newline
 array-bracket-spacing array_bracket_spacing
 array-element-newline array_element_newline
+arrow-body-style arrow_body_style
 arrow-parens arrow_parens
 arrow-spacing arrow_spacing
 block-scoped-var block_scoped_var
@@ -15,11 +16,14 @@ comma-spacing comma_spacing
 comma-style comma_style
 computed-property-spacing computed_property_spacing
 consistent-this consistent_this
+curly curly
 default-case default_case
 default-case-last default_case_last
 default-param-last default_param_last
 dot-location dot_location
+dot-notation dot_notation
 eol-last eol_last
+eqeqeq eqeqeq
 for-direction for_direction recommended
 func-call-spacing func_call_spacing
 func-name-matching func_name_matching
@@ -49,6 +53,7 @@ linebreak-style linebreak_style
 lines-around-comment lines_around_comment
 lines-around-directive lines_around_directive
 lines-between-class-members lines_between_class_members
+logical-assignment-operators logical_assignment_operators
 max-len max_len
 max-statements-per-line max_statements_per_line
 multiline-comment-style multiline_comment_style
@@ -72,26 +77,34 @@ no-cond-assign no_cond_assign recommended
 no-confusing-arrow no_confusing_arrow
 no-console no_console
 no-const-assign no_const_assign recommended
+no-constant-binary-expression no_constant_binary_expression recommended
+no-constant-condition no_constant_condition recommended
 no-continue no_continue
 no-debugger no_debugger recommended
 no-delete-var no_delete_var recommended
 no-dupe-args no_dupe_args recommended
 no-dupe-class-members no_dupe_class_members recommended
+no-dupe-else-if no_dupe_else_if recommended
 no-dupe-keys no_dupe_keys recommended
 no-duplicate-case no_duplicate_case recommended
 no-duplicate-imports no_duplicate_imports
+no-else-return no_else_return
 no-empty no_empty recommended
+no-empty-function no_empty_function
 no-empty-pattern no_empty_pattern recommended
 no-empty-static-block no_empty_static_block recommended
 no-eq-null no_eq_null
 no-eval no_eval
 no-ex-assign no_ex_assign recommended
 no-extend-native no_extend_native
+no-extra-bind no_extra_bind
+no-extra-boolean-cast no_extra_boolean_cast recommended
 no-extra-label no_extra_label
 no-extra-parens no_extra_parens
 no-extra-semi no_extra_semi
 no-func-assign no_func_assign recommended
 no-global-assign no_global_assign recommended
+no-implicit-coercion no_implicit_coercion
 no-implicit-globals no_implicit_globals
 no-implied-eval no_implied_eval
 no-import-assign no_import_assign recommended
@@ -101,6 +114,7 @@ no-iterator no_iterator
 no-label-var no_label_var
 no-labels no_labels
 no-lone-blocks no_lone_blocks
+no-lonely-if no_lonely_if
 no-mixed-operators no_mixed_operators
 no-mixed-requires no_mixed_requires
 no-mixed-spaces-and-tabs no_mixed_spaces_and_tabs
@@ -108,6 +122,9 @@ no-multi-assign no_multi_assign
 no-multi-spaces no_multi_spaces
 no-multiple-empty-lines no_multiple_empty_lines
 no-native-reassign no_global_assign
+no-negated-condition no_negated_condition
+no-negated-in-lhs no_negated_in_lhs
+no-nested-ternary no_nested_ternary
 no-new no_new
 no-new-func no_new_func
 no-new-native-nonconstructor no_new_native_nonconstructor recommended
@@ -134,6 +151,8 @@ no-restricted-syntax no_restricted_syntax
 no-return-assign no_return_assign
 no-script-url no_script_url
 no-self-assign no_self_assign recommended
+no-self-compare no_self_compare
+no-sequences no_sequences
 no-setter-return no_setter_return recommended
 no-shadow no_shadow
 no-shadow-restricted-names no_shadow_restricted_names recommended
@@ -141,6 +160,7 @@ no-spaced-func no_spaced_func
 no-sparse-arrays no_sparse_arrays recommended
 no-sync no_sync
 no-tabs no_tabs
+no-ternary no_ternary
 no-throw-literal no_throw_literal
 no-trailing-spaces no_trailing_spaces
 no-unassigned-vars no_unassigned_vars recommended
@@ -149,15 +169,20 @@ no-undef-init no_undef_init
 no-undefined no_undefined
 no-underscore-dangle no_underscore_dangle
 no-unexpected-multiline no_unexpected_multiline recommended
+no-unneeded-ternary no_unneeded_ternary
 no-unsafe-finally no_unsafe_finally recommended
 no-unsafe-negation no_unsafe_negation recommended
 no-unsafe-optional-chaining no_unsafe_optional_chaining recommended
+no-unused-expressions no_unused_expressions
 no-unused-labels no_unused_labels recommended
 no-unused-private-class-members no_unused_private_class_members recommended
 no-unused-vars no_unused_vars recommended
 no-use-before-define no_use_before_define
+no-useless-call no_useless_call
 no-useless-catch no_useless_catch recommended
+no-useless-computed-key no_useless_computed_key
 no-useless-constructor no_useless_constructor
+no-useless-rename no_useless_rename
 no-var no_var
 no-void no_void
 no-warning-comments no_warning_comments
@@ -167,17 +192,22 @@ nonblock-statement-body-position nonblock_statement_body_position
 object-curly-newline object_curly_newline
 object-curly-spacing object_curly_spacing
 object-property-newline object_property_newline
+object-shorthand object_shorthand
 one-var one_var
 one-var-declaration-per-line one_var_declaration_per_line
+operator-assignment operator_assignment
 operator-linebreak operator_linebreak
 oxc/double-comparisons oxc_double_comparisons
 padded-blocks padded_blocks
 padding-line-between-statements padding_line_between_statements
+prefer-arrow-callback prefer_arrow_callback
 prefer-const prefer_const
 prefer-destructuring prefer_destructuring
 prefer-rest-params prefer_rest_params
 prefer-spread prefer_spread
 preserve-caught-error preserve_caught_error recommended
+quote-props quote_props
+quotes quotes
 require-yield require_yield recommended
 rest-spread-spacing rest_spread_spacing
 semi semi
@@ -204,3 +234,4 @@ valid-typeof valid_typeof recommended
 vars-on-top vars_on_top
 wrap-iife wrap_iife
 yield-star-spacing yield_star_spacing
+yoda yoda

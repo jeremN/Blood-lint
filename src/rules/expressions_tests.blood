@@ -1,0 +1,15 @@
+namespace bloodlint
+
+priv fn tries(pattern: str, text: str) -> bool { try { js_regex(pattern, "u")?.test(text) } catch { BadRegex { .. } => false } }
+
+test "option patterns match the way JavaScript's do" {
+    assert tries("^[a-z]+(_[a-z]+)+$$", "foo_bar_baz") && !tries("^[a-z]+(_[a-z]+)+$$", "foo_") && !tries("^[a-z]+(_[a-z]+)+$$", "fooBar")
+    assert tries("foo|^ba{2,3}r$$", "baaar") && !tries("foo|^ba{2,3}r$$", "bar") && tries("foo|^ba{2,3}r$$", "xfoox")
+    assert tries(r"^\w+\b.\u0062[^\d\s]$", "a-b!") && !tries(r"^\w+\b.\u0062[^\d\s]$", "a-b1")
+    assert tries("^(?!foo).*(?<=bar)$$", "xbar") && !tries("^(?!foo).*(?<=bar)$$", "foobar")
+}
+
+test "tokens that would run together" {
+    assert !can_touch("in", "a") && !can_touch("+", "++") && !can_touch("1", ".5") && !can_touch("return", "/a/") && !can_touch("/a/", "in")
+    assert can_touch("a", ".5") && can_touch("a", "\"b\"") && can_touch("-", "+") && can_touch("5", ".") && !can_touch("/", "/**/")
+}

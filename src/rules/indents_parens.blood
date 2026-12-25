@@ -130,7 +130,7 @@ priv fn ExtraParens.around(s: ExtraParens, c: Cx, n: u32) -> u32 {
 }
 
 /// Reports a node whose parentheses aren't needed where only what binds as tightly as `limit` goes without.
-priv fn ExtraParens.bound(mut s: ExtraParens, c: Cx, n: u32, limit: u32) {
+priv fn ExtraParens.bound(mut s: ExtraParens, c: Cx, n: u32, limit: i32) {
     let d = s.around(c, n)
     if d == 2 || d == 1 && c.precedence(n) >= limit { s.add(c, n) }
 }
