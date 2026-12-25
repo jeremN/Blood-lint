@@ -1,0 +1,119 @@
+/// Rules from oxlint's Jest and Vitest plugins about blank lines around the calls of a test file.
+namespace bloodlint
+
+const TEST_NAMES: [str; 5] = ["test", "it", "fit", "xit", "xtest"]
+const DESCRIBE_NAMES: [str; 3] = ["describe", "fdescribe", "xdescribe"]
+const PADDED: [str; 13] = ["afterAll", "afterEach", "beforeAll", "beforeEach", "describe", "fdescribe", "xdescribe", "expect", "test", "it", "fit", "xit", "xtest"]
+const PADDED_VITEST: [str; 14] = ["afterAll", "afterEach", "beforeAll", "beforeEach", "describe", "fdescribe", "xdescribe", "expect", "expectTypeOf", "test", "it", "fit", "xit", "xtest"]
+
+pub fn jest_padding_around_after_all_blocks(c: Cx, _o: Opts, mut out: Out) { c.check_jest_padding(["afterAll"], mut out) }
+pub fn jest_padding_around_after_each_blocks(c: Cx, _o: Opts, mut out: Out) { c.check_jest_padding(["afterEach"], mut out) }
+pub fn jest_padding_around_before_all_blocks(c: Cx, _o: Opts, mut out: Out) { c.check_jest_padding(["beforeAll"], mut out) }
+pub fn jest_padding_around_before_each_blocks(c: Cx, _o: Opts, mut out: Out) { c.check_jest_padding(["beforeEach"], mut out) }
+pub fn jest_padding_around_describe_blocks(c: Cx, _o: Opts, mut out: Out) { c.check_jest_padding(DESCRIBE_NAMES, mut out) }
+pub fn jest_padding_around_test_blocks(c: Cx, _o: Opts, mut out: Out) { c.check_jest_padding(TEST_NAMES, mut out) }
+pub fn jest_padding_around_expect_groups(c: Cx, _o: Opts, mut out: Out) { c.check_jest_padding(["expect"], mut out) }
+pub fn vitest_padding_around_expect_groups(c: Cx, _o: Opts, mut out: Out) { c.check_jest_padding(["expect", "expectTypeOf"], mut out) }
+pub fn jest_padding_around_all(c: Cx, _o: Opts, mut out: Out) { c.check_jest_padding(PADDED, mut out) }
+pub fn vitest_padding_around_all(c: Cx, _o: Opts, mut out: Out) { c.check_jest_padding(PADDED_VITEST, mut out) }
+
+/// Reports each statement without a blank line before it when it or the one before starts with one of the names.
+priv fn Cx.check_jest_padding(c: Cx, names: [str], mut out: Out) {
+    if !c.is_test_file() { return }
+    let used = false
+    for name in names { if c.sym(name) != 0 { used = true } }
+    if !used { return }
+    c.check_padded_list(c.list(c.n(c.t.root).a), names, mut out)
+    for n in c.all(.BlockStatement) { c.check_padded_list(c.list(c.n(n).a), names, mut out) }
+    for n in c.all(.SwitchCase) { c.check_padded_list(c.list(c.n(n).b), names, mut out) }
+}
+
+priv fn Cx.check_padded_list(c: Cx, list: [u32], names: [str], mut out: Out) {
+    if list.len() < 2 { return }
+    let before = c.padded_name(list[0], names)
+    for i in 1..list.len() {
+        let name = c.padded_name(list[i], names)
+        // Assertions of one kind may stand together.
+        let grouped = name == before && name != NO && names[name.to_u64()].starts_with("expect")
+        if (name != NO || before != NO) && !grouped { c.check_blank_line(list[i - 1], list[i], mut out) }
+        before = name
+    }
+}
+
+/// Which of the names a statement starts with, or `NO`.
+priv fn Cx.padded_name(c: Cx, statement: u32, names: [str]) -> u32 {
+    let at = statement
+    while c.kind(at) == .LabeledStatement { at = c.n(at).b }
+    if c.kind(at) != .ExpressionStatement { return NO }
+    let e = c.n(at).a
+    let word = c.first(if c.kind(e) == .AwaitExpression && c.n(e).start == c.n(at).start { c.n(e).a } else { at })
+    if c.tok(word).kind != .Name { return NO }
+    let text = c.tok_text(word)
+    for i in 0..names.len() { if same(text, names[i]) { return i.to_u32() } }
+    NO
+}
+
+priv fn Cx.has_break(c: Cx, start: u32, end: u32) -> bool { count_breaks(c.src(start, end)) > 0 }
+
+priv fn count_breaks(text: [u8]) -> u32 {
+    let n: u32 = 0
+    for i in 0..text.len() {
+        let b = text[i]
+        if b == '\n' || b == '\r' && peek(text, i + 1) != '\n' || b == 0xE2 && wide_space(text, i).1 { n += 1 }
+    }
+    n
+}
+
+/// Where a statement ends, before a semicolon that belongs to the next line.
+priv fn Cx.padded_end(c: Cx, n: u32) -> u32 {
+    let x = c.n(n)
+    let semi = c.last(n)
+    if c.tok(semi).kind != .Semi || semi == 0 || c.tok(semi).start <= x.start { return x.end }
+    let before = c.tok(semi - 1).end
+    let next = c.tok(semi + 1)
+    if next.kind == .Eof { return x.end }
+    if c.has_break(before, c.tok(semi).start) && !c.has_break(x.end, next.start) { before } else { x.end }
+}
+
+/// The next comment or character that isn't a space, as a range; it is empty at `limit` when there is none.
+priv fn Cx.gap_item(c: Cx, from: u32, limit: u32) -> (u32, u32) {
+    let at = from.to_u64()
+    let end = limit.to_u64()
+    while at < end {
+        let b = c.t.src[at]
+        let wide = if is_blank(b) { 1 } else if b < 0x80 { 0 } else { wide_space(c.t.src, at).0 }
+        if wide == 0 { break }
+        at += wide
+    }
+    if at >= end { return (limit, limit) }
+    let start = at.to_u32()
+    let (first, last) = c.comments(start, limit)
+    if first < last && c.comment(first).start == start { return (start, c.comment(first).end) }
+    (start, start + 1)
+}
+
+priv fn Cx.check_blank_line(c: Cx, before: u32, after: u32, mut out: Out) {
+    let end = c.padded_end(before)
+    let start = c.n(after).start
+    let at = end
+    loop {
+        let (from, to) = c.gap_item(at, start)
+        if from < at || count_breaks(c.src(at, from)) >= 2 { return }
+        if from >= start { break }
+        at = to
+    }
+    out.span(start, start, "Expected blank line before this statement")
+    out.help("Insert a blank line before this statement")
+    at = end
+    let next = start
+    loop {
+        let (from, to) = c.gap_item(at, start)
+        if from >= start { break }
+        if c.has_break(at, from) {
+            next = from
+            break
+        }
+        at = to
+    }
+    if c.has_break(at, next) { out.fix(at, at, "\n") } else { out.fix(at, next, "\n\n") }
+}

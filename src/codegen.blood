@@ -1,0 +1,223 @@
+/// Prints an expression the way oxc's code generator does, for the fixes oxlint builds from the tree instead of the source.
+///
+/// Functions with a block body, classes, JSX and types keep their source text.
+namespace bloodlint
+
+/// An expression printed afresh: single quotes, no redundant parentheses, objects and long arrays over several lines.
+pub fn Cx.codegen(c: Cx, n: u32) -> str {
+    let g = Printer { out: std.bytes.Bytes.with_capacity(64) }
+    c.print(n, 0, mut g)
+    show(g.out.view_of())
+}
+
+priv struct Printer {
+    out: std.bytes.Bytes
+    indent: u32 = 0
+}
+
+priv fn Printer.line(mut g: Printer) {
+    g.out.push_byte('\n')
+    for _ in 0..g.indent { g.out.push_byte('\t') }
+}
+
+/// Prints an expression, in parentheses when it binds less tightly than `least`.
+priv fn Cx.print(c: Cx, n: u32, least: i32, mut g: Printer) {
+    if n == 0 { return }
+    let x = c.n(n)
+    let own: i32 = match x.kind {
+        .TSAsExpression | .TSSatisfiesExpression => 10,
+        .TSNonNullExpression | .TSInstantiationExpression => 18,
+        .TSTypeAssertion => 16,
+        .SpreadElement => 20,
+        _ => c.precedence(n),
+    }
+    let wrap = own < least
+    if wrap { g.out.push_byte('(') }
+    c.print_bare(n, x, own, mut g)
+    if wrap { g.out.push_byte(')') }
+}
+
+priv fn Cx.print_bare(c: Cx, n: u32, x: Node, own: i32, mut g: Printer) {
+    match x.kind {
+        .StringLit => print_quoted(c.str_value(n), mut g),
+        .ChainExpression => c.print(x.a, 0, mut g),
+        .TemplateLiteral => {
+            g.out.push_byte('`')
+            for i in 0..c.len(x.a) {
+                g.out.push_bytes(c.chunk(c.item(x.a, i)))
+                if i < c.len(x.b) {
+                    g.out.push_byte('$')
+                    g.out.push_byte('{')
+                    c.print(c.item(x.b, i), 0, mut g)
+                    g.out.push_byte('}')
+                }
+            }
+            g.out.push_byte('`')
+        },
+        .ArrayExpression => c.print_items(x.a, c.len(x.a) > 2, '[', ']', mut g),
+        .ObjectExpression => c.print_items(x.a, c.len(x.a) > 1, '{', '}', mut g),
+        .Property => {
+            if x.flags & (METHOD | GET | SET) != 0 {
+                g.out.push_bytes(c.text(n))
+                return
+            }
+            if x.flags & SHORTHAND == 0 {
+                if x.flags & COMPUTED != 0 { g.out.push_byte('[') }
+                c.print(x.a, 1, mut g)
+                if x.flags & COMPUTED != 0 { g.out.push_byte(']') }
+                g.out.push_str(": ")
+            }
+            c.print(x.b, 1, mut g)
+        },
+        .UnaryExpression => {
+            let op = op_text(x.op)
+            g.out.push_str(op)
+            let inner = c.n(x.a)
+            let clash = inner.kind == .UnaryExpression && inner.op == x.op || inner.kind == .UpdateExpression && inner.flags & PREFIX != 0 && op_text(inner.op).starts_with(op)
+            if op.len() > 2 || clash && x.op is .Plus | .Minus { g.out.push_byte(' ') }
+            c.print(x.a, 16, mut g)
+        },
+        .UpdateExpression => {
+            if x.flags & PREFIX != 0 { g.out.push_str(op_text(x.op)) }
+            c.print(x.a, 17, mut g)
+            if x.flags & PREFIX == 0 { g.out.push_str(op_text(x.op)) }
+        },
+        .BinaryExpression | .LogicalExpression => {
+            let power = x.op == .StarStar
+            // `??` can't stand next to `||` or `&&` without parentheses.
+            c.print(x.a, if c.is_mixed(x, x.a) { 20 } else if power { 17 } else { own }, mut g)
+            g.out.push_byte(' ')
+            g.out.push_str(op_text(x.op))
+            g.out.push_byte(' ')
+            c.print(x.b, if c.is_mixed(x, x.b) { 20 } else if power { own } else { own + 1 }, mut g)
+        },
+        .AssignmentExpression => {
+            c.print(x.a, 1, mut g)
+            g.out.push_byte(' ')
+            g.out.push_str(op_text(x.op))
+            g.out.push_byte(' ')
+            c.print(x.b, 1, mut g)
+        },
+        .ConditionalExpression => {
+            c.print(x.a, 4, mut g)
+            g.out.push_str(" ? ")
+            c.print(x.b, 1, mut g)
+            g.out.push_str(" : ")
+            c.print(x.c, 1, mut g)
+        },
+        .CallExpression | .NewExpression => {
+            if x.kind == .NewExpression { g.out.push_str("new ") }
+            c.print(x.a, if c.kind(x.a) == .ChainExpression || x.kind == .NewExpression && c.has_call(x.a) { 20 } else { 18 }, mut g)
+            if x.flags & OPTIONAL != 0 { g.out.push_str("?.") }
+            if x.c != 0 { g.out.push_bytes(c.text(x.c)) }
+            c.print_items(x.b, false, '(', ')', mut g)
+        },
+        .MemberExpression => {
+            c.print(x.a, if c.kind(x.a) == .ChainExpression { 20 } else { 18 }, mut g)
+            if x.flags & OPTIONAL != 0 { g.out.push_str("?.") } else if x.flags & COMPUTED == 0 { g.out.push_byte('.') }
+            if x.flags & COMPUTED == 0 {
+                g.out.push_bytes(c.text(x.b))
+                return
+            }
+            g.out.push_byte('[')
+            c.print(x.b, 0, mut g)
+            g.out.push_byte(']')
+        },
+        .TaggedTemplateExpression => {
+            c.print(x.a, if c.kind(x.a) == .ChainExpression { 20 } else { 18 }, mut g)
+            if x.c != 0 { g.out.push_bytes(c.text(x.c)) }
+            c.print(x.b, 0, mut g)
+        },
+        .SequenceExpression => {
+            for i in 0..c.len(x.a) {
+                if i > 0 { g.out.push_str(", ") }
+                c.print(c.item(x.a, i), 1, mut g)
+            }
+        },
+        .SpreadElement => {
+            g.out.push_str("...")
+            c.print(x.a, 1, mut g)
+        },
+        .AwaitExpression => {
+            g.out.push_str("await ")
+            c.print(x.a, 16, mut g)
+        },
+        .ArrowFunctionExpression => {
+            if x.flags & EXPR_BODY == 0 || x.d != 0 && c.len(x.d) > 0 {
+                g.out.push_bytes(c.text(n))
+                return
+            }
+            if x.flags & ASYNC != 0 { g.out.push_str("async ") }
+            g.out.push_byte('(')
+            for i in 0..c.len(x.b) {
+                if i > 0 { g.out.push_str(", ") }
+                g.out.push_bytes(c.text(c.item(x.b, i)))
+            }
+            g.out.push_str(") => ")
+            c.print(x.c, if c.kind(x.c) == .ObjectExpression { 21 } else { 1 }, mut g)
+        },
+        .TSAsExpression | .TSSatisfiesExpression => {
+            c.print(x.a, 11, mut g)
+            g.out.push_str(if x.kind == .TSAsExpression { " as " } else { " satisfies " })
+            g.out.push_bytes(c.text(x.b))
+        },
+        .TSNonNullExpression => {
+            c.print(x.a, 17, mut g)
+            g.out.push_byte('!')
+        },
+        _ => g.out.push_bytes(c.text(n)),
+    }
+}
+
+/// A list between brackets, on one line or with an item on each.
+priv fn Cx.print_items(c: Cx, list: u32, lines: bool, open: u8, close: u8, mut g: Printer) {
+    let pad = open == '{'
+    g.out.push_byte(open)
+    if lines { g.indent += 1 }
+    for i in 0..c.len(list) {
+        if i > 0 { g.out.push_byte(',') }
+        if lines { g.line() } else if i > 0 || pad { g.out.push_byte(' ') }
+        c.print(c.item(list, i), if pad { -1 } else { 1 }, mut g)
+    }
+    if lines {
+        g.indent -= 1
+        g.line()
+    } else if pad && c.len(list) > 0 { g.out.push_byte(' ') }
+    g.out.push_byte(close)
+}
+
+priv fn Cx.is_mixed(c: Cx, x: Node, n: u32) -> bool {
+    c.kind(n) == .LogicalExpression && x.kind == .LogicalExpression && (x.op == .QQ) != (c.n(n).op == .QQ)
+}
+
+/// Whether a chain has a call in it, which `new` would take for its own arguments.
+priv fn Cx.has_call(c: Cx, n: u32) -> bool {
+    let at = n
+    loop {
+        match c.kind(at) {
+            .CallExpression => return true,
+            .MemberExpression | .TaggedTemplateExpression | .TSNonNullExpression => { at = c.n(at).a },
+            _ => return false,
+        }
+    }
+}
+
+priv fn print_quoted(s: [u8], mut g: Printer) {
+    g.out.push_byte('\'')
+    for b in s {
+        match b {
+            '\'' => g.out.push_str("\\'"),
+            '\\' => g.out.push_str("\\\\"),
+            '\n' => g.out.push_str("\\n"),
+            '\r' => g.out.push_str("\\r"),
+            7 => g.out.push_str("\\x07"),
+            8 => g.out.push_str("\\b"),
+            11 => g.out.push_str("\\v"),
+            12 => g.out.push_str("\\f"),
+            27 => g.out.push_str("\\x1B"),
+            0 => g.out.push_str("\\0"),
+            _ => g.out.push_byte(b),
+        }
+    }
+    g.out.push_byte('\'')
+}

@@ -1,0 +1,782 @@
+/// Rules from oxlint's Jest and Vitest plugins that follow what a test's callback does: assertions made, awaited and counted.
+namespace bloodlint
+
+/// Whether an option holds a list, whatever is in it.
+priv fn Opts.has_list(o: Opts, key: str) -> bool { if o.get(key) is .Some(x) { x.is_array() } else { false } }
+
+/// The functions an option counts as assertions: plain names, and patterns with stars.
+priv struct AssertNames {
+    names: Vec<str>
+    patterns: Vec<JsRegex>
+}
+
+priv fn assert_names(names: [str]) -> AssertNames {
+    let out = AssertNames { names: [], patterns: [] }
+    for name in names {
+        let plain = true
+        for b in to_vec(name) { if !(is_digit(b) || (b | 32) >= 'a' && (b | 32) <= 'z' || b == '_' || b == '.') { plain = false } }
+        if plain {
+            out.names.push(name.clone())
+            continue
+        }
+        let parts: Vec<str> = []
+        for part in name.split(".") { parts.push(if part == "**" { r"[a-z\d\.]*" } else { part.replace("*", r"[a-z\d]*") }) }
+        if (try js_regex("^${std.text.join(parts, r"\.")}(\\.|$$)", "iu")).ok() is .Some(re) { out.patterns.push(re) }
+    }
+    out
+}
+
+/// Whether a dotted name is one of the assertions, or a member of one.
+priv fn AssertNames.has(a: AssertNames, name: [u8]) -> bool {
+    for x in a.names {
+        let n = x.len()
+        if name.len() < n || name.len() > n && name[n] != '.' { continue }
+        if same_ignoring_case(name[..n], x) { return true }
+    }
+    for p in a.patterns { if p.test(name) { return true } }
+    false
+}
+
+/// A search for assertions in what a test runs.
+priv struct AssertSearch {
+    names: AssertNames
+    /// The parameter a test's `bench` comes from: `(bench)`, taken whole or by its member of that name.
+    fixture: u32 = NO
+    whole: bool = false
+    seen: Map<u32, bool> = []
+    found: bool = false
+}
+
+/// The function an identifier is declared as, or 0.
+priv fn Cx.declared_function(c: Cx, id: u32) -> u32 {
+    let v = c.var_of(id)
+    if v == NO || c.defs(v).len() == 0 { return 0 }
+    let d = c.def(c.defs(v)[0]).node
+    if is_function(c.kind(d)) { return if c.def(c.defs(v)[0]).kind == .FunctionName { d } else { 0 } }
+    if c.kind(d) != .VariableDeclarator || c.kind(c.n(d).a) != .Identifier { return 0 }
+    let f = c.inner(c.n(d).b)
+    if c.kind(f) is .FunctionExpression | .ArrowFunctionExpression { f } else { 0 }
+}
+
+priv fn AssertSearch.take_fixture(mut s: AssertSearch, c: Cx, arg: u32) {
+    s.fixture = NO
+    let f = c.inner(arg)
+    if c.kind(f) == .Identifier { f = c.declared_function(f) }
+    if !is_function(c.kind(f)) || c.param_count(f, false) == 0 { return }
+    let p: u32 = 0
+    for x in c.list(c.n(f).b) { if p == 0 && !c.is_id(x, "this") { p = x } }
+    if c.kind(p) == .AssignmentPattern { p = c.n(p).a }
+    s.whole = c.kind(p) == .Identifier
+    if s.whole { s.fixture = c.lookup(c.n(f).c, c.name(p)) }
+    if c.kind(p) != .ObjectPattern { return }
+    for x in c.list(c.n(p).a) {
+        if c.kind(x) != .Property || !c.name_is(x, "bench") { continue }
+        let id = if c.kind(c.n(x).b) == .AssignmentPattern { c.n(c.n(x).b).a } else { c.n(x).b }
+        if c.kind(id) == .Identifier { s.fixture = c.lookup(c.n(f).c, c.name(id)) }
+        return
+    }
+}
+
+/// Whether a callee is the `bench` of the test's context, or its `compare`.
+priv fn AssertSearch.is_fixture(s: AssertSearch, c: Cx, callee: u32) -> bool {
+    if s.fixture == NO { return false }
+    let at = c.inner(callee)
+    while c.kind(at) == .MemberExpression && c.name_is(at, "compare") { at = c.inner(c.n(at).a) }
+    if s.whole {
+        if c.kind(at) != .MemberExpression || !c.name_is(at, "bench") { return false }
+        at = c.inner(c.n(at).a)
+    }
+    c.kind(at) == .Identifier && c.var_of(at) == s.fixture
+}
+
+/// Follows an expression that a statement or an argument is made of.
+priv fn AssertSearch.check(mut s: AssertSearch, c: Cx, expr: u32) {
+    let e = c.inner(expr)
+    if s.found || e == 0 { return }
+    match c.kind(e) {
+        .FunctionExpression | .ArrowFunctionExpression => s.body(c, e),
+        .CallExpression => s.visit(c, e),
+        .Identifier => {
+            let f = c.declared_function(e)
+            if f != 0 { s.body(c, f) }
+        },
+        .AwaitExpression => s.check(c, c.n(e).a),
+        .ArrayExpression => { for x in c.list(c.n(e).a) { if c.kind(x) != .SpreadElement { s.check(c, x) } } },
+        _ => {},
+    }
+}
+
+priv fn AssertSearch.body(mut s: AssertSearch, c: Cx, f: u32) {
+    if s.found || (s.seen.lookup(f) ?? false) { return }
+    s.seen.insert(f, true)
+    s.visit(c, c.n(f).c)
+}
+
+/// Walks code for calls of the assertions; a function that is only defined doesn't count.
+priv fn AssertSearch.visit(mut s: AssertSearch, c: Cx, n: u32) {
+    let at = n
+    while at != 0 && !s.found { at = s.visit_one(c, at) }
+}
+
+/// Visits a node but for the start of a chain, which it returns: chains can be too long to follow by recursion.
+priv fn AssertSearch.visit_one(mut s: AssertSearch, c: Cx, n: u32) -> u32 {
+    let x = c.n(n)
+    match x.kind {
+        .CallExpression => {
+            if s.seen.lookup(n) ?? false { return 0 }
+            s.seen.insert(n, true)
+            if s.names.has(c.node_name(x.a)) || s.is_fixture(c, x.a) {
+                s.found = true
+                return 0
+            }
+            for a in c.list(x.b) { if c.kind(a) != .SpreadElement { s.check(c, a) } }
+            for a in c.list(x.b) { s.visit(c, a) }
+            return x.a
+        },
+        .ExpressionStatement => {
+            s.check(c, x.a)
+            s.visit(c, x.a)
+        },
+        .IfStatement => {
+            if c.kind(x.b) == .BlockStatement { s.visit(c, x.b) }
+            s.visit(c, x.c)
+        },
+        .FunctionDeclaration | .ArrowFunctionExpression => s.body(c, n),
+        .FunctionExpression | .Identifier => {},
+        _ => {
+            if x.kind.index() >= K.TSTypeAnnotation.index() && !is_ts_wrapper(x.kind) { return 0 }
+            let first = chain_start(x)
+            let kids: Vec<u32> = []
+            c.t.children(n, mut kids)
+            for k in kids { if k != first { s.visit(c, k) } }
+            return first
+        },
+    }
+    0
+}
+
+/// What a link of a chain goes on from, or 0 for another node.
+priv fn chain_start(x: Node) -> u32 {
+    if x.kind is .MemberExpression | .TaggedTemplateExpression | .BinaryExpression | .LogicalExpression | .TSNonNullExpression | .TSAsExpression { x.a } else { 0 }
+}
+
+pub fn jest_expect_expect(c: Cx, o: Opts, mut out: Out) { c.check_has_expect(o, c.jest.vitest, mut out) }
+
+pub fn vitest_expect_expect(c: Cx, o: Opts, mut out: Out) { c.check_has_expect(o, true, mut out) }
+
+priv fn Cx.check_has_expect(c: Cx, o: Opts, vitest: bool, mut out: Out) {
+    if !c.is_test_file() || c.jest.calls.len() == 0 { return }
+    let names = o.names("assertFunctionNames")
+    if !o.has_list("assertFunctionNames") { names = if vitest { ["expect", "expectTypeOf", "assert", "assertType"] } else { ["expect"] } }
+    let more = o.names("additionalTestBlockFunctions")
+    let s = AssertSearch { names: assert_names(names) }
+    for j in c.jest.calls {
+        let x = c.n(j.node)
+        if !(j.form == .General && j.kind == .Test) && !(more.len() > 0 && one_of(c.node_name(x.a), more)) { continue }
+        if c.kind(x.a) == .MemberExpression {
+            let .Some(name) = c.static_name(x.a) else { continue }
+            if same(name, "todo") || vitest && same(name, "skip") { continue }
+        }
+        s.seen = []
+        s.found = false
+        let fixtures = vitest && j.form == .General && !c.has_jest_member(j, "each") && !c.has_jest_member(j, "for")
+        for a in c.list(x.b) {
+            if c.kind(a) == .SpreadElement { continue }
+            if fixtures { s.take_fixture(c, a) }
+            s.check(c, a)
+            if s.found { break }
+        }
+        if s.found { continue }
+        out.node(c.n(x.a), "Test has no assertions")
+        out.help("Add assertion(s) in this Test")
+    }
+}
+
+pub fn jest_prefer_ending_with_an_expect(c: Cx, o: Opts, mut out: Out) {
+    if !c.is_test_file() || c.jest.calls.len() == 0 { return }
+    let more = o.names("additionalTestBlockFunctions")
+    let any = !o.has_list("assertFunctionNames")
+    let names = assert_names(o.names("assertFunctionNames"))
+    for j in c.jest.calls {
+        let x = c.n(j.node)
+        let f = c.bare_arg(j.node, 1)
+        if j.form != .General || !(c.kind(f) is .FunctionExpression | .ArrowFunctionExpression) { continue }
+        if j.kind != .Test && !(more.len() > 0 && one_of(c.node_name(x.a), more)) { continue }
+        let last = c.n(f).c
+        if c.kind(last) == .BlockStatement {
+            let body = c.body_statements(f)
+            last = if body.len() > 0 && c.kind(body[body.len() - 1]) == .ExpressionStatement { c.n(body[body.len() - 1]).a } else { 0 }
+        }
+        if c.kind(last) == .AwaitExpression && c.parens(last) == 0 { last = c.n(last).a }
+        if c.kind(last) == .CallExpression && c.parens(last) == 0 {
+            let root = c.chain_root(last)
+            if root != 0 && c.parse_jest(last, root, 0, c.jest.jest, c.jest.vitest).form == .Expect { continue }
+            let name = c.node_name(c.n(last).a)
+            if names.has(name) || any && show(name).contains("expect") { continue }
+        }
+        out.node(c.n(x.a), "Test must end with an assertion")
+        out.help("Add an `expect` or assertion call as the last statement in the test block.")
+    }
+}
+
+// Counting assertions
+
+/// Whether a call's function is a name or a member of it.
+priv fn Cx.calls_named(c: Cx, call: u32, prefix: [u8]) -> bool {
+    let name = c.node_name(c.n(call).a)
+    name.view_of().starts_with(prefix) && (name.len() == prefix.len() || name[prefix.len()] == '.')
+}
+
+/// Whether a call is `describe(..)`, `describe.x(..)` or a tagged `describe.x`.
+priv fn Cx.is_describe_like(c: Cx, call: u32) -> bool {
+    if c.kind(call) != .CallExpression { return false }
+    let f = c.n(call).a
+    if c.kind(f) == .TaggedTemplateExpression {
+        f = c.n(f).a
+        if c.kind(f) != .MemberExpression { return false }
+    }
+    if c.kind(f) == .MemberExpression && c.n(f).flags & COMPUTED == 0 { f = c.n(f).a }
+    c.kind(f) == .Identifier && jest_kind(c.name(f)) == .Describe
+}
+
+priv struct CountRules {
+    vitest: bool
+    /// What the file calls `expect`.
+    expect: str
+    is_async: bool
+    in_callback: bool
+    in_loop: bool
+}
+
+pub fn jest_prefer_expect_assertions(c: Cx, o: Opts, mut out: Out) { c.check_expect_counts(o, false, mut out) }
+
+pub fn vitest_prefer_expect_assertions(c: Cx, o: Opts, mut out: Out) { c.check_expect_counts(o, true, mut out) }
+
+priv fn Cx.check_expect_counts(c: Cx, o: Opts, vitest: bool, mut out: Out) {
+    if c.jest.calls.len() == 0 { return }
+    let rules = CountRules {
+        vitest, expect: "expect", is_async: o.flag("onlyFunctionsWithAsyncKeyword", false),
+        in_callback: o.flag("onlyFunctionsWithExpectInCallback", false), in_loop: o.flag("onlyFunctionsWithExpectInLoop", false),
+    }
+    let done = false
+    for n in c.all(.ImportDeclaration) {
+        let source = c.import_source(n)
+        if done || c.n(n).flags & TYPE_ONLY != 0 || !(if vitest { is_vitest_source(source) } else { same(source, "@jest/globals") }) { continue }
+        for s in c.list(c.n(n).a) {
+            let x = c.n(s)
+            if done || x.kind != .ImportSpecifier || x.flags & TYPE_ONLY != 0 || !c.member_is(x.a, "expect") { continue }
+            rules.expect = show(c.name(x.b))
+            done = true
+        }
+    }
+    // The describe calls, or 0 for the whole file, whose hooks already ask for assertions.
+    let covered: Map<u32, bool> = []
+    for j in c.jest.calls {
+        if j.form != .General { continue }
+        if j.kind == .Test { c.check_expect_count(j, rules, covered, mut out) }
+        if j.kind != .Hook || !c.jest_name(j).view_of().ends_with("Each") { continue }
+        let f = c.test_callback(j.node)
+        if f == 0 { continue }
+        let body = c.n(c.n(f).c)
+        let found = false
+        let extra: u32 = 0
+        for call in c.within(.CallExpression, body.start, body.end) {
+            if !same(c.node_name(c.n(call).a), "${rules.expect}.hasAssertions") { continue }
+            found = true
+            if c.len(c.n(call).b) > 0 { extra = call }
+        }
+        if !found { continue }
+        if extra != 0 { c.report_has_assertions(extra, rules.expect, mut out) }
+        let at = c.up(j.node)
+        while at != 0 && !c.is_describe_like(at) { at = c.climb(at) }
+        covered.insert(at, true)
+    }
+}
+
+/// The start and end of a call's arguments.
+priv fn Cx.args_range(c: Cx, call: u32) -> (u32, u32) {
+    let list = c.n(call).b
+    let n = c.len(list)
+    if n == 0 { return (c.n(call).end, c.n(call).end) }
+    (c.with_parens(c.item(list, 0)).0, c.with_parens(c.item(list, n - 1)).1)
+}
+
+priv fn Cx.report_has_assertions(c: Cx, call: u32, prefix: str, mut out: Out) {
+    let (start, end) = c.args_range(call)
+    out.span(start, end, "`$prefix.hasAssertions` expects no arguments.")
+    out.help("Remove the arguments from `$prefix.hasAssertions()`.")
+}
+
+/// What a parameter of a callback calls the context's `expect`, or nothing.
+priv fn Cx.param_expect(c: Cx, f: u32, index: u32) -> Option<str> {
+    let i: u32 = 0
+    for p in c.list(c.n(f).b) {
+        if c.is_id(p, "this") || c.kind(p) == .RestElement { continue }
+        if i < index {
+            i += 1
+            continue
+        }
+        let at = if c.kind(p) == .AssignmentPattern { c.n(p).a } else { p }
+        if c.kind(at) == .Identifier { return .Some("${show(c.name(at))}.expect") }
+        if c.kind(at) != .ObjectPattern { return .None }
+        for x in c.list(c.n(at).a) {
+            if c.kind(x) != .Property || !c.name_is(x, "expect") { continue }
+            return .Some(if c.kind(c.n(x).b) == .Identifier { show(c.name(c.n(x).b)) } else { "expect" })
+        }
+        return .None
+    }
+    .None
+}
+
+/// Which parameter gets the context in `test.for(..)(..)` or `test.each([..])(..)`, or `NO`.
+priv fn Cx.context_param(c: Cx, call: u32) -> u32 {
+    let made = c.n(call).a
+    if c.kind(made) != .CallExpression || c.kind(c.n(made).a) != .MemberExpression { return NO }
+    if c.name_is(c.n(made).a, "for") { return 1 }
+    if !c.name_is(c.n(made).a, "each") { return NO }
+    let rows = c.inner(c.nth_arg(made, 0))
+    if c.kind(rows) != .ArrayExpression { return NO }
+    let count = NO
+    for r in c.list(c.n(rows).a) {
+        let row = c.inner(r)
+        if row == 0 || c.kind(row) == .SpreadElement { return NO }
+        let n: u32 = 1
+        if c.kind(row) == .ArrayExpression {
+            n = c.len(c.n(row).a)
+            for x in c.list(c.n(row).a) { if c.kind(x) == .SpreadElement { return NO } }
+        }
+        if count != NO && count != n { return NO }
+        count = n
+    }
+    count
+}
+
+/// What a test's callback calls `expect`; nothing when a parameter or variable of its own hides it.
+priv fn Cx.expect_in(c: Cx, j: JestCall, f: u32, rules: CountRules) -> Option<str> {
+    if !rules.vitest {
+        let sym = c.sym("expect")
+        if sym != 0 && c.scope_opened(f) != NO && c.var_in(c.scope_opened(f), sym) != NO { return .None }
+        return .Some(rules.expect.clone())
+    }
+    if !c.has_jest_member(j, "each") && !c.has_jest_member(j, "for") { return .Some(c.param_expect(f, 0) ?? rules.expect.clone()) }
+    let index = c.context_param(j.node)
+    if index != NO && c.param_expect(f, index) is .Some(name) { return .Some(name) }
+    let i = c.param_count(f, false)
+    while i > 0 {
+        i -= 1
+        let .Some(name) = c.param_expect(f, i) else { continue }
+        // The first parameter is a row, which holds `expect` only when taken apart.
+        if i == 0 && name.ends_with(".expect") { continue }
+        for call in c.within(.CallExpression, c.n(f).start, c.n(f).end) { if c.calls_named(call, name) { return .Some(name) } }
+    }
+    .Some(rules.expect.clone())
+}
+
+/// Whether a callback calls `expect` in a loop or in a function of its own, as the options ask.
+priv fn Cx.has_deep_expect(c: Cx, f: u32, prefix: str, rules: CountRules) -> bool {
+    let body = c.n(f).c
+    for call in c.within(.CallExpression, c.n(body).start, c.n(body).end) {
+        if !c.calls_named(call, prefix) { continue }
+        let at = call
+        while at != body && at != 0 {
+            let up = c.climb(at)
+            if rules.in_callback && is_function(c.kind(up)) && c.n(up).c == at && up != f { return true }
+            if rules.in_loop && (c.kind(at) is .ForStatement | .ForInStatement | .ForOfStatement | .WhileStatement | .DoWhileStatement) { return true }
+            at = up
+        }
+    }
+    false
+}
+
+priv fn Cx.check_expect_count(c: Cx, j: JestCall, rules: CountRules, covered: Map<u32, bool>, mut out: Out) {
+    let x = c.n(j.node)
+    let f = c.test_callback(j.node)
+    if c.len(x.b) < 2 || f == 0 { return }
+    if covered.lookup(0) ?? false { return }
+    if covered.len() > 0 {
+        let at = c.up(j.node)
+        while at != 0 {
+            if covered.lookup(at) ?? false { return }
+            at = c.climb(at)
+        }
+    }
+    let .Some(prefix) = c.expect_in(j, f, rules) else {
+        out.node(c.n(x.a), "`expect` is shadowed by a callback parameter and cannot be used for assertions.")
+        out.help("Rename the parameter to avoid shadowing the global `expect`.")
+        return
+    }
+    if rules.is_async || rules.in_callback || rules.in_loop {
+        let deep = rules.in_callback || rules.in_loop
+        if !(rules.is_async && c.n(f).flags & ASYNC != 0) && !(deep && c.has_deep_expect(f, prefix, rules)) && !(deep && prefix != rules.expect && c.has_deep_expect(f, rules.expect, rules)) { return }
+    }
+    let first = c.n(f).c
+    if c.kind(first) == .BlockStatement {
+        let body = c.body_statements(f)
+        first = if body.len() > 0 && c.kind(body[0]) == .ExpressionStatement { c.n(body[0]).a } else { 0 }
+    }
+    if c.kind(first) == .CallExpression && c.parens(first) == 0 {
+        let name = c.node_name(c.n(first).a)
+        let args = c.len(c.n(first).b)
+        if name.view_of().ends_with("hasAssertions") {
+            if args > 0 { c.report_has_assertions(first, prefix, mut out) }
+            return
+        }
+        if name.view_of().ends_with("assertions") {
+            if args == 1 {
+                if c.kind(c.bare_arg(first, 0)) == .NumberLit { return }
+                let (start, end) = c.args_range(first)
+                out.span(start, end, "This argument should be a number.")
+                out.help("Replace this argument with a numeric literal.")
+                return
+            }
+            let callee = c.with_parens(c.n(first).a)
+            let start = if args == 0 { callee.0 } else { c.with_parens(c.nth_arg(first, 0)).1 }
+            out.span(start, if args == 0 { callee.1 } else { c.n(first).end - 1 }, "`$prefix.assertions` expects a single argument of type number.")
+            out.help("Pass a single numeric argument to `$prefix.assertions()`.")
+            return
+        }
+    }
+    let which = if rules.vitest { "This" } else { "Every" }
+    out.node(x, "$which test should have either `$prefix.assertions(<number of assertions>)` or `$prefix.hasAssertions()` as its first expression.")
+    out.help("Add `$prefix.hasAssertions()` or `$prefix.assertions(<number>)` as the first statement in ${if rules.vitest { "this" } else { "the" }} test.")
+}
+
+// Awaiting assertions
+
+pub fn jest_valid_expect(c: Cx, o: Opts, mut out: Out) { c.check_valid_expect(o, false, mut out) }
+
+pub fn vitest_valid_expect(c: Cx, o: Opts, mut out: Out) { c.check_valid_expect(o, true, mut out) }
+
+priv fn Cx.check_valid_expect(c: Cx, o: Opts, vitest: bool, mut out: Out) {
+    if c.jest.calls.len() == 0 { return }
+    let matchers = o.names("asyncMatchers")
+    if !o.has_list("asyncMatchers") { matchers = ["toResolve", "toReject"] }
+    let min = o.num("minArgs", 1)
+    let max = o.num("maxArgs", 1)
+    let always = o.flag("alwaysAwait", false)
+    let last_root: u32 = 0
+    for j in c.jest.calls {
+        if j.kind == .ExpectTypeOf {
+            if vitest && j.root != last_root { c.check_type_assertion(j.root, mut out) }
+            last_root = j.root
+            continue
+        }
+        if j.form != .Expect { continue }
+        if j.error != .None {
+            c.report_matcher(j.node, j.error, mut out)
+            continue
+        }
+        let call = c.expect_call(j)
+        if call == 0 { continue }
+        let args = c.len(c.n(call).b).to_u64()
+        if args > max && !(vitest && args == 2 && c.kind(c.bare_arg(call, 1)) is .StringLit | .TemplateLiteral) {
+            out.node(c.n(call), "Expect takes at most $max argument${if max > 1 { "s" } else { "" }} ")
+            out.help("Remove the extra arguments.")
+            continue
+        }
+        if args < min {
+            out.node(c.n(call), "Expect requires at least $min argument${if min > 1 { "s" } else { "" }} ")
+            out.help("Add the missing arguments.")
+            continue
+        }
+        if j.matcher == NO { continue }
+        let .Some(name) = c.link_name(j.matcher_node()) else { continue }
+        let awaits = one_of(name, matchers)
+        for i in 0..j.matcher.to_u64() { if !c.member_is(j.members[i], "not") { awaits = true } }
+        if !awaits { continue }
+        let target = c.last_then(j.node)
+        let at = c.promise_call(j.node, target)
+        if at == 0 || c.is_awaited(at, !always) { continue }
+        out.node(c.n(at), if at == target { "Async assertions must be awaited." } else { "Promises which return async assertions must be awaited." })
+        out.help("Add `await` to your assertion.")
+    }
+}
+
+priv fn Cx.report_matcher(c: Cx, call: u32, error: JE, mut out: Out) {
+    // The whole chain, as far as members go on from the call.
+    let at = call
+    let top = call
+    loop {
+        let up = c.up(at)
+        let member = c.kind(at) == .MemberExpression
+        if member { top = at }
+        let around = c.kind(up)
+        if !(member && c.parens(at) == 0) && around != .MemberExpression && !is_ts_wrapper(around) { break }
+        if up == 0 { break }
+        at = up
+    }
+    let (msg, help) = match error {
+        .MatcherNotFound => ("Expect must have a corresponding matcher call.", "Did you forget to add a matcher, e.g. `toBe`, `toBeDefined`"),
+        .MatcherNotCalled => ("Matchers must be called to assert.", "You need to call your matcher, e.g. `expect(true).toBe(true)`."),
+        _ => ("Expect has an unknown modifier.", "Is it a spelling mistake?"),
+    }
+    out.node(c.n(top), msg)
+    out.help(help)
+}
+
+const TYPE_MODIFIERS: [str; 11] = ["asserts", "branded", "constructorParameters", "guards", "instance", "items", "not", "parameters", "resolves", "returns", "thisParameter"]
+
+/// Checks the matcher after an `expectTypeOf`, which may stand in parentheses and type assertions.
+priv fn Cx.check_type_assertion(c: Cx, root: u32, mut out: Out) {
+    let last: u32 = 0
+    let error: JE = .None
+    // Whether the chain's matcher was reached, and what was wrong when the last call was made.
+    let over = false
+    let negated = false
+    let at = root
+    loop {
+        let up = c.up(at)
+        let x = c.n(up)
+        if x.kind == .CallExpression && x.a == at {
+            last = up
+        } else if !(x.kind == .MemberExpression && x.a == at && c.is_chain_member(up)) && !is_ts_wrapper(x.kind) { break }
+        at = up
+    }
+    if last == 0 { return }
+    at = root
+    while at != last && !over {
+        let up = c.up(at)
+        let x = c.n(up)
+        if x.kind == .MemberExpression {
+            let name = if x.flags & COMPUTED == 0 || c.kind(x.b) is .StringLit | .TemplateLiteral { c.link_name(x.b) ?? [] } else { [] }
+            let known = one_of(name, TYPE_MODIFIERS)
+            let outer = c.up(up)
+            while is_ts_wrapper(c.kind(outer)) { outer = c.up(outer) }
+            if c.kind(outer) == .CallExpression {
+                over = true
+                if known { error = .ModifierUnknown }
+            } else if !known || same(name, "not") && negated {
+                over = true
+                error = .ModifierUnknown
+            }
+            if same(name, "not") { negated = true }
+        }
+        at = up
+    }
+    if !over {
+        let up = c.up(last)
+        while is_ts_wrapper(c.kind(up)) { up = c.up(up) }
+        error = if c.kind(up) == .MemberExpression && c.is_chain_member(up) { .MatcherNotCalled } else { .MatcherNotFound }
+    }
+    if error != .None { c.report_matcher(last, error, mut out) }
+}
+
+/// The last `.then(..)` or `.catch(..)` after a call, or the call.
+priv fn Cx.last_then(c: Cx, call: u32) -> u32 {
+    let at = call
+    loop {
+        let up = c.up(at)
+        let next = c.up(up)
+        if up == 0 || c.parens(at) > 0 || c.kind(next) != .CallExpression || c.parens(up) > 0 { return at }
+        let f = c.n(next).a
+        if c.kind(f) != .MemberExpression || !c.name_is(f, "then") && !c.name_is(f, "catch") { return at }
+        at = next
+    }
+}
+
+priv fn Cx.is_promise_method(c: Cx, call: u32) -> bool {
+    let f = c.n(call).a
+    c.kind(call) == .CallExpression && c.kind(f) == .MemberExpression && c.is_id(c.n(f).a, "Promise") && c.parens(c.n(f).a) == 0
+}
+
+/// The node around one, past the calls it's an argument of; 0 when that is a parenthesis.
+priv fn Cx.up_from_args(c: Cx, n: u32) -> (u32, u32) {
+    let at = n
+    loop {
+        if c.up_kind(at) == .None { return (0, at) }
+        let up = c.up(at)
+        if !(c.kind(up) is .CallExpression | .NewExpression) || c.n(up).a == at || c.is_promise_method(up) { return (up, at) }
+        at = up
+    }
+}
+
+/// The `Promise.all(..)` or the like that takes an assertion, else `other`; 0 when an earlier item stands for the whole list.
+priv fn Cx.promise_call(c: Cx, n: u32, other: u32) -> u32 {
+    let (up, from) = c.up_from_args(n)
+    let first = c.kind(up) != .ArrayExpression || c.item(c.n(up).a, 0) == from
+    if c.kind(up) == .ArrayExpression {
+        let (next, _) = c.up_from_args(up)
+        up = if c.kind(next) == .CallExpression { next } else { 0 }
+    }
+    if !c.is_promise_method(up) { return other }
+    if first { up } else { 0 }
+}
+
+priv fn Cx.is_awaited(c: Cx, n: u32, may_return: bool) -> bool {
+    let at = n
+    while c.up_kind(at) == .ConditionalExpression { at = c.up(at) }
+    let around = c.up_kind(at)
+    around == .AwaitExpression || around == .ArrowFunctionExpression || may_return && around == .ReturnStatement
+}
+
+// Assertions in promise chains
+
+/// A search of one statement for assertions inside `.then(..)` and for promises it waits for.
+priv struct PromiseSearch {
+    chained: bool = false
+    awaited: bool = false
+    found: bool = false
+    /// The names of promises that are awaited, or asserted on.
+    resolved: Vec<Vec<u8>> = []
+}
+
+priv fn Cx.is_then_call(c: Cx, call: u32) -> bool {
+    let f = c.n(call).a
+    c.kind(call) == .CallExpression && c.kind(f) == .MemberExpression && c.parens(f) == 0 && (c.name_is(f, "then") || c.name_is(f, "catch") || c.name_is(f, "finally"))
+}
+
+priv fn PromiseSearch.resolve(mut s: PromiseSearch, c: Cx, n: u32) { if c.kind(n) == .Identifier && c.parens(n) == 0 { s.resolved.push(c.name(n)) } }
+
+priv fn PromiseSearch.visit(mut s: PromiseSearch, c: Cx, n: u32) {
+    let was = s.chained
+    let at = n
+    while at != 0 { at = s.visit_one(c, at) }
+    s.chained = was
+}
+
+/// Visits a node but for the start of a chain, which it returns.
+priv fn PromiseSearch.visit_one(mut s: PromiseSearch, c: Cx, n: u32) -> u32 {
+    let x = c.n(n)
+    if x.kind.index() >= K.TSTypeAnnotation.index() && !is_ts_wrapper(x.kind) { return 0 }
+    if x.kind == .AwaitExpression {
+        s.resolve(c, x.a)
+        let was = s.awaited
+        s.awaited = true
+        s.visit(c, x.a)
+        s.awaited = was
+        return 0
+    }
+    if x.kind == .CallExpression {
+        let name = c.node_name(x.a)
+        let expects = name.view_of().starts_with("expect") && (name.len() == 6 || name[6] == '.')
+        if expects && (has_segment(name, "resolves") || has_segment(name, "rejects")) {
+            // The call of `expect` itself is the innermost one.
+            let at = n
+            while c.kind(at) == .CallExpression && !(c.is_id(c.n(at).a, "expect") && c.parens(c.n(at).a) == 0) || c.kind(at) == .MemberExpression { at = c.n(at).a }
+            if c.kind(at) == .CallExpression { s.resolve(c, c.nth_arg(at, 0)) }
+        }
+        if c.is_promise_method(n) {
+            let first = c.bare_arg(n, 0)
+            if c.name_is(x.a, "resolve") || c.name_is(x.a, "reject") { s.resolve(c, first) }
+            else if c.kind(first) == .ArrayExpression && (c.name_is(x.a, "all") || c.name_is(x.a, "allSettled") || c.name_is(x.a, "race") || c.name_is(x.a, "any")) {
+                for item in c.list(c.n(first).a) { s.resolve(c, item) }
+            }
+        }
+        if c.is_then_call(n) {
+            s.chained = !s.awaited
+            s.visit(c, c.nth_arg(n, 0))
+            s.visit(c, c.nth_arg(n, 1))
+            return x.a
+        }
+        if s.chained && expects {
+            s.found = true
+            return 0
+        }
+    }
+    let kids: Vec<u32> = []
+    c.t.children(n, mut kids)
+    let first = if x.kind == .CallExpression { x.a } else { chain_start(x) }
+    for k in kids { if k != first { s.visit(c, k) } }
+    first
+}
+
+/// Whether a dotted name has a part.
+priv fn has_segment(name: [u8], part: [u8]) -> bool {
+    let from: u64 = 0
+    for i in 0..name.len() + 1 {
+        if i < name.len() && name[i] != '.' { continue }
+        if same(name[from..i], part) { return true }
+        from = i + 1
+    }
+    false
+}
+
+/// The promises with assertions that nothing has waited for yet: the variable, and what to report.
+priv struct PendingPromises {
+    names: Vec<(Vec<u8>, u32)> = []
+    returned: bool = false
+}
+
+priv fn PendingPromises.take(mut p: PendingPromises, name: [u8]) -> u32 {
+    for i in 0..p.names.len() {
+        if !same(p.names[i].0, name) { continue }
+        let at = p.names[i].1
+        let _ = (try p.names.remove(i)).ok()
+        return at
+    }
+    0
+}
+
+priv fn Cx.report_pending(c: Cx, n: u32, mut out: Out) {
+    if n == 0 { return }
+    out.node(c.n(n), "Expect in a promise chain must be awaited or returned")
+    out.help("Either `await` the promise, `return` it, or use `expect().resolves`/`expect().rejects`.")
+}
+
+pub fn jest_valid_expect_in_promise(c: Cx, _o: Opts, mut out: Out) {
+    if !c.is_test_file() || c.jest.calls.len() == 0 { return }
+    let chains = false
+    for m in c.all(.MemberExpression) { if c.name_is(m, "then") || c.name_is(m, "catch") || c.name_is(m, "finally") { chains = true } }
+    if !chains { return }
+    for j in c.jest.calls {
+        if j.form != .General || j.kind != .Test { continue }
+        let f = c.bare_arg(j.node, 1)
+        if !(c.kind(f) is .FunctionExpression | .ArrowFunctionExpression) || c.param_count(f, false) > 0 || c.kind(c.n(f).c) != .BlockStatement { continue }
+        let pending = PendingPromises {}
+        c.check_promises(c.body_statements(f), mut pending, mut out)
+        for p in pending.names { c.report_pending(p.1, mut out) }
+    }
+}
+
+priv fn Cx.check_promises(c: Cx, statements: [u32], mut pending: PendingPromises, mut out: Out) {
+    for statement in statements {
+        let x = c.n(statement)
+        let s = PromiseSearch {}
+        s.visit(c, statement)
+        if pending.returned {
+            if s.found {
+                out.node(x, "Expect in a promise chain is unreachable after a `return` statement")
+                out.help("Move the promise before the `return` and ensure it is awaited or returned.")
+            }
+            continue
+        }
+        let e = if x.kind == .ExpressionStatement { x.a } else { 0 }
+        let assigns = c.kind(e) == .AssignmentExpression && c.parens(e) == 0
+        if !assigns && x.kind != .BlockStatement { for name in s.resolved { let _ = pending.take(name) } }
+        if assigns {
+            let y = c.n(e)
+            if c.kind(y.a) == .Identifier {
+                let name = c.name(y.a)
+                let own = false
+                let (start, end) = c.with_parens(y.b)
+                for id in c.within(.Identifier, start, end) { if c.is_id(id, name) && c.ref_of(id) != NO { own = true } }
+                if !own { c.report_pending(pending.take(name), mut out) }
+                if s.found {
+                    let _ = pending.take(name)
+                    pending.names.push((name, statement))
+                }
+            } else if s.found { c.report_pending(statement, mut out) }
+            continue
+        }
+        match x.kind {
+            .VariableDeclaration => {
+                for d in c.list(x.a) {
+                    let id = c.n(d).a
+                    if c.n(d).b == 0 || c.kind(id) != .Identifier { continue }
+                    let own = PromiseSearch {}
+                    own.visit(c, c.n(d).b)
+                    if !own.found { continue }
+                    let _ = pending.take(c.name(id))
+                    pending.names.push((c.name(id), d))
+                }
+            },
+            .ExpressionStatement => { if s.found && c.is_then_call(e) && c.parens(e) == 0 { c.report_pending(statement, mut out) } },
+            .ReturnStatement => {
+                if c.kind(x.a) == .Identifier && c.parens(x.a) == 0 { let _ = pending.take(c.name(x.a)) }
+                pending.returned = true
+            },
+            .BlockStatement => c.check_promises(c.list(x.a), mut pending, mut out),
+            _ => {},
+        }
+    }
+}

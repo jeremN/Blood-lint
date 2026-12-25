@@ -1,0 +1,382 @@
+/// Rules from oxlint's Jest and Vitest plugins about how tests are named and declared.
+namespace bloodlint
+
+pub fn jest_no_test_prefixes(c: Cx, _o: Opts, mut out: Out) {
+    if !c.is_test_file() { return }
+    for j in c.jest.calls {
+        let name = c.jest_name(j)
+        if name.len() == 0 || name[0] != 'f' && name[0] != 'x' || !(jest_kind(name) is .Describe | .Test) { continue }
+        let members: Vec<str> = []
+        if j.form == .General {
+            for m in j.members { if c.link_name(m) is .Some(s) { members.push(show(s)) } }
+        } else {
+            // Vitest takes chains that Jest doesn't know, as long as they are the whole expression.
+            if !c.jest.vitest || c.up_kind(j.node) == .CallExpression || c.up_kind(j.node) == .MemberExpression && c.is_chain_member(c.up(j.node)) { continue }
+            let plain = true
+            let n = c.up(j.root)
+            while n != j.node {
+                let x = c.n(n)
+                if x.kind == .MemberExpression {
+                    if x.flags & COMPUTED != 0 { plain = false }
+                    members.push(c.show(x.b))
+                }
+                n = x.parent
+            }
+            if !plain { continue }
+        }
+        let callee = c.n(j.node).a
+        let at = c.n(if c.kind(callee) is .TaggedTemplateExpression | .CallExpression { c.n(callee).a } else { callee })
+        let preferred = "${show(name[1..])}.${if name[0] == 'f' { "only" } else { "skip" }}"
+        for m in members { preferred.push(".$m") }
+        out.node(at, "Use `$preferred` instead.")
+        out.replace(c, at.start, at.end, preferred)
+    }
+}
+
+pub fn jest_prefer_lowercase_title(c: Cx, o: Opts, mut out: Out) {
+    if !c.is_test_file() || c.jest.calls.len() == 0 { return }
+    let prefixes = o.names("allowedPrefixes")
+    let ignored: Vec<str> = []
+    for name in o.names("ignore") {
+        match name {
+            "describe" => { for x in DESCRIBE_NAMES { ignored.push(x.clone()) } },
+            "bench" => ignored.push("bench"),
+            "test" | "it" => { for x in TEST_NAMES { if x.ends_with(name) { ignored.push(x.clone()) } } },
+            _ => {},
+        }
+    }
+    let skip_top = o.flag("ignoreTopLevelDescribe", false)
+    let first_only = o.flag("lowercaseFirstCharacterOnly", true)
+    for j in c.jest.calls {
+        if j.form != .General || !(j.kind is .Describe | .Test | .Bench) || one_of(c.jest_name(j), ignored) { continue }
+        if j.kind == .Describe && skip_top && c.is_top_level(j.node) { continue }
+        let arg = c.bare_arg(j.node, 0)
+        if !(c.kind(arg) is .StringLit | .TemplateLiteral) { continue }
+        let .Some(title) = c.link_name(arg) else { continue }
+        let allowed = title.len() == 0
+        for p in prefixes { if title.view_of().starts_with(p) { allowed = true } }
+        if allowed { continue }
+        let text = if first_only { title[0..1] } else { title.view_of() }
+        let upper = false
+        for b in text { if b >= 'A' && b <= 'Z' { upper = true } }
+        if !upper { continue }
+        let x = c.n(arg)
+        out.node(x, "Enforce lowercase test names")
+        out.help("`${quoted(title)}`s should begin with lowercase")
+        let source = c.src(x.start + 1, x.end - 1)
+        // A title written with escapes can't be changed in place.
+        if first_only && source[0] != title[0] || !first_only && !same(source, title) { continue }
+        out.fix(x.start + 1, x.start + 1 + text.len().to_u32(), lower_ascii(text))
+    }
+}
+
+priv fn lower_ascii(text: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    for b in text { out.push_byte(lower_byte(b)) }
+    show(out.view_of())
+}
+
+/// Whether a function's body is a block with nothing in it.
+priv fn Cx.is_empty_function(c: Cx, f: u32) -> bool {
+    c.kind(f) is .FunctionExpression | .ArrowFunctionExpression && c.kind(c.n(f).c) == .BlockStatement && c.len(c.n(c.n(f).c).a) == 0
+}
+
+pub fn jest_prefer_todo(c: Cx, _o: Opts, mut out: Out) {
+    if !c.is_test_file() { return }
+    for j in c.jest.calls {
+        if j.form != .General || j.kind != .Test { continue }
+        let x = c.n(j.node)
+        let args = c.len(x.b)
+        if !(c.kind(c.bare_arg(j.node, 0)) is .StringLit | .TemplateLiteral) || args > 1 && !c.is_empty_function(c.bare_arg(j.node, 1)) { continue }
+        let callee = c.n(x.a)
+        let bare = callee.kind == .Identifier
+        if bare {
+            let first = c.t.name_raw(x.a)[0]
+            if first == 'x' || first == 'f' { continue }
+        } else if callee.kind != .MemberExpression || callee.a != j.root || !c.name_is(x.a, "skip") { continue }
+        out.node(callee, "Suggest using `test.todo`.")
+        if args > 2 || bare && args > 1 { continue }
+        if bare {
+            out.fix(callee.end, callee.end, ".todo")
+            out.help("Insert `.todo`")
+            continue
+        }
+        let name = c.n(callee.b)
+        let new = if callee.flags & COMPUTED != 0 { "'todo'" } else { "todo" }
+        if args == 1 {
+            out.replace(c, name.start, name.end, new)
+            continue
+        }
+        out.fixes(c, [Fix { start: name.start, end: name.end, text: new }, Fix { start: c.with_parens(c.nth_arg(j.node, 0)).1, end: x.end - 1, text: "" }])
+        out.help("Replace with `test.todo` or `it.todo`.")
+    }
+}
+
+/// How many bytes of space text starts and ends with; all of it when it's only space.
+priv fn title_spaces(text: [u8]) -> (u64, u64) {
+    let lead: u64 = 0
+    let trail: u64 = 0
+    let other = false
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text[i]
+        let n = if b < 0x80 { if is_blank(b) { 1 } else { 0 } } else if b == 0xC2 && peek(text, i + 1) == 0x85 { 2 } else if b == 0xEF { 0 } else { wide_space(text, i).0 }
+        if n == 0 {
+            other = true
+            trail = 0
+            i += 1
+            continue
+        }
+        trail += n
+        if !other { lead += n }
+        i += n
+    }
+    (lead, trail)
+}
+
+/// Text without the space around it.
+priv fn trimmed_title(text: [u8]) -> str {
+    let (lead, trail) = title_spaces(text)
+    if lead == text.len() { "" } else { show(text[lead..text.len() - trail]) }
+}
+
+/// A pattern titles are held against: for which functions, how it reads in a message, and the message given with it.
+priv struct TitlePattern {
+    names: str
+    regex: JsRegex
+    text: str
+    message: str
+}
+
+priv fn title_pattern(names: str, x: std.json.Value) -> Option<TitlePattern> {
+    let pattern = x.as_str() ?? ""
+    let message = ""
+    if x.is_array() {
+        if x.at_view(0) is .Some(first) { pattern = first.as_str()? } else { return .None }
+        if x.at_view(1) is .Some(second) { message = second.as_str() ?? "" }
+    } else if x.as_str() is .None { return .None }
+    let text = "(?u)$pattern"
+    let end = pattern.len()
+    while end > 1 && pattern.byte(end - 1) != '/' { end -= 1 }
+    if pattern.starts_with("/") && end > 1 {
+        pattern = pattern[1..end - 1].clone()
+        text = pattern.clone()
+    }
+    let regex = try js_regex(pattern, "u")
+    if regex.is_err() { regex = try js_regex(pattern, "") }
+    .Some(TitlePattern { names: names.clone(), regex: regex.ok()?, text, message })
+}
+
+priv fn title_patterns(o: Opts, key: str) -> Vec<TitlePattern> {
+    let out: Vec<TitlePattern> = []
+    if o.get(key) is .Some(x) {
+        if x.is_object() {
+            for name in ["describe", "test", "it"] {
+                if x.get_view(name) is .Some(y) && title_pattern(name.clone(), y) is .Some(p) { out.push(p) }
+            }
+        } else if title_pattern("describe test it", x) is .Some(p) { out.push(p) }
+    }
+    out
+}
+
+priv struct TitleRules {
+    disallowed: Option<JsRegex>
+    spaces: bool
+    must: Vec<TitlePattern>
+    must_not: Vec<TitlePattern>
+}
+
+/// Where a word in any script starts or ends; JavaScript's `\b` only knows ASCII.
+const TITLE_EDGE: str = r"(?:(?<=[\p{L}\p{M}\p{Nd}\p{Pc}])(?![\p{L}\p{M}\p{Nd}\p{Pc}])|(?<![\p{L}\p{M}\p{Nd}\p{Pc}])(?=[\p{L}\p{M}\p{Nd}\p{Pc}]))"
+
+/// Whether a sum has a string among its parts.
+priv fn Cx.title_joins_string(c: Cx, n: u32) -> bool {
+    let at = n
+    loop {
+        let x = c.n(at)
+        for side in [x.a, x.b] { if c.kind(side) is .StringLit | .TemplateLiteral && c.parens(side) == 0 { return true } }
+        if c.kind(x.a) != .BinaryExpression || c.parens(x.a) > 0 { return false }
+        at = x.a
+    }
+}
+
+pub fn jest_valid_title(c: Cx, o: Opts, mut out: Out) {
+    if !c.is_test_file() || c.jest.calls.len() == 0 { return }
+    let any_test = o.flag("ignoreTypeOfTestName", false)
+    let any_describe = o.flag("ignoreTypeOfDescribeName", false)
+    let allow_arguments = o.flag("allowArguments", false)
+    let typecheck = c.setting("vitest", "typecheck").as_bool() ?? false
+    let words: Vec<str> = []
+    for w in o.names("disallowedWords") {
+        let escaped = std.bytes.Bytes.with_capacity(w.len() + 8)
+        for b in to_vec(w) {
+            if has_byte(r"^$\.*+?()[]{}|/", b) { escaped.push_byte('\\') }
+            escaped.push_byte(b)
+        }
+        words.push(show(escaped.view_of()))
+    }
+    let rules = TitleRules { disallowed: .None, spaces: !o.flag("ignoreSpaces", false), must: title_patterns(o, "mustMatch"), must_not: title_patterns(o, "mustNotMatch") }
+    if words.len() > 0 { rules.disallowed = (try js_regex("$TITLE_EDGE(?:${std.text.join(words, "|")})$TITLE_EDGE", "iu")).ok() }
+    for j in c.jest.calls {
+        if j.form != .General || !(j.kind is .Describe | .Test) || j.members.len() > 0 && c.member_is(j.members[0], "extend") { continue }
+        let arg = c.nth_arg(j.node, 0)
+        if arg == 0 || typecheck && j.kind == .Describe { continue }
+        let x = c.n(arg)
+        let kind = if c.parens(arg) > 0 { K.None } else { x.kind }
+        if kind == .Identifier && allow_arguments { continue }
+        let name = c.jest_name(j)
+        if kind is .StringLit | .TemplateLiteral {
+            if c.link_name(arg) is .Some(title) { c.check_title(title, x, name, rules, mut out) }
+            continue
+        }
+        if kind == .TaggedTemplateExpression && c.is_raw_tag(x.a) {
+            if c.is_static_template(x.b) {
+                let quasi = c.n(x.b)
+                c.check_title(to_vec(c.src(quasi.start + 1, quasi.end - 1)), quasi, name, rules, mut out)
+            }
+            continue
+        }
+        if kind == .BinaryExpression && c.title_joins_string(arg) || (if j.kind == .Test { any_test } else { any_describe }) { continue }
+        let (start, end) = c.with_parens(arg)
+        out.span(start, end, "Title must be a string")
+        out.help("Replace your title with a string")
+    }
+}
+
+/// Whether a tag is the global `String.raw`.
+priv fn Cx.is_raw_tag(c: Cx, tag: u32) -> bool {
+    let m = c.skip_chain(tag)
+    if c.kind(m) != .MemberExpression || !c.name_is(m, "raw") { return false }
+    let object = c.inner(c.n(m).a)
+    c.is_id(object, "String") && c.var_of(object) == NO
+}
+
+priv fn Cx.check_title(c: Cx, title: Vec<u8>, x: Node, name: Vec<u8>, rules: TitleRules, mut out: Out) {
+    if title.len() == 0 {
+        out.node(x, "Should not have an empty title")
+        out.help("Write a meaningful title for your test")
+        return
+    }
+    let text = !has_half_pair(title)
+    if text && rules.disallowed is .Some(re) && re.find(title, 0) is .Some(m) {
+        out.node(x, "${show(title[m.0..m.1])} is not allowed in test title")
+        out.help("It is included in the `disallowedWords` of your config file, try to remove it from your title")
+        return
+    }
+    let source = c.src(x.start + 1, x.end - 1)
+    let around = title_spaces(title)
+    if rules.spaces && (around.0 > 0 || around.1 > 0) {
+        out.node(x, "Should not have leading or trailing spaces")
+        out.help("Remove the leading or trailing spaces")
+        // Spaces written as escapes can't be cut from the source.
+        let written = title_spaces(source)
+        if written.0 == around.0 && written.1 == around.1 { out.fix(x.start + 1, x.end - 1, trimmed_title(source)) }
+    }
+    let from: u64 = 0
+    while from < name.len() && (name[from] == 'f' || name[from] == 'x') { from += 1 }
+    let plain = name[from..]
+    let word: u64 = 0
+    while word < title.len() && title[word] != ' ' { word += 1 }
+    if same(title[..word], plain) {
+        out.node(x, "Should not have duplicate prefix")
+        out.help("The function name already has the prefix, try to remove the duplicate prefix")
+        if word < title.len() && source.len() > word && same(source[..word], plain) && source[word] == ' ' {
+            let rest = title_spaces(title[word + 1..])
+            let written = title_spaces(source[word + 1..])
+            if written.0 == rest.0 && written.1 == rest.1 { out.fix(x.start + 1, x.end - 1, trimmed_title(source[word + 1..])) }
+        }
+        return
+    }
+    if !one_of(plain, ["describe", "test", "it"]) { return }
+    for p in rules.must {
+        if !p.names.contains(show(plain)) || text && p.regex.test(title) { continue }
+        out.node(x, if p.message != "" { p.message } else { "${show(plain)} should match ${p.text}" })
+        out.help("Make sure the title matches the `mustMatch` of your config file")
+    }
+    for p in rules.must_not {
+        if !p.names.contains(show(plain)) || !text || !p.regex.test(title) { continue }
+        out.node(x, if p.message != "" { p.message } else { "${show(plain)} should not match ${p.text}" })
+        out.help("Make sure the title does not match the `mustNotMatch` of your config file")
+    }
+}
+
+pub fn jest_valid_describe_callback(c: Cx, _o: Opts, mut out: Out) { c.check_describe_callbacks(false, mut out) }
+
+pub fn vitest_valid_describe_callback(c: Cx, _o: Opts, mut out: Out) { c.check_describe_callbacks(true, mut out) }
+
+/// Checks what `describe` is given; Vitest also takes async callbacks and options before the callback.
+priv fn Cx.check_describe_callbacks(c: Cx, vitest: bool, mut out: Out) {
+    if !c.is_test_file() { return }
+    for j in c.jest.calls {
+        if j.form != .General || j.kind != .Describe { continue }
+        let x = c.n(j.node)
+        let args = c.len(x.b)
+        if c.jest.vitest && args == 1 && c.kind(x.a) == .MemberExpression && (c.name_is(x.a, "todo") || c.static_name(x.a) is .None) { continue }
+        if args < 2 {
+            let (start, end) = if args == 0 { (x.start, x.end) } else { c.with_parens(c.nth_arg(j.node, 0)) }
+            out.span(start, end, "Describe requires name and callback arguments")
+            out.help("Add name as first argument and callback as second argument")
+            continue
+        }
+        let f = c.nth_arg(j.node, 1)
+        let kind = c.kind(c.bare_arg(j.node, 1))
+        if vitest && !(kind is .FunctionExpression | .ArrowFunctionExpression) && c.kind(c.bare_arg(j.node, 2)) is .FunctionExpression | .ArrowFunctionExpression {
+            f = c.nth_arg(j.node, 2)
+            kind = c.kind(f)
+        }
+        if !(kind is .FunctionExpression | .ArrowFunctionExpression) {
+            let (start, end) = c.with_parens(f)
+            out.span(start, end, "Second argument must be a function")
+            out.help("Replace second argument with a function")
+            continue
+        }
+        let y = c.n(f)
+        if y.flags & ASYNC != 0 && !vitest {
+            out.node(y, "No async describe callback")
+            out.help("Remove `async` keyword")
+        }
+        if c.param_count(f, true) > 0 && !c.has_jest_member(j, "each") && !c.has_jest_member(j, "for") {
+            out.node(y, "Unexpected argument(s) in describe callback")
+            out.help("Remove argument(s) of describe callback")
+        }
+        let returned: u32 = 0
+        if c.kind(y.c) == .BlockStatement {
+            for s in c.list(c.n(y.c).a) { if returned == 0 && c.kind(s) == .ReturnStatement { returned = s } }
+        } else if c.kind(y.c) == .CallExpression && c.parens(y.c) == 0 { returned = y.c }
+        if returned != 0 {
+            out.node(c.n(returned), "Unexpected return statement in describe callback")
+            out.help("Remove return statement in your describe callback")
+        }
+    }
+}
+
+pub fn jest_consistent_test_it(c: Cx, o: Opts, mut out: Out) {
+    let outer = o.text("fn", "test")
+    let within = o.text("withinDescribe", if o.has("fn") { outer } else { "it" })
+    if !one_of(outer, ["test", "it"]) || !one_of(within, ["test", "it"]) {
+        outer = "test"
+        within = "it"
+    }
+    // Where the outermost describe call so far ends.
+    let open: u32 = 0
+    for j in c.jest.calls {
+        if j.form != .General || !(j.kind is .Describe | .Test) { continue }
+        let x = c.n(j.node)
+        if j.kind == .Describe {
+            if x.end > open { open = x.end }
+            continue
+        }
+        let inside = x.start < open
+        let want = if inside { within } else { outer }
+        let name = c.jest_name(j)
+        if name.view_of().ends_with(want) { continue }
+        let at = x.a
+        while !(c.kind(at) == .MemberExpression && c.n(at).flags & COMPUTED != 0) && c.kind(at) is .MemberExpression | .CallExpression | .TaggedTemplateExpression { at = c.n(at).a }
+        if c.kind(at) != .Identifier { continue }
+        let y = c.n(at)
+        out.node(y, "Enforce `test` and `it` usage conventions")
+        out.help("Prefer using \"$want\" instead of \"${if want == "test" { "it" } else { "test" }}\"${if inside { " within describe" } else { "" }}")
+        let first = if name.len() > 0 { name[0] } else { 0 }
+        out.fix(y.start, y.end, if c.is_id(at, "fit") { "test.only" } else if first == 'x' { "x$want" } else if first == 'f' { "f$want" } else { want })
+    }
+}

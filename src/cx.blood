@@ -90,6 +90,8 @@ pub struct Lang {
     pub path: str = ""
     /// The code is a file's only script or a component's first one.
     pub first: bool = true
+    /// Rules about tests may run, so their calls are looked up.
+    pub tests: bool = true
 }
 
 pub struct Cx {
@@ -114,6 +116,8 @@ pub struct Cx {
     /// Where each line starts.
     pub lines: Vec<u32>
     pub units: Units
+    /// The file's calls of test functions, for rules about jest and vitest.
+    pub jest: Jest
     /// Every reachable node, grouped by kind and in source order within one; `kind_at[k]` starts kind `k`.
     priv by_kind: Vec<u32>
     priv kind_at: Vec<u32>
@@ -219,13 +223,15 @@ pub fn Cx.new(move t: Ast, move s: Scopes, lang: Lang) -> Cx {
     let lines = line_starts(t.src)
     // Only long lines make counting from their start slow.
     let units = if t.src.len() > lines.len() * 256 { Units.new(t.src) } else { Units.few() }
-    Cx {
+    let c = Cx {
         t: move t, s: move s, ecma: lang.ecma, opts, dts: lang.dts, globals: move globals,
         envs: lang.envs, svelte: lang.svelte, settings: lang.settings.clone(), path: lang.path.clone(), first: lang.first, inline_globals: move inline_globals, bad_globals: move bad_globals,
         exported: move exported, used: lang.used.clone(), lines: move lines, units: move units, by_kind: move by_kind,
         kind_at: move kind_at, inner_scope: move inner_scope, ref_head: move ref_head, next_ref: move next_ref,
-        def_head: move def_head, next_def: move next_def,
+        def_head: move def_head, next_def: move next_def, jest: Jest {},
     }
+    if lang.tests { c.jest = c.find_jest() }
+    c
 }
 
 /// The one-based line and column of an offset, as ESLint reports them.

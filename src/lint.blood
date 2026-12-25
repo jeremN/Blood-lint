@@ -236,6 +236,14 @@ pub fn Linter.lint(l: Linter, src: Vec<u8>, path: str, set: Ruleset) -> Vec<Mess
     let out: Vec<Message> = []
     let lines: Vec<u32> = if part || scripts.len() == 1 && scripts[0].start > 0 { line_starts(src) } else { [] }
     let units = if lines.len() > 0 { Units.new(src) } else { Units.few() }
+    // Comments can turn a rule on too, by a name with the plugin's in it.
+    let about_tests = has_text(src, b"jest/") || has_text(src, b"vitest/")
+    if !about_tests {
+        for a in set.active {
+            let name = RULES[a.rule.to_u64()].name
+            if name.starts_with("jest/") || name.starts_with("vitest/") { about_tests = true }
+        }
+    }
     for at in 0..scripts.len() {
         let s = scripts[at]
         let kind = if set.source_type is .Some(k) { if part { "module" } else { k.clone() } } else if s.module { "module" } else { "commonjs" }
@@ -243,6 +251,7 @@ pub fn Linter.lint(l: Linter, src: Vec<u8>, path: str, set: Ruleset) -> Vec<Mess
             ecma: set.ecma, opts: Options { ts: s.ts, jsx: s.jsx || (set.jsx ?? false) && !(ext == "ts" || ext == "mts" || ext == "cts"), module: kind == "module", commonjs: kind == "commonjs" || set.global_return, implied_strict: set.implied_strict, es5: set.ecma <= 5, es2015: set.ecma <= 2015, global_return: set.global_return },
             dts: is_dts(path),
             globals: set.globals.clone(), envs: set.envs, used: if part { words_outside(src, s, ext == "svelte") } else { [] }, svelte: ext == "svelte", settings: set.settings.clone(), path: path.clone(), first: at == 0,
+            tests: about_tests,
         }
         for other in 0..shared.len() { if other != at { for n in shared[other] { lang.globals.insert(n.clone(), 2) } } }
         if path.ends_with(".svelte.js") || path.ends_with(".svelte.ts") { for n in RUNES { lang.globals.insert(to_vec(n), 1) } }

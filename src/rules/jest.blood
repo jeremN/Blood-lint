@@ -1,0 +1,498 @@
+/// Rules from oxlint's Jest and Vitest plugins about whole tests: hooks, blocks and where assertions stand.
+namespace bloodlint
+
+pub fn jest_no_focused_tests(c: Cx, _o: Opts, mut out: Out) {
+    if !c.is_test_file() { return }
+    for j in c.jest.calls {
+        if j.form != .General || !(j.kind is .Describe | .Test) { continue }
+        let name = c.jest_name(j)
+        if name[0] == 'f' {
+            let start = c.n(j.node).start
+            out.span(start, start + name.len().to_u32(), "Unexpected focused test.")
+            out.help("Remove focus from test.")
+            continue
+        }
+        for m in j.members {
+            if !c.member_is(m, "only") { continue }
+            out.node(c.n(m), "Unexpected focused test.")
+            out.help("Remove focus from test.")
+            break
+        }
+    }
+}
+
+pub fn jest_no_hooks(c: Cx, o: Opts, mut out: Out) {
+    if !c.is_test_file() { return }
+    let allow = o.names("allow")
+    for j in c.jest.calls {
+        if j.form != .General || j.kind != .Hook || c.n(j.node).a != j.root || one_of(c.name(j.root), allow) { continue }
+        out.node(c.n(j.root), "Do not use setup or teardown hooks.")
+        out.help("Inline the setup or teardown logic directly in each test for better readability and isolation.")
+    }
+}
+
+/// The value of a one-object option whose keys are the restricted names.
+priv fn jest_restricted(o: Opts) -> Vec<(str, Option<str>)> {
+    let out: Vec<(str, Option<str>)> = []
+    if o.v.at_view(0) is .Some(x) && x is std.json.Value.Object { keys, values } {
+        for i in 0..keys.len() { out.push((keys[i].clone(), values[i].as_str())) }
+    }
+    out
+}
+
+pub fn jest_no_restricted_jest_methods(c: Cx, o: Opts, mut out: Out) {
+    if !c.is_test_file() || c.jest.calls.len() == 0 { return }
+    let names = jest_restricted(o)
+    for j in c.jest.calls {
+        if j.form != .General || !(j.kind is .Jest | .Vitest) || j.members.len() == 0 { continue }
+        let m = j.members[0]
+        if c.n(c.up(m)).a != j.root { continue }
+        let .Some(name) = c.link_name(m) else { continue }
+        for r in names {
+            if !same(name, r.0) { continue }
+            if r.1 is .Some(message) { out.node(c.n(m), message) } else { out.node(c.n(m), "Use of `${show(name)}` is not allowed") }
+        }
+    }
+}
+
+pub fn jest_no_restricted_matchers(c: Cx, o: Opts, mut out: Out) {
+    if !c.is_test_file() || c.jest.calls.len() == 0 { return }
+    let names = jest_restricted(o)
+    for j in c.jest.calls {
+        if j.form != .Expect || j.members.len() == 0 { continue }
+        let parts: Vec<str> = []
+        for m in j.members { if c.link_name(m) is .Some(s) { parts.push(show(s)) } }
+        let chain = std.text.join(parts, ".")
+        for r in names {
+            let modifier = r.0 == "not" || r.0 == "rejects" || r.0 == "resolves" || r.0.len() > 4 && same_ignoring_case(r.0[r.0.len() - 4..], ".not")
+            if !(if modifier { chain.starts_with(r.0) } else { chain == r.0 }) { continue }
+            out.span(c.n(j.members[0]).start, c.n(j.members[j.members.len() - 1]).end, "Use of `$chain` is disallowed")
+            if r.1 is .Some(message) { out.help(message) }
+        }
+    }
+}
+
+pub fn jest_prefer_each(c: Cx, _o: Opts, mut out: Out) {
+    if c.all(.ForStatement).len() + c.all(.ForInStatement).len() + c.all(.ForOfStatement).len() == 0 { return }
+    let done: Vec<u32> = []
+    for j in c.jest.calls {
+        if j.form != .General || !(j.kind is .Test | .Describe | .Hook) { continue }
+        let at = c.up(j.node)
+        while at != 0 && !(c.kind(at) is .CallExpression | .ForStatement | .ForInStatement | .ForOfStatement) { at = c.up(at) }
+        if at == 0 || c.kind(at) == .CallExpression || done.contains(at) || c.in_jest_test(at) { continue }
+        done.push(at)
+        let x = c.n(at)
+        out.span(x.start, c.n(if x.kind == .ForStatement { x.d } else { x.c }).start, "Enforce using `each` rather than manual loops")
+        out.help("Prefer using `${if j.kind == .Test { "it" } else { "describe" }}.each` rather than a manual loop.")
+    }
+}
+
+/// Whether a node is somewhere inside a call that defines a test.
+pub fn Cx.in_jest_test(c: Cx, n: u32) -> bool {
+    let at = c.up(n)
+    while at != 0 {
+        if c.kind(at) == .CallExpression && c.jest_general(at) == .Test { return true }
+        at = c.climb(at)
+    }
+    false
+}
+
+pub fn jest_no_disabled_tests(c: Cx, _o: Opts, mut out: Out) {
+    if !c.is_test_file() { return }
+    for j in c.jest.calls {
+        let x = c.n(j.node)
+        if j.form != .General {
+            if j.form == .None && x.a == j.root && j.original == 0 && c.is_id(j.root, "pending") && c.var_of(j.root) == NO {
+                out.node(x, "Call to pending()")
+                out.help("Remove pending() call")
+            }
+            continue
+        }
+        if j.kind == .Unknown { continue }
+        if j.kind == .Test && c.len(x.b) < 2 && !c.has_jest_member(j, "todo") {
+            out.node(x, "Test is missing function argument")
+            out.help("Add function argument")
+            continue
+        }
+        let crossed = c.jest_name(j)[0] == 'x'
+        if !crossed && !c.has_jest_member(j, "skip") { continue }
+        out.node(c.n(x.a), if j.kind == .Describe { "Disabled test suite" } else { "Disabled test" })
+        out.help(if crossed { "Remove x prefix" } else { "Remove the appending `.skip`" })
+    }
+}
+
+/// Whether a node sits in the file's outermost scope.
+pub fn Cx.is_top_level(c: Cx, n: u32) -> bool { c.s.scopes[c.scope_of(n).to_u64()].kind is .Global | .Module }
+
+pub fn jest_require_top_level_describe(c: Cx, o: Opts, mut out: Out) {
+    let max = o.num("maxNumberOfTopLevelDescribes", 0xFFFFFFFF)
+    let count: u64 = 0
+    for j in c.jest.calls {
+        if j.form != .General || !(j.kind is .Test | .Hook | .Describe) || !c.is_top_level(j.node) { continue }
+        if j.kind == .Describe {
+            // The first one always goes, whatever the limit.
+            if count == 0 || count < max {
+                count += 1
+                continue
+            }
+        }
+        out.node(c.n(j.node), "Require test cases and hooks to be inside a `describe` block")
+        out.help(if j.kind == .Test { "All test cases must be wrapped in a describe block." } else if j.kind == .Hook { "All hooks must be wrapped in a describe block." }
+            else { "There should not be more than $max describe${if count == 1 { "" } else { "s" }} at the top level." })
+    }
+}
+
+/// The place of a hook among the four, in the order they should come: 4 for any other name.
+priv fn hook_order(name: [u8]) -> u8 {
+    if name.eq("beforeAll") { 0 } else if name.eq("beforeEach") { 1 } else if name.eq("afterEach") { 2 } else if name.eq("afterAll") { 3 } else { 4 }
+}
+
+const HOOKS: [str; 4] = ["beforeAll", "beforeEach", "afterEach", "afterAll"]
+
+pub fn jest_no_duplicate_hooks(c: Cx, _o: Opts, mut out: Out) {
+    // The describe calls around the current one: where each ends, and the hooks seen right in it.
+    let open: Vec<(u32, u32)> = [(c.t.src.len().to_u32() + 1, 0)]
+    for j in c.jest.calls {
+        if j.form != .General || !(j.kind is .Describe | .Hook) { continue }
+        let x = c.n(j.node)
+        while open.len() > 1 && open[open.len() - 1].0 <= x.start { let _ = open.try_pop() }
+        if j.kind == .Describe {
+            open.push((x.end, 0))
+            continue
+        }
+        let name = c.jest_name(j)
+        let bit: u32 = 1 << hook_order(name).to_u32()
+        let last = open.len() - 1
+        if open[last].1 & bit != 0 {
+            out.node(x, "Duplicate ${quoted(name)} in describe block.")
+            out.help("Describe blocks can only have one of each hook. Consider consolidating the duplicate hooks into a single call.")
+        }
+        open[last].1 |= bit
+    }
+}
+
+pub fn jest_prefer_hooks_on_top(c: Cx, _o: Opts, mut out: Out) {
+    let hooks = false
+    for j in c.jest.calls { if j.form == .General && j.kind == .Hook { hooks = true } }
+    if !hooks { return }
+    let tested: Map<u32, bool> = []
+    for j in c.jest.calls {
+        if j.form != .General || !(j.kind is .Test | .Hook) { continue }
+        let scope = c.scope_of(j.node)
+        if j.kind == .Test { tested.insert(scope, true) } else if tested.lookup(scope) ?? false {
+            out.node(c.n(j.node), "Suggest having hooks before any test cases.")
+            out.help("Hooks should come before test cases")
+        }
+    }
+}
+
+pub fn jest_prefer_hooks_in_order(c: Cx, _o: Opts, mut out: Out) {
+    let used = false
+    for name in HOOKS { if c.sym(name) != 0 { used = true } }
+    if !used { return }
+    // The last hook of each scope that has one; any other call in between starts over.
+    let before: Map<u32, (u8, u32)> = []
+    for call in c.all(.CallExpression) {
+        let root = c.chain_root(call)
+        let order: u8 = if root == 0 { 4 } else { hook_order(c.t.name_raw(root)) }
+        if order < 4 && c.parse_jest(call, root, 0, c.jest.jest, c.jest.vitest).form != .General { order = 4 }
+        if order == 4 {
+            if before.len() > 0 { let _ = before.remove(c.scope_of(call)) }
+            continue
+        }
+        let scope = c.scope_of(call)
+        if before.lookup(scope) is .Some(p) && order < p.0 {
+            out.node(c.n(call), "Test hooks are not in a consistent order.")
+            out.help("\"${HOOKS[order.to_u64()]}\" hooks should be before any \"${HOOKS[p.0.to_u64()]}\" hooks")
+            continue
+        }
+        before.insert(scope, (order, call))
+    }
+}
+
+pub fn jest_max_expects(c: Cx, o: Opts, mut out: Out) {
+    let max = o.num("max", 5)
+    let counts: Map<u32, u64> = []
+    for j in c.jest.calls {
+        if c.n(j.node).a != j.root || !c.is_id(j.root, "expect") { continue }
+        let scope = c.scope_of(j.node)
+        let count = counts.lookup(scope) ?? 1
+        if count > max && count > 1 {
+            out.node(c.n(j.root), "Enforces a maximum number assertion calls in a test body.")
+            out.help("Too many assertion calls ($count) - maximum allowed is $max")
+        } else { counts.insert(scope, count + 1) }
+    }
+}
+
+pub fn jest_max_nested_describe(c: Cx, o: Opts, mut out: Out) {
+    let max = o.num("max", 5)
+    let open: Vec<u32> = []
+    for j in c.jest.calls {
+        if j.form != .General || j.kind != .Describe { continue }
+        let x = c.n(j.node)
+        while open.len() > 0 && open[open.len() - 1] < x.end { let _ = open.try_pop() }
+        open.push(x.end)
+        if open.len() <= max { continue }
+        out.node(x, "Enforces a maximum depth to nested describe calls.")
+        out.help("Too many nested describe calls (${open.len()}) - maximum allowed is $max")
+    }
+}
+
+pub fn jest_no_conditional_in_test(c: Cx, _o: Opts, mut out: Out) {
+    // The outermost test calls, which don't overlap.
+    let tests: Vec<(u32, u32)> = []
+    for j in c.jest.calls {
+        if j.form != .General || j.kind != .Test { continue }
+        let x = c.n(j.node)
+        if tests.len() == 0 || tests[tests.len() - 1].1 <= x.start { tests.push((x.start, x.end)) }
+    }
+    if tests.len() == 0 { return }
+    for kind in [K.IfStatement, K.SwitchStatement, K.ConditionalExpression, K.LogicalExpression] {
+        let i: u64 = 0
+        for n in c.all(kind) {
+            let x = c.n(n)
+            while i < tests.len() && tests[i].1 < x.end { i += 1 }
+            if i == tests.len() { break }
+            if tests[i].0 > x.start { continue }
+            out.node(x, "Avoid having conditionals in tests.")
+            out.help("Replace conditionals with separate test cases for each branch to keep tests deterministic and easy to understand.")
+        }
+    }
+}
+
+/// A file named `__mocks__`, or in a directory of that name.
+priv fn is_mocks_path(path: [u8]) -> bool {
+    let from: u64 = 0
+    for i in 0..path.len() + 1 {
+        if i < path.len() && path[i] != '/' { continue }
+        if same(path[from..i], "__mocks__") { return true }
+        from = i + 1
+    }
+    false
+}
+
+pub fn jest_no_mocks_import(c: Cx, _o: Opts, mut out: Out) {
+    let msg = "Mocks should not be manually imported from a `__mocks__` directory."
+    let help = "Instead use `jest.mock` or `vi.mock` and import from the original module path."
+    for n in c.all(.ImportDeclaration) {
+        if !is_mocks_path(c.import_source(n)) { continue }
+        for _ in 0..c.len(c.n(n).a) {
+            out.node(c.n(c.n(n).b), msg)
+            out.help(help)
+        }
+    }
+    let sym = c.sym("require")
+    if sym == 0 { return }
+    for r in c.s.refs {
+        if r.var != NO || c.s.sym_of[r.ident.to_u64()] != sym { continue }
+        // One use that isn't a call with a string ends the search.
+        if c.up_kind(r.ident) != .CallExpression { return }
+        let arg = c.bare_arg(c.up(r.ident), 0)
+        if c.kind(arg) != .StringLit { return }
+        if is_mocks_path(c.str_value(arg)) {
+            out.node(c.n(arg), msg)
+            out.help(help)
+        }
+    }
+}
+
+pub fn jest_no_identical_title(c: Cx, _o: Opts, mut out: Out) {
+    let seen: Map<Vec<u8>, bool> = []
+    for j in c.jest.calls {
+        if j.form != .General || !(j.kind is .Describe | .Test) || c.has_jest_member(j, "each") { continue }
+        let arg = c.bare_arg(j.node, 0)
+        if !(c.kind(arg) is .StringLit | .TemplateLiteral) { continue }
+        let .Some(title) = c.link_name(arg) else { continue }
+        let block = c.up(j.node)
+        while c.up(block) != 0 && c.kind(block) != .BlockStatement { block = c.climb(block) }
+        let is_test = j.kind == .Test
+        let key = std.bytes.Bytes.with_capacity(title.len() + 16)
+        key.push_str("$block $is_test ")
+        key.push_bytes(title)
+        let id = key.into_vec()
+        if !(seen.lookup(id) ?? false) {
+            seen.insert(id, true)
+            continue
+        }
+        out.node(c.n(arg), if is_test { "Test title is used multiple times in the same describe block." } else { "Describe block title is used multiple times in the same describe block." })
+        out.help(if is_test { "Change the title of test." } else { "Change the title of describe block." })
+    }
+}
+
+/// The variable a function declaration makes, or `NO`.
+pub fn Cx.function_var(c: Cx, n: u32) -> u32 {
+    if c.n(n).a == 0 { return NO }
+    for v in c.declared(n) { for d in c.defs(v) { if c.def(d).kind == .FunctionName && c.def(d).node == n { return v } } }
+    NO
+}
+
+pub fn jest_no_conditional_expect(c: Cx, _o: Opts, mut out: Out) {
+    if !c.is_test_file() { return }
+    let known: Map<u64, bool> = []
+    for j in c.jest.calls {
+        if j.form != .Expect || !c.is_conditional_in_test(j.node, mut known) { continue }
+        out.node(c.n(j.root), "Unexpected conditional expect")
+        out.help("Avoid calling `expect` conditionally")
+    }
+}
+
+/// Whether something stands between an assertion and its test that may keep it from running. `known` keeps the answers for what is
+/// far up from an assertion, since long chains have many assertions with the same nodes around them.
+priv fn Cx.is_conditional_in_test(c: Cx, n: u32, mut known: Map<u64, bool>) -> bool {
+    let far: Vec<u64> = []
+    let found = c.find_conditional(n, known, mut far)
+    for k in far { known.insert(k, found) }
+    found
+}
+
+priv fn Cx.find_conditional(c: Cx, n: u32, known: Map<u64, bool>, mut far: Vec<u64>) -> bool {
+    let conditional = false
+    let steps: u32 = 0
+    let at = c.up(n)
+    while at != 0 {
+        steps += 1
+        if steps > 100 {
+            let key = at.to_u64() << 1 | (if conditional { 1 } else { 0 })
+            if known.lookup(key) is .Some(found) { return found }
+            far.push(key)
+        }
+        let x = c.n(at)
+        match x.kind {
+            .CallExpression => {
+                if c.jest_general(at) == .Test { return conditional }
+                if c.kind(x.a) == .MemberExpression && c.parens(x.a) == 0 && c.name_is(x.a, "catch") { conditional = true }
+            },
+            .CatchClause | .SwitchStatement | .IfStatement | .ConditionalExpression | .LogicalExpression => { conditional = true },
+            .FunctionDeclaration => {
+                if !conditional { return false }
+                let v = c.function_var(at)
+                if v == NO { return false }
+                for r in c.refs(v) {
+                    if c.in_jest_test(c.ref_at(r).ident) { return true }
+                }
+                return false
+            },
+            _ => {},
+        }
+        at = x.parent
+    }
+    false
+}
+
+pub fn jest_no_test_return_statement(c: Cx, _o: Opts, mut out: Out) {
+    if c.jest.calls.len() == 0 { return }
+    for n in c.all(.ReturnStatement) {
+        let call = c.n(n).a
+        if c.kind(call) != .CallExpression || c.parens(call) > 0 { continue }
+        let callee = c.n(call).a
+        if c.kind(callee) != .MemberExpression || c.parens(callee) > 0 { continue }
+        let object = c.n(callee).a
+        if c.kind(object) != .CallExpression || c.parens(object) > 0 || !c.is_id(c.n(object).a, "expect") || c.parens(c.n(object).a) > 0 { continue }
+        if !c.is_test_callback(c.fn_around(n)) { continue }
+        out.span(c.n(n).start, c.n(call).start - 1, "Jest tests should not return a value")
+        out.help("Use `await` for async assertions or remove the return statement.")
+    }
+}
+
+/// Whether a function is handed to a test call, directly or by its name.
+priv fn Cx.is_test_callback(c: Cx, f: u32) -> bool {
+    if f == 0 { return false }
+    if c.up_kind(f) == .CallExpression && c.n(c.up(f)).a != f { return c.jest_general(c.up(f)) == .Test }
+    if c.kind(f) != .FunctionDeclaration { return false }
+    let v = c.function_var(f)
+    if v == NO { return false }
+    for r in c.refs(v) {
+        let ident = c.ref_at(r).ident
+        if c.up_kind(ident) == .CallExpression && c.n(c.up(ident)).a != ident && c.jest_general(c.up(ident)) == .Test { return true }
+    }
+    false
+}
+
+/// Whether something in a comment looks like the start of a test: `xit("..` or `describe.only (`.
+priv fn has_commented_test(text: [u8]) -> bool {
+    let line: u64 = 0
+    while line < text.len() {
+        let i = line
+        while i < text.len() && (text[i] == ' ' || text[i] == '\t' || text[i] == '\r') { i += 1 }
+        if i == text.len() { return false }
+        if text[i] != '\n' && is_test_call_at(text, i) { return true }
+        while i < text.len() && text[i] != '\n' { i += 1 }
+        line = i + 1
+    }
+    false
+}
+
+priv fn test_word(text: [u8]) -> u64 { if text.starts_with("describe") { 8 } else if text.starts_with("test") { 4 } else if text.starts_with("it") { 2 } else { 0 } }
+
+priv fn is_test_call_at(text: [u8], from: u64) -> bool {
+    let i = from
+    if (text[i] == 'x' || text[i] == 'f') && test_word(text[i + 1..]) > 0 { i += 1 }
+    let word = test_word(text[i..])
+    if word == 0 { return false }
+    i += word
+    let next = peek(text, i)
+    if is_word_byte(next) || next == '$' { return false }
+    if next == '.' || next == '[' {
+        i += 1
+        let quote = peek(text, i)
+        if next == '[' {
+            if quote != '\'' && quote != '"' { return false }
+            i += 1
+        }
+        let name = i
+        while is_word_byte(peek(text, i)) { i += 1 }
+        if i == name { return false }
+        if next == '[' {
+            if peek(text, i) != quote || peek(text, i + 1) != ']' { return false }
+            i += 2
+        }
+    }
+    while i < text.len() && (is_blank(text[i]) || text[i] == '\n' || text[i] == '\r' || text[i] == 12) { i += 1 }
+    peek(text, i) == '('
+}
+
+pub fn jest_no_commented_out_tests(c: Cx, _o: Opts, mut out: Out) {
+    for i in 0..c.t.comments.len().to_u32() {
+        if !has_commented_test(c.comment_text(i)) { continue }
+        let x = c.comment(i)
+        out.span(x.start + 2, if x.block { x.end - 2 } else { x.end }, "Some tests appear to be inside comments.")
+        out.help("Remove or uncomment this test.")
+    }
+}
+
+pub fn jest_require_hook(c: Cx, o: Opts, mut out: Out) {
+    let allowed = o.names("allowedFunctionCalls")
+    for s in c.list(c.n(c.t.root).a) { c.check_hookless(s, allowed, mut out) }
+    for j in c.jest.calls {
+        if j.form != .General || j.kind != .Describe || c.len(c.n(j.node).b) < 2 { continue }
+        let f = c.bare_arg(j.node, 1)
+        if !(c.kind(f) is .FunctionExpression | .ArrowFunctionExpression) || c.kind(c.n(f).c) != .BlockStatement { continue }
+        for s in c.list(c.n(c.n(f).c).a) { c.check_hookless(s, allowed, mut out) }
+    }
+}
+
+/// Reports a statement that sets something up outside a hook.
+priv fn Cx.check_hookless(c: Cx, s: u32, allowed: Vec<str>, mut out: Out) {
+    let x = c.n(s)
+    let at = s
+    if x.kind == .ExpressionStatement {
+        if c.kind(x.a) != .CallExpression || c.parens(x.a) > 0 { return }
+        let name = c.node_name(c.n(x.a).a)
+        let end: u64 = 0
+        while end < name.len() && name[end] != '.' { end += 1 }
+        let first = name[0..end]
+        if one_of(first, ["afterAll", "afterEach", "beforeAll", "beforeEach", "bench", "describe", "suite", "it", "test"]) { return }
+        if name.view_of().starts_with("jest.") || name.view_of().starts_with("vi.") || one_of(name, allowed) { return }
+        if c.jest_general(x.a) is .Test | .Describe | .Hook | .Bench | .Jest | .Vitest { return }
+        at = x.a
+    } else if x.kind == .VariableDeclaration && x.flags & CONST == 0 {
+        let set = false
+        for d in c.list(x.a) {
+            let init = c.n(d).b
+            if init != 0 && !(c.parens(init) == 0 && c.is_nullish(init)) { set = true }
+        }
+        if !set { return }
+    } else { return }
+    out.node(c.n(at), "Require setup and teardown code to be within a hook.")
+    out.help("This should be done within a hook")
+}

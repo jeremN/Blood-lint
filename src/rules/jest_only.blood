@@ -1,0 +1,375 @@
+/// Rules from oxlint's Jest plugin that have no counterpart for Vitest.
+namespace bloodlint
+
+pub fn jest_prefer_to_have_been_called(c: Cx, _o: Opts, mut out: Out) {
+    if !c.is_test_file() { return }
+    for j in c.jest.calls {
+        if j.form != .Expect || j.matcher == NO { continue }
+        let m = j.matcher_node()
+        if !c.member_is(m, "toHaveBeenCalledTimes") && !c.member_is(m, "toBeCalledTimes") { continue }
+        let count = c.inner(c.nth_arg(j.node, 0))
+        let zero = c.kind(count) == .NumberLit && c.num_value(count) == 0.0 || c.kind(count) == .BigIntLit && same(c.text(count), "0n")
+        if !zero { continue }
+        let x = c.n(j.node)
+        out.node(x, "Prefer `toHaveBeenCalled()` over `toHaveBeenCalledTimes(0)`")
+        out.help("Use `toHaveBeenCalled()` to check if function was called, or `not.toHaveBeenCalled()` to check if it wasn't called")
+        let not: u32 = 0
+        for i in 0..j.matcher.to_u64() { if not == 0 && c.member_is(j.members[i], "not") { not = j.members[i] } }
+        // Only names after a dot can be written anew.
+        if c.kind(m) != .Identifier || not != 0 && c.kind(not) != .Identifier { continue }
+        if not != 0 { out.fix(c.n(not).start, x.end, "toHaveBeenCalled()") } else { out.fix(c.n(m).start, x.end, "not.toHaveBeenCalled()") }
+    }
+}
+
+pub fn jest_prefer_jest_mocked(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.TSAsExpression) { if c.up_kind(n) != .TSAsExpression { c.check_jest_mocked(n, c.n(n).a, c.n(n).b, mut out) } }
+    for n in c.all(.TSTypeAssertion) { c.check_jest_mocked(n, c.n(n).b, c.n(n).a, mut out) }
+}
+
+priv fn Cx.check_jest_mocked(c: Cx, n: u32, expr: u32, ty: u32, mut out: Out) {
+    if c.kind(ty) != .TSTypeReference || c.kind(c.n(ty).a) != .TSQualifiedName { return }
+    let name = c.n(c.n(ty).a)
+    if c.kind(name.a) != .Identifier || !same_ignoring_case(c.name(name.a), "jest") { return }
+    if !one_of(c.name(name.b), ["Mock", "MockedFunction", "MockedClass", "MockedObject"]) { return }
+    let x = c.n(n)
+    out.node(x, "Prefer `jest.mocked()` over `fn as jest.Mock`.")
+    out.help("Prefer `jest.mocked()`")
+    let up = c.n(c.up(n))
+    if up.kind == .AssignmentExpression && up.a == n { return }
+    if up.kind == .MemberExpression && (up.flags & COMPUTED != 0 || c.kind(up.b) == .PrivateIdentifier) { return }
+    out.fix(x.start, x.end, "jest.mocked(${c.show(c.inner(expr))})")
+}
+
+const DEPRECATED: [(str, str, u64, str); 6] = [
+    ("jest", "resetModuleRegistry", 15, "jest.resetModules"), ("jest", "addMatchers", 17, "expect.extend"),
+    ("require", "requireMock", 21, "jest.requireMock"), ("require", "requireActual", 21, "jest.requireActual"),
+    ("jest", "runTimersToTime", 22, "jest.advanceTimersByTime"), ("jest", "genMockFromModule", 26, "jest.createMockFromModule"),
+]
+
+/// The major version in `29`, `"29.1"` or `"v29.1"`.
+priv fn major_version(v: std.json.Value) -> Option<u64> {
+    if v.as_u64() is .Some(n) { return .Some(n) }
+    let .Some(text) = v.as_str() else { return .None }
+    let n: u64 = 0
+    let digits: u64 = 0
+    for b in to_vec(text) {
+        if b == 'v' && digits == 0 { continue }
+        if !is_digit(b) || digits > 9 { break }
+        n = n * 10 + (b - '0').to_u64()
+        digits += 1
+    }
+    if digits == 0 { .None } else { .Some(n) }
+}
+
+pub fn jest_no_deprecated_functions(c: Cx, o: Opts, mut out: Out) {
+    if c.sym("jest") == 0 && c.sym("require") == 0 { return }
+    let version: u64 = 29
+    if o.get("jest") is .Some(x) { if x.is_object() && x.get_view("version") is .Some(v) { version = major_version(v) ?? 29 } }
+    version = major_version(c.setting("jest", "version")) ?? version
+    for n in c.all(.MemberExpression) {
+        let x = c.n(n)
+        if c.kind(x.a) != .Identifier || c.parens(x.a) > 0 || !c.is_id(x.a, "jest") && !c.is_id(x.a, "require") { continue }
+        for d in DEPRECATED {
+            if version < d.2 || !c.is_id(x.a, d.0) || !c.name_is(n, d.1) { continue }
+            out.node(x, "\"${d.0}.${d.1}\" has been deprecated in favor of \"${d.3}\"")
+            out.replace(c, x.start, x.end, d.3)
+        }
+    }
+}
+
+pub fn jest_no_done_callback(c: Cx, _o: Opts, mut out: Out) {
+    if !c.is_test_file() { return }
+    for j in c.jest.calls {
+        if j.form != .General || !(j.kind is .Test | .Hook) { continue }
+        let callee = c.n(j.node).a
+        let each = c.node_name(callee).view_of().ends_with("each")
+        if each && c.kind(callee) != .TaggedTemplateExpression { continue }
+        let f = c.bare_arg(j.node, if !each && j.kind == .Hook { 0 } else { 1 })
+        if !(c.kind(f) is .FunctionExpression | .ArrowFunctionExpression) { continue }
+        if c.param_count(f, true) != (if each { 2 } else { 1 }) { continue }
+        for p in c.list(c.n(f).b) {
+            if c.is_id(p, "this") { continue }
+            out.node(c.n(p), "Function parameter(s) use the `done` argument")
+            out.help(if c.n(f).flags & ASYNC != 0 { "Use await instead of callback in async functions" } else { "Return a Promise instead of relying on callback parameter" })
+            break
+        }
+    }
+}
+
+/// The names an export statement gives the module: the node that spells each.
+priv fn Cx.exported_names(c: Cx, n: u32) -> Vec<u32> {
+    let x = c.n(n)
+    let out: Vec<u32> = []
+    if x.kind == .ExportAllDeclaration {
+        if x.a != 0 { out.push(x.a) }
+        return out
+    }
+    if c.kind(x.a) is .VariableDeclaration | .FunctionDeclaration | .ClassDeclaration | .TSDeclareFunction {
+        for v in c.declared(x.a) {
+            for d in c.defs(v) { if c.inside(c.def(d).name, x.a) { out.push(c.def(d).name) } }
+        }
+    }
+    for s in c.list(x.b) { out.push(c.n(s).b) }
+    out
+}
+
+/// Whether the file is one of the tests Jest runs by default.
+priv fn Cx.is_jest_path(c: Cx) -> bool {
+    if in_tests_dir(c.path) { return true }
+    for kind in ["spec", "test"] {
+        for ext in ["js", "jsx", "ts", "tsx", "mjs", "cjs", "mts", "cts"] { if c.path.ends_with("$kind.$ext") { return true } }
+    }
+    false
+}
+
+pub fn jest_no_export(c: Cx, _o: Opts, mut out: Out) {
+    if !c.is_jest_path() { return }
+    let tests = false
+    for j in c.jest.calls { if j.form == .General && j.kind == .Test { tests = true } }
+    if !tests { return }
+    let nodes: Vec<u32> = []
+    for n in c.all(.ExportNamedDeclaration) { for x in c.exported_names(n) { nodes.push(x) } }
+    for n in c.all(.ExportAllDeclaration) { for x in c.exported_names(n) { nodes.push(x) } }
+    let spans: Vec<(u32, u32)> = []
+    for i in 0..nodes.len() { spans.push((c.n(nodes[i]).start, c.n(nodes[i]).end)) }
+    for n in c.all(.ExportDefaultDeclaration) {
+        if c.kind(c.n(n).a) == .TSInterfaceDeclaration { continue }
+        let word = c.tok(c.first(n) + 1)
+        spans.push((word.start, word.end))
+        break
+    }
+    for s in spans {
+        out.span(s.0, s.1, "Do not export from a test file.")
+        out.help("If you want to share code between tests, move it into a separate file and import it from there.")
+    }
+}
+
+const JASMINE_OWN: [(str, str); 7] = [
+    ("any", "expect.any"), ("anything", "expect.anything"), ("arrayContaining", "expect.arrayContaining"),
+    ("objectContaining", "expect.objectContaining"), ("stringMatching", "expect.stringMatching"),
+    ("addMatchers", "expect.extend"), ("createSpy", "jest.fn"),
+]
+
+const JASMINE_GLOBALS: [(str, str, str); 4] = [
+    ("spyOn", "Illegal usage of global spyOn", "prefer use Jest own API `jest.spyOn`"),
+    ("spyOnProperty", "Illegal usage of global spyOnProperty", "prefer use Jest own API `jest.spyOn`"),
+    ("fail", "Illegal usage of `fail`", "prefer throwing an error, or the `done.fail` callback"),
+    ("pending", "Illegal usage of `pending`,", "prefer explicitly skipping a test using `test.skip`"),
+]
+
+/// Whether a node is a member of `jasmine` with a known name.
+priv fn Cx.is_jasmine(c: Cx, m: u32) -> bool {
+    c.kind(m) == .MemberExpression && c.parens(m) == 0 && c.is_id(c.n(m).a, "jasmine") && c.parens(c.n(m).a) == 0 && c.static_name(m).is_some()
+}
+
+priv fn Cx.report_jasmine(c: Cx, m: u32, msg: str, help: str, mut out: Out) {
+    out.node(c.n(c.n(m).b), "\"$msg\"")
+    out.help("\"$help\"")
+}
+
+pub fn jest_no_jasmine_globals(c: Cx, _o: Opts, mut out: Out) {
+    for g in JASMINE_GLOBALS {
+        let sym = c.sym(g.0)
+        if sym == 0 { continue }
+        for r in c.s.refs {
+            if r.var != NO || c.s.sym_of[r.ident.to_u64()] != sym { continue }
+            out.node(c.n(r.ident), "\"${g.1}\"")
+            out.help("\"${g.2}\"")
+        }
+    }
+    if c.sym("jasmine") == 0 { return }
+    for n in c.all(.AssignmentExpression) {
+        let x = c.n(n)
+        if !c.is_jasmine(x.a) { continue }
+        c.report_jasmine(x.a, "Illegal usage of jasmine global", "prefer using Jest's own API", mut out)
+        if c.name_is(x.a, "DEFAULT_TIMEOUT_INTERVAL") && c.kind(x.b) == .NumberLit && c.parens(x.b) == 0 {
+            out.fix(x.start, x.end, "jest.setTimeout(${js_number(c.num_value(x.b))})")
+        }
+    }
+    for n in c.all(.CallExpression) {
+        let m = c.n(n).a
+        if !c.is_jasmine(m) { continue }
+        let known = false
+        for p in JASMINE_OWN {
+            if !c.name_is(m, p.0) { continue }
+            known = true
+            c.report_jasmine(m, "Illegal usage of `${p.0}`", "prefer use Jest own API `${p.1}`", mut out)
+            if p.0 != "addMatchers" && p.0 != "createSpy" { out.fix(c.n(c.n(m).a).start, c.n(c.n(m).a).end, "expect") }
+        }
+        if !known { c.report_jasmine(m, "Illegal usage of jasmine global", "prefer using Jest's own API", mut out) }
+    }
+}
+
+pub fn jest_no_untyped_mock_factory(c: Cx, _o: Opts, mut out: Out) {
+    if !c.opts.ts || !c.is_test_file() { return }
+    let last: u32 = 0
+    for j in c.jest.calls {
+        let x = c.n(j.node)
+        if j.node == last || c.len(x.b) != 2 || x.c != 0 || c.kind(x.a) != .MemberExpression || c.parens(x.a) > 0 { continue }
+        if !c.name_is(x.a, "mock") && !c.name_is(x.a, "doMock") { continue }
+        last = j.node
+        let f = c.n(c.bare_arg(j.node, 1))
+        if (f.kind is .FunctionExpression | .ArrowFunctionExpression) && f.d != 0 && c.item(f.d, 1) != 0 { continue }
+        let name = c.bare_arg(j.node, 0)
+        if !(c.kind(name) is .StringLit | .Identifier) { continue }
+        out.node(c.n(c.n(x.a).b), "`jest.mock()` factories should not be used without an explicit type parameter.")
+        let text = quoted(if c.kind(name) == .StringLit { c.str_value(name) } else { c.name(name) })
+        out.help("Add a type parameter to the mock factory such as `typeof import($text)`")
+        if c.kind(name) == .StringLit { out.fix(c.n(x.a).end, c.n(x.a).end, "<typeof import(${c.show(name)})>") }
+    }
+}
+
+/// Whether a call is one of the framework's, with the chain that starts there being one too.
+priv fn Cx.is_jest_chain(c: Cx, j: JestCall) -> bool {
+    if j.form == .None && !(j.kind is .Expect | .ExpectTypeOf) { return false }
+    let at = j.node
+    while c.up_kind(at) is .CallExpression | .TaggedTemplateExpression | .MemberExpression { at = c.up(at) }
+    c.kind(at) == .CallExpression && c.jest_at(at) != NO
+}
+
+pub fn jest_no_confusing_set_timeout(c: Cx, _o: Opts, mut out: Out) {
+    // The names of `jest.setTimeout`, those of the global before those of an import.
+    let globals: Vec<u32> = []
+    let locals: Vec<u32> = []
+    for n in c.all(.MemberExpression) {
+        let x = c.n(n)
+        if x.flags & COMPUTED != 0 || !c.is_id(x.b, "setTimeout") || c.kind(x.a) != .Identifier || c.parens(x.a) > 0 { continue }
+        if !same_ignoring_case(c.name(x.a), "jest") || c.ref_of(x.a) == NO { continue }
+        if c.var_of(x.a) == NO { globals.push(n) } else { locals.push(n) }
+    }
+    if globals.len() + locals.len() == 0 { return }
+    // The first name a call of the framework is made with.
+    let first = NO
+    for j in c.jest.calls {
+        let x = c.n(j.node)
+        if x.start >= first { break }
+        let names: Vec<u32> = [x.a]
+        for a in c.list(x.b) { names.push(a) }
+        let at = NO
+        for id in names {
+            if at == NO && c.kind(id) == .Identifier && c.parens(id) == 0 && !same_ignoring_case(c.name(id), "jest") { at = c.n(id).start }
+        }
+        if at < first && c.is_jest_chain(j) { first = at }
+    }
+    let seen = false
+    for list in [move globals, move locals] {
+        for n in list {
+            let x = c.n(n)
+            if first < x.start { out.node(x, "`jest.setTimeout` should be placed before any other jest methods.") }
+            if !(c.s.scopes[c.scope_of(n).to_u64()].kind is .Global | .Module) { out.node(x, "`jest.setTimeout` should only be called in a global scope") }
+            if seen {
+                out.node(x, "Do not call `jest.setTimeout` multiple times")
+                out.help("Only the last call to `jest.setTimeout` will have an effect.")
+            }
+            seen = true
+        }
+    }
+}
+
+// Importing what is global
+
+/// Whether the file is an ES module, by its name or by what it holds.
+pub fn Cx.is_es_module(c: Cx) -> bool {
+    if c.path.ends_with(".mjs") || c.path.ends_with(".mts") { return true }
+    if c.path.ends_with(".cjs") || c.path.ends_with(".cts") { return false }
+    if c.all(.ImportDeclaration).len() + c.all(.ExportNamedDeclaration).len() + c.all(.ExportDefaultDeclaration).len() + c.all(.ExportAllDeclaration).len() > 0 { return true }
+    for n in c.all(.MetaProperty) { if c.src(c.n(n).start, c.n(n).end).starts_with("import") { return true } }
+    false
+}
+
+/// Whether an import is `import source x from ..`.
+pub fn Cx.is_source_import(c: Cx, n: u32) -> bool {
+    let first = c.item(c.n(n).a, 0)
+    c.kind(first) == .ImportDefaultSpecifier && c.n(n).flags & TYPE_ONLY == 0 && c.tok(c.first(n) + 1).start != c.n(first).start
+}
+
+/// The unresolved calls `require("x")` of a file.
+pub fn Cx.require_calls(c: Cx) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let sym = c.sym("require")
+    if sym == 0 { return out }
+    for n in c.all(.CallExpression) {
+        let f = c.n(n).a
+        if c.kind(f) == .Identifier && c.parens(f) == 0 && c.s.sym_of[f.to_u64()] == sym && c.var_of(f) == NO && c.len(c.n(n).b) == 1 { out.push(n) }
+    }
+    out
+}
+
+/// Whether anything but its declaration uses a variable.
+priv fn Cx.is_read(c: Cx, declarator: u32) -> bool {
+    for v in c.declared(declarator) { for r in c.refs(v) { if c.ref_at(r).flags & READ != 0 { return true } } }
+    false
+}
+
+/// Where an import goes in a file, and the line for it: after the directives and the `#!` line, or at the start.
+pub fn Cx.new_import(c: Cx, text: str) -> (u32, str) {
+    let at: u32 = 0
+    for s in c.list(c.n(c.t.root).a) { if c.n(s).flags & DIRECTIVE != 0 { at = c.n(s).end } else { break } }
+    if at == 0 && c.t.comments.len() > 0 && c.t.src.view_of().starts_with("#!") { at = c.comment(0).end }
+    if at == 0 { (0, "$text\n") } else { (at, "\n$text") }
+}
+
+priv fn jest_import_text(move names: Vec<str>, es: bool) -> str {
+    names.sort_by { a, b => a.cmp(b) }
+    names.dedup()
+    let all = std.text.join(names, ", ")
+    if es { "import { $all } from '@jest/globals';" } else { "const { $all } = require('@jest/globals');" }
+}
+
+pub fn jest_prefer_importing_jest_globals(c: Cx, o: Opts, mut out: Out) {
+    if c.jest.calls.len() == 0 { return }
+    let types = o.names("types")
+    let names: Vec<str> = []
+    let first: u32 = 0
+    for j in c.jest.calls {
+        if j.original != 0 || j.form == .None { continue }
+        let ty = match j.kind { .Hook => "hook", .Describe => "describe", .Test => "test", .Expect | .ExpectTypeOf => "expect", .Jest | .Vitest => "jest", _ => "" }
+        if ty == "" && j.kind != .Unknown || o.has("types") && !types.contains(if ty == "" { "unknown" } else { ty }) { continue }
+        let name = show(c.name(j.root))
+        if !names.contains(name) { names.push(move name) }
+        // An import of the whole module comes before the globals.
+        if first == 0 || c.var_of(j.root) != NO && c.var_of(c.chain_root(first)) == NO { first = j.node }
+    }
+    if first == 0 { return }
+    names.sort_by { a, b => a.cmp(b) }
+    out.node(c.n(c.n(first).a), "Import the following Jest functions from `@jest/globals`: ${std.text.join(names, ", ")}")
+    for n in c.all(.ImportDeclaration) {
+        let x = c.n(n)
+        if x.flags & TYPE_ONLY != 0 || !same(c.import_source(n), "@jest/globals") || c.is_source_import(n) { continue }
+        let values = false
+        for s in c.list(x.a) { if c.n(s).flags & TYPE_ONLY == 0 { values = true } }
+        if !values { continue }
+        for s in c.list(x.a) {
+            let y = c.n(s)
+            if y.flags & TYPE_ONLY != 0 { continue }
+            if y.kind == .ImportDefaultSpecifier { names.push(show(c.name(y.a))) }
+            if y.kind != .ImportSpecifier { continue }
+            let local = show(c.name(y.b))
+            names.push(if same(c.text(y.a), local) { local } else { "${c.show(y.a)} as $local" })
+        }
+        out.replace(c, x.start, x.end, jest_import_text(move names, true))
+        return
+    }
+    let es = c.is_es_module()
+    for call in c.require_calls() {
+        let source = c.nth_arg(call, 0)
+        if !(c.static_str(source) is .Some(s)) || !same(s, "@jest/globals") { continue }
+        let d = c.up(call)
+        let all = c.up(d)
+        if c.kind(d) != .VariableDeclarator || c.kind(all) != .VariableDeclaration || c.len(c.n(all).a) != 1 { continue }
+        let id = c.n(d).a
+        // A variable for the whole module gives way only when nothing reads it.
+        if c.kind(id) == .Identifier && c.is_read(d) || !(c.kind(id) is .Identifier | .ObjectPattern) { continue }
+        for p in if c.kind(id) == .ObjectPattern { c.list(c.n(id).a) } else { [] } {
+            if c.kind(p) != .Property || c.kind(c.n(p).b) != .Identifier { continue }
+            let .Some(key) = c.static_name(p) else { continue }
+            let local = show(c.name(c.n(p).b))
+            names.push(if same(key, local) { local } else { "${show_js(key)}${if es { " as " } else { ": " }}$local" })
+        }
+        out.replace(c, c.n(all).start, c.n(all).end, jest_import_text(move names, es))
+        return
+    }
+    let (at, text) = c.new_import(jest_import_text(move names, es))
+    out.help("Insert `$text`")
+    out.fix(at, at, text)
+}

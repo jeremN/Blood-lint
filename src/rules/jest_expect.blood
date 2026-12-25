@@ -1,0 +1,432 @@
+/// Rules from oxlint's Jest and Vitest plugins about assertions: which matcher to use, and how to call it.
+namespace bloodlint
+
+const ALIASES: [(str, str); 11] = [
+    ("toBeCalled", "toHaveBeenCalled"), ("toBeCalledTimes", "toHaveBeenCalledTimes"), ("toBeCalledWith", "toHaveBeenCalledWith"),
+    ("lastCalledWith", "toHaveBeenLastCalledWith"), ("nthCalledWith", "toHaveBeenNthCalledWith"), ("toReturn", "toHaveReturned"),
+    ("toReturnTimes", "toHaveReturnedTimes"), ("toReturnWith", "toHaveReturnedWith"), ("lastReturnedWith", "toHaveLastReturnedWith"),
+    ("nthReturnedWith", "toHaveNthReturnedWith"), ("toThrowError", "toThrow"),
+]
+
+pub fn jest_no_alias_methods(c: Cx, _o: Opts, mut out: Out) {
+    if !c.is_test_file() { return }
+    for j in c.jest.calls {
+        if j.form != .Expect || j.matcher == NO { continue }
+        let m = j.matcher_node()
+        for a in ALIASES {
+            if !c.member_is(m, a.0) { continue }
+            let x = c.n(m)
+            out.node(x, "Unexpected alias \"${a.0}\"")
+            out.help("Replace \"${a.0}\" with its canonical name of \"${a.1}\"")
+            let quote: u32 = if x.kind == .Identifier { 0 } else { 1 }
+            out.fix(x.start + quote, x.end - quote, a.1)
+        }
+    }
+}
+
+/// The call an async function awaits when it does nothing else, or 0.
+priv fn Cx.only_awaited_call(c: Cx, f: u32) -> u32 {
+    let x = c.n(f)
+    let at = x.c
+    if c.kind(at) == .BlockStatement {
+        let list = c.list(c.n(at).a)
+        let first: u64 = 0
+        while first < list.len() && c.n(list[first]).flags & DIRECTIVE != 0 { first += 1 }
+        if list.len() != first + 1 || c.kind(list[first]) != .ExpressionStatement { return 0 }
+        at = c.n(list[first]).a
+    }
+    if c.kind(at) != .AwaitExpression || c.parens(at) > 0 { return 0 }
+    let call = c.n(at).a
+    if c.kind(call) == .CallExpression && c.parens(call) == 0 { call } else { 0 }
+}
+
+pub fn jest_no_unneeded_async_expect_function(c: Cx, _o: Opts, mut out: Out) {
+    if !c.is_test_file() { return }
+    for j in c.jest.calls {
+        if j.form != .Expect || j.matcher == NO { continue }
+        let f = c.bare_arg(c.expect_call(j), 0)
+        if !(c.kind(f) is .FunctionExpression | .ArrowFunctionExpression) || c.n(f).flags & ASYNC == 0 || c.only_awaited_call(f) == 0 { continue }
+        out.node(c.n(f), "Unnecessary async function wrapper")
+        out.help("Remove the async wrapper and pass the promise directly to expect")
+    }
+}
+
+/// Whether a node is `x.name`, not in parentheses.
+priv fn Cx.reads_bare(c: Cx, n: u32, name: [u8]) -> bool { c.kind(n) == .MemberExpression && c.parens(n) == 0 && c.name_is(n, name) }
+
+pub fn jest_prefer_to_have_length(c: Cx, _o: Opts, mut out: Out) {
+    if !c.is_test_file() { return }
+    for j in c.jest.calls {
+        if j.form != .Expect || !c.is_equality_matcher(j) { continue }
+        let x = c.n(j.node)
+        let object = c.n(x.a).a
+        let modifier = if c.kind(object) == .MemberExpression { object } else { 0 }
+        let call = if modifier != 0 { c.n(object).a } else { object }
+        if c.kind(call) != .CallExpression { continue }
+        let length = c.nth_arg(call, 0)
+        if !c.reads_bare(length, "length") { continue }
+        let m = j.matcher_node()
+        out.node(c.n(m), "Suggest using `toHaveLength()`.")
+        let paren = c.tok(c.find(c.after(m), .LParen)).start
+        if paren >= x.end || c.has_comment(c.n(m).end, paren) { continue }
+        let kept = c.src(c.n(length).start, c.with_parens(c.n(length).a).1)
+        let rest = if modifier != 0 { show(c.src(c.n(call).end, c.n(modifier).end)) } else { "" }
+        out.replace(c, x.start, paren, "expect(${show(kept)})$rest.toHaveLength")
+    }
+}
+
+pub fn jest_prefer_to_contain(c: Cx, _o: Opts, mut out: Out) {
+    if !c.is_test_file() { return }
+    for j in c.jest.calls {
+        if j.form != .Expect || !c.is_equality_matcher(j) { continue }
+        let value = c.nth_arg(j.node, 0)
+        let call = c.bare_arg(c.expect_call(j), 0)
+        if value == 0 || c.kind(c.inner(value)) != .BoolLit || c.kind(call) != .CallExpression { continue }
+        if !c.reads_bare(c.n(call).a, "includes") || c.len(c.n(call).b) != 1 || c.kind(c.nth_arg(call, 0)) == .SpreadElement { continue }
+        out.node(c.n(j.matcher_node()), "Suggest using `toContain()`.")
+        let not = if same(c.text(c.inner(value)), "true") == c.is_negated(j) { ".not" } else { "" }
+        let code = "${c.codegen(c.n(c.expect_call(j)).a)}(${c.codegen(c.n(c.n(call).a).a)})$not.toContain(${c.codegen(c.nth_arg(call, 0))})"
+        out.replace_help(c, c.n(j.node).start, c.n(j.node).end, code)
+    }
+}
+
+pub fn jest_prefer_strict_equal(c: Cx, _o: Opts, mut out: Out) {
+    if !c.is_test_file() { return }
+    for j in c.jest.calls {
+        if j.form != .Expect || j.matcher == NO || !c.member_is(j.matcher_node(), "toEqual") { continue }
+        out.node(c.n(j.matcher_node()), "Suggest using `toStrictEqual()`.")
+        out.help("Use `toStrictEqual()` instead")
+    }
+}
+
+pub fn jest_no_interpolation_in_snapshots(c: Cx, _o: Opts, mut out: Out) {
+    if !c.is_test_file() { return }
+    for j in c.jest.calls {
+        if j.form != .Expect || j.matcher == NO { continue }
+        let m = j.matcher_node()
+        if !c.member_is(m, "toMatchInlineSnapshot") && !c.member_is(m, "toThrowErrorMatchingInlineSnapshot") { continue }
+        for a in c.list(c.n(j.node).b) {
+            if c.kind(a) != .TemplateLiteral || c.len(c.n(a).b) == 0 || c.parens(a) > 0 { continue }
+            out.node(c.n(a), "Do not use string interpolation inside of snapshots")
+            out.help("Remove string interpolation from snapshots")
+        }
+    }
+}
+
+pub fn jest_require_to_throw_message(c: Cx, _o: Opts, mut out: Out) {
+    if !c.is_test_file() { return }
+    for j in c.jest.calls {
+        if j.form != .Expect || j.matcher == NO || c.len(c.n(j.node).b) > 0 { continue }
+        for name in ["toThrow", "toThrowError"] {
+            if !c.member_is(j.matcher_node(), name) || c.is_negated(j) { continue }
+            out.node(c.n(j.matcher_node()), "Require a message for \"$name\".")
+            out.help("Add an error message to \"$name\"")
+        }
+    }
+}
+
+pub fn jest_prefer_expect_resolves(c: Cx, _o: Opts, mut out: Out) {
+    if !c.is_test_file() { return }
+    for j in c.jest.calls {
+        if j.form != .Expect { continue }
+        let call = c.expect_call(j)
+        let wait = c.bare_arg(call, 0)
+        if c.kind(wait) != .AwaitExpression { continue }
+        out.node(c.n(wait), "Prefer `await expect(...).resolves` over `expect(await ...)` syntax.")
+        out.help("Use `await expect(...).resolves` instead")
+        let (from, to) = c.with_parens(c.n(wait).a)
+        out.fix(c.n(call).start, c.n(call).end, "await ${c.show(j.root)}(${show(c.src(from, to))}).resolves")
+    }
+}
+
+pub fn jest_prefer_called_with(c: Cx, _o: Opts, mut out: Out) {
+    if !c.is_test_file() { return }
+    for j in c.jest.calls {
+        if j.form != .Expect || j.matcher == NO || c.is_negated(j) { continue }
+        for name in ["toBeCalled", "toHaveBeenCalled"] {
+            if !c.member_is(j.matcher_node(), name) { continue }
+            out.node(c.n(j.matcher_node()), "Suggest using `toBeCalledWith()` or `toHaveBeenCalledWith()`.")
+            out.help("Prefer ${name}With(/* expected args */)")
+        }
+    }
+}
+
+pub fn jest_prefer_to_have_been_called_times(c: Cx, _o: Opts, mut out: Out) {
+    if !c.is_test_file() { return }
+    for j in c.jest.calls {
+        if j.form != .Expect || j.matcher == NO || !c.member_is(j.matcher_node(), "toHaveLength") { continue }
+        let count = c.nth_arg(j.node, 0)
+        let calls = c.nth_arg(c.expect_call(j), 0)
+        if count == 0 || !c.reads_bare(calls, "calls") || !c.reads_bare(c.n(calls).a, "mock") { continue }
+        let x = c.n(j.node)
+        out.node(x, "Prefer `toHaveBeenCalledTimes()` over `toHaveLength()` when asserting mock call counts")
+        out.help("Use `toHaveBeenCalledTimes()` to assert the number of times a mock function was called")
+        let (from, to) = c.with_parens(c.n(c.n(calls).a).a)
+        let (first, last) = c.with_parens(count)
+        let modifiers = ""
+        for i in 0..j.matcher.to_u64() { modifiers.push(".${c.show(j.members[i])}") }
+        out.fix(x.start, x.end, "expect(${show(c.src(from, to))})$modifiers.toHaveBeenCalledTimes(${show(c.src(first, last))})")
+    }
+}
+
+pub fn jest_prefer_equality_matcher(c: Cx, _o: Opts, mut out: Out) {
+    if !c.is_test_file() { return }
+    for j in c.jest.calls {
+        if j.form != .Expect || !c.is_equality_matcher(j) { continue }
+        let compared = c.bare_arg(c.expect_call(j), 0)
+        if c.kind(compared) != .BinaryExpression || !(c.n(compared).op is .EqEqEq | .NotEqEq) { continue }
+        let value = c.nth_arg(j.node, 0)
+        if value == 0 || c.kind(c.inner(value)) != .BoolLit { continue }
+        out.node(c.n(j.matcher_node()), "Suggest using the built-in equality matchers.")
+        out.help("Prefer using one of the equality matchers instead")
+    }
+}
+
+pub fn jest_prefer_comparison_matcher(c: Cx, _o: Opts, mut out: Out) {
+    if !c.is_test_file() { return }
+    for j in c.jest.calls {
+        if j.form != .Expect || !c.is_equality_matcher(j) { continue }
+        let call = c.expect_call(j)
+        let compared = c.bare_arg(call, 0)
+        if c.kind(compared) != .BinaryExpression { continue }
+        let value = c.nth_arg(j.node, 0)
+        let literal = c.inner(value)
+        if value == 0 || c.kind(literal) != .BoolLit { continue }
+        let x = c.n(compared)
+        let text = false
+        for side in [x.a, x.b] { if c.kind(side) is .StringLit | .TemplateLiteral && c.parens(side) == 0 { text = true } }
+        if text { continue }
+        let negated = same(c.text(literal), "true") == c.is_negated(j)
+        let name = match x.op {
+            .Gt => if negated { "toBeLessThanOrEqual" } else { "toBeGreaterThan" },
+            .Ge => if negated { "toBeLessThan" } else { "toBeGreaterThanOrEqual" },
+            .Lt => if negated { "toBeGreaterThanOrEqual" } else { "toBeLessThan" },
+            .Le => if negated { "toBeGreaterThan" } else { "toBeLessThanOrEqual" },
+            _ => continue,
+        }
+        out.node(c.n(j.matcher_node()), "Suggest using the built-in comparison matchers")
+        out.help("Prefer using `\"$name\"` instead")
+        let whole = c.n(j.node)
+        let code = "${c.show(j.root)}(${c.codegen(x.a)}${show(c.src(x.end, c.n(call).end))}."
+        for i in 0..j.matcher.to_u64() {
+            if c.link_name(j.members[i]) is .Some(s) && !same(s, "not") { code.push("${show(s)}.") }
+        }
+        code.push("$name(${c.codegen(x.b)}${show(c.src(c.n(literal).end, whole.end))}")
+        out.fix(whole.start, whole.end, code)
+    }
+}
+
+pub fn jest_prefer_to_be(c: Cx, _o: Opts, mut out: Out) {
+    if !c.is_test_file() { return }
+    for j in c.jest.calls {
+        if j.form != .Expect || j.matcher == NO { continue }
+        let m = j.matcher_node()
+        let not = c.is_negated(j)
+        if not && c.member_is(m, "toBeUndefined") {
+            c.prefer_literal(j, "toBeDefined", mut out)
+            continue
+        }
+        if not && c.member_is(m, "toBeDefined") {
+            c.prefer_literal(j, "toBeUndefined", mut out)
+            continue
+        }
+        let first = c.nth_arg(j.node, 0)
+        if first == 0 || c.kind(first) == .SpreadElement || !c.is_equality_matcher(j) { continue }
+        let value = c.inner(first)
+        let x = c.n(value)
+        if c.is_id(value, "undefined") {
+            c.prefer_literal(j, if not { "toBeDefined" } else { "toBeUndefined" }, mut out)
+        } else if c.is_id(value, "NaN") {
+            c.prefer_literal(j, "toBeNaN", mut out)
+        } else if x.kind == .NullLit {
+            c.prefer_literal(j, "toBeNull", mut out)
+        } else if !c.member_is(m, "toBe") {
+            let bare = if x.kind == .UnaryExpression && x.op == .Minus && c.parens(x.a) == 0 { x.a } else { value }
+            let k = c.kind(bare)
+            if !(k is .BigIntLit | .BoolLit | .NumberLit | .NullLit | .TemplateLiteral | .StringLit) || x.kind == .NumberLit && has_byte(c.text(value), '.') { continue }
+            let name = if c.kind(m) == .Identifier { "toBe" } else { "\"toBe\"" }
+            out.node(c.n(m), "Use `toBe` when expecting primitive literals.")
+            out.help("Replace `${c.show(m)}` with `$name`.")
+        }
+    }
+}
+
+/// Reports a matcher another one says better, with the new end of the chain in the advice.
+priv fn Cx.prefer_literal(c: Cx, j: JestCall, name: str, mut out: Out) {
+    let m = j.matcher_node()
+    let end = c.n(j.node).end
+    let brackets = c.n(c.up(m)).flags & COMPUTED != 0
+    let not: u32 = 0
+    for i in 0..j.matcher.to_u64() { if not == 0 && c.member_is(j.members[i], "not") { not = j.members[i] } }
+    let start = c.n(if not != 0 { not } else { m }).start
+    let text = if brackets { "[\"$name\"]()" } else { "$name()" }
+    if name == "toBeDefined" && brackets { start = c.n(j.members[0]).end }
+    if name == "toBeNull" || name == "toBeNaN" {
+        let first = c.n(c.up(if not != 0 { not } else { m }))
+        if first.flags & COMPUTED != 0 { start = c.tok(c.find(c.after(first.a), .LBrack)).start }
+        let prefix = if not == 0 { "" } else if first.flags & COMPUTED != 0 { "[\"not\"]" } else { "not" }
+        let dot = if not == 0 { "" } else if c.n(c.up(m)).flags & OPTIONAL != 0 { "?." } else if brackets { "" } else { "." }
+        let call = if c.n(j.node).flags & OPTIONAL != 0 { "?." } else { "" }
+        text = if brackets { "$prefix$dot[\"$name\"]$call()" } else { "$prefix$dot$name$call()" }
+    }
+    if start >= end { return }
+    out.span(start, end, "Use `$name` instead.")
+    out.help("Replace `${show(c.src(start, end))}` with `$text`.")
+}
+
+priv fn count_lines(text: [u8]) -> u64 {
+    let n: u64 = 0
+    for b in text { if b == '\n' { n += 1 } }
+    n
+}
+
+pub fn jest_no_large_snapshots(c: Cx, o: Opts, mut out: Out) {
+    let max = o.num("maxSize", 50)
+    if same_ignoring_case(ext_of(c.path), "snap") {
+        c.check_snapshot_file(o, max, mut out)
+        return
+    }
+    max = o.num("inlineMaxSize", max)
+    for j in c.jest.calls {
+        if j.form != .Expect { continue }
+        let first = c.nth_arg(j.node, 0)
+        if first == 0 || c.kind(first) == .SpreadElement { continue }
+        for m in j.members {
+            if !c.member_is(m, "toMatchInlineSnapshot") && !c.member_is(m, "toThrowErrorMatchingInlineSnapshot") { continue }
+            let (from, to) = c.with_parens(first)
+            out.long_snapshot(c.n(m), count_lines(c.src(from, to)), max)
+            break
+        }
+    }
+}
+
+priv fn Out.long_snapshot(mut o: Out, x: Node, lines: u64, max: u64) {
+    if lines <= max { return }
+    o.node(x, "Snapshot is too long.")
+    o.help(if max == 0 { "Expected to not encounter a Jest or Vitest snapshot but one was found that is $lines lines long" }
+        else { "Expected Jest or Vitest snapshot to be no longer than $max lines but it was $lines lines long" })
+}
+
+/// Checks the size of each snapshot of a `.snap` file.
+priv fn Cx.check_snapshot_file(c: Cx, o: Opts, max: u64, mut out: Out) {
+    let allowed: Vec<str> = []
+    if o.get("allowedSnapshots") is .Some(all) && all.get_view(c.path) is .Some(names) { allowed = strings(names) }
+    for n in c.all(.ExpressionStatement) {
+        let e = c.n(c.n(n).a)
+        if e.kind is .AssignmentExpression | .BinaryExpression | .LogicalExpression {
+            if c.kind(e.a) != .MemberExpression { continue }
+            if c.static_name(e.a) is .Some(name) {
+                let fine = false
+                for a in allowed {
+                    let r = try js_regex(a, "u")
+                    if r.ok() is .Some(re) { if re.test(name) { fine = true } } else if same(a, name) { fine = true }
+                }
+                if fine { continue }
+            }
+        }
+        let lines = count_lines(c.text(n))
+        out.long_snapshot(c.n(n), lines, max)
+    }
+}
+
+pub fn jest_prefer_snapshot_hint(c: Cx, o: Opts, mut out: Out) {
+    let always = o.mode(0, "multi") == "always"
+    let found: Vec<(u32, u32)> = []
+    for j in c.jest.calls {
+        if j.form == .Expect && (c.has_jest_member(j, "toMatchSnapshot") || c.has_jest_member(j, "toThrowErrorMatchingSnapshot")) { found.push((c.snapshot_owner(j.node), j.node)) }
+    }
+    let counts: Map<u32, u32> = []
+    for f in found { counts.insert(f.0, (counts.lookup(f.0) ?? 0) + 1) }
+    for f in found {
+        if !always && (counts.lookup(f.0) ?? 0) < 2 { continue }
+        let x = c.n(f.1)
+        let args = c.len(x.b)
+        if args == 2 { continue }
+        let plain = c.kind(x.a) == .MemberExpression && c.static_name(x.a) is .Some(_) || c.kind(x.a) == .Identifier
+        if !plain { continue }
+        if args == 0 {
+            out.node(x, "Snapshot is missing a hint.")
+            out.help("Include a hint string to identify this snapshot in the snapshot file.")
+        } else if args > 2 && c.kind(x.a) == .MemberExpression && c.name_is(x.a, "toMatchSnapshot") {
+            out.node(x, "`toMatchSnapshot` takes at most two arguments.")
+            out.help("Pass a hint string, or a property matcher object followed by a hint string.")
+        } else if !(c.kind(c.bare_arg(f.1, 0)) is .StringLit | .TemplateLiteral) {
+            out.node(x, "Snapshot hint must be a string literal.")
+            out.help("Provide a string literal as the hint, or pass a property matcher object as the first argument and the hint string as the second.")
+        }
+    }
+}
+
+/// The function whose snapshots are counted together: the closest one given to a test, or else the outermost.
+priv fn Cx.snapshot_owner(c: Cx, n: u32) -> u32 {
+    let last: u32 = c.t.root
+    let at = c.up(n)
+    while at != 0 {
+        if is_function(c.kind(at)) {
+            last = at
+            if c.up_kind(at) == .CallExpression && c.is_test_like(c.up(at)) { return at }
+        }
+        at = c.climb(at)
+    }
+    last
+}
+
+/// Whether a call's function is named like one that defines a test, or is one.
+priv fn Cx.is_test_like(c: Cx, call: u32) -> bool {
+    let f = c.n(call).a
+    if c.parens(f) == 0 {
+        if c.kind(f) == .Identifier && jest_kind(c.name(f)) == .Test { return true }
+        if c.kind(f) == .MemberExpression && c.static_name(f) is .Some(name) && jest_kind(name) == .Test { return true }
+    }
+    c.jest_general(call) == .Test
+}
+
+pub fn jest_no_standalone_expect(c: Cx, o: Opts, mut out: Out) {
+    let more = o.names("additionalTestBlockFunctions")
+    for j in c.jest.calls {
+        if j.form != .Expect { continue }
+        // `expect.anything()` and the like are values; the two that count assertions belong in a test.
+        if j.members.len() == 1 && c.kind(c.up(j.root)) == .MemberExpression && !c.member_is(j.members[0], "assertions") && !c.member_is(j.members[0], "hasAssertions") { continue }
+        if c.is_in_test_function(j.node, more) { continue }
+        out.node(c.n(j.root), "`expect` must be inside of a test block.")
+        out.help("Did you forget to wrap `expect` in a `test` or `it` block?")
+    }
+}
+
+/// Whether one of the functions around a node is a test's, a declaration, or kept in a variable.
+priv fn Cx.is_in_test_function(c: Cx, n: u32, more: Vec<str>) -> bool {
+    let child = n
+    loop {
+        let at = c.climb(child)
+        if at == 0 { return false }
+        let x = c.n(at)
+        if x.kind == .FunctionDeclaration && x.c == child { return true }
+        if x.kind == .ArrowFunctionExpression || x.kind == .FunctionExpression && x.c == child {
+            if c.up_kind(at) != .None && c.is_test_place(c.up(at), more) { return true }
+        }
+        child = at
+    }
+}
+
+/// Whether a function that is a child of `n` is a test's or gets a name.
+priv fn Cx.is_test_place(c: Cx, n: u32, more: Vec<str>) -> bool {
+    match c.kind(n) {
+        .VariableDeclarator => true,
+        .CallExpression => {
+            if more.len() > 0 && one_of(c.node_name(c.n(n).a), more) { return true }
+            let i = c.jest_at(n)
+            if i != NO && c.jest.calls[i.to_u64()].form == .General { return c.jest.calls[i.to_u64()].kind == .Test }
+            c.up_kind(n) == .CallExpression && c.is_test_place(c.up(n), more)
+        },
+        .ArrayExpression | .ObjectExpression | .Property => {
+            let at = n
+            loop {
+                let around = c.up_kind(at)
+                at = c.up(at)
+                if around is .CallExpression | .VariableDeclarator { return c.is_test_place(at, more) }
+                if !(around is .ArrayExpression | .ObjectExpression | .Property) { return false }
+            }
+        },
+        _ => false,
+    }
+}

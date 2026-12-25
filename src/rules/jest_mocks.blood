@@ -1,0 +1,154 @@
+/// Rules from oxlint's Jest and Vitest plugins about mocks, spies and the framework's own globals.
+namespace bloodlint
+
+/// The name in `x.name(..)` when the call has arguments, or 0.
+priv fn Cx.mock_method(c: Cx, call: u32) -> u32 {
+    let x = c.n(call)
+    if c.len(x.b) == 0 || c.kind(x.a) != .MemberExpression || !c.is_chain_member(x.a) || c.n(x.a).start != x.start { return 0 }
+    c.n(x.a).b
+}
+
+pub fn jest_prefer_mock_promise_shorthand(c: Cx, _o: Opts, mut out: Out) {
+    for call in c.all(.CallExpression) {
+        let name = c.mock_method(call)
+        if name == 0 { continue }
+        let once = c.member_is(name, "mockReturnValueOnce") || c.member_is(name, "mockImplementationOnce")
+        let direct = c.member_is(name, "mockReturnValue") || once && c.member_is(name, "mockReturnValueOnce")
+        if !direct && !once && !c.member_is(name, "mockImplementation") { continue }
+        let arg = c.bare_arg(call, 0)
+        let value = arg
+        if !direct {
+            if !(c.kind(arg) is .FunctionExpression | .ArrowFunctionExpression) || c.param_count(arg, false) > 0 { continue }
+            value = c.n(arg).c
+            if c.kind(value) == .BlockStatement {
+                let body = c.body_statements(arg)
+                if body.len() == 0 || c.kind(body[0]) != .ReturnStatement { continue }
+                value = c.n(body[0]).a
+            }
+        }
+        if c.kind(value) != .CallExpression || c.parens(value) > 0 { continue }
+        let made = c.node_name(value)
+        let rejects = same(made, "Promise.reject")
+        if !rejects && !same(made, "Promise.resolve") { continue }
+        let new = "mock${if rejects { "Rejected" } else { "Resolved" }}Value${if once { "Once" } else { "" }}"
+        out.node(c.n(name), "Prefer mock resolved/rejected shorthands for promises.")
+        out.help("Prefer \"$new\"")
+        if c.len(c.n(value).b) > 1 { continue }
+        let content = c.nth_arg(value, 0)
+        let text = if content == 0 { "undefined" } else if c.kind(content) == .SpreadElement { "" } else { c.codegen(content) }
+        out.fix(c.n(name).start, c.n(arg).end, "$new($text")
+    }
+}
+
+/// Whether a function's call takes part in a value that a mock could return directly.
+priv fn Cx.has_call_like(c: Cx, start: u32, end: u32) -> bool {
+    for k in [K.CallExpression, K.NewExpression, K.TaggedTemplateExpression, K.ImportExpression] {
+        if c.within(k, start, end).len() > 0 { return true }
+    }
+    false
+}
+
+/// Whether a variable may hold another value by the time it's read.
+priv fn Cx.may_change(c: Cx, v: u32) -> bool {
+    if c.modifying(v).len() > 0 { return true }
+    if c.defs(v).len() == 0 { return false }
+    let d = c.def(c.defs(v)[0])
+    d.kind == .Variable && c.kind(d.node) == .VariableDeclarator && c.n(c.up(d.node)).flags & CONST == 0
+}
+
+pub fn jest_prefer_mock_return_shorthand(c: Cx, _o: Opts, mut out: Out) {
+    for call in c.all(.CallExpression) {
+        let name = c.mock_method(call)
+        if name == 0 { continue }
+        let once = c.member_is(name, "mockImplementationOnce")
+        if !once && !c.member_is(name, "mockImplementation") { continue }
+        let f = c.bare_arg(call, 0)
+        let x = c.n(f)
+        if !(x.kind is .FunctionExpression | .ArrowFunctionExpression) || x.flags & ASYNC != 0 || c.param_count(f, true) > 0 { continue }
+        let value = x.c
+        if c.kind(value) == .BlockStatement {
+            let body = c.body_statements(f)
+            if body.len() != 1 || !(c.kind(body[0]) == .ReturnStatement || x.kind == .FunctionExpression && c.kind(body[0]) == .ExpressionStatement) { continue }
+            value = c.n(body[0]).a
+        }
+        if value == 0 { continue }
+        let y = c.n(value)
+        if c.within(.AssignmentExpression, y.start, y.end).len() + c.within(.UpdateExpression, y.start, y.end).len() > 0 { continue }
+        let changes = false
+        if x.kind == .FunctionExpression {
+            for t in c.within(.ThisExpression, y.start, y.end) { if !c.has_own_this(t, value) { changes = true } }
+        }
+        for id in c.within(.Identifier, y.start, y.end) {
+            let v = if changes || c.ref_of(id) == NO { NO } else { c.var_of(id) }
+            if v != NO && c.may_change(v) { changes = true }
+        }
+        if changes { continue }
+        let new = if once { "mockReturnValueOnce" } else { "mockReturnValue" }
+        out.node(c.n(name), "Mock functions that return simple values should use `mockReturnValue/mockReturnValueOnce`.")
+        out.help("Replace `${if once { "mockImplementationOnce" } else { "mockImplementation" }}` with `$new`.")
+        if c.has_call_like(y.start, y.end) { continue }
+        out.fixes(c, [Fix { start: c.n(name).start, end: c.n(name).end, text: new }, Fix { start: x.start, end: x.end, text: show(c.src(y.start, y.end)) }])
+    }
+}
+
+/// Whether something between a node and an outer one gives it a `this` of its own.
+priv fn Cx.has_own_this(c: Cx, n: u32, outer: u32) -> bool {
+    let at = n
+    while at != outer && at != 0 {
+        let up = c.up(at)
+        if c.kind(at) == .Decorator {
+            // A parameter's decorator runs outside the function.
+            while c.kind(up) is .Identifier | .AssignmentPattern | .RestElement | .ObjectPattern | .ArrayPattern | .TSParameterProperty { up = c.up(up) }
+            if up == outer { return false }
+            at = if is_function(c.kind(up)) { c.up(up) } else { up }
+            continue
+        }
+        if c.kind(at) is .FunctionExpression | .FunctionDeclaration | .StaticBlock { return true }
+        if c.kind(up) is .PropertyDefinition | .AccessorProperty && c.n(up).b == at { return true }
+        at = up
+    }
+    c.kind(outer) == .FunctionExpression && n != outer
+}
+
+pub fn jest_prefer_spy_on(c: Cx, _o: Opts, mut out: Out) {
+    if c.sym("fn") == 0 && c.jest.calls.len() == 0 { return }
+    for n in c.all(.AssignmentExpression) {
+        let x = c.n(n)
+        if c.kind(x.a) != .MemberExpression || c.parens(x.b) > 0 { continue }
+        let call = if c.kind(x.b) == .MemberExpression { c.n(x.b).a } else { x.b }
+        if c.kind(call) != .CallExpression || c.parens(call) > 0 { continue }
+        if c.up_kind(n) == .CallExpression || c.up_kind(n) == .MemberExpression { continue }
+        let root = c.chain_root(call)
+        if root == 0 { continue }
+        let j = c.parse_jest(call, root, 0, c.jest.jest, c.jest.vitest)
+        if j.form != .General && !(j.kind is .Jest | .Vitest) || j.members.len() == 0 || !c.member_is(j.members[0], "fn") { continue }
+        let y = c.n(call)
+        let first = c.n(j.members[0])
+        out.span(y.start, first.end, "Suggest using `jest.spyOn()` or `vi.spyOn()`.")
+        let end = if j.members.len() > 1 { c.n(j.members[1]).start - 1 } else { y.end }
+        let made = c.made_mock(call)
+        let text = if made == 0 { "" } else { "${show(c.node_name(c.n(made).a)).replace(".fn", "")}.spyOn(" }
+        let left = c.n(x.a)
+        if left.flags & COMPUTED != 0 { text.push("${c.codegen(left.a)}, ${c.codegen(left.b)}") }
+        else if c.is_chain_member(x.a) { text.push("${c.codegen(left.a)}, '${show(c.name(left.b))}'") }
+        text.push(")")
+        if j.members.len() < 2 || !c.has_jest_member(j, "mockImplementation") {
+            let given = if made == 0 { 0 } else { c.nth_arg(made, 0) }
+            text.push(".mockImplementation(${if given == 0 || c.kind(given) == .SpreadElement { "" } else { c.codegen(given) }})")
+        }
+        out.replace_help(c, x.start, end, text)
+    }
+}
+
+/// The `jest.fn(..)` or `vi.fn(..)` a chain of calls starts with, or 0.
+priv fn Cx.made_mock(c: Cx, call: u32) -> u32 {
+    let at = call
+    while at != 0 {
+        if c.kind(at) == .CallExpression {
+            let name = c.node_name(c.n(at).a)
+            if same(name, "jest.fn") || same(name, "vi.fn") { return at }
+        } else if c.kind(at) != .MemberExpression { return 0 }
+        at = c.n(at).a
+    }
+    0
+}

@@ -1,0 +1,495 @@
+/// Calls of the test functions Jest and Vitest provide, found once per file for all the rules that ask about them.
+namespace bloodlint
+
+/// What a test function is for.
+@derive(Copy, Eq, Show)
+pub enum JK { Unknown, Expect, ExpectTypeOf, Hook, Describe, Test, Jest, Vitest, Bench, Fixture }
+
+/// Whether a call reads as one of the framework's: `General` for all but assertions.
+@derive(Copy, Eq, Show)
+pub enum JF { None, General, Expect, ExpectTypeOf, Fixture }
+
+/// What is wrong with an assertion's chain.
+@derive(Copy, Eq, Show)
+pub enum JE { None, ModifierUnknown, MatcherNotFound, MatcherNotCalled }
+
+pub struct JestCall {
+    pub node: u32
+    /// The identifier its chain starts with.
+    pub root: u32
+    /// The name an import gives `root` in the framework, or 0.
+    pub original: u32
+    pub kind: JK = .Unknown
+    pub form: JF = .None
+    /// The names after `root`: identifiers, or strings and plain templates in brackets.
+    pub members: Vec<u32> = []
+    /// The matcher's place in `members`, or `NO`; the modifiers are the members before it.
+    pub matcher: u32 = NO
+    pub error: JE = .None
+}
+
+pub struct Jest {
+    /// Every call of a chain that starts at a name of the framework, outer calls before the ones inside.
+    pub calls: Vec<JestCall> = []
+    /// Whether the file's name or imports say it's a Jest or a Vitest test.
+    pub jest: bool = false
+    pub vitest: bool = false
+}
+
+const JEST_NAMES: [str; 19] = ["afterAll", "afterEach", "beforeAll", "beforeEach", "bench", "describe", "expect",
+    "expectTypeOf", "fdescribe", "fit", "it", "jest", "pending", "suite", "test", "vi", "xdescribe", "xit", "xtest"]
+
+pub fn jest_kind(name: [u8]) -> JK {
+    if name.eq("expect") { .Expect }
+    else if name.eq("expectTypeOf") { .ExpectTypeOf }
+    else if one_of(name, ["fit", "it", "test", "xit", "xtest"]) { .Test }
+    else if one_of(name, ["describe", "fdescribe", "xdescribe", "suite"]) { .Describe }
+    else if one_of(name, ["beforeAll", "beforeEach", "afterAll", "afterEach"]) { .Hook }
+    else if name.eq("vi") || name.eq("vitest") { .Vitest }
+    else if name.eq("jest") { .Jest }
+    else if name.eq("bench") { .Bench }
+    else { .Unknown }
+}
+
+pub fn is_vitest_source(source: [u8]) -> bool { one_of(source, ["vitest", "vite-plus/test", "@effect/vitest"]) }
+
+/// Whether the file is a test, by its name or its imports.
+pub fn Cx.is_test_file(c: Cx) -> bool { c.jest.jest || c.jest.vitest }
+
+/// The part of a file's name before its extension: `test` in `a.test.ts`.
+priv fn stem_suffix(path: [u8]) -> [u8] {
+    let end = path.len()
+    let dots: u32 = 0
+    let i = path.len()
+    while i > 0 && path[i - 1] != '/' {
+        i -= 1
+        if path[i] != '.' { continue }
+        dots += 1
+        if dots == 2 { return path[i + 1..end] }
+        end = i
+    }
+    if dots == 0 { path[0..0] } else { path[i..end] }
+}
+
+/// A module's name, for an import.
+pub fn Cx.import_source(c: Cx, n: u32) -> Vec<u8> { if c.kind(c.n(n).b) == .StringLit { c.str_value(c.n(n).b) } else { [] } }
+
+pub fn Cx.find_jest(c: Cx) -> Jest {
+    let j = Jest {}
+    let suffix = stem_suffix(c.path)
+    j.jest = same(suffix, "test") || same(suffix, "spec") || has_text(c.path, "__tests__") && in_tests_dir(c.path)
+    j.vitest = same(suffix, "test-d") || same(suffix, "spec-d")
+    let sources: Vec<u32> = []
+    for n in c.all(.ImportDeclaration) {
+        let source = c.import_source(n)
+        let vitest = is_vitest_source(source)
+        if !vitest && !same(source, "@jest/globals") { continue }
+        if c.len(c.n(n).a) > 0 { if vitest { j.vitest = true } else { j.jest = true } }
+        sources.push(n)
+    }
+    let roots: Vec<(u32, u32)> = []
+    for n in sources {
+        for s in c.list(c.n(n).a) {
+            let original = if c.kind(s) == .ImportSpecifier { c.n(s).a } else { 0 }
+            for v in c.declared(s) { for r in c.refs(v) { roots.push((c.ref_at(r).ident, original)) } }
+        }
+    }
+    if j.vitest {
+        for d in c.all(.VariableDeclarator) {
+            if c.kind(c.n(d).a) != .Identifier || c.extended_base(d) == 0 { continue }
+            for v in c.declared(d) {
+                let original = c.extended_test(v)
+                if original != 0 { for r in c.refs(v) { roots.push((c.ref_at(r).ident, original)) } }
+            }
+        }
+    }
+    let syms: Vec<u32> = []
+    for name in JEST_NAMES {
+        let sym = c.sym(name)
+        if sym != 0 { syms.push(sym) }
+    }
+    if syms.len() > 0 {
+        for r in c.s.refs { if r.var == NO && syms.contains(c.s.sym_of[r.ident.to_u64()]) { roots.push((r.ident, 0)) } }
+    }
+    for (root, original) in roots {
+        let n = root
+        for _ in 0..MAX_LINKS {
+            let up = c.up(n)
+            let x = c.n(up)
+            // A parenthesis would make the parent start earlier.
+            if up == 0 || x.a != n || x.start != c.n(n).start { break }
+            if x.kind == .CallExpression { j.calls.push(c.parse_jest(up, root, original, j.jest, j.vitest)) }
+            else if !(x.kind == .TaggedTemplateExpression || x.kind == .MemberExpression && c.kind(x.b) != .PrivateIdentifier) { break }
+            n = up
+        }
+    }
+    j.calls.sort_by { a, b => c.n(a.node).start.cmp(c.n(b.node).start).then(c.n(b.node).end.cmp(c.n(a.node).end)) }
+    j
+}
+
+pub fn in_tests_dir(path: [u8]) -> bool {
+    let from: u64 = 0
+    for i in 0..path.len() + 1 {
+        if i < path.len() && path[i] != '/' { continue }
+        if same(path[from..i], "__tests__") { return true }
+        from = i + 1
+    }
+    false
+}
+
+/// `base` in `const x = base.extend(..)`, or 0.
+priv fn Cx.extended_base(c: Cx, declarator: u32) -> u32 {
+    let init = c.n(declarator).b
+    if c.kind(init) != .CallExpression { return 0 }
+    let callee = c.n(init).a
+    let m = c.n(callee)
+    if m.kind != .MemberExpression || m.flags & COMPUTED != 0 || !c.is_id(m.b, "extend") || c.kind(m.a) != .Identifier { return 0 }
+    if m.start != c.n(init).start || c.n(m.a).start != m.start || c.parens(init) > 0 { return 0 }
+    m.a
+}
+
+/// The import a variable's `test.extend(..)` chain starts from, as the name Vitest exports; or 0.
+priv fn Cx.extended_test(c: Cx, start: u32) -> u32 {
+    let v = start
+    for _ in 0..100u32 {
+        let defs = c.defs(v)
+        if defs.len() == 0 { return 0 }
+        let d = c.def(defs[0]).node
+        if c.kind(d) != .VariableDeclarator || c.kind(c.n(d).a) != .Identifier { return 0 }
+        let base = c.extended_base(d)
+        if base == 0 { return 0 }
+        v = c.var_of(base)
+        if v == NO || c.defs(v).len() == 0 { return 0 }
+        let from = c.def(c.defs(v)[0])
+        if from.kind != .ImportBinding { continue }
+        let up = c.up(from.node)
+        if c.kind(from.node) != .ImportSpecifier || c.kind(up) != .ImportDeclaration || !is_vitest_source(c.import_source(up)) { return 0 }
+        let name = c.name(c.n(from.node).a)
+        return if same(name, "test") || same(name, "it") { c.n(from.node).a } else { 0 }
+    }
+    0
+}
+
+/// The kind of the node around an expression, `None` when that is a pair of parentheses.
+pub fn Cx.up_kind(c: Cx, n: u32) -> K {
+    // Something that starts its parent can't be in parentheses.
+    if c.n(n).start != c.n(c.up(n)).start && c.parens(n) > 0 { .None } else { c.kind(c.up(n)) }
+}
+
+/// Whether a node is `a.b` or `a[b]`, not `a.#b`.
+pub fn Cx.is_chain_member(c: Cx, n: u32) -> bool { c.kind(n) == .MemberExpression && c.kind(c.n(n).b) != .PrivateIdentifier }
+
+/// How many links of a chain of calls and members are looked at: no real test comes near it, and generated code can have thousands.
+const MAX_LINKS: u32 = 200
+
+/// The identifier a call's chain starts with, or 0 when it starts otherwise or parentheses break it.
+pub fn Cx.chain_root(c: Cx, call: u32) -> u32 {
+    let n = call
+    for _ in 0..MAX_LINKS {
+        let x = c.n(n)
+        if !(x.kind is .CallExpression | .MemberExpression | .TaggedTemplateExpression) { return if x.kind == .Identifier { n } else { 0 } }
+        if c.n(x.a).start != x.start { return 0 }
+        n = x.a
+    }
+    0
+}
+
+/// Reads a call's chain; `original` is the exported name when its root is an import.
+pub fn Cx.parse_jest(c: Cx, call: u32, root: u32, original: u32, jest: bool, vitest: bool) -> JestCall {
+    let j = JestCall { node: call, root, original }
+    let callee = c.n(call).a
+    let name = c.name(if original != 0 { original } else { root })
+    j.kind = jest_kind(name)
+    let around = c.up_kind(call)
+    let nested = around == .CallExpression || around == .MemberExpression && c.is_chain_member(c.up(call))
+    let n = c.up(root)
+    while n != call {
+        let x = c.n(n)
+        if x.kind == .MemberExpression {
+            let plain = x.flags & COMPUTED == 0 && c.kind(x.b) == .Identifier
+            if plain || c.kind(x.b) == .StringLit || c.is_static_template(x.b) { j.members.push(x.b) }
+        }
+        n = x.parent
+    }
+    let count = j.members.len()
+    let each = if count > 0 { c.member_is(j.members[count - 1], "each") } else { same(name, "each") }
+    let callee_kind = c.kind(callee)
+    if each && !(callee_kind is .CallExpression | .TaggedTemplateExpression) || callee_kind == .TaggedTemplateExpression && !each { return j }
+    if j.kind is .Expect | .ExpectTypeOf {
+        c.read_matcher(mut j, around)
+        if j.error != .None && !c.is_topmost_call(call) { return j }
+        j.form = if j.kind == .Expect { .Expect } else { .ExpectTypeOf }
+        return j
+    }
+    if nested { return j }
+    if j.kind is .Jest | .Vitest {
+        j.form = .General
+        return j
+    }
+    if count > 0 && c.kind(c.up(root)) != .MemberExpression { return j }
+    if jest || vitest {
+        let names: Vec<Vec<u8>> = [move name]
+        for m in j.members { if c.link_name(m) is .Some(x) { names.push(move x) } else { return j } }
+        if !(jest && valid_jest_chain(names) || vitest && valid_vitest_chain(names)) { return j }
+        if vitest && names.len() > 1 && same(names[1], "extend") {
+            j.kind = .Fixture
+            j.form = .Fixture
+            return j
+        }
+    }
+    j.form = .General
+    j
+}
+
+/// Finds an assertion's matcher, checking the modifiers before it.
+priv fn Cx.read_matcher(c: Cx, mut j: JestCall, around: K) {
+    for i in 0..j.members.len() {
+        let m = j.members[i]
+        if c.kind(c.up(c.up(m))) == .CallExpression {
+            j.matcher = i.to_u32()
+            return
+        }
+        let not = c.member_is(m, "not")
+        let first = i > 0 && !c.member_is(j.members[0], "not")
+        let known = not || c.member_is(m, "resolves") || c.member_is(m, "rejects")
+        if i == 0 && !known || i == 1 && !(not && first) || i > 1 {
+            j.error = .ModifierUnknown
+            return
+        }
+    }
+    j.error = if around == .MemberExpression && c.is_chain_member(c.up(j.node)) { .MatcherNotCalled } else { .MatcherNotFound }
+}
+
+/// Whether no other call goes on from a call's result or takes it.
+priv fn Cx.is_topmost_call(c: Cx, call: u32) -> bool {
+    let n = call
+    loop {
+        let around = c.up_kind(n)
+        if around == .CallExpression { return false }
+        n = c.up(n)
+        if around != .MemberExpression || !c.is_chain_member(n) { return true }
+    }
+}
+
+/// The name an item of `JestCall.members` spells; a string that is no text has none.
+pub fn Cx.link_name(c: Cx, m: u32) -> Option<Vec<u8>> {
+    match c.kind(m) {
+        .Identifier => .Some(c.name(m)),
+        .StringLit => .Some(c.str_value(m)),
+        .TemplateLiteral => if c.is_static_template(m) { c.cooked(c.item(c.n(m).a, 0)) } else { .None },
+        _ => .None,
+    }
+}
+
+pub fn Cx.member_is(c: Cx, m: u32, name: [u8]) -> bool {
+    if c.kind(m) == .Identifier { return c.is_id(m, name) }
+    if c.link_name(m) is .Some(s) { same(s, name) } else { false }
+}
+
+priv fn valid_jest_chain(names: Vec<Vec<u8>>) -> bool {
+    let n = names.len()
+    let at: Vec<str> = []
+    for i in 0..4u64 { at.push(if i < n { show(names[i]) } else { "" }) }
+    match at[0] {
+        "afterAll" | "afterEach" | "beforeAll" | "beforeEach" | "bench" => n == 1,
+        "describe" => n == 1 || at[1] == "each" && n == 2 || (at[1] == "only" || at[1] == "skip") && (n == 2 || n == 3 && at[2] == "each"),
+        "fdescribe" | "xdescribe" => n == 1 || n == 2 && at[1] == "each",
+        "fit" | "xit" | "xtest" => n == 1 || n == 2 && one_of(at[1], ["each", "failing", "fails"]),
+        "it" | "test" => match at[1] {
+            "" => n == 1,
+            "concurrent" => n == 2 || n == 3 && at[2] == "each" || (at[2] == "only" || at[2] == "skip") && (n == 3 || at[3] == "each"),
+            "only" | "skip" => n == 2 || n == 3 && one_of(at[2], ["each", "failing", "fails"]),
+            "each" | "failing" | "fails" | "todo" => n == 2,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+priv fn valid_vitest_chain(names: Vec<Vec<u8>>) -> bool {
+    let kind = jest_kind(names[0])
+    let n = names.len()
+    if kind == .Hook { return n == 1 }
+    if !one_of(names[0], ["bench", "describe", "suite", "it", "test"]) { return false }
+    for i in 1..n {
+        let x = names[i]
+        for k in 1..i { if x.eq(names[k]) { return false } }
+        if one_of(x, ["only", "runIf", "skip", "skipIf", "todo"]) { continue }
+        if kind == .Bench { return false }
+        if one_of(x, ["each", "for"]) {
+            if i + 1 != n { return false }
+            continue
+        }
+        if one_of(x, ["concurrent", "sequential"]) || kind == .Describe && same(x, "shuffle") || kind == .Test && (same(x, "fails") || i == 1 && same(x, "extend")) { continue }
+        return false
+    }
+    true
+}
+
+/// The place of a call in `jest.calls`, or `NO` when it isn't there.
+pub fn Cx.jest_at(c: Cx, call: u32) -> u32 {
+    let x = c.n(call)
+    let lo: u64 = 0
+    let hi = c.jest.calls.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let y = c.n(c.jest.calls[mid].node)
+        if y.start < x.start || y.start == x.start && y.end > x.end { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < c.jest.calls.len() && c.jest.calls[lo].node == call { lo.to_u32() } else { NO }
+}
+
+/// What a call is as one of the framework's functions other than an assertion; `Unknown` for any other call.
+pub fn Cx.jest_general(c: Cx, call: u32) -> JK {
+    if c.kind(call) != .CallExpression { return .Unknown }
+    let i = c.jest_at(call)
+    if i == NO { return .Unknown }
+    let j = c.jest.calls[i.to_u64()]
+    if j.form == .General { j.kind } else { .Unknown }
+}
+
+/// The name a call's function has in the framework, whatever the file calls it.
+pub fn Cx.jest_name(c: Cx, j: JestCall) -> Vec<u8> { c.name(if j.original != 0 { j.original } else { j.root }) }
+
+/// Whether one of a call's members has a name.
+pub fn Cx.has_jest_member(c: Cx, j: JestCall, name: [u8]) -> bool {
+    for m in j.members { if c.member_is(m, name) { return true } }
+    false
+}
+
+/// Whether `.not` comes before the matcher.
+pub fn Cx.is_negated(c: Cx, j: JestCall) -> bool {
+    if j.matcher == NO { return false }
+    for i in 0..j.matcher.to_u64() { if c.member_is(j.members[i], "not") { return true } }
+    false
+}
+
+/// The node naming the matcher, or 0.
+pub fn JestCall.matcher_node(j: JestCall) -> u32 { if j.matcher == NO { 0 } else { j.members[j.matcher.to_u64()] } }
+
+/// Whether the matcher is `toBe`, `toEqual` or `toStrictEqual`.
+pub fn Cx.is_equality_matcher(c: Cx, j: JestCall) -> bool {
+    let m = j.matcher_node()
+    m != 0 && (c.member_is(m, "toBe") || c.member_is(m, "toEqual") || c.member_is(m, "toStrictEqual"))
+}
+
+/// The `expect(..)` in a longer chain, or 0.
+pub fn Cx.expect_call(c: Cx, j: JestCall) -> u32 {
+    let up = c.up(j.root)
+    if up != j.node && c.kind(up) == .CallExpression { up } else { 0 }
+}
+
+/// A call's argument, or 0; parentheses around it make it none of the kinds a rule looks for.
+pub fn Cx.bare_arg(c: Cx, call: u32, i: u32) -> u32 {
+    let x = c.n(call)
+    if x.kind != .CallExpression || c.len(x.b) <= i { return 0 }
+    let a = c.item(x.b, i)
+    if c.parens(a) > 0 { 0 } else { a }
+}
+
+/// A call's argument, or 0.
+pub fn Cx.nth_arg(c: Cx, call: u32, i: u32) -> u32 { if c.len(c.n(call).b) <= i { 0 } else { c.item(c.n(call).b, i) } }
+
+/// Text in double quotes, the way Rust prints it for debugging.
+pub fn quoted(b: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(b.len() + 2)
+    out.push_byte('"')
+    for x in b {
+        match x {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            0 => out.push_str("\\0"),
+            _ => out.push_byte(x),
+        }
+    }
+    out.push_byte('"')
+    show_js(out.view_of())
+}
+
+/// Whether a string holds half of a surrogate pair, which no pattern matches.
+pub fn has_half_pair(b: [u8]) -> bool {
+    for i in 0..b.len() { if b[i] == 0xED && peek(b, i + 1) >= 0xA0 { return true } }
+    false
+}
+
+priv fn Cx.is_link(c: Cx, n: u32) -> bool { c.kind(n) is .TaggedTemplateExpression | .CallExpression | .NewExpression | .MemberExpression }
+
+/// The names an expression's chain spells, joined with dots: `expect(a).toBe` is `expect.toBe`.
+pub fn Cx.node_name(c: Cx, n: u32) -> Vec<u8> {
+    let count: u32 = 0
+    let at = n
+    while c.is_link(at) {
+        count += 1
+        if count > MAX_LINKS { return [] }
+        at = c.n(at).a
+    }
+    // From the last link to the first.
+    let links: Vec<u32> = []
+    at = n
+    while at != 0 && c.parens(at) == 0 {
+        links.push(at)
+        if !c.is_link(at) { break }
+        at = c.n(at).a
+    }
+    let out = std.bytes.Bytes.with_capacity(24)
+    while (try links.pop()).ok() is .Some(link) {
+        let name: Option<Vec<u8>> = match c.kind(link) {
+            .Identifier => .Some(c.name(link)),
+            .StringLit => .Some(c.str_value(link)),
+            .TemplateLiteral => c.link_name(link),
+            .MemberExpression => if c.is_chain_member(link) { c.static_name(link) } else { .None },
+            _ => .None,
+        }
+        let .Some(s) = name else { continue }
+        if out.len() > 0 { out.push_byte('.') }
+        out.push_bytes(s)
+    }
+    out.into_vec()
+}
+
+/// How many of some nodes in source order start before an offset.
+priv fn Cx.count_before(c: Cx, nodes: [u32], at: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = nodes.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if c.n(nodes[mid]).start < at { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Every node of a kind that starts in a range, in source order.
+pub fn Cx.within(c: Cx, k: K, start: u32, end: u32) -> [u32] {
+    if end <= start { return c.all(k)[0..0] }
+    let all = c.all(k)
+    all[c.count_before(all, start)..c.count_before(all, end)]
+}
+
+/// The statements of a function's block, without its directives; none when its body is an expression.
+pub fn Cx.body_statements(c: Cx, f: u32) -> [u32] {
+    let list = c.list(if c.kind(c.n(f).c) == .BlockStatement { c.n(c.n(f).c).a } else { 0 })
+    let from: u64 = 0
+    while from < list.len() && c.n(list[from]).flags & DIRECTIVE != 0 { from += 1 }
+    list[from..]
+}
+
+/// The last function among a call's arguments, or 0.
+pub fn Cx.test_callback(c: Cx, call: u32) -> u32 {
+    let i = c.len(c.n(call).b)
+    while i > 0 {
+        i -= 1
+        let f = c.bare_arg(call, i)
+        if c.kind(f) is .FunctionExpression | .ArrowFunctionExpression { return f }
+    }
+    0
+}
+
+/// How many parameters a function has, without a `this` for the types.
+pub fn Cx.param_count(c: Cx, f: u32, rest: bool) -> u32 {
+    let n: u32 = 0
+    for p in c.list(c.n(f).b) { if !c.is_id(p, "this") && (rest || c.kind(p) != .RestElement) { n += 1 } }
+    n
+}
