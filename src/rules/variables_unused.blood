@@ -44,7 +44,7 @@ priv struct UnusedOpts {
 
 priv fn unused_slot(k: UnusedKind) -> u64 { match k { .Element => 0, .Caught => 1, .Param => 2, .Other => 3 } }
 
-pub fn no_unused_vars(c: Cx, o: Opts, mut out: Out) {
+priv fn unused_opts(o: Opts, mut out: Out) -> UnusedOpts {
     let w = UnusedOpts {
         globals: o.mode(0, o.text("vars", "all")) != "local", args: o.text("args", "after-used"), caught: o.text("caughtErrors", "all") != "none",
         rest: o.flag("ignoreRestSiblings", false), static_block: o.flag("ignoreClassWithStaticInitBlock", false),
@@ -55,8 +55,13 @@ pub fn no_unused_vars(c: Cx, o: Opts, mut out: Out) {
         w.tests.push(if p == "" { .None } else { option_regex(p, "u", mut out) })
         w.texts.push(if p == "" { p } else { js_regex_text(p) })
     }
+    w
+}
+
+pub fn no_unused_vars(c: Cx, o: Opts, mut out: Out) {
+    let w = unused_opts(o, mut out)
     for v in 0..c.s.vars.len().to_u32() { unused_check(c, v, w, mut out) }
-    if w.globals { unused_inline_globals(c, mut out) }
+    if w.globals { unused_inline_globals(c, false, mut out) }
 }
 
 /// Reports a variable when it's unused, or when its name says it should be and it isn't.
@@ -85,7 +90,7 @@ priv fn unused_check(c: Cx, v: u32, w: UnusedOpts, mut out: Out) {
     if w.tests[unused_slot(kind)] is .Some(m) {
         if m.test(name) { return unused_ignored(c, v, d, kind, w, mut out) }
     }
-    if vars_exported(c, v) || unused_is_read(c, v, x.scope, c.refs(v)) { return }
+    if vars_exported(c, v) || unused_is_read(c, v, x.scope, c.refs(v), false) { return }
     if kind == .Param && w.args == "after-used" && is_function(c.kind(c.up(d.name))) && !unused_is_last(c, v, d.node) { return }
     if unused_is_export(c, d) { return }
     if w.using_decls && d.kind == .Variable && c.n(c.up(d.node)).flags & USING != 0 { return }
@@ -107,7 +112,7 @@ priv fn unused_check(c: Cx, v: u32, w: UnusedOpts, mut out: Out) {
 
 /// Reports a variable that's used although an ignore pattern matches its name, when that's asked for.
 priv fn unused_ignored(c: Cx, v: u32, d: Def, kind: UnusedKind, w: UnusedOpts, mut out: Out) {
-    if !w.report_ignored || !vars_exported(c, v) && !unused_is_read(c, v, c.var(v).scope, c.refs(v)) { return }
+    if !w.report_ignored || !vars_exported(c, v) && !unused_is_read(c, v, c.var(v).scope, c.refs(v), false) { return }
     out.node(c.n(d.name), "'${show(c.var_name(v))}' is marked as ignored but is used${unused_hint(kind, w, "Used", "must not")}.")
 }
 
@@ -147,29 +152,49 @@ priv fn unused_rest_sibling(c: Cx, id: u32) -> bool {
     c.kind(c.item(props, c.len(props) - 1)) == .RestElement
 }
 
-/// Whether any reference uses the variable's value for something other than itself: `isUsedVariable`.
-priv fn unused_is_read(c: Cx, v: u32, scope: u32, refs: [u32]) -> bool {
+/// Whether any reference uses the variable's value for something other than itself: `isUsedVariable`. With `ts`, the
+/// typescript-eslint one, where a use of a value as a type, or of a declaration in itself, doesn't count.
+priv fn unused_is_read(c: Cx, v: u32, scope: u32, refs: [u32], ts: bool) -> bool {
     if refs.len() == 0 { return false }
     // The functions this name stands for; calling one from its own body isn't a use.
     let bodies: Vec<u32> = []
+    let types: Vec<u32> = []
+    let by_type = !ts
     if v != NO {
         for i in c.defs(v) {
             let d = c.def(i)
             if d.kind == .FunctionName { bodies.push(d.node) }
             if d.kind == .Variable && c.kind(c.n(d.node).b) is .FunctionExpression | .ArrowFunctionExpression { bodies.push(c.n(d.node).b) }
+            if ts && c.kind(d.node) is .TSModuleDeclaration | .TSEnumDeclaration { bodies.push(d.node) }
+            if ts && c.kind(d.node) is .TSInterfaceDeclaration | .TSTypeAliasDeclaration { types.push(d.node) }
         }
+    }
+    if ts {
+        by_type = true
+        if v != NO { for i in c.defs(v) { if !ts_is_type_import(c, c.def(i)) { by_type = false } } }
     }
     let home = vars_scope(c, scope)
     // The right side of the last plain assignment, inside which a read only feeds the variable itself.
     let value: u32 = 0
     for i in refs {
         let r = c.ref_at(i)
-        if unused_in_returning_loop(c, r.ident) { return true }
+        if !ts && unused_in_returning_loop(c, r.ident) { return true }
         let own = r.flags & READ != 0 && unused_reads_itself(c, r.ident, value)
         value = unused_value_of(c, r, home, value)
-        if r.flags & READ != 0 && !own && !(bodies.len() > 0 && unused_in_bodies(c, r.scope, bodies)) { return true }
+        if r.flags & READ != 0 && !own && !(bodies.len() > 0 && unused_in_bodies(c, r.scope, bodies))
+            && !(types.len() > 0 && unused_in_types(c, r.ident, types)) && (by_type || !ts_only_type(c, v, r)) { return true }
     }
     false
+}
+
+priv fn unused_in_types(c: Cx, id: u32, types: Vec<u32>) -> bool {
+    // They're in source order.
+    let (low, high): (u64, u64) = (0, types.len())
+    while low < high {
+        let mid = (low + high) / 2
+        if c.n(types[mid]).start <= c.n(id).start { low = mid + 1 } else { high = mid }
+    }
+    low > 0 && c.n(id).end <= c.n(types[low - 1]).end
 }
 
 priv fn unused_in_bodies(c: Cx, s: u32, bodies: Vec<u32>) -> bool {
@@ -238,7 +263,7 @@ priv fn unused_can_keep(c: Cx, f: u32, value: u32) -> bool {
 }
 
 /// Reports the names in `global` comments that the file neither defines nor uses.
-priv fn unused_inline_globals(c: Cx, mut out: Out) {
+priv fn unused_inline_globals(c: Cx, ts: bool, mut out: Out) {
     let names = vars_inline_globals(c)
     if names.len() == 0 { return }
     // Each name's place in `names`, plus one, by symbol.
@@ -256,7 +281,7 @@ priv fn unused_inline_globals(c: Cx, mut out: Out) {
     }
     for i in 0..names.len() {
         let name = names[i].name
-        if c.var_in(0, c.sym(name)) != NO || names_global(c, name) || unused_is_read(c, NO, 0, uses[i]) { continue }
+        if c.var_in(0, c.sym(name)) != NO || names_global(c, name) || ts && c.opts.ts && ts_is_lib_var(name) || unused_is_read(c, NO, 0, uses[i], ts) { continue }
         let (start, end) = vars_in_comment(c, names[i].comments[0], name)
         out.span(start, end, "'${show(name)}' is defined but never used.")
     }
@@ -310,7 +335,7 @@ pub fn no_unused_private_class_members(c: Cx, o: Opts, mut out: Out) {
             }
             at = c.up(at)
         }
-        if found != NO && (list[found.to_u64()].accessor || !private_only_written(c, id)) { list[found.to_u64()].used = true }
+        if found != NO && (list[found.to_u64()].accessor || !private_only_written(c, c.up(id), false)) { list[found.to_u64()].used = true }
     }
     for m in list {
         if !m.used {
@@ -320,13 +345,12 @@ pub fn no_unused_private_class_members(c: Cx, o: Opts, mut out: Out) {
     }
 }
 
-/// Whether `o.#id` is only a place to put a value, as in `o.#id = 1` or `o.#id++`.
-priv fn private_only_written(c: Cx, id: u32) -> bool {
-    let member = c.up(id)
+/// Whether `o.#id` is only a place to put a value, as in `o.#id = 1` or `o.#id++`; `logical` counts `o.#id ||= 1` too.
+priv fn private_only_written(c: Cx, member: u32, logical: bool) -> bool {
     let up = c.n(c.up(member))
     let above = c.n(up.parent)
     match up.kind {
-        .AssignmentExpression if up.a == member => up.op == .Eq || above.kind == .ExpressionStatement && !(up.op is .AndAndEq | .OrOrEq | .QQEq),
+        .AssignmentExpression if up.a == member => up.op == .Eq || above.kind == .ExpressionStatement && (logical || !(up.op is .AndAndEq | .OrOrEq | .QQEq)),
         .ForInStatement | .ForOfStatement | .AssignmentPattern => up.a == member,
         .UpdateExpression => above.kind == .ExpressionStatement,
         .Property => above.kind == .ObjectPattern && up.b == member,

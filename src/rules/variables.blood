@@ -38,14 +38,17 @@ priv fn vars_scope_node(c: Cx, s: u32) -> u32 { c.s.scopes[s.to_u64()].node }
 /// Whether a name read at `n` means any variable, configured globals included.
 priv fn vars_is_bound(c: Cx, n: u32, name: [u8]) -> bool { c.lookup(n, name) != NO || c.global(name) != 0 || c.opts.ts && is_ts_lib_name(name) }
 
-/// The types of TypeScript's own library, up to ES2018, that aren't also JavaScript globals.
+/// The types of TypeScript's own library that aren't also JavaScript globals.
 priv fn is_ts_lib_name(name: [u8]) -> bool {
+    if name.eq("const") { return true }
     if name.len() < 4 || name[0] < 'A' || name[0] > 'Z' { return false }
     if name.ends_with("Constructor") {
         return one_of(name[..name.len() - 11], ["Object", "Function", "String", "Boolean", "Number", "Date", "RegExp", "Error", "EvalError", "RangeError",
             "ReferenceError", "SyntaxError", "TypeError", "URIError", "Array", "ArrayBuffer", "DataView", "Int8Array", "Uint8Array",
             "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array", "Uint32Array", "Float32Array", "Float64Array", "Map", "WeakMap",
-            "Set", "WeakSet", "Symbol", "Promise", "GeneratorFunction", "Proxy", "SharedArrayBuffer", "AsyncGeneratorFunction"])
+            "Set", "WeakSet", "Symbol", "Promise", "GeneratorFunction", "Proxy", "SharedArrayBuffer", "AsyncGeneratorFunction", "AggregateError",
+            "AsyncDisposableStack", "BigInt64Array", "BigInt", "BigUint64Array", "DisposableStack", "FinalizationRegistry", "Float16Array",
+            "IteratorObject", "SuppressedError", "WeakRef"])
     }
     one_of(name, ["ClassMemberDecoratorContext", "DecoratorContext", "DecoratorMetadataObject", "DecoratorMetadata", "ClassDecoratorContext",
         "ClassMethodDecoratorContext", "ClassGetterDecoratorContext", "ClassSetterDecoratorContext", "ClassAccessorDecoratorContext",
@@ -59,7 +62,15 @@ priv fn is_ts_lib_name(name: [u8]) -> bool {
         "ArrayBufferLike", "ArrayBufferView", "ReadonlyMap", "ReadonlySet", "IteratorYieldResult", "IteratorReturnResult", "IteratorResult",
         "Iterable", "IterableIterator", "IteratorObject", "BuiltinIteratorReturn", "ArrayIterator", "MapIterator", "SetIterator",
         "StringIterator", "Generator", "GeneratorFunction", "ProxyHandler", "AsyncIterator", "AsyncIterable", "AsyncIterableIterator",
-        "AsyncIteratorObject", "AsyncGenerator", "AsyncGeneratorFunction"])
+        "AsyncIteratorObject", "AsyncGenerator", "AsyncGeneratorFunction", "AsyncDisposable", "BigIntToLocaleStringOptions", "Disposable",
+        "ErrorOptions", "FlatArray", "PromiseFulfilledResult", "PromiseRejectedResult", "PromiseSettledResult", "PromiseWithResolvers",
+        "ReadonlySetLike", "RegExpIndicesArray", "RegExpStringIterator"])
+}
+
+/// The first name in a variable's declarations that isn't a string, or 0.
+priv fn vars_identifier(c: Cx, v: u32) -> u32 {
+    for i in c.defs(v) { if c.kind(c.def(i).name) != .StringLit { return c.def(i).name } }
+    0
 }
 
 /// The name of variable `v` and where it was first declared, as messages give it: `line 3 column 5`.
@@ -148,7 +159,7 @@ pub fn no_undef(c: Cx, o: Opts, mut out: Out) {
         if known[sym] == 2 { continue }
         let up = c.n(c.up(r.ident))
         if !with_typeof && up.kind == .UnaryExpression && up.op == .Typeof { continue }
-        if c.opts.ts && r.flags & TYPE_REF != 0 && is_ts_lib_name(c.s.names[sym]) { continue }
+        if c.opts.ts && r.flags & TYPE_REF != 0 && (is_ts_lib_name(c.s.names[sym]) || c.oxlint && r.flags & VALUE_REF == 0) { continue }
         out.node(c.n(r.ident), "'${show(c.s.names[sym])}' is not defined.")
     }
 }
@@ -607,13 +618,17 @@ priv struct ShadowOpts {
     on_init: bool
     type_value: bool
     fn_type_names: bool
+    ts: bool
 }
 
-pub fn no_shadow(c: Cx, o: Opts, mut out: Out) {
+pub fn no_shadow(c: Cx, o: Opts, mut out: Out) { shadows(c, o, false, mut out) }
+
+/// `ts` asks for typescript-eslint's version of the rule.
+priv fn shadows(c: Cx, o: Opts, ts: bool, mut out: Out) {
     let allow = o.names("allow")
     let w = ShadowOpts {
-        builtins: o.flag("builtinGlobals", false), hoist: o.text("hoist", "functions"), on_init: o.flag("ignoreOnInitialization", false),
-        type_value: o.flag("ignoreTypeValueShadow", true), fn_type_names: o.flag("ignoreFunctionTypeParameterNameValueShadow", true),
+        builtins: o.flag("builtinGlobals", false), hoist: o.text("hoist", if ts { "functions-and-types" } else { "functions" }), on_init: o.flag("ignoreOnInitialization", false),
+        type_value: o.flag("ignoreTypeValueShadow", true), fn_type_names: o.flag("ignoreFunctionTypeParameterNameValueShadow", true), ts,
     }
     // A name only one scope declares can't shadow anything but a configured global.
     let count: Vec<u32> = Vec.filled<u32>(c.s.names.len(), 0)
@@ -633,7 +648,15 @@ pub fn no_shadow(c: Cx, o: Opts, mut out: Out) {
         let block = vars_scope_node(c, x.scope)
         if c.kind(block) is .ClassDeclaration | .TSEnumDeclaration && c.n(block).a == d.name { continue }
         if c.dts && shadow_is_declared(c, v) || shadow_in_global(c, x.scope) || shadow_ok(c, v, outer, d, named, w) { continue }
-        out.node(c.n(d.name), if named { "'${show(name)}' is already declared in the upper scope on ${vars_place(c, outer)}." }
+        // An enum member's name in quotes isn't reported.
+        let id = vars_identifier(c, v)
+        if id == 0 { continue }
+        if ts && named && ts_has_enum(c, outer) {
+            let at = vars_place(c, outer)
+            out.node(c.n(id), "Enum members are added to the enum scope, so references to '${show(name)}' in enum member initializers resolve to this member instead of the declaration in the upper scope on $at.")
+            continue
+        }
+        out.node(c.n(id), if named { "'${show(name)}' is already declared in the upper scope on ${vars_place(c, outer)}." }
             else { "'${show(name)}' is already a global variable." })
     }
 }
@@ -667,7 +690,9 @@ priv fn shadow_ok(c: Cx, v: u32, outer: u32, d: Def, named: bool, w: ShadowOpts)
             let value = !named || c.var(outer).is_value && !shadow_is_type_import(c, c.def(c.defs(outer)[0]))
             if x.is_value != value { return true }
         }
-        if w.fn_type_names {
+        if w.fn_type_names && w.ts {
+            if ts_all_fn_types(c, v) && (if outer != NO { c.var(outer).is_value } else { !ts_type_only_lib(c.var_name(v)) }) { return true }
+        } else if w.fn_type_names {
             for i in c.defs(v) {
                 if c.kind(c.def(i).node) is .TSCallSignatureDeclaration | .TSFunctionType | .TSMethodSignature | .TSEmptyBodyFunctionExpression
                     | .TSDeclareFunction | .TSConstructSignatureDeclaration | .TSConstructorType { return true }
@@ -677,8 +702,9 @@ priv fn shadow_ok(c: Cx, v: u32, outer: u32, d: Def, named: bool, w: ShadowOpts)
     if !named { return false }
     let e = c.def(c.defs(outer)[0])
     if shadow_names_initializer(c, d, e) { return true }
-    if w.on_init && shadow_in_init_callback(c, x.scope, c.var(outer).scope, e.name) { return true }
+    if w.on_init && shadow_in_init_callback(c, x.scope, c.var(outer).scope, e.name, !w.ts) { return true }
     if w.hoist != "all" && shadow_in_tdz(c, d, e, w.hoist) { return true }
+    if w.ts { return c.opts.ts && (ts_static_generic(c, d, outer, e) || ts_merges_module(c, x.scope, d, e)) }
     c.opts.ts && (shadow_static_generic(c, d, outer, e) || shadow_merges_module(c, d, e, c.var_name(outer)))
 }
 
@@ -702,7 +728,7 @@ priv fn shadow_names_initializer(c: Cx, d: Def, e: Def) -> bool {
 }
 
 /// Whether the inner scope is a callback of a call that computes the outer variable's value.
-priv fn shadow_in_init_callback(c: Cx, inner: u32, outer: u32, name: u32) -> bool {
+priv fn shadow_in_init_callback(c: Cx, inner: u32, outer: u32, name: u32, news: bool) -> bool {
     let s = vars_scope(c, inner)
     let f = vars_scope_node(c, s)
     if !(c.kind(f) is .FunctionExpression | .ArrowFunctionExpression) || s == 0 { return false }
@@ -710,7 +736,7 @@ priv fn shadow_in_init_callback(c: Cx, inner: u32, outer: u32, name: u32) -> boo
     if c.s.scopes[up.to_u64()].kind == .FunctionName { up = c.s.scopes[up.to_u64()].up }
     if up != outer { return false }
     let call = c.up(f)
-    while call != 0 && !(c.kind(call) is .CallExpression | .NewExpression) { call = c.up(call) }
+    while call != 0 && !(c.kind(call) == .CallExpression || news && c.kind(call) == .NewExpression) { call = c.up(call) }
     call != 0 && within_initializer(c, name, c.n(call).end)
 }
 

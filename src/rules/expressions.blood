@@ -663,7 +663,10 @@ priv fn flipped(c: Cx, n: u32) -> str {
 
 // Statements and calls
 
-pub fn no_unused_expressions(c: Cx, o: Opts, mut out: Out) {
+pub fn no_unused_expressions(c: Cx, o: Opts, mut out: Out) { unused_expressions(c, o, [], mut out) }
+
+/// `directives` are those the parser doesn't mark.
+priv fn unused_expressions(c: Cx, o: Opts, directives: Set<u32>, mut out: Out) {
     let allow = UnusedAllow {
         short_circuit: o.flag("allowShortCircuit", false),
         ternary: o.flag("allowTernary", false),
@@ -673,7 +676,7 @@ pub fn no_unused_expressions(c: Cx, o: Opts, mut out: Out) {
     let ignore_directives = o.flag("ignoreDirectives", false)
     for i in c.all(.ExpressionStatement) {
         let x = c.n(i)
-        if !is_unused(c, x.a, allow) || c.is_directive(i) || ignore_directives && looks_like_directive(c, i) { continue }
+        if !is_unused(c, x.a, allow) || c.is_directive(i) || ignore_directives && looks_like_directive(c, i) || directives.contains(i) { continue }
         out.node(x, "Expected an assignment or function call and instead saw an expression.")
     }
 }
@@ -723,8 +726,9 @@ pub fn no_useless_call(c: Cx, o: Opts, mut out: Out) {
     }
 }
 
-pub fn no_empty_function(c: Cx, o: Opts, mut out: Out) {
-    let allow = o.names("allow")
+pub fn no_empty_function(c: Cx, o: Opts, mut out: Out) { empty_functions(c, o.names("allow"), mut out) }
+
+priv fn empty_functions(c: Cx, allow: Vec<str>, mut out: Out) {
     for k in [K.ArrowFunctionExpression, K.FunctionDeclaration, K.FunctionExpression] {
         for i in c.all(k) {
             let body = c.n(c.n(i).c)

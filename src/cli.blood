@@ -314,7 +314,7 @@ priv fn run_cli(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sy
             let plugins: Vec<str> = []
             for p in every { if !has(plugins, p) { plugins.push(p.clone()) } }
             last.set_category(x.1, plugins, x.0)
-        } else if l.index.lookup(canonical(x.1)) is .Some(r) {
+        } else if rule_named(l.index, x.1, sources[0].cfg.oxlint) is .Some(r) {
             last.rules.push(Setting { rule: r, level: x.0, opts: .None })
         } else { fail Stop { msg: "unknown rule or category '${x.1}'" } }
     }

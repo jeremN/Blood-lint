@@ -11,14 +11,14 @@ pub struct Options {
     pub module: bool = true
     /// `return` at the top level, as in CommonJS.
     pub commonjs: bool = false
+    /// `commonjs` only because the configuration sets `globalReturn`.
+    pub global_return: bool = false
     /// All code is strict without saying so.
     pub implied_strict: bool = false
     /// ECMAScript 5 or older, where blocks have no scope of their own.
     pub es5: bool = false
     /// An edition before 2016, when a function with defaults could still have a `use strict`.
     pub es2015: bool = false
-    /// `commonjs` because the parser option `globalReturn` says so.
-    pub global_return: bool = false
 }
 
 pub struct Parser {

@@ -41,6 +41,8 @@ pub struct Var {
     pub refs: u32 = 0
     pub is_type: bool = false
     pub is_value: bool = false
+    /// Something declares it that can hold types: a namespace, an enum or an import.
+    pub has_names: bool = false
 }
 
 pub const READ: u8 = 1
@@ -69,7 +71,8 @@ pub struct Scopes {
     pub vars: Vec<Var>
     pub defs: Vec<Def>
     pub refs: Vec<Ref>
-    /// Definitions and references grouped by variable, in source order.
+    /// Definitions and references grouped by variable, in source order but for a function's type parameters, which
+    /// come after its parameters.
     pub defs_by_var: Vec<u32>
     pub refs_by_var: Vec<u32>
     /// Every distinct identifier name, and each node's index into it (0 for nodes that aren't names).
@@ -205,6 +208,7 @@ priv fn Binder.define(mut b: Binder, scope: u32, kind: DK, name: u32, node: u32)
     }
     if ty { b.s.vars[v.to_u64()].is_type = true }
     if val { b.s.vars[v.to_u64()].is_value = true }
+    if kind is .ImportBinding | .TSEnumName | .TSModuleName { b.s.vars[v.to_u64()].has_names = true }
 }
 
 priv fn Binder.refer(mut b: Binder, ident: u32, flags: u8, value: u32) {
@@ -350,7 +354,6 @@ priv fn Binder.function(mut b: Binder, n: u32) {
         b.s.vars[v.to_u64()].is_value = true
         b.s.vars[v.to_u64()].is_type = b.ts
     }
-    if x.d != 0 { b.visit(b.t.item(x.d, 0)) }
     let w = Bind { define: .Some(.Parameter), node: n, scope: f, init: true }
     for i in 0..b.t.len_of(x.b) {
         let p = b.t.item(x.b, i)
@@ -360,7 +363,11 @@ priv fn Binder.function(mut b: Binder, n: u32) {
         b.pattern(p, w)
         b.t.nodes[p.to_u64()].d = d
     }
-    if x.d != 0 { b.visit(b.t.item(x.d, 1)) }
+    // A type parameter with a parameter's name counts as the second one to declare it.
+    if x.d != 0 {
+        b.visit(b.t.item(x.d, 1))
+        b.visit(b.t.item(x.d, 0))
+    }
     if x.c != 0 {
         if body.kind == .BlockStatement { b.each(body.a) } else { b.visit(x.c) }
     }
@@ -431,6 +438,11 @@ priv fn Binder.jsx_name(mut b: Binder, n: u32) {
         while b.node(root).kind == .JSXMemberExpression { root = b.node(root).a }
         if !std.bytes.eq(b.t.text(root), b"this") { b.refer(root, READ, 0) }
         return
+    }
+    if x.kind == .JSXNamespacedName && b.ts {
+        // typescript-eslint takes both halves of `<a:b>` for variables.
+        b.refer(x.a, READ, 0)
+        b.refer(x.b, READ, 0)
     }
     if x.kind != .JSXIdentifier { return }
     let text = b.t.text(n)
@@ -853,8 +865,8 @@ priv fn Binder.resolve(mut b: Binder) {
                 }
             }
             if s == 0 { break }
-            // `with` hides what an outer name means, but ESLint still matches globals by name.
-            s = if b.s.scopes[s.to_u64()].kind == .With { 0 } else { b.s.scopes[s.to_u64()].up }
+            // `with` hides what an outer name means, but ESLint still matches globals by name; typescript-eslint sees through it.
+            s = if !b.ts && b.s.scopes[s.to_u64()].kind == .With { 0 } else { b.s.scopes[s.to_u64()].up }
         }
         if found != NO_VAR {
             b.s.refs[i].var = found
@@ -891,7 +903,7 @@ priv fn Binder.resolve(mut b: Binder) {
 priv fn Binder.reaches(b: Binder, r: Ref, at: u32, s: u32, v: u32) -> bool {
     let x = b.s.vars[v.to_u64()]
     if b.ts && !((r.flags & TYPE_REF != 0 && x.is_type) || (r.flags & VALUE_REF != 0 && x.is_value)) { return false }
-    if r.flags & NAMESPACE_REF != 0 && b.s.scopes[s.to_u64()].kind == .Class { return false }
+    if r.flags & NAMESPACE_REF != 0 && !x.has_names { return false }
     let body = b.body_at[s.to_u64()]
     if body == 0 || at >= body { return true }
     // A parameter's default can't see what the function's body declares.

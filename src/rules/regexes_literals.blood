@@ -348,13 +348,16 @@ priv fn Big.cmp(a: Big, b: Big) -> i32 {
     0
 }
 
-pub fn no_magic_numbers(c: Cx, o: Opts, mut out: Out) {
+pub fn no_magic_numbers(c: Cx, o: Opts, mut out: Out) { magic_numbers(c, o, false, mut out) }
+
+/// `ts`: judge enums, types and `readonly` properties the way typescript-eslint does, before anything else.
+priv fn magic_numbers(c: Cx, o: Opts, ts: bool, mut out: Out) {
     if c.all(.NumberLit).len() + c.all(.BigIntLit).len() == 0 { return }
     let r = MagicRule {
         objects: o.flag("detectObjects", false), consts: o.flag("enforceConst", false), indexes: o.flag("ignoreArrayIndexes", false),
         defaults: o.flag("ignoreDefaultValues", false), fields: o.flag("ignoreClassFieldInitialValues", false),
         enums: o.flag("ignoreEnums", false), types: o.flag("ignoreNumericLiteralTypes", false),
-        readonly: o.flag("ignoreReadonlyClassProperties", false), type_indexes: o.flag("ignoreTypeIndexes", false),
+        readonly: o.flag("ignoreReadonlyClassProperties", false), type_indexes: o.flag("ignoreTypeIndexes", false), ts,
     }
     if o.get("ignore") is .Some(list) {
         for i in 0..list.len() {
@@ -369,7 +372,7 @@ pub fn no_magic_numbers(c: Cx, o: Opts, mut out: Out) {
 }
 
 priv struct MagicRule {
-    objects: bool, consts: bool, indexes: bool, defaults: bool, fields: bool, enums: bool, types: bool, readonly: bool, type_indexes: bool
+    objects: bool, consts: bool, indexes: bool, defaults: bool, fields: bool, enums: bool, types: bool, readonly: bool, type_indexes: bool, ts: bool
     numbers: Vec<f64> = []
     bigints: Vec<Vec<u8>> = []
 }
@@ -404,6 +407,12 @@ priv fn magic_number(c: Cx, n: u32, r: MagicRule, mut out: Out) {
             if minus == below && same(if minus { ok[1..] } else { ok[..] }, v) { return }
         }
         index = !below && (v.len() < 10 || v.len() == 10 && number(v) < 4294967295.0)
+    }
+    if r.ts {
+        if ts_magic(c, n, r) is .Some(ok) {
+            if !ok { out.node(c.n(if negative { full } else { n }), "No magic number: ${if negative { "-" } else { "" }}${c.show(n)}.") }
+            return
+        }
     }
     if r.defaults && y.kind == .AssignmentPattern && y.b == full || r.fields && y.kind == .PropertyDefinition && y.b == full
         || r.enums && y.kind == .TSEnumMember || r.readonly && y.kind == .PropertyDefinition && y.flags & READONLY != 0

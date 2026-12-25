@@ -36,6 +36,8 @@ pub struct Config {
     pub ignores: Vec<Glob> = []
     /// Flat configurations only lint what a `files` pattern names, besides plain JavaScript.
     pub flat: bool = false
+    /// Configured as for oxlint, where the names of ESLint's rules mean typescript-eslint's versions of them in TypeScript.
+    pub oxlint: bool = false
     /// The rules Node runs, as the configuration spells them.
     pub known: Map<str, bool> = []
     /// Rules the configuration names that bloodlint doesn't have.
@@ -61,6 +63,8 @@ pub struct Ruleset {
     pub settings: std.json.Value
     pub report_unused: u8
     pub shown: Map<u32, str>
+    /// `Config.oxlint`.
+    pub oxlint: bool = false
     /// For flat configurations: report comments that name rules nobody has, as ESLint does.
     pub known: Option<Map<str, bool>> = .None
 }
@@ -74,6 +78,23 @@ pub fn canonical(name: str) -> str {
         ("unicorn/", "unicorn/"), ("vue/", "vue/")]
     for a in aliases { if name.starts_with(a.0) { return "${a.1}${name[a.0.len()..]}" } }
     name.clone()
+}
+
+/// The rules of ESLint that typescript-eslint has versions of.
+pub const EXTENDED: [str; 19] = ["class-methods-use-this", "default-param-last", "init-declarations", "max-params", "no-array-constructor",
+    "no-dupe-class-members", "no-empty-function", "no-invalid-this", "no-loop-func", "no-loss-of-precision", "no-magic-numbers", "no-redeclare",
+    "no-restricted-imports", "no-shadow", "no-unused-expressions", "no-unused-private-class-members", "no-unused-vars", "no-use-before-define",
+    "no-useless-constructor"]
+
+/// The rule a configuration or a comment means by a name. For oxlint, `typescript/no-shadow` is just another name of
+/// `no-shadow`; `Linter.version_of` decides which of the two runs.
+pub fn rule_named(index: Map<str, u32>, name: str, oxlint: bool) -> Option<u32> {
+    let own = canonical(name)
+    if oxlint && own.starts_with("typescript/") {
+        let core = own["typescript/".len()..].clone()
+        for e in EXTENDED { if e == core && index.lookup(core) is .Some(i) { return .Some(i) } }
+    }
+    index.lookup(own)
 }
 
 /// The registry's index by name.
@@ -176,11 +197,11 @@ pub fn Config.add(mut cfg: Config, v: std.json.Value, index: Map<str, u32>, base
                 }
             } else { (level_of(x), .None) }
             let .Some(l) = level else { continue }
-            let .Some(rule) = index.lookup(name) else {
+            let .Some(rule) = rule_named(index, keys[i], cfg.oxlint) else {
                 if l != OFF { cfg.unknown.push(keys[i].clone()) }
                 continue
             }
-            if name != keys[i] { cfg.shown.insert(rule, keys[i].clone()) }
+            if name != keys[i] && RULES[rule.to_u64()].name == name { cfg.shown.insert(rule, keys[i].clone()) }
             e.rules.push(Setting { rule, level: l, opts: move opts })
         }
     }
@@ -255,7 +276,7 @@ pub fn Config.resolve(cfg: Config, hit: Vec<bool>, rule_count: u64) -> Ruleset {
     let opts: Vec<Option<std.json.Value>> = []
     for i in 0..rule_count { opts.push(.None) }
     let out = Ruleset {
-        active: [], globals: [], envs: 0, ecma: 2026, source_type: .None, jsx: .None, settings: std.json.Value.Null, report_unused: if cfg.flat { WARN } else { OFF }, shown: cfg.shown.clone(),
+        active: [], globals: [], envs: 0, ecma: 2026, source_type: .None, jsx: .None, settings: std.json.Value.Null, report_unused: if cfg.flat { WARN } else { OFF }, shown: cfg.shown.clone(), oxlint: cfg.oxlint,
         known: if cfg.flat { .Some(cfg.known.clone()) } else { .None },
     }
     for i in 0..cfg.entries.len() {
@@ -311,6 +332,7 @@ pub fn Entry.set_category(mut e: Entry, category: str, plugins: Vec<str>, level:
 /// Reads an oxlint-style or `.eslintrc`-style object: a base entry, then its overrides.
 pub fn Config.add_rc(mut cfg: Config, v: std.json.Value, index: Map<str, u32>, eslintrc: bool) {
     let base = Entry {}
+    cfg.oxlint = !eslintrc
     if eslintrc {
         if v.get_view("extends") is .Some(x) {
             let names: Vec<str> = if x.as_str() is .Some(s) { [s] } else { strings(x) }

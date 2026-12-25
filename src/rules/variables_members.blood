@@ -74,7 +74,10 @@ priv fn only_passes_on(c: Cx, body: u32, params: [u32]) -> bool {
     true
 }
 
-pub fn no_dupe_class_members(c: Cx, o: Opts, mut out: Out) {
+pub fn no_dupe_class_members(c: Cx, o: Opts, mut out: Out) { dupe_members(c, 0, mut out) }
+
+/// Reports class members whose name another one has, leaving out those with any of the `skip` flags.
+priv fn dupe_members(c: Cx, skip: u32, mut out: Out) {
     for i in c.all(.ClassBody) {
         let members = c.list(c.n(i).a)
         if members.len() < 2 { continue }
@@ -82,7 +85,7 @@ pub fn no_dupe_class_members(c: Cx, o: Opts, mut out: Out) {
         let seen: Map<Vec<u8>, u8> = []
         for m in members {
             let x = c.n(m)
-            if !(x.kind is .MethodDefinition | .PropertyDefinition) || x.flags & (ABSTRACT | CTOR) != 0 || c.kind(x.b) == .TSEmptyBodyFunctionExpression { continue }
+            if !(x.kind is .MethodDefinition | .PropertyDefinition) || x.flags & (ABSTRACT | CTOR | skip) != 0 || c.kind(x.b) == .TSEmptyBodyFunctionExpression { continue }
             let .Some(name) = c.static_name(m) else { continue }
             let had = seen.lookup(name) ?? 0
             let shift: u8 = if x.flags & STATIC != 0 { 3 } else { 0 }

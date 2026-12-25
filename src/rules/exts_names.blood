@@ -1,0 +1,386 @@
+/// typescript-eslint's versions of ESLint's rules about names: shadowed, used early or not used at all.
+namespace bloodlint
+
+/// Whether TypeScript's library has a variable of that name, for a script's own to merge with.
+priv fn ts_is_lib_var(name: [u8]) -> bool {
+    is_ts_lib_name(name) || builtin_since(name) != 0 && !one_of(name, ["Infinity", "NaN", "Proxy", "constructor", "decodeURI", "decodeURIComponent",
+        "encodeURI", "encodeURIComponent", "escape", "eval", "globalThis", "hasOwnProperty", "isFinite", "isNaN", "isPrototypeOf", "parseFloat",
+        "parseInt", "propertyIsEnumerable", "toLocaleString", "toString", "undefined", "unescape", "valueOf"])
+}
+
+/// Whether a global is only a type as far as typescript-eslint knows the library.
+priv fn ts_type_only_lib(name: [u8]) -> bool { is_ts_lib_name(name) || one_of(name, ["Promise", "Symbol"]) }
+
+priv fn ts_is_type_import(c: Cx, d: Def) -> bool {
+    d.kind == .ImportBinding && (c.n(c.up(d.node)).kind == .ImportDeclaration && c.n(c.up(d.node)).flags & TYPE_ONLY != 0
+        || c.kind(d.node) is .ImportSpecifier | .TSImportEqualsDeclaration && c.n(d.node).flags & TYPE_ONLY != 0)
+}
+
+/// Whether a function type or a function without a body declares a name.
+priv fn ts_is_signature(k: K) -> bool {
+    k is .TSCallSignatureDeclaration | .TSFunctionType | .TSMethodSignature | .TSEmptyBodyFunctionExpression | .TSDeclareFunction
+        | .TSConstructSignatureDeclaration | .TSConstructorType
+}
+
+// no-shadow
+
+pub fn typescript_no_shadow(c: Cx, o: Opts, mut out: Out) { shadows(c, o, true, mut out) }
+
+priv fn ts_all_fn_types(c: Cx, v: u32) -> bool {
+    for i in c.defs(v) { if !ts_is_signature(c.kind(c.def(i).node)) { return false } }
+    true
+}
+
+priv fn ts_has_enum(c: Cx, v: u32) -> bool {
+    for i in c.defs(v) { if c.def(i).kind == .TSEnumName { return true } }
+    false
+}
+
+/// Whether the inner name is a type parameter of a static method and the outer one of a class.
+priv fn ts_static_generic(c: Cx, d: Def, outer: u32, e: Def) -> bool {
+    let list = c.up(c.up(d.name))
+    let above = c.up(c.up(e.name))
+    if c.kind(list) != .TSTypeParameterDeclaration || c.kind(above) != .TSTypeParameterDeclaration || !c.var(outer).is_type { return false }
+    let method = c.n(c.up(c.up(list)))
+    c.kind(c.up(list)) is .FunctionExpression | .TSEmptyBodyFunctionExpression && method.kind == .MethodDefinition && method.flags & STATIC != 0
+        && c.kind(c.up(above)) is .ClassDeclaration | .ClassExpression
+}
+
+/// Whether the inner name augments, in `declare module "x"`, a type that the outer one imports from `"x"`.
+priv fn ts_merges_module(c: Cx, scope: u32, d: Def, e: Def) -> bool {
+    let s = c.s.scopes[scope.to_u64()]
+    if s.kind != .TsModule || !(c.kind(d.node) is .TSInterfaceDeclaration | .TSTypeAliasDeclaration) || !ts_is_type_import(c, e) { return false }
+    let from = c.n(c.up(e.node))
+    let id = c.n(s.node).a
+    from.kind == .ImportDeclaration && c.kind(id) == .StringLit && c.str_value(from.b).eq(c.str_value(id))
+}
+
+// no-use-before-define
+
+pub fn typescript_no_use_before_define(c: Cx, o: Opts, mut out: Out) {
+    let functions = o.flag("functions", o.mode(0, "") != "nofunc")
+    let classes = o.flag("classes", true)
+    let variables = o.flag("variables", true)
+    let enums = o.flag("enums", true)
+    let typedefs = o.flag("typedefs", true)
+    let skip_types = o.flag("ignoreTypeReferences", true)
+    let skip_exports = o.flag("allowNamedExports", false)
+    for r in c.s.refs {
+        if r.flags & INIT != 0 { continue }
+        let id = c.n(r.ident)
+        let exports = !skip_exports && c.kind(id.parent) == .ExportSpecifier && c.n(id.parent).a == r.ident
+        if r.var == NO || c.var(r.var).defs == 0 {
+            if !exports || r.var != NO { continue }
+            let name = c.name(r.ident)
+            if c.global(name) == 0 && !(c.opts.ts && is_ts_lib_name(name)) { out.node(id, "'${show(name)}' was used before it was defined.") }
+            continue
+        }
+        let d = c.def(c.defs(r.var)[0])
+        // A value can't be read while it's being computed either.
+        let running = c.opts.ts && r.flags & VALUE_REF != 0 && r.scope == c.var(r.var).scope && within_initializer(c, d.name, id.end)
+        let first = vars_identifier(c, r.var)
+        if first == 0 || c.n(first).end <= id.end && !running { continue }
+        if !exports {
+            if skip_types && c.opts.ts && (r.flags & TYPE_REF != 0 || ts_in_type(c, r.ident, .TSTypeQuery)) { continue }
+            let outer = vars_scope(c, c.var(r.var).scope) != vars_scope(c, r.scope)
+            let on = match d.kind {
+                .FunctionName => functions,
+                .ClassName => classes || !outer,
+                .Variable => variables || !outer,
+                .TSEnumName => enums || !outer,
+                .Type => typedefs,
+                _ => true,
+            }
+            if !on || d.kind == .ClassName && use_in_decorator(c, r.ident, d.node) || c.s.scopes[r.scope.to_u64()].kind == .FunctionType { continue }
+        }
+        out.node(id, "'${show(c.name(r.ident))}' was used before it was defined.")
+    }
+}
+
+/// Whether a name, dots included, is the operand of a kind of type: `typeof a.b` or `a is string`.
+priv fn ts_in_type(c: Cx, id: u32, kind: K) -> bool {
+    let at = c.up(id)
+    while c.kind(at) == .TSQualifiedName { at = c.up(at) }
+    c.kind(at) == kind
+}
+
+// no-unused-vars
+
+/// Whether a reference uses a value only for its type.
+priv fn ts_only_type(c: Cx, v: u32, r: Ref) -> bool {
+    if !c.opts.ts { return false }
+    if ts_in_type(c, r.ident, .TSTypeQuery) || ts_in_type(c, r.ident, .TSTypePredicate) { return true }
+    if v == NO || r.flags & VALUE_REF != 0 { return false }
+    for i in c.defs(v) { if c.def(i).kind == .Variable { return true } }
+    false
+}
+
+/// Per function that was asked for, its parameters from the last used one on.
+priv struct TsLastParams { seen: Set<u32>, vars: Set<u32> }
+
+/// What the fixes for unused imports need to know of an import declaration: how many of its names, and how many of those
+/// in braces, aren't reported yet.
+priv struct TsImport { left: u32, braced: u32 }
+
+pub fn typescript_no_unused_vars(c: Cx, o: Opts, mut out: Out) {
+    let w = unused_opts(o, mut out)
+    let fixes = if o.get("enableAutofixRemoval") is .Some(x) { if x.get_view("imports") is .Some(y) { y.as_bool() ?? false } else { false } } else { false }
+    let marked = ts_marked_vars(c)
+    let last = TsLastParams { seen: [], vars: [] }
+    let imports: Map<u32, TsImport> = []
+    if fixes && c.all(.ImportDeclaration).len() > 0 { for v in 0..c.s.vars.len().to_u32() { ts_count_import(c, v, 1, mut imports) } }
+    for v in 0..c.s.vars.len().to_u32() {
+        if !ts_is_unused(c, v, w, marked, mut last, mut out) { continue }
+        let d = c.def(c.defs(v)[0])
+        let as_type = false
+        let written = false
+        for i in c.refs(v) {
+            let r = c.ref_at(i)
+            if r.flags & WRITE != 0 { written = true }
+            if !as_type && ts_only_type(c, v, r) { as_type = true }
+        }
+        if as_type {
+            let imported = false
+            for i in c.defs(v) { if c.def(i).kind == .ImportBinding { imported = true } }
+            if imported { continue }
+        }
+        let kind = match d.kind { .CatchClause => UnusedKind.Caught, .Parameter => UnusedKind.Param, _ => UnusedKind.Other }
+        if w.tests[0] is .Some(_) && c.kind(c.up(d.name)) == .ArrayPattern { kind = .Element }
+        let (start, end) = ts_unused_at(c, v)
+        out.span(start, end, "'${show(c.var_name(v))}' is ${if written { "assigned a value" } else { "defined" }} but ${if as_type { "only used as a type" } else { "never used" }}${unused_hint(kind, w, "Allowed unused", "must")}.")
+        if !fixes || as_type { continue }
+        ts_count_import(c, v, 0xFFFFFFFF, mut imports)
+        if d.kind == .ImportBinding && c.var(v).defs == 1 { ts_remove_import(c, d.node, imports, mut out) }
+    }
+    unused_inline_globals(c, true, mut out)
+}
+
+/// Counts a variable in the imports that declare it; adding 0xFFFFFFFF takes one off.
+priv fn ts_count_import(c: Cx, v: u32, by: u32, mut imports: Map<u32, TsImport>) {
+    let defs = c.defs(v)
+    for i in defs {
+        let d = c.def(i)
+        if d.kind != .ImportBinding || c.kind(d.node) == .TSImportEqualsDeclaration { continue }
+        let x = imports.lookup(c.up(d.node)) ?? TsImport { left: 0, braced: 0 }
+        x.left = x.left.wrapping_add(by)
+        if c.kind(c.def(defs[0]).node) == .ImportSpecifier { x.braced = x.braced.wrapping_add(by) }
+        imports.insert(c.up(d.node), x)
+    }
+}
+
+/// Whether to report a variable as unused. Reports it itself when an ignore pattern says it should be and it isn't.
+priv fn ts_is_unused(c: Cx, v: u32, w: UnusedOpts, marked: Set<u32>, mut last: TsLastParams, mut out: Out) -> bool {
+    let x = c.var(v)
+    if x.defs == 0 || c.s.scopes[x.scope.to_u64()].kind == .FunctionName { return false }
+    let name = c.var_name(v)
+    // The library's variables aren't the file's to use, even when it adds to them.
+    if x.scope == 0 && (!w.globals || c.opts.ts && ts_is_lib_var(name)) { return false }
+    let used = ts_is_marked(c, v, marked) || ts_is_exported(c, v) || unused_is_read(c, v, x.scope, c.refs(v), true)
+    if used && !w.report_ignored { return false }
+    let d = c.def(c.defs(v)[0])
+    let named = c.kind(d.name) == .Identifier
+    if w.tests[0] is .Some(m) {
+        let element = c.kind(c.up(d.name)) == .ArrayPattern
+        for r in c.refs(v) { if !element && c.kind(c.up(c.ref_at(r).ident)) == .ArrayPattern { element = true } }
+        if element && named && m.test(name) { return ts_ignored(c, v, .Element, w, used, mut out) }
+    }
+    if d.kind == .ClassName && w.static_block {
+        for m in c.list(c.n(c.n(d.node).c).a) { if c.kind(m) == .StaticBlock { return false } }
+    }
+    let kind = match d.kind { .CatchClause => UnusedKind.Caught, .Parameter => UnusedKind.Param, _ => UnusedKind.Other }
+    if kind == .Caught && !w.caught || kind == .Param && w.args == "none" { return false }
+    if named {
+        if w.tests[unused_slot(kind)] is .Some(m) {
+            if m.test(name) { return ts_ignored(c, v, kind, w, used && d.kind != .TSEnumMember, mut out) }
+        }
+    }
+    if used { return false }
+    if kind == .Param && w.args == "after-used" && is_function(c.kind(c.up(d.name))) && !last.has(c, v, d.node, marked) { return false }
+    if w.using_decls && d.kind == .Variable && c.n(c.up(d.node)).flags & USING != 0 { return false }
+    !(w.rest && unused_has_rest(c, v))
+}
+
+priv fn ts_ignored(c: Cx, v: u32, kind: UnusedKind, w: UnusedOpts, used: bool, mut out: Out) -> bool {
+    if used && w.report_ignored {
+        let (start, end) = ts_unused_at(c, v)
+        out.span(start, end, "'${show(c.var_name(v))}' is marked as ignored but is used${unused_hint(kind, w, "Used", "must not")}.")
+    }
+    false
+}
+
+/// Where a variable is reported: at its last assignment in its own function, or its first declaration.
+priv fn ts_unused_at(c: Cx, v: u32) -> (u32, u32) {
+    let at = c.def(c.defs(v)[0]).name
+    let home = vars_scope(c, c.var(v).scope)
+    for i in c.refs(v) {
+        let r = c.ref_at(i)
+        if r.flags & WRITE != 0 && vars_scope(c, r.scope) == home { at = r.ident }
+    }
+    (c.n(at).start, ts_name_end(c, at))
+}
+
+/// Whether no parameter after `v` is used.
+priv fn TsLastParams.has(mut l: TsLastParams, c: Cx, v: u32, f: u32, marked: Set<u32>) -> bool {
+    if !l.seen.contains(f) {
+        l.seen.insert(f)
+        let all = c.declared(f)
+        let i = all.len()
+        let used = false
+        while i > 0 && !used {
+            i -= 1
+            l.vars.insert(all[i])
+            used = ts_is_marked(c, all[i], marked)
+            for r in c.refs(all[i]) { if !ts_only_type(c, all[i], c.ref_at(r)) { used = true } }
+        }
+    }
+    l.vars.contains(v)
+}
+
+priv fn ts_is_exported(c: Cx, v: u32) -> bool {
+    let x = c.var(v)
+    for i in c.defs(v) {
+        let d = c.def(i)
+        let node = if c.kind(d.node) == .VariableDeclarator { c.up(d.node) } else { d.node }
+        if node == d.node && d.kind == .Parameter { continue }
+        // A type and a value of one name are two things.
+        if x.is_type && x.is_value && c.kind(node) is .TSInterfaceDeclaration | .TSTypeAliasDeclaration { continue }
+        if is_export(c.kind(c.up(node))) { return true }
+    }
+    false
+}
+
+/// Whether a name counts as used because of what declares it.
+priv fn ts_is_marked(c: Cx, v: u32, marked: Set<u32>) -> bool {
+    let x = c.var(v)
+    if x.defs == 0 || marked.contains(v) || vars_exported(c, v) { return true }
+    let s = c.s.scopes[x.scope.to_u64()]
+    let d = c.def(c.defs(v)[0])
+    if s.kind == .TsEnum || s.kind == .Class && c.n(s.node).a == d.name || c.kind(d.node) == .TSMappedType { return true }
+    if d.kind != .Parameter { return false }
+    let holder = c.up(d.name)
+    c.kind(holder) == .TSParameterProperty || c.kind(holder) == .AssignmentPattern && c.n(holder).a == d.name && c.kind(c.up(holder)) == .TSParameterProperty
+        || holder == d.node && same(c.var_name(v), "this")
+}
+
+/// The variables that something other than a reference uses: ambient declarations are exported without saying so, and
+/// `for (x in y) return` tests whether there's anything to visit.
+priv fn ts_marked_vars(c: Cx) -> Set<u32> {
+    let out: Set<u32> = []
+    for k in [K.ForInStatement, K.ForOfStatement] {
+        for i in c.all(k) {
+            let x = c.n(i)
+            let body = c.n(x.c)
+            if body.kind == .BlockStatement && c.len(body.a) == 1 { body = c.n(c.item(body.a, 0)) }
+            if body.kind != .ReturnStatement { continue }
+            if c.kind(x.a) == .VariableDeclaration {
+                let vars = c.declared(x.a)
+                if vars.len() > 0 { out.insert(vars[0]) }
+            } else if c.kind(x.a) == .Identifier {
+                let v = c.lookup(x.a, c.name(x.a))
+                if v != NO { out.insert(v) }
+            }
+        }
+    }
+    ts_mark_params(c, mut out)
+    if c.dts { ts_mark_ambient(c, c.t.root, c.n(c.t.root).a, mut out) }
+    for i in c.all(.TSModuleDeclaration) {
+        let x = c.n(i)
+        if x.flags & GLOBAL != 0 {
+            let v = c.lookup(x.parent, "global")
+            if v != NO { out.insert(v) }
+        }
+        if x.b != 0 && (c.dts || x.flags & DECLARE != 0 || ts_in_declared_module(c, i)) { ts_mark_ambient(c, i, c.n(x.b).a, mut out) }
+    }
+    out
+}
+
+/// Marks whatever the parameters of setters and signatures declare, and like typescript-eslint also what their types,
+/// defaults and decorators mention, be it only as a property's name.
+priv fn ts_mark_params(c: Cx, mut out: Set<u32>) {
+    let ranges: Vec<(u32, u32)> = []
+    for k in [K.TSCallSignatureDeclaration, K.TSFunctionType, K.TSMethodSignature, K.TSEmptyBodyFunctionExpression, K.TSDeclareFunction,
+        K.TSConstructSignatureDeclaration, K.TSConstructorType, K.FunctionExpression] {
+        for f in c.all(k) {
+            if k == .FunctionExpression {
+                let up = c.n(c.up(f))
+                if !(up.kind is .MethodDefinition | .Property) || up.flags & SET == 0 || up.b != f { continue }
+            }
+            let params = c.list(c.n(f).b)
+            if params.len() > 0 { ranges.push((c.n(params[0]).start, c.n(params[params.len() - 1]).end)) }
+        }
+    }
+    if ranges.len() == 0 { return }
+    ranges.sort_unstable()
+    // The end of each range or of one around it.
+    for i in 1..ranges.len() { ranges[i].1 = std.num.max<u32>(ranges[i].1, ranges[i - 1].1) }
+    for i in c.all(.Identifier) {
+        let start = c.n(i).start
+        let (low, high): (u64, u64) = (0, ranges.len())
+        while low < high {
+            let mid = (low + high) / 2
+            if ranges[mid].0 <= start { low = mid + 1 } else { high = mid }
+        }
+        if low == 0 || start >= ranges[low - 1].1 { continue }
+        let v = c.lookup(i, c.name(i))
+        if v != NO { out.insert(v) }
+    }
+}
+
+/// Marks what an ambient block declares, unless the block says itself what it exports.
+priv fn ts_mark_ambient(c: Cx, block: u32, body: u32, mut out: Set<u32>) {
+    for s in c.list(body) {
+        let x = c.n(s)
+        if x.kind == .ExportNamedDeclaration && x.a == 0 || x.kind is .ExportAllDeclaration | .TSExportAssignment
+            || x.kind == .ExportDefaultDeclaration && c.kind(x.a) == .Identifier { return }
+    }
+    let scope = c.scope_opened(block)
+    if scope == NO { return }
+    for s in c.list(body) {
+        let x = c.n(s)
+        if x.kind == .VariableDeclaration {
+            for v in c.declared(s) { out.insert(v) }
+        } else if x.kind is .TSInterfaceDeclaration | .TSTypeAliasDeclaration | .ClassDeclaration | .TSDeclareFunction | .TSEnumDeclaration | .TSModuleDeclaration
+            && c.kind(x.a) == .Identifier {
+            let v = c.var_in(scope, c.sym(c.name(x.a)))
+            if v != NO { out.insert(v) }
+        }
+    }
+}
+
+/// Gives the latest report the fix that takes an unused import out, with the whole declaration when nothing else is left of it.
+priv fn ts_remove_import(c: Cx, s: u32, imports: Map<u32, TsImport>, mut out: Out) {
+    let decl = if c.kind(s) == .TSImportEqualsDeclaration { s } else { c.up(s) }
+    let left = imports.lookup(decl) ?? TsImport { left: 0, braced: 0 }
+    if left.left == 0 || c.kind(s) == .ImportNamespaceSpecifier || c.len(c.n(decl).a) == 1 {
+        let (start, end) = ts_whole_lines(c, c.n(decl).start, c.n(decl).end)
+        return out.fix(start, end, "")
+    }
+    let x = c.n(s)
+    if c.kind(s) == .ImportSpecifier && left.braced == 0 {
+        let open = c.find(c.first(decl), .LBrace)
+        let close = c.find(open, .RBrace)
+        if open > 0 && c.tok_is(open - 1, .Comma) { out.fix(c.tok(open - 1).start, c.tok(close).end, "") }
+        return
+    }
+    if c.kind(s) == .ImportSpecifier && c.tok_is(c.before(s), .Comma) { return out.fix(c.tok(c.before(s)).start, x.end, "") }
+    if c.tok_is(c.after(s), .Comma) { out.fix(x.start, c.tok(c.after(s)).end, "") }
+}
+
+/// A range with the rest of its lines, when there's only space on them.
+priv fn ts_whole_lines(c: Cx, start: u32, end: u32) -> (u32, u32) {
+    let from = c.lines[c.line_of(start).to_u64()]
+    if from == 0 && has_bom(c.t.src) { from = 3 }
+    let next = c.line_of(end).to_u64() + 1
+    let to = if next < c.lines.len() { c.lines[next] } else { c.t.src.len().to_u32() }
+    if from <= start && ts_all_space(c.src(from, start)) && ts_all_space(c.src(end, to)) { (from, to) } else { (start, end) }
+}
+
+priv fn ts_all_space(b: [u8]) -> bool {
+    let i: u64 = 0
+    while i < b.len() {
+        let n = if is_blank(b[i]) { 1 } else { wide_space(b, i).0 }
+        if n == 0 { return false }
+        i += n
+    }
+    true
+}

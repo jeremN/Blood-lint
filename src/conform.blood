@@ -52,7 +52,7 @@ priv fn run_ox(l: Linter, line: [u8], mut out: std.bytes.Bytes) {
         }
         let set = Ruleset {
             active: [Active { rule, level: ERROR, opts: Opts { v: v.get("options")? } }], globals: [], envs: 0, ecma: 2026,
-            source_type: .None, jsx: .Some(true), settings: v.get("settings") ?? std.json.Value.Null, report_unused: OFF, shown: [],
+            source_type: .None, jsx: .Some(true), settings: v.get("settings") ?? std.json.Value.Null, report_unused: OFF, shown: [], oxlint: true,
         }
         let lang = Lang { ecma: 2026, opts: Options {} }
         if v.get_view("globals") is .Some(g) { add_globals(g, mut lang) }

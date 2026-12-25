@@ -1,0 +1,23 @@
+/// Which version of a rule a configuration's names select.
+namespace bloodlint
+
+priv fn lint_found(config: str, eslintrc: bool, path: str, code: str) -> str {
+    let l = Linter.new()
+    let cfg = Config {}
+    cfg.add_rc(try { std.json.Value.parse_bytes(to_vec(config))? } catch { _ => std.json.Value.Null }, l.index, eslintrc)
+    let set = cfg.resolve(Vec.filled<bool>(cfg.entries.len(), true), RULES.len())
+    let out: Vec<str> = []
+    for m in l.lint(to_vec(code), path, set) { out.push("${m.line}:${if m.name != "" { m.name.clone() } else { RULES[m.rule.to_u64()].name.clone() }}") }
+    std.text.join(out, " ")
+}
+
+test "oxlint's names mean typescript-eslint's rules in TypeScript, and either name works" {
+    // Only typescript-eslint's version accepts the overloads.
+    let code = "export class A { m(a: string): void; m(b: Foo): void; m(c: unknown) { return c } }\nconst x = 1\n"
+    let both = r#"{"categories": {}, "rules": {"no-unused-vars": 1, "@typescript-eslint/no-unused-vars": 1, "no-undef": 1}}"#
+    assert lint_found(both, false, "a.ts", code) == "2:no-unused-vars"
+    assert lint_found(both, false, "a.ts", "// eslint-disable-next-line typescript/no-unused-vars\nconst x = 1") == ""
+    assert lint_found(both, false, "a.ts", "// eslint-disable-next-line no-unused-vars\nconst x = 1") == ""
+    assert lint_found(both, false, "a.ts", "/* eslint typescript/no-unused-vars: 0 */ const x = 1") == ""
+    assert lint_found(both, true, "a.ts", code) == "1:no-unused-vars 1:no-unused-vars 1:no-undef 2:no-unused-vars 2:@typescript-eslint/no-unused-vars"
+}

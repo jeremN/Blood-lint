@@ -1,0 +1,666 @@
+/// typescript-eslint's versions of ESLint's own rules, as far as they differ from them; the rest is shared with the rule itself.
+namespace bloodlint
+
+// Classes
+
+pub fn typescript_class_methods_use_this(c: Cx, o: Opts, mut out: Out) {
+    if c.all(.ClassBody).len() == 0 { return }
+    let fields = o.flag("enforceForClassFields", true)
+    let except = o.names("exceptMethods")
+    let overrides = o.flag("ignoreOverrideMethods", false)
+    let every_implementor = o.flag("ignoreClassesThatImplementAnInterface", false)
+    let public_implementor = o.text("ignoreClassesThatImplementAnInterface", "") == "public-fields"
+    let users: Set<u32> = []
+    for k in [K.ThisExpression, K.Super] {
+        for i in c.all(k) { users.insert(ts_this_user(c, i, fields)) }
+    }
+    for k in [K.MethodDefinition, K.PropertyDefinition, K.AccessorProperty] {
+        if k != .MethodDefinition && !fields { continue }
+        for i in c.all(k) {
+            let x = c.n(i)
+            if x.flags & (STATIC | ABSTRACT) != 0 || k == .MethodDefinition && x.flags & CTOR != 0 || overrides && x.flags & OVERRIDE != 0 { continue }
+            for f in [x.a, x.b] {
+                let g = c.kind(f)
+                if !(g == .FunctionExpression || g == .ArrowFunctionExpression && k != .MethodDefinition && f == x.b) || users.contains(f) { continue }
+                if (every_implementor || public_implementor && x.flags & (PRIVATE | PROTECTED) == 0) && ts_implements(c, c.up(x.parent)) { continue }
+                if x.flags & COMPUTED == 0 && except.len() > 0 {
+                    let name = if c.kind(x.a) is .Identifier | .PrivateIdentifier { c.name(x.a) } else { c.static_str(x.a) ?? [] }
+                    if one_of(if c.kind(x.a) == .PrivateIdentifier { to_vec("#${show(name)}") } else { move name }, except) { continue }
+                }
+                let (a, b) = ts_method_head(c, f, x)
+                out.span(a, b, "Expected 'this' to be used by class ${ts_method_label(c, f, x)}.")
+            }
+        }
+    }
+}
+
+priv fn ts_implements(c: Cx, class: u32) -> bool {
+    for e in c.list(c.n(class).d) { if c.kind(e) == .TSClassImplements { return true } }
+    false
+}
+
+/// The function, field or static block whose `this` an expression uses; arrow functions count only as class fields.
+priv fn ts_this_user(c: Cx, n: u32, fields: bool) -> u32 {
+    let at = n
+    while at != 0 {
+        let k = c.kind(at)
+        if k is .FunctionDeclaration | .FunctionExpression | .StaticBlock { return at }
+        let up = c.n(c.up(at))
+        if up.kind is .PropertyDefinition | .AccessorProperty && up.b == at { return if fields && k == .ArrowFunctionExpression { at } else { c.up(at) } }
+        at = c.up(at)
+    }
+    0
+}
+
+/// typescript-eslint's idea of a function's opening parenthesis: the first one there is, or before its only parameter.
+priv fn ts_paren(c: Cx, f: u32) -> u32 {
+    let x = c.n(f)
+    if x.kind != .ArrowFunctionExpression || c.len(x.b) != 1 { return c.find(if x.a != 0 { c.after(x.a) } else { c.first(f) }, .LParen) }
+    let first = c.first(c.item(x.b, 0))
+    if first > 0 && c.tok(first - 1).kind == .LParen { first - 1 } else { first }
+}
+
+/// What to highlight for the function of a class member: from past its decorators up to its parameters.
+priv fn ts_method_head(c: Cx, f: u32, member: Node) -> (u32, u32) {
+    let x = c.n(f)
+    if member.kind == .AccessorProperty {
+        if x.kind != .ArrowFunctionExpression { return (x.start, c.tok(ts_paren(c, f)).start) }
+        let arrow = c.tok(c.find_back(c.before(x.c), .Arrow))
+        return (arrow.start, arrow.end)
+    }
+    let start = member.start
+    let decorators = c.list(member.d)
+    if decorators.len() > 0 { start = c.tok(c.after(decorators[decorators.len() - 1])).start }
+    (start, c.tok(ts_paren(c, f)).start)
+}
+
+priv fn ts_method_label(c: Cx, f: u32, member: Node) -> str {
+    let out = ""
+    if member.kind != .AccessorProperty && member.b == f {
+        out.push(c.func_label(f))
+        // It leaves out a name that's empty and works out ones like `['a' + 'b']`, but knows no variables.
+        if out.ends_with(" ''") { return out[..out.len() - 3].clone() }
+        if member.flags & COMPUTED == 0 || c.static_str(member.a) is .Some(_) { return out }
+        for t in c.first(member.a)..c.last(member.a) + 1 { if c.tok(t).kind == .Name { return out } }
+        if c.string_if_constant(member.a) is .Some(name) { if name.len() > 0 { out.push(" '${show(name)}'") } }
+        return out
+    }
+    let x = c.n(f)
+    if x.flags & ASYNC != 0 { out.push("async ") }
+    if x.flags & GENERATOR != 0 { out.push("generator ") }
+    if x.kind == .ArrowFunctionExpression { out.push("arrow ") }
+    out.push("function")
+    if x.a != 0 { out.push(" '${show(c.name(x.a))}'") }
+    out
+}
+
+pub fn typescript_no_dupe_class_members(c: Cx, o: Opts, mut out: Out) { dupe_members(c, COMPUTED, mut out) }
+
+/// The place a piece of code has for `this`: a class, or 0 when nothing says what `this` is.
+@derive(Copy)
+priv struct ThisContext { class: u32, is_static: bool = false }
+
+priv struct PrivateUse { name: u32, label: str, accessor: bool, used: bool = false }
+
+/// The classes' `private` and `#private` members.
+priv struct PrivateUses {
+    list: Vec<PrivateUse> = []
+    /// By `use_key`.
+    at: Map<Vec<u8>, u32> = []
+    /// Every name in `at`, to skip most of the file quickly.
+    names: Map<Vec<u8>, bool> = []
+    /// Whether each variable that started as `this` still is, once asked for.
+    fixed: Map<u32, bool> = []
+}
+
+pub fn typescript_no_unused_private_class_members(c: Cx, o: Opts, mut out: Out) {
+    if c.all(.ClassBody).len() == 0 { return }
+    let p = PrivateUses {}
+    for b in c.all(.ClassBody) {
+        for m in c.list(c.n(b).a) {
+            let x = c.n(m)
+            if x.kind == .MethodDefinition && x.flags & CTOR != 0 {
+                for f in c.list(c.n(x.b).b) {
+                    let y = c.n(f)
+                    if y.kind != .TSParameterProperty { continue }
+                    let id = if c.kind(y.a) == .AssignmentPattern { c.n(y.a).a } else { y.a }
+                    if c.kind(id) == .Identifier { p.declare(c.up(b), id, c.name(id), y.flags & ~STATIC, false) }
+                }
+            } else if x.kind is .MethodDefinition | .PropertyDefinition | .AccessorProperty {
+                let accessor = x.kind == .AccessorProperty || x.kind == .MethodDefinition && x.flags & (GET | SET) != 0
+                if c.kind(x.a) == .PrivateIdentifier {
+                    p.declare(c.up(b), x.a, private_key(c, x.a), x.flags | PRIVATE, accessor)
+                } else if private_name(c, x.a, x.flags & COMPUTED != 0) is .Some(name) {
+                    p.declare(c.up(b), x.a, move name, x.flags, accessor)
+                }
+            }
+        }
+    }
+    if p.list.len() == 0 { return }
+    for i in c.all(.PrivateIdentifier) {
+        let up = c.n(c.up(i))
+        if up.kind is .MethodDefinition | .PropertyDefinition && up.a == i { continue }
+        let name = private_key(c, i)
+        if !(p.names.lookup(name) ?? false) { continue }
+        let s = private_scope(c, i)
+        while s != 0 {
+            let this = private_this(c, s)
+            let found = if this.class == 0 { NO } else { p.at.lookup(use_key(this.class, false, name)) ?? p.at.lookup(use_key(this.class, true, name)) ?? NO }
+            if found != NO {
+                p.use_of(c, found, c.up(i))
+                break
+            }
+            s = private_scope(c, s)
+        }
+    }
+    for i in c.all(.MemberExpression) {
+        let x = c.n(i)
+        if c.kind(x.b) == .PrivateIdentifier { continue }
+        let .Some(name) = private_name(c, x.b, x.flags & COMPUTED != 0) else { continue }
+        if !(p.names.lookup(name) ?? false) { continue }
+        let this = p.object(c, i, x.a)
+        if this.class == 0 { continue }
+        if p.at.lookup(use_key(this.class, this.is_static, name)) is .Some(found) { p.use_of(c, found, i) }
+    }
+    for i in c.all(.ThisExpression) {
+        // `const { a, b } = this` reads both.
+        let up = c.n(c.up(i))
+        if !(up.kind is .VariableDeclarator | .AssignmentExpression | .AssignmentPattern) || up.b != i || c.kind(up.a) != .ObjectPattern { continue }
+        let this = private_this(c, private_scope(c, i))
+        if this.class == 0 { continue }
+        for q in c.list(c.n(up.a).a) {
+            let y = c.n(q)
+            if y.kind != .Property || y.flags & COMPUTED != 0 || c.kind(y.a) != .Identifier { continue }
+            if p.at.lookup(use_key(this.class, this.is_static, c.name(y.a))) is .Some(found) { p.list[found.to_u64()].used = true }
+        }
+    }
+    for m in p.list {
+        if !m.used { out.node(c.n(m.name), "Private class member '${m.label}' is defined but never used.") }
+    }
+}
+
+/// A member's name after its class and whether it's static, as one key.
+priv fn use_key(class: u32, is_static: bool, name: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(name.len() + 5)
+    for shift in [0u32, 8, 16, 24] { out.push((class >> shift & 0xFF).to_u8()) }
+    out.push(if is_static { 1 } else { 0 })
+    for b in name { out.push(b) }
+    out
+}
+
+/// A `#name` as it's kept in `PrivateUses`, with a 0 in front to tell it from the string.
+priv fn private_key(c: Cx, id: u32) -> Vec<u8> {
+    let out: Vec<u8> = [0]
+    for b in c.name(id) { out.push(b) }
+    out
+}
+
+/// Remembers a member; the last of several with one name counts, and it hides the others even when it isn't private.
+priv fn PrivateUses.declare(mut p: PrivateUses, class: u32, node: u32, move name: Vec<u8>, flags: u32, accessor: bool) {
+    let key = use_key(class, flags & STATIC != 0, name)
+    let private = flags & PRIVATE != 0
+    let label = if name.len() > 0 && name[0] == 0 { "#${show(name[1..])}" } else { show(name) }
+    let entry = PrivateUse { name: node, label, accessor, used: !private }
+    if p.at.lookup(key) is .Some(i) {
+        p.list[i.to_u64()] = move entry
+    } else if private {
+        p.at.insert(move key, p.list.len().to_u32())
+        p.list.push(move entry)
+    }
+    if private { p.names.insert(move name, true) }
+}
+
+/// Counts a use, `at` being what stands for the member: `this.x`, or `#x in o`.
+priv fn PrivateUses.use_of(mut p: PrivateUses, c: Cx, member: u32, at: u32) {
+    let i = member.to_u64()
+    if p.list[i].accessor || !private_only_written(c, at, true) { p.list[i].used = true }
+}
+
+/// The name in a member's key or after a dot, or in brackets when it's a literal.
+priv fn private_name(c: Cx, key: u32, computed: bool) -> Option<Vec<u8>> {
+    let k = c.kind(key)
+    if k == .Identifier { return if computed { .None } else { .Some(c.name(key)) } }
+    if !c.is_static_template(key) { return c.static_str(key) }
+    let raw = c.text(key)
+    .Some(to_vec(raw[1..raw.len() - 1]))
+}
+
+/// The closest class, function, static block or program a node is in; 0 around the program.
+priv fn private_scope(c: Cx, n: u32) -> u32 {
+    let at = c.up(n)
+    while at != 0 && !(c.kind(at) is .ClassDeclaration | .ClassExpression | .FunctionDeclaration | .FunctionExpression | .StaticBlock | .Program) { at = c.up(at) }
+    at
+}
+
+priv fn private_this(c: Cx, s: u32) -> ThisContext {
+    let x = c.n(s)
+    if x.kind is .ClassDeclaration | .ClassExpression { return ThisContext { class: s } }
+    if x.kind == .StaticBlock { return ThisContext { class: private_scope(c, s), is_static: true } }
+    let up = c.n(x.parent)
+    if up.kind is .MethodDefinition | .PropertyDefinition && up.b == s { return ThisContext { class: private_scope(c, s), is_static: up.flags & STATIC != 0 } }
+    if is_function(x.kind) && c.len(x.b) > 0 && c.is_id(c.item(x.b, 0), "this") {
+        let ty = c.n(c.n(c.n(c.item(x.b, 0)).a).a)
+        if ty.kind == .TSTypeReference && c.kind(ty.a) == .Identifier { return ThisContext { class: private_class_named(c, private_scope(c, s), ty.a) } }
+    }
+    ThisContext { class: 0 }
+}
+
+/// The closest class around a scope (or that scope) with the name an identifier has, or 0.
+priv fn private_class_named(c: Cx, s: u32, id: u32) -> u32 {
+    let at = s
+    while at != 0 {
+        let x = c.n(at)
+        if x.kind is .ClassDeclaration | .ClassExpression && x.a != 0 && c.same_name(x.a, id) { return at }
+        at = private_scope(c, at)
+    }
+    0
+}
+
+/// The class whose member `object.x` is, as far as simple cases tell: `this`, the class's name, a copy of `this`, or
+/// something typed as the class.
+priv fn PrivateUses.object(mut p: PrivateUses, c: Cx, member: u32, object: u32) -> ThisContext {
+    let none = ThisContext { class: 0 }
+    let s = private_scope(c, member)
+    if c.kind(object) == .ThisExpression { return private_this(c, s) }
+    if c.kind(object) != .Identifier { return none }
+    let named = private_class_named(c, s, object)
+    if named != 0 { return ThisContext { class: named, is_static: true } }
+    let v = private_variable(c, member, object)
+    if v == NO || c.var(v).defs == 0 { return none }
+    let d = c.def(c.defs(v)[0])
+    if c.kind(d.node) == .VariableDeclarator {
+        if c.kind(c.n(d.node).b) != .ThisExpression { return none }
+        let fixed = p.fixed.lookup(v) ?? true
+        if p.fixed.lookup(v) is .None {
+            for r in c.refs(v) { if c.ref_at(r).flags & (WRITE | INIT) == WRITE { fixed = false } }
+            p.fixed.insert(v, fixed)
+        }
+        return if fixed { private_this(c, s) } else { none }
+    }
+    if c.kind(d.name) != .Identifier { return none }
+    let ty = c.n(c.n(c.n(d.name).a).a)
+    if !(ty.kind is .TSTypeReference | .TSTypeQuery) || c.kind(ty.a) != .Identifier { return none }
+    ThisContext { class: private_class_named(c, s, ty.a), is_static: ty.kind == .TSTypeQuery }
+}
+
+/// The variable a name means at a node, looking from the outermost scope that the closest node with scopes opens: the
+/// parameters of a function with a name of its own aren't seen from inside.
+priv fn private_variable(c: Cx, n: u32, id: u32) -> u32 {
+    let sym = c.sym(c.name(id))
+    if sym == 0 { return NO }
+    let s = c.scope_of(n)
+    let node = vars_scope_node(c, s)
+    while s != 0 && vars_scope_node(c, c.s.scopes[s.to_u64()].up) == node { s = c.s.scopes[s.to_u64()].up }
+    vars_find(c, s, sym)
+}
+
+// Functions
+
+pub fn typescript_max_params(c: Cx, o: Opts, mut out: Out) {
+    let max = o.num("max", 3)
+    if o.v.at_view(0) is .Some(x) { if x.as_u64() is .Some(n) { max = n } }
+    if o.num("maximum", 0) != 0 { max = o.num("maximum", 0) }
+    let count_this = o.flag("countVoidThis", false)
+    for k in [K.FunctionDeclaration, K.ArrowFunctionExpression, K.FunctionExpression, K.TSDeclareFunction, K.TSFunctionType] {
+        for f in c.all(k) {
+            let params = c.list(c.n(f).b)
+            let n = params.len()
+            if n <= max { continue }
+            if !count_this && c.is_id(params[0], "this") {
+                let ty = c.n(c.n(params[0]).a).a
+                if c.kind(ty) == .TSKeywordType && c.text(ty).eq("void") { n -= 1 }
+            }
+            if n <= max { continue }
+            let (a, b) = c.func_head(f)
+            let label = to_vec(c.func_label(f))
+            if label.len() > 0 && label[0] >= 'a' && label[0] <= 'z' { label[0] -= 32 }
+            out.span(a, b, "${show(label)} has too many parameters ($n). Maximum allowed is $max.")
+        }
+    }
+}
+
+pub fn typescript_no_empty_function(c: Cx, o: Opts, mut out: Out) {
+    let allow = o.names("allow")
+    if allow.contains("private-constructors") { allow.push("privateConstructors") }
+    if allow.contains("protected-constructors") { allow.push("protectedConstructors") }
+    empty_functions(c, allow, mut out)
+}
+
+pub fn typescript_no_invalid_this(c: Cx, o: Opts, mut out: Out) {
+    let list = c.all(.ThisExpression)
+    // ES3 has no strict mode.
+    if list.len() == 0 || c.ecma < 5 { return }
+    let caps = o.flag("capIsConstructor", true)
+    // ESLint trusts the top level of a CommonJS file unless `globalReturn` made it one.
+    let top_valid = !(c.opts.module || c.opts.global_return && c.s.scopes.len() > 1 && c.s.scopes[1].strict)
+    let last: u32 = 0
+    let last_valid = true
+    for i in list {
+        // A class field, all of it, or a function that says what its `this` is.
+        let around = c.up(i)
+        while around != 0 && !(c.kind(around) is .FunctionDeclaration | .FunctionExpression | .PropertyDefinition | .AccessorProperty) { around = c.up(around) }
+        if c.kind(around) is .PropertyDefinition | .AccessorProperty && c.n(around).flags & ABSTRACT == 0 || around != 0 && ts_has_this(c, around) { continue }
+        let at = i
+        while at != 0 && !(c.kind(at) is .FunctionDeclaration | .FunctionExpression | .StaticBlock | .Program) { at = c.up(at) }
+        if at != last {
+            last = at
+            let k = c.kind(at)
+            last_valid = if k == .Program { top_valid } else { k == .StaticBlock || !c.s.scopes[c.scope_of(at).to_u64()].strict || !c.is_default_this(at, caps) }
+        }
+        if !last_valid { out.node(c.n(i), "Unexpected 'this'.") }
+    }
+}
+
+priv fn ts_has_this(c: Cx, f: u32) -> bool {
+    if !is_function(c.kind(f)) { return false }
+    for p in c.list(c.n(f).b) { if c.is_id(p, "this") { return true } }
+    false
+}
+
+/// Functions in loops, and what they use from outside.
+priv struct TsLoops {
+    /// Per scope, its last descendant, and its first and last reference with those of its descendants.
+    until: Vec<u32> = []
+    first: Vec<u32> = []
+    last: Vec<u32> = []
+    /// Per name, where the last write to a global that no file declares starts, plus one; `NO` when a function does it.
+    global_writes: Map<u32, u32> = []
+    /// The loop each function is in, or 0.
+    loops: Map<u32, u32> = []
+    /// Functions called on the spot, whose loop is theirs too.
+    called: Map<u32, bool> = []
+    /// What `last_write` found out.
+    writes: Map<u32, u32> = []
+}
+
+pub fn typescript_no_loop_func(c: Cx, o: Opts, mut out: Out) {
+    let loops: u64 = 0
+    for k in [K.ForStatement, K.ForOfStatement, K.ForInStatement, K.WhileStatement, K.DoWhileStatement] { loops += c.all(k).len() }
+    if loops == 0 { return }
+    let l = TsLoops {}
+    for k in [K.FunctionDeclaration, K.FunctionExpression, K.ArrowFunctionExpression] {
+        for f in c.all(k) {
+            let around = l.loop_of(c, f)
+            if around == 0 { continue }
+            if l.until.len() == 0 { l.index_refs(c) }
+            if l.is_called(c, f) { continue }
+            let list = ""
+            let scope = c.scope_opened(f)
+            for i in l.first[scope.to_u64()]..l.last[scope.to_u64()] {
+                let r = c.ref_at(i)
+                if r.flags & TYPE_REF != 0 || !l.passes(c, r, scope) || l.is_steady(c, r, around) { continue }
+                list.push("${if list == "" { "" } else { ", " }}'${show(c.name(r.ident))}'")
+            }
+            if list != "" { out.node(c.n(f), "Function declared in a loop contains unsafe references to variable(s) $list.") }
+        }
+    }
+}
+
+priv fn TsLoops.index_refs(mut l: TsLoops, c: Cx) {
+    let n = c.s.scopes.len()
+    l.first = Vec.filled<u32>(n, NO)
+    l.last = Vec.filled<u32>(n, 0)
+    l.until = Vec.filled<u32>(n, 0)
+    for i in 0..c.s.refs.len().to_u32() {
+        let r = c.ref_at(i)
+        let s = r.scope.to_u64()
+        if l.first[s] == NO { l.first[s] = i }
+        l.last[s] = i + 1
+        if r.var != NO || r.flags & WRITE == 0 { continue }
+        let sym = c.s.sym_of[r.ident.to_u64()]
+        let at = if vars_scope(c, r.scope) != 0 { NO } else { c.n(r.ident).start + 1 }
+        l.global_writes.insert(sym, std.num.max<u32>(at, l.global_writes.lookup(sym) ?? 0))
+    }
+    let i = n
+    while i > 0 {
+        i -= 1
+        if l.until[i] < i.to_u32() { l.until[i] = i.to_u32() }
+        if l.first[i] == NO { l.first[i] = l.last[i] }
+        if i == 0 { break }
+        let up = c.s.scopes[i].up.to_u64()
+        if l.until[up] < l.until[i] { l.until[up] = l.until[i] }
+        if l.last[i] == 0 { continue }
+        if l.first[i] < l.first[up] { l.first[up] = l.first[i] }
+        if l.last[i] > l.last[up] { l.last[up] = l.last[i] }
+    }
+}
+
+/// Whether a reference from inside a scope means something known outside it.
+priv fn TsLoops.passes(l: TsLoops, c: Cx, r: Ref, scope: u32) -> bool {
+    let end = l.until[scope.to_u64()]
+    if r.scope < scope || r.scope > end { return false }
+    if r.var == NO { return c.global(c.name(r.ident)) != 0 }
+    let home = c.var(r.var).scope
+    home < scope || home > end
+}
+
+/// The loop a function runs anew with each turn of, or 0.
+priv fn TsLoops.loop_of(mut l: TsLoops, c: Cx, f: u32) -> u32 {
+    if l.loops.lookup(f) is .Some(x) { return x }
+    let found = l.loop_around(c, f)
+    l.loops.insert(f, found)
+    found
+}
+
+priv fn TsLoops.loop_around(mut l: TsLoops, c: Cx, n: u32) -> u32 {
+    let at = n
+    loop {
+        let up = c.up(at)
+        if up == 0 { return 0 }
+        let p = c.n(up)
+        match p.kind {
+            .WhileStatement | .DoWhileStatement => return up,
+            .ForStatement => if p.a != at { return up },
+            .ForInStatement | .ForOfStatement => if p.b != at { return up },
+            .FunctionDeclaration | .FunctionExpression | .ArrowFunctionExpression => return if l.loop_of(c, up) != 0 && l.is_called(c, up) { l.loop_of(c, up) } else { 0 },
+            _ => {},
+        }
+        at = up
+    }
+}
+
+/// Whether a function in a loop is only called where it's written.
+priv fn TsLoops.is_called(mut l: TsLoops, c: Cx, f: u32) -> bool {
+    if l.called.lookup(f) is .Some(x) { return x }
+    let x = c.n(f)
+    let called = x.flags & (ASYNC | GENERATOR) == 0 && c.kind(x.parent) == .CallExpression && c.n(x.parent).a == f
+    if called && x.a != 0 {
+        if l.until.len() == 0 { l.index_refs(c) }
+        let scope = c.scope_opened(f)
+        let sym = c.s.sym_of[x.a.to_u64()]
+        let end = l.until[scope.to_u64()]
+        for i in l.first[scope.to_u64()]..l.last[scope.to_u64()] {
+            let r = c.ref_at(i)
+            if c.s.sym_of[r.ident.to_u64()] != sym || r.scope < scope || r.scope > end { continue }
+            let home = if r.var == NO { 0 } else { c.var(r.var).scope }
+            if home < scope || home > end { called = false }
+        }
+    }
+    l.called.insert(f, called)
+    called
+}
+
+/// Whether a variable can't change between the turns of a loop.
+priv fn TsLoops.is_steady(mut l: TsLoops, c: Cx, r: Ref, around: u32) -> bool {
+    let decl: u32 = 0
+    if r.var != NO && c.var(r.var).defs > 0 {
+        let d = c.def(c.defs(r.var)[0])
+        if d.kind == .Variable { decl = c.up(d.node) }
+    }
+    let x = c.n(decl)
+    if decl != 0 && x.flags & (CONST | USING) != 0 { return true }
+    let is_let = decl != 0 && x.flags & LET != 0
+    if is_let && x.start > c.n(around).start && x.end < c.n(around).end { return true }
+    let last = if r.var == NO { l.global_writes.lookup(c.s.sym_of[r.ident.to_u64()]) ?? 0 } else { l.last_write(c, r.var) }
+    if last == 0 || last == NO { return last == 0 }
+    // The outermost loop that starts after the declaration; writes before it are done with.
+    let top = around
+    let at = around
+    while at != 0 && c.n(at).start >= if is_let { x.end } else { 0 } {
+        top = at
+        at = l.loop_around(c, at)
+    }
+    last <= c.n(top).start
+}
+
+/// Where the last write to a variable starts, plus one; 0 for none and `NO` when another function writes to it.
+priv fn TsLoops.last_write(mut l: TsLoops, c: Cx, v: u32) -> u32 {
+    if l.writes.lookup(v) is .Some(x) { return x }
+    let home = vars_scope(c, c.var(v).scope)
+    let last: u32 = 0
+    for i in c.refs(v) {
+        let w = c.ref_at(i)
+        if w.flags & WRITE == 0 { continue }
+        if vars_scope(c, w.scope) != home {
+            last = NO
+            break
+        }
+        last = std.num.max<u32>(last, c.n(w.ident).start + 1)
+    }
+    l.writes.insert(v, last)
+    last
+}
+
+// Expressions and values
+
+pub fn typescript_no_array_constructor(c: Cx, o: Opts, mut out: Out) {
+    for k in [K.CallExpression, K.NewExpression] {
+        for i in c.all(k) {
+            let x = c.n(i)
+            if c.len(x.b) == 1 || x.c != 0 || !c.is_id(x.a, "Array") { continue }
+            out.node(x, "The array literal notation [] is preferable.")
+            let last = c.last(i)
+            let open = c.after(x.a)
+            while open < last && c.tok(open).kind != .LParen { open += 1 }
+            let inside = if open < last && c.tok(last).kind == .RParen { show(c.src(c.tok(open).end, c.tok(last).start)) } else { "" }
+            out.fix(x.start, x.end, "[$inside]")
+        }
+    }
+}
+
+/// typescript-eslint's parser takes the strings a static block opens with for directives.
+pub fn typescript_no_unused_expressions(c: Cx, o: Opts, mut out: Out) {
+    let directives: Set<u32> = []
+    if c.opts.ts {
+        for b in c.all(.StaticBlock) {
+            for s in c.list(c.n(b).a) {
+                if c.kind(s) != .ExpressionStatement || c.kind(c.n(s).a) != .StringLit || c.tok(c.first(s)).kind == .LParen { break }
+                directives.insert(s)
+            }
+        }
+    }
+    unused_expressions(c, o, directives, mut out)
+}
+
+pub fn typescript_no_magic_numbers(c: Cx, o: Opts, mut out: Out) { magic_numbers(c, o, true, mut out) }
+
+/// Whether options allow a number where only TypeScript has one; none for a number anywhere else.
+priv fn ts_magic(c: Cx, n: u32, r: MagicRule) -> Option<bool> {
+    let sign = c.n(c.up(n))
+    let signed = sign.kind == .UnaryExpression && (sign.op == .Minus || sign.op == .Plus)
+    let up = if signed { sign.parent } else { c.up(n) }
+    let y = c.n(up)
+    if y.kind == .TSEnumMember { return .Some(r.enums) }
+    if y.kind == .TSLiteralType {
+        let at = y.parent
+        if c.kind(at) == .TSTypeAliasDeclaration || c.kind(at) == .TSUnionType && c.kind(c.up(at)) == .TSTypeAliasDeclaration { return .Some(r.types) }
+        while c.kind(at) is .TSUnionType | .TSIntersectionType { at = c.up(at) }
+        if c.kind(at) == .TSIndexedAccessType { return .Some(r.type_indexes) }
+    }
+    if y.kind == .PropertyDefinition && y.flags & (READONLY | ABSTRACT) == READONLY { return .Some(r.readonly) }
+    .None
+}
+
+// Declarations
+
+pub fn typescript_init_declarations(c: Cx, o: Opts, mut out: Out) { inits(c, o, true, mut out) }
+
+priv fn ts_in_declared_module(c: Cx, n: u32) -> bool {
+    if c.all(.TSModuleDeclaration).len() == 0 { return false }
+    let at = c.up(n)
+    while at != 0 {
+        if c.kind(at) == .TSModuleDeclaration && c.n(at).flags & DECLARE != 0 { return true }
+        at = c.up(at)
+    }
+    false
+}
+
+/// Where a name ends, without the type an annotated one spans; one with escapes ends as if it had none.
+priv fn ts_name_end(c: Cx, id: u32) -> u32 {
+    let x = c.n(id)
+    let raw = c.t.name_raw(id).len()
+    if x.kind == .StringLit { return x.end }
+    x.start + (if x.flags & ESCAPED != 0 { std.num.min<u64>(utf16_len(c.name(id)).to_u64(), raw) } else { raw }).to_u32()
+}
+
+pub fn typescript_no_redeclare(c: Cx, o: Opts, mut out: Out) {
+    let builtins = o.flag("builtinGlobals", true)
+    let merges = o.flag("ignoreDeclarationMerge", true)
+    let inline = vars_inline_globals(c)
+    let by_comment: Map<Vec<u8>, bool> = []
+    for g in inline { by_comment.insert(g.name.clone(), true) }
+    for v in 0..c.s.vars.len().to_u32() {
+        let x = c.var(v)
+        if x.defs == 0 || x.defs < 2 && x.scope != 0 { continue }
+        let s = c.s.scopes[x.scope.to_u64()]
+        if !(s.kind is .Global | .Module | .Function | .Block | .For | .Switch) || c.kind(s.node) is .TSDeclareFunction | .TSEmptyBodyFunctionExpression { continue }
+        let name = c.var_name(v)
+        if x.scope == 0 && inline.len() > 0 && (by_comment.lookup(to_vec(name)) ?? false) { continue }
+        ts_redeclared(c, name, v, builtins && x.scope == 0 && (c.global(name) != 0 || c.opts.ts && is_ts_lib_name(name)), [], merges, mut out)
+    }
+    for g in inline {
+        ts_redeclared(c, g.name, c.var_in(0, c.sym(g.name)), builtins && g.was != 0, g.comments, merges, mut out)
+    }
+}
+
+/// What declares a name first decides the wording for the others.
+@derive(Copy, Eq)
+priv enum DeclaredBy { Nothing, Builtin, Comment, Syntax }
+
+priv fn ts_redeclared(c: Cx, name: [u8], v: u32, builtin: bool, comments: [u32], merges: bool, mut out: Out) {
+    let first = if builtin { DeclaredBy.Builtin } else { DeclaredBy.Nothing }
+    for i in comments {
+        if first == .Nothing {
+            first = .Comment
+            continue
+        }
+        let (start, end) = vars_in_comment(c, i, name)
+        out.span(start, end, redeclared_msg(name, first == .Builtin, false))
+    }
+    if v == NO { return }
+    let only = if merges { ts_merged_as(c, v) } else { K.None }
+    // `Program` stands for a legal merge.
+    if only == .Program { return }
+    for i in c.defs(v) {
+        let id = c.def(i).name
+        let kind = c.kind(c.up(id))
+        if kind == .TSDeclareFunction || only != .None && kind != only { continue }
+        if first == .Nothing { first = .Syntax } else { out.node(c.n(id), redeclared_msg(name, first == .Builtin, first != .Syntax)) }
+    }
+}
+
+/// How TypeScript merges a name's declarations: `Program` when all is well, the kind there is too much of when it isn't,
+/// or `None` when they don't merge.
+priv fn ts_merged_as(c: Cx, v: u32) -> K {
+    let (all, classes, interfaces, modules, functions, enums): (u32, u32, u32, u32, u32, u32) = (0, 0, 0, 0, 0, 0)
+    for i in c.defs(v) {
+        let k = c.kind(c.up(c.def(i).name))
+        if k == .TSDeclareFunction { continue }
+        all += 1
+        match k {
+            .ClassDeclaration => { classes += 1 },
+            .TSInterfaceDeclaration => { interfaces += 1 },
+            .TSModuleDeclaration => { modules += 1 },
+            .FunctionDeclaration => { functions += 1 },
+            .TSEnumDeclaration => { enums += 1 },
+            _ => (),
+        }
+    }
+    if all < 2 { return .None }
+    if classes + interfaces + modules == all { return if classes < 2 { .Program } else { .ClassDeclaration } }
+    if functions + modules == all { return if functions < 2 { .Program } else { .FunctionDeclaration } }
+    if enums + modules == all { return if enums < 2 { .Program } else { .TSEnumDeclaration } }
+    .None
+}
+
+pub fn typescript_no_restricted_imports(c: Cx, o: Opts, mut out: Out) { restricted_imports(c, o, true, mut out) }

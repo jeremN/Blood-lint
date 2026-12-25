@@ -373,7 +373,10 @@ priv fn ban_listed(names: [str]) -> str {
 
 priv fn ban_verb(names: [str]) -> str { if names.len() == 1 { "is" } else { "are" } }
 
-pub fn no_restricted_imports(c: Cx, o: Opts, mut out: Out) {
+pub fn no_restricted_imports(c: Cx, o: Opts, mut out: Out) { restricted_imports(c, o, false, mut out) }
+
+/// With `ts`, one entry that allows type imports from a module is enough for all, and `import x = require("y")` brings a default.
+priv fn restricted_imports(c: Cx, o: Opts, ts: bool, mut out: Out) {
     let any = false
     for k in [K.ImportDeclaration, K.ExportNamedDeclaration, K.ExportAllDeclaration, K.TSImportEqualsDeclaration] { if c.all(k).len() > 0 { any = true } }
     if !any { return }
@@ -386,7 +389,7 @@ pub fn no_restricted_imports(c: Cx, o: Opts, mut out: Out) {
             let name = match x.kind { .ImportDefaultSpecifier => to_vec("default"), .ImportNamespaceSpecifier => to_vec("*"), _ => module_name(c, x.a) }
             names.push(BroughtName { name: move name, start: x.start, end: x.end, is_type: x.flags & TYPE_ONLY != 0 })
         }
-        ban_check(c, bans, i, trim(c.str_value(c.n(i).b)), names, mut out)
+        ban_check(c, bans, i, trim(c.str_value(c.n(i).b)), names, ts, mut out)
     }
     for i in c.all(.ExportNamedDeclaration) {
         if c.n(i).c == 0 { continue }
@@ -395,24 +398,28 @@ pub fn no_restricted_imports(c: Cx, o: Opts, mut out: Out) {
             let x = c.n(s)
             names.push(BroughtName { name: module_name(c, x.a), start: x.start, end: x.end, is_type: x.flags & TYPE_ONLY != 0 })
         }
-        ban_check(c, bans, i, trim(c.str_value(c.n(i).c)), names, mut out)
+        ban_check(c, bans, i, trim(c.str_value(c.n(i).c)), names, ts, mut out)
     }
     for i in c.all(.ExportAllDeclaration) {
         let star = c.tok(c.first(i) + 1)
-        ban_check(c, bans, i, trim(c.str_value(c.n(i).b)), [BroughtName { name: to_vec("*"), start: star.start, end: star.end, is_type: false }], mut out)
+        ban_check(c, bans, i, trim(c.str_value(c.n(i).b)), [BroughtName { name: to_vec("*"), start: star.start, end: star.end, is_type: false }], false, mut out)
     }
     for i in c.all(.TSImportEqualsDeclaration) {
         let from = c.n(c.n(i).b)
-        if from.kind == .TSExternalModuleReference && c.kind(from.a) == .StringLit { ban_check(c, bans, i, c.str_value(from.a), [], mut out) }
+        if from.kind != .TSExternalModuleReference || c.kind(from.a) != .StringLit { continue }
+        let id = c.n(c.n(i).a)
+        if ts { ban_check(c, bans, i, trim(c.str_value(from.a)), [BroughtName { name: to_vec("default"), start: id.start, end: id.end, is_type: false }], true, mut out) }
+        else { ban_check(c, bans, i, c.str_value(from.a), [], false, mut out) }
     }
 }
 
-priv fn ban_check(c: Cx, bans: [ImportBan], n: u32, source: [u8], names: [BroughtName], mut out: Out) {
+priv fn ban_check(c: Cx, bans: [ImportBan], n: u32, source: [u8], names: [BroughtName], any_allows: bool, mut out: Out) {
     let types_only = c.n(n).flags & TYPE_ONLY != 0
     if !types_only && names.len() > 0 {
         types_only = true
         for x in names { if !x.is_type { types_only = false } }
     }
+    if types_only && any_allows { for b in bans { if b.types_ok && b.covers(source) { return } } }
     for b in bans { if !(b.types_ok && types_only) && b.covers(source) { b.report(c, n, show(source), names, mut out) } }
 }
 

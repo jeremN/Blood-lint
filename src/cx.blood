@@ -84,6 +84,8 @@ pub struct Lang {
     pub used: Map<Vec<u8>, bool> = []
     /// A Svelte component: `$name` reads a store or is a rune.
     pub svelte: bool = false
+    /// Configured as for oxlint, which leaves the names of types to TypeScript.
+    pub oxlint: bool = false
     /// Plugin settings from the configuration.
     pub settings: std.json.Value = std.json.Value.Null
     /// The file's path, relative to the configuration's directory.
@@ -104,6 +106,7 @@ pub struct Cx {
     /// The names `global` comments declare, and those `exported` comments mark as used.
     pub envs: u64
     pub svelte: bool
+    pub oxlint: bool
     pub settings: std.json.Value
     pub path: str
     pub first: bool
@@ -225,7 +228,7 @@ pub fn Cx.new(move t: Ast, move s: Scopes, lang: Lang) -> Cx {
     let units = if t.src.len() > lines.len() * 256 { Units.new(t.src) } else { Units.few() }
     let c = Cx {
         t: move t, s: move s, ecma: lang.ecma, opts, dts: lang.dts, globals: move globals,
-        envs: lang.envs, svelte: lang.svelte, settings: lang.settings.clone(), path: lang.path.clone(), first: lang.first, inline_globals: move inline_globals, bad_globals: move bad_globals,
+        envs: lang.envs, svelte: lang.svelte, oxlint: lang.oxlint, settings: lang.settings.clone(), path: lang.path.clone(), first: lang.first, inline_globals: move inline_globals, bad_globals: move bad_globals,
         exported: move exported, used: lang.used.clone(), lines: move lines, units: move units, by_kind: move by_kind,
         kind_at: move kind_at, inner_scope: move inner_scope, ref_head: move ref_head, next_ref: move next_ref,
         def_head: move def_head, next_def: move next_def, jest: Jest {},

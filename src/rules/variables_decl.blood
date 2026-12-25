@@ -80,8 +80,13 @@ pub fn no_undef_init(c: Cx, o: Opts, mut out: Out) {
     }
 }
 
-pub fn init_declarations(c: Cx, o: Opts, mut out: Out) {
+pub fn init_declarations(c: Cx, o: Opts, mut out: Out) { inits(c, o, false, mut out) }
+
+/// With `ts`, all in a `declare` block may lack a value, nothing there may have one, and a type isn't part of what's reported for lacking one.
+priv fn inits(c: Cx, o: Opts, ts: bool, mut out: Out) {
     let always = o.mode(0, "always") == "always"
+    // typescript-eslint forgets to tell the rule its default, which makes it do nothing; oxlint doesn't.
+    if ts && !c.oxlint && o.mode(0, "") == "" { return }
     let skip_loops = o.flag("ignoreForLoopInit", false)
     for i in c.all(.VariableDeclarator) {
         let x = c.n(i)
@@ -92,8 +97,8 @@ pub fn init_declarations(c: Cx, o: Opts, mut out: Out) {
         let set = if in_for { up.a == x.parent } else { x.b != 0 }
         if set == always || decl.flags & DECLARE != 0 { continue }
         if !always && (decl.flags & (CONST | USING) != 0 || skip_loops && in_for) { continue }
-        if vars_in_declared_module(c, x.start) { continue }
-        out.node(x, "Variable '${show(c.name(x.a))}' should ${if always { "" } else { "not " }}be initialized on declaration.")
+        if if ts { always && ts_in_declared_module(c, i) } else { vars_in_declared_module(c, x.start) } { continue }
+        out.span(x.start, if ts && x.b == 0 { ts_name_end(c, x.a) } else { x.end }, "Variable '${show(c.name(x.a))}' should ${if always { "" } else { "not " }}be initialized on declaration.")
     }
 }
 
