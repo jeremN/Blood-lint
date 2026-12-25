@@ -35,6 +35,21 @@ pub fn Out.fix(mut o: Out, start: u32, end: u32, text: str) {
     o.list[last].fix = .Some(Fix { start, end, text: text.clone() })
 }
 
+/// Gives the latest report a fix made of several edits, joined into one the way ESLint joins them.
+pub fn Out.fixes(mut o: Out, c: Cx, move parts: Vec<Fix>) {
+    if parts.len() == 0 { return }
+    parts.sort_by { a, b => a.start.cmp(b.start).then(a.end.cmp(b.end)) }
+    let text = std.bytes.Bytes.with_capacity(64)
+    let start = parts[0].start
+    let at = start
+    for p in parts {
+        text.push_bytes(c.src(at, p.start))
+        text.push_str(p.text)
+        at = p.end
+    }
+    o.fix(start, at, show(text.view_of()))
+}
+
 /// The files' language settings that change what rules report.
 pub struct Lang {
     /// The ECMAScript edition's year; 3 and 5 stay as they are.
@@ -42,6 +57,14 @@ pub struct Lang {
     pub opts: Options
     /// Configured globals: 0 off, 1 readonly, 2 writable.
     pub globals: Map<Vec<u8>, u8> = []
+    /// Environments whose globals exist, as bits over `ENVS`.
+    pub envs: u64 = 0
+    /// Names something outside the script uses, such as a component's template.
+    pub used: Vec<Vec<u8>> = []
+    /// A Svelte component: `$name` reads a store or is a rune.
+    pub svelte: bool = false
+    /// Plugin settings from the configuration.
+    pub settings: std.json.Value = std.json.Value.Null
 }
 
 pub struct Cx {
@@ -51,6 +74,9 @@ pub struct Cx {
     pub opts: Options
     pub globals: Map<Vec<u8>, u8>
     /// The names `global` comments declare, and those `exported` comments mark as used.
+    pub envs: u64
+    pub svelte: bool
+    pub settings: std.json.Value
     pub inline_globals: Vec<InlineGlobal>
     pub exported: Vec<Vec<u8>>
     /// Where each line starts.
@@ -162,12 +188,13 @@ pub fn Cx.new(move t: Ast, move s: Scopes, lang: Lang) -> Cx {
     let opts = lang.opts
     let globals = lang.globals.clone()
     let inline_globals: Vec<InlineGlobal> = []
-    let exported: Vec<Vec<u8>> = []
+    let exported = lang.used.clone()
     read_directives(t, mut inline_globals, mut exported)
     for g in inline_globals { globals.insert(g.name.clone(), g.mode) }
     let lines = line_starts(t.src)
     Cx {
-        t: move t, s: move s, ecma: lang.ecma, opts, globals: move globals, inline_globals: move inline_globals,
+        t: move t, s: move s, ecma: lang.ecma, opts, globals: move globals,
+        envs: lang.envs, svelte: lang.svelte, settings: lang.settings.clone(), inline_globals: move inline_globals,
         exported: move exported, lines: move lines, by_kind: move by_kind,
         kind_at: move kind_at, inner_scope: move inner_scope, ref_head: move ref_head, next_ref: move next_ref,
         def_head: move def_head, next_def: move next_def,
@@ -473,7 +500,22 @@ pub fn Cx.var_in(c: Cx, scope: u32, sym: u32) -> u32 { c.s.index.lookup(scope.to
 pub fn Cx.global(c: Cx, name: [u8]) -> u8 {
     if (try c.globals.index_of_slice(name)).ok() is .Some(i) { return c.globals.lookup(to_vec(name)) ?? 0 }
     let since = builtin_since(name)
-    if since != 0 && since <= c.ecma { 1 } else { 0 }
+    if since != 0 && since <= c.ecma { return 1 }
+    if c.svelte && name.len() > 1 && name[0] == '$' { return 1 }
+    if c.envs == 0 { 0 } else { env_global(name, c.envs) }
+}
+
+/// Whether one of the environments has a global: 0 no, 1 readonly, 2 writable.
+priv fn env_global(name: [u8], envs: u64) -> u8 {
+    let lo: u64 = 0
+    let hi = ENV_NAMES.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let at: [u8] = ENV_NAMES[mid]
+        if at.cmp(name) is .Less { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == ENV_NAMES.len() || !same(ENV_NAMES[lo], name) || ENV_MASKS[lo] & envs == 0 { return 0 }
+    if ENV_WRITABLE[lo] & envs != 0 { 2 } else { 1 }
 }
 
 /// The first reference an identifier makes, or `NO`.

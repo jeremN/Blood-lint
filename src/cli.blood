@@ -1,0 +1,417 @@
+/// The command line: finds the configuration and the files, lints them in parallel and prints the report.
+namespace bloodlint
+
+pub const VERSION: str = "0.1.0"
+
+const HELP: str = r"usage: bloodlint [options] [path ...]
+
+Lints JavaScript and TypeScript, and the scripts in .svelte, .vue and .astro files. Without a path, the current directory.
+
+Configuration
+  -c, --config FILE      use this file; otherwise the nearest .bloodlintrc.json, .oxlintrc.json or .eslintrc.json
+      --no-config        don't look for a configuration file
+      --env NAME         define an environment's globals (browser, node, vitest, ...); can be repeated
+      --ignore-pattern P leave out what the pattern matches; can be repeated
+      --no-ignore        lint ignored files too
+  -A, --allow NAME       turn off a rule or category
+  -W, --warn NAME        report a rule or category as warnings
+  -D, --deny NAME        report a rule or category as errors
+                         categories: correctness suspicious pedantic perf style restriction nursery all
+
+Fixing
+      --fix              fix what can be fixed, in place
+      --fix-dry-run      as --fix, but don't write the files
+
+Output
+  -f, --format NAME      stylish (default), json, unix, github, checkstyle or junit
+      --quiet            report errors only
+      --max-warnings N   exit with 1 when there are more than N warnings
+      --deny-warnings    exit with 1 when there are any warnings
+      --report-unused-disable-directives
+                         warn about disable comments that hide nothing
+      --color, --no-color
+      --rules            list the rules
+      --stdin-filename F lint standard input as if it were this file
+  -h, --help
+  -V, --version
+
+Exit codes: 0 clean, 1 problems, 2 wrong usage or configuration.
+"
+
+/// Something that stops the run: a bad option or configuration.
+pub struct Stop { pub msg: str }
+
+struct Args {
+    paths: Vec<str> = []
+    config: str = ""
+    flat: bool = false
+    no_config: bool = false
+    envs: Vec<str> = []
+    ignores: Vec<str> = []
+    no_ignore: bool = false
+    /// `(level, rule or category)`, in order.
+    levels: Vec<(u8, str)> = []
+    fix: bool = false
+    dry: bool = false
+    format: str = "stylish"
+    quiet: bool = false
+    max_warnings: Option<u64> = .None
+    unused: bool = false
+    color: str = "auto"
+    list: bool = false
+    stdin: str = ""
+}
+
+priv fn parse_args(words: Vec<str>) -> Args fails { Stop } {
+    let a = Args {}
+    let i: u64 = 0
+    let only_paths = false
+    while i < words.len() {
+        let word = words[i].clone()
+        i += 1
+        if only_paths || !word.starts_with("-") || word == "-" {
+            a.paths.push(word)
+            continue
+        }
+        if word == "--" {
+            only_paths = true
+            continue
+        }
+        // `--name=value` and `-Dvalue`.
+        let given: Option<str> = .None
+        if word.starts_with("--") {
+            if (try word.find("=")).ok() is .Some(at) {
+                given = .Some(word[at + 1..].clone())
+                word = word[..at].clone()
+            }
+        } else if word.len() > 2 {
+            given = .Some(word[2..].clone())
+            word = word[..2].clone()
+        }
+        let takes = match word {
+            "-c" | "--config" | "--flat-config" | "--env" | "--ignore-pattern" | "-A" | "--allow" | "-W" | "--warn" | "-D" | "--deny" | "-f" | "--format" | "--max-warnings" | "--stdin-filename" => true,
+            _ => false,
+        }
+        if !takes && given is .Some(_) { fail Stop { msg: "$word doesn't take a value" } }
+        if takes && given is .None {
+            if i >= words.len() { fail Stop { msg: "$word needs a value" } }
+            given = .Some(words[i].clone())
+            i += 1
+        }
+        let value = given ?? ""
+        match word {
+            "-c" | "--config" => { a.config = value },
+            "--flat-config" => {
+                a.config = value
+                a.flat = true
+            },
+            "--no-config" => { a.no_config = true },
+            "--env" => a.envs.push(value),
+            "--ignore-pattern" => a.ignores.push(value),
+            "--no-ignore" => { a.no_ignore = true },
+            "-A" | "--allow" => a.levels.push((OFF, value)),
+            "-W" | "--warn" => a.levels.push((WARN, value)),
+            "-D" | "--deny" => a.levels.push((ERROR, value)),
+            "--fix" => { a.fix = true },
+            "--fix-dry-run" => {
+                a.fix = true
+                a.dry = true
+            },
+            "-f" | "--format" => {
+                if value != "default" { a.format = value }
+                let known = false
+                for f in FORMATS { if f == a.format { known = true } }
+                if !known { fail Stop { msg: "unknown format '${a.format}'" } }
+            },
+            "--quiet" => { a.quiet = true },
+            "--max-warnings" => {
+                let n = std.json.Value.parse_bytes(value) ?? std.json.Value.Null
+                if n.as_u64() is .Some(x) { a.max_warnings = .Some(x) } else { fail Stop { msg: "--max-warnings needs a number" } }
+            },
+            "--deny-warnings" => { a.max_warnings = .Some(0) },
+            "--report-unused-disable-directives" => { a.unused = true },
+            "--color" => { a.color = "always" },
+            "--no-color" => { a.color = "never" },
+            "--rules" => { a.list = true },
+            "--stdin-filename" => { a.stdin = value },
+            _ => fail Stop { msg: "unknown option '$word'; see --help" },
+        }
+    }
+    a
+}
+
+priv fn read_json(path: str) -> std.json.Value needs { std.sys.Fs } fails { Stop } {
+    let text = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => fail Stop { msg: "can't read $path" } }
+    try { std.json.Value.parse_bytes(plain_json(text))? } catch { _ => fail Stop { msg: "$path isn't valid JSON" } }
+}
+
+priv fn dir_of(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == '/' { return if i == 0 { "/" } else { path[..i].clone() } }
+    }
+    "."
+}
+
+const CONFIGS: [str; 4] = [".bloodlintrc.json", ".oxlintrc.json", ".oxlintrc.jsonc", ".eslintrc.json"]
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.stat(path)?.kind is .File } catch { std.sys.IoError { .. } => false } }
+
+/// The nearest configuration file, looking up from the working directory.
+priv fn find_config(cwd: str) -> str needs { std.sys.Fs } {
+    let dir = cwd.clone()
+    loop {
+        for name in CONFIGS {
+            let path = if dir == "/" { "/$name" } else { "$dir/$name" }
+            if exists(path) { return path }
+        }
+        if dir == "/" || dir == "." { return "" }
+        dir = dir_of(dir)
+    }
+}
+
+/// Adds a configuration file after the ones it extends.
+priv fn load(mut cfg: Config, path: str, l: Linter, depth: u64) needs { std.sys.Fs } fails { Stop } {
+    if depth > 16 { fail Stop { msg: "$path extends itself" } }
+    let v = read_json(path)?
+    let eslintrc = (std.path.file_name(path) ?? "") == ".eslintrc.json"
+    if v.get_view("extends") is .Some(x) {
+        let names: Vec<str> = if x.as_str() is .Some(s) { [s] } else { strings(x) }
+        for n in names {
+            if n.starts_with("eslint:") { continue }
+            if !(n.starts_with(".") || n.starts_with("/")) {
+                fail Stop { msg: "$path extends the package '$n': run bloodlint through Node (`npx bloodlint`), which resolves packages" }
+            }
+            load(mut cfg, if n.starts_with("/") { n.clone() } else { "${dir_of(path)}/$n" }, l, depth + 1)?
+        }
+    }
+    cfg.add_rc(v, l.index, eslintrc)
+}
+
+/// One file to lint, the path its configuration sees, and its ruleset's index.
+struct Job { path: str, set: u64 }
+
+pub fn cli(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
+    for w in words {
+        if w == "--" { break }
+        if w == "-h" || w == "--help" {
+            std.sys.Stdio.write_out(HELP)?
+            return 0
+        }
+        if w == "-V" || w == "--version" {
+            std.sys.Stdio.write_out("$VERSION\n")?
+            return 0
+        }
+    }
+    try { run_cli(words)? } catch {
+        Stop { msg } => {
+            std.sys.Stdio.write_err_bytes("bloodlint: $msg\n")?
+            2
+        },
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
+    }
+}
+
+priv fn run_cli(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { Stop, std.sys.IoError } {
+    let a = parse_args(words)?
+    let l = Linter.new()
+    if a.list { return list_rules(l)? }
+    let cwd = std.sys.cwd()?
+    let cfg = Config { flat: a.flat }
+    let base = cwd.clone()
+    let path = if a.config != "" { a.config.clone() } else if a.no_config { "" } else { find_config(cwd) }
+    if path == "" { cfg.add_rc(std.json.Value.Null, l.index, false) } else if a.flat {
+        // The launcher's file: `{"base": DIR, "entries": [..]}`.
+        let v = read_json(path)?
+        if v.get_view("base") is .Some(b) { base = b.as_str() ?? base }
+        if v.get_view("entries") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(x) { cfg.add(x, l.index, false) } } }
+    } else {
+        base = dir_of(full_path(cwd, path))
+        load(mut cfg, full_path(cwd, path), l, 0)?
+    }
+    let last = Entry {}
+    for e in a.envs {
+        let found = false
+        for j in 0..ENVS.len() {
+            if ENVS[j] == e {
+                last.env |= 1 << j
+                found = true
+            }
+        }
+        if !found && !e.starts_with("es") { fail Stop { msg: "unknown environment '$e'" } }
+    }
+    let every: Vec<str> = []
+    for r in RULES { every.push(plugin_of(r.name)) }
+    for x in a.levels {
+        let is_category = x.1 == "all"
+        for c in CATEGORIES { if c == x.1 { is_category = true } }
+        if is_category {
+            let plugins: Vec<str> = []
+            for p in every { if !has(plugins, p) { plugins.push(p.clone()) } }
+            last.set_category(x.1, plugins, x.0)
+        } else if l.index.lookup(canonical(x.1)) is .Some(r) {
+            last.rules.push(Setting { rule: r, level: x.0, opts: .None })
+        } else { fail Stop { msg: "unknown rule or category '${x.1}'" } }
+    }
+    if a.unused { last.report_unused = .Some(WARN) }
+    cfg.entries.push(move last)
+    for p in a.ignores { cfg.ignores.push(parse_glob(p, true)) }
+    if cfg.unknown.len() > 0 {
+        let names: Vec<str> = []
+        for n in cfg.unknown { if !has(names, n) { names.push(n.clone()) } }
+        std.sys.Stdio.write_err_bytes("bloodlint: not checked, no such rule here: ${std.text.join(names, ", ")}\n")?
+    }
+
+    let sets: Vec<Ruleset> = []
+    let seen: Map<Vec<u8>, u64> = []
+    if a.stdin != "" {
+        let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+        let set = cfg.set_for(rel_path(base, cwd, a.stdin), l, true, mut sets, mut seen) ?? 0
+        let src = to_vec(input.view_of())
+        let messages: Vec<Message> = []
+        if a.fix {
+            let (text, left) = l.fix(move src, a.stdin, sets[set])
+            messages = move left
+            std.sys.Stdio.write_out(text)?
+        } else { messages = l.lint(src, a.stdin, sets[set]) }
+        return report(a, l, [Checked { path: a.stdin.clone(), messages: move messages, fixed: false, failed: "" }], cwd)?
+    }
+    let jobs: Vec<Job> = []
+    let failed: Vec<Checked> = []
+    let roots: Vec<str> = []
+    let paths = a.paths.clone()
+    if paths.len() == 0 { paths.push(".") }
+    for p in paths {
+        let root = p.clone()
+        while root.len() > 1 && root.ends_with("/") { root = root[..root.len() - 1].clone() }
+        while root.starts_with("./") && root.len() > 2 { root = root[2..].clone() }
+        let kind = try { std.sys.Fs.stat(root)?.kind } catch { std.sys.IoError { .. } => fail Stop { msg: "no such file or directory: $p" } }
+        if kind is .Dir { roots.push(root) } else {
+            let rel = rel_path(base, cwd, root)
+            if !a.no_ignore && ignored_by(cfg.ignores, rel) { continue }
+            if cfg.set_for(rel, l, true, mut sets, mut seen) is .Some(set) { jobs.push(Job { path: root, set }) }
+        }
+    }
+    if roots.len() > 0 {
+        let o = walk.Options.new(roots)
+        o.no_ignore = a.no_ignore
+        o.gitignore = .Always
+        o.hidden = true
+        let w = walk.Walk.new(o)
+        while w.next() is .Some(e) {
+            if !(e.kind is .File) || !can_lint(e.name) { continue }
+            let path = if e.path.starts_with("./") { e.path[2..].clone() } else { e.path.clone() }
+            let rel = rel_path(base, cwd, path)
+            if has_text("/$rel", "/node_modules/") || !a.no_ignore && ignored_by(cfg.ignores, rel) { continue }
+            if cfg.set_for(rel, l, false, mut sets, mut seen) is .Some(set) { jobs.push(Job { path, set }) }
+        }
+        for e in w.all_errors() { failed.push(Checked { path: e.clone(), messages: [], fixed: false, failed: "can't read it" }) }
+    }
+    let done = std.tasks.par_map_dynamic(jobs.view_of(), 1, |j: Job| -> Checked { check_file(a, l, sets, j) })
+    for f in move failed { done.push(move f) }
+    report(a, l, done, cwd)?
+}
+
+priv fn has(names: Vec<str>, name: str) -> bool {
+    for n in names { if n == name { return true } }
+    false
+}
+
+/// A path as the configuration's patterns see it: relative to the configuration's directory.
+priv fn rel_path(base: str, cwd: str, path: str) -> str {
+    let full = full_path(cwd, path)
+    if base == "/" { return full[1..].clone() }
+    if full.starts_with(base) && full.len() > base.len() && full.byte(base.len()) == '/' { return full[base.len() + 1..].clone() }
+    std.path.relative(base, full)
+}
+
+/// The ruleset for a path, sharing it between files the same entries apply to; `.None` when nothing covers the file.
+priv fn Config.set_for(cfg: Config, rel: str, l: Linter, named: bool, mut sets: Vec<Ruleset>, mut seen: Map<Vec<u8>, u64>) -> Option<u64> {
+    let hit: Vec<bool> = []
+    let key: Vec<u8> = []
+    let covered = !cfg.flat
+    for e in cfg.entries {
+        let x = e.applies(rel)
+        hit.push(x)
+        key.push(if x { '1' } else { '0' })
+        if x && e.files.len() > 0 { covered = true }
+    }
+    if !covered {
+        match ext_of(rel) {
+            "js" | "mjs" | "cjs" => {},
+            _ => return .None,
+        }
+    }
+    if seen.lookup(key) is .Some(i) { return .Some(i) }
+    let at = sets.len()
+    sets.push(cfg.resolve(hit, RULES.len()))
+    seen.insert(move key, at)
+    .Some(at)
+}
+
+priv fn check_file(a: Args, l: Linter, sets: Vec<Ruleset>, j: Job) -> Checked needs { std.sys.Fs } {
+    let out = Checked { path: j.path.clone(), messages: [], fixed: false, failed: "" }
+    let src = try { std.sys.Fs.read(j.path)? } catch {
+        std.sys.IoError { .. } => {
+            out.failed = "can't read it"
+            return out
+        },
+    }
+    if a.fix {
+        let (text, left) = l.fix(src.clone(), j.path, sets[j.set])
+        out.messages = move left
+        if !text.eq(src) {
+            out.fixed = true
+            if !a.dry { try { std.sys.Fs.write(j.path, text)? } catch { std.sys.IoError { .. } => { out.failed = "can't write it" } } }
+        }
+        src = move text
+    } else { out.messages = l.lint(src, j.path, sets[j.set]) }
+    if a.format == "json" {
+        for m in mut out.messages {
+            if m.fix is .Some(f) { m.fix = .Some(Fix { start: utf16_len(src[..f.start.to_u64()]), end: utf16_len(src[..f.end.to_u64()]), text: f.text.clone() }) }
+        }
+    }
+    out
+}
+
+priv fn report(a: Args, l: Linter, move files: Vec<Checked>, cwd: str) -> u8 needs { std.sys.Stdio, std.sys.Env, std.os.Libc } fails { std.sys.IoError } {
+    files.sort_by { x, y => x.path.cmp(y.path) }
+    let errors: u64 = 0
+    let warnings: u64 = 0
+    let broken = false
+    let shown: Vec<Checked> = []
+    for f in move files {
+        if f.failed != "" {
+            broken = true
+            std.sys.Stdio.write_err_bytes("bloodlint: ${f.path}: ${f.failed}\n")?
+            continue
+        }
+        let t = totals(f.messages)
+        errors += t.errors
+        warnings += t.warnings
+        if a.quiet && t.warnings > 0 {
+            let left: Vec<Message> = []
+            for m in f.messages { if m.level == ERROR { left.push(m.clone()) } }
+            shown.push(Checked { path: f.path.clone(), messages: move left, fixed: f.fixed, failed: "" })
+        } else { shown.push(f.clone()) }
+    }
+    let color = if a.color == "auto" { std.sys.ColorMode.Auto.is_enabled(1) } else { a.color == "always" }
+    let out = std.bytes.Bytes.with_capacity(1 << 16)
+    write_format(a.format, shown, cwd, color, mut out)
+    if a.stdin != "" && a.fix { std.sys.Stdio.write_err_bytes(out.view_of())? } else { std.sys.Stdio.write_out(out.view_of())? }
+    let too_many = if a.max_warnings is .Some(n) { warnings > n } else { false }
+    if too_many && errors == 0 { std.sys.Stdio.write_err_bytes("bloodlint: too many warnings ($warnings)\n")? }
+    if broken { 2 } else if errors > 0 || too_many { 1 } else { 0 }
+}
+
+priv fn list_rules(l: Linter) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.with_capacity(1 << 14)
+    for r in RULES {
+        let c = category_of(r.name)
+        out.push_str("${r.name}\t${if c == 255 { "-" } else { CATEGORIES[c.to_u64()] }}${if r.recommended { "\trecommended" } else { "" }}\n")
+    }
+    out.push_str("${RULES.len()} rules\n")
+    std.sys.Stdio.write_out(out.view_of())?
+    0
+}

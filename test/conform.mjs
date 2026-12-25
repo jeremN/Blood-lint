@@ -4,8 +4,10 @@ import {spawnSync} from 'child_process'; import fs from 'fs';
 const args=process.argv.slice(3), at=args.indexOf('--show'), show=at<0?3:+args.splice(at,2)[1], only=new Set(args);
 const lines=fs.readFileSync(process.argv[2],'utf8').split('\n').filter(l=>l&&(!only.size||only.has(l.slice(9,l.indexOf('"',9)))));
 const cases=lines.map(l=>JSON.parse(l)); const t0=performance.now();
-const run=spawnSync(process.env.BLOODLINT||'dist/bloodlint',['--conform'],{input:lines.join('\n')+'\n',maxBuffer:1<<30}); const ms=performance.now()-t0;
-if(run.status!==0){console.log('bloodlint exited with',run.status??run.signal,String(run.stderr).slice(0,2000));process.exitCode=1}
+const lint=l=>spawnSync(process.env.BLOODLINT||'dist/bloodlint',['--conform'],{input:l.join('\n')+'\n',maxBuffer:1<<30,timeout:60000});
+const run=lint(lines), ms=performance.now()-t0; if(run.error&&run.error.code!=='ETIMEDOUT')throw run.error;
+if(run.status!==0){ let l=lines; while(l.length>1){const h=l.slice(0,l.length>>1); l=lint(h).status!==0?h:l.slice(l.length>>1)}
+  console.log('bloodlint crashed or hung on:\n'+l[0].slice(0,1500)+'\n'+String(lint(l).stderr).slice(0,1500)); process.exit(1)}
 const got=run.stdout.toString().split('\n'), stat={};
 const key=m=>[m[0],m[1],m[2],m[3],m[4],m[5]??'',m[6]??'',m[7]??''].join('\u0001');
 cases.forEach((c,i)=>{ const s=stat[c.rule]??={ok:0,bad:[],n:0}; if(got[i]==='null'){s.none=true;return} s.n++;

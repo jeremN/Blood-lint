@@ -1,0 +1,262 @@
+/// The report formats, laid out as ESLint and oxlint lay them out.
+namespace bloodlint
+
+/// What linting one file gave.
+pub struct Checked {
+    pub path: str
+    pub messages: Vec<Message>
+    /// The new text, when fixes changed the file.
+    pub fixed: bool
+    /// Set when the file couldn't be read or written.
+    pub failed: str
+}
+
+pub const FORMATS: [str; 6] = ["stylish", "json", "unix", "github", "checkstyle", "junit"]
+
+pub struct Totals { pub errors: u64, pub warnings: u64, pub fix_errors: u64, pub fix_warnings: u64 }
+
+pub fn totals(m: Vec<Message>) -> Totals {
+    let t = Totals { errors: 0, warnings: 0, fix_errors: 0, fix_warnings: 0 }
+    for x in m {
+        let fix: u64 = if x.fix is .Some(_) { 1 } else { 0 }
+        if x.level == ERROR {
+            t.errors += 1
+            t.fix_errors += fix
+        } else {
+            t.warnings += 1
+            t.fix_warnings += fix
+        }
+    }
+    t
+}
+
+priv fn name_of(m: Message) -> str { if m.rule == NO { "" } else { RULES[m.rule.to_u64()].name.clone() } }
+
+pub fn write_format(kind: str, files: Vec<Checked>, cwd: str, color: bool, mut out: std.bytes.Bytes) {
+    match kind {
+        "json" => write_json(files, cwd, mut out),
+        "unix" => write_unix(files, cwd, mut out),
+        "github" => write_github(files, mut out),
+        "checkstyle" => write_checkstyle(files, cwd, mut out),
+        "junit" => write_junit(files, cwd, mut out),
+        _ => write_stylish(files, cwd, color, mut out),
+    }
+}
+
+pub fn full_path(cwd: str, path: str) -> str { if path.starts_with("/") { path.clone() } else { "$cwd/$path" } }
+
+priv fn plural(n: u64, word: str) -> str { if n == 1 { "$n $word" } else { "$n ${word}s" } }
+
+priv fn paint(mut out: std.bytes.Bytes, color: bool, code: str, text: str) {
+    if color { out.push_str("\u{1B}[${code}m") }
+    out.push_str(text)
+    if color { out.push_str("\u{1B}[0m") }
+}
+
+priv fn pad(mut out: std.bytes.Bytes, n: u64) { for _i in 0..n { out.push_byte(' ') } }
+
+priv fn write_stylish(files: Vec<Checked>, cwd: str, color: bool, mut out: std.bytes.Bytes) {
+    let sum = Totals { errors: 0, warnings: 0, fix_errors: 0, fix_warnings: 0 }
+    for f in files {
+        if f.messages.len() == 0 { continue }
+        let t = totals(f.messages)
+        sum.errors += t.errors
+        sum.warnings += t.warnings
+        sum.fix_errors += t.fix_errors
+        sum.fix_warnings += t.fix_warnings
+        out.push_str("\n")
+        paint(mut out, color, "4", full_path(cwd, f.path))
+        out.push_str("\n")
+        let wide_line: u64 = 0
+        let wide_col: u64 = 0
+        let wide_msg: u64 = 0
+        let wide_level: u64 = 5
+        for m in f.messages {
+            wide_line = std.num.max<u64>(wide_line, std.text.decimal_len(m.line.to_u64()))
+            wide_col = std.num.max<u64>(wide_col, std.text.decimal_len(m.col.to_u64()))
+            wide_msg = std.num.max<u64>(wide_msg, utf16_len(shown(m.msg)).to_u64())
+            if m.level != ERROR { wide_level = 7 }
+        }
+        for m in f.messages {
+            out.push_str("  ")
+            pad(mut out, wide_line - std.text.decimal_len(m.line.to_u64()))
+            paint(mut out, color, "2", "${m.line}:${m.col}")
+            pad(mut out, wide_col - std.text.decimal_len(m.col.to_u64()) + 2)
+            if m.level == ERROR { paint(mut out, color, "31", "error") } else { paint(mut out, color, "33", "warning") }
+            pad(mut out, wide_level - (if m.level == ERROR { 5 } else { 7 }) + 2)
+            let msg = shown(m.msg)
+            out.push_str(msg)
+            let name = name_of(m)
+            if name != "" {
+                pad(mut out, wide_msg - utf16_len(msg).to_u64() + 2)
+                paint(mut out, color, "2", name)
+            }
+            out.push_str("\n")
+        }
+    }
+    let all = sum.errors + sum.warnings
+    if all == 0 { return }
+    out.push_str("\n")
+    let code = if sum.errors > 0 { "31;1" } else { "33;1" }
+    paint(mut out, color, code, "✖ ${plural(all, "problem")} (${plural(sum.errors, "error")}, ${plural(sum.warnings, "warning")})")
+    out.push_str("\n")
+    if sum.fix_errors + sum.fix_warnings > 0 {
+        paint(mut out, color, code, "  ${plural(sum.fix_errors, "error")} and ${plural(sum.fix_warnings, "warning")} potentially fixable with the `--fix` option.")
+        out.push_str("\n")
+    }
+    out.push_str("\n")
+}
+
+/// ESLint drops the full stop at the end of a message here.
+priv fn shown(msg: str) -> str {
+    let n = msg.len()
+    if n > 1 && msg.byte(n - 1) == '.' && msg.byte(n - 2) != '.' && !is_blank(msg.byte(n - 2)) { msg[..n - 1].clone() } else { msg.clone() }
+}
+
+pub fn push_json(mut out: std.bytes.Bytes, text: [u8]) {
+    out.push_byte('"')
+    for b in text {
+        if b == '"' || b == '\\' {
+            out.push_byte('\\')
+            out.push_byte(b)
+        } else if b == '\n' { out.push_str("\\n") } else if b == '\r' { out.push_str("\\r") } else if b == '\t' { out.push_str("\\t") } else if b < 32 {
+            let hex: [u8] = "0123456789abcdef"
+            out.push_str("\\u00")
+            out.push_byte(hex[(b / 16).to_u64()])
+            out.push_byte(hex[(b % 16).to_u64()])
+        } else { out.push_byte(b) }
+    }
+    out.push_byte('"')
+}
+
+priv fn write_json(files: Vec<Checked>, cwd: str, mut out: std.bytes.Bytes) {
+    out.push_byte('[')
+    let first = true
+    for f in files {
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("{\"filePath\":")
+        push_json(mut out, full_path(cwd, f.path))
+        out.push_str(",\"messages\":[")
+        let fatal: u64 = 0
+        for i in 0..f.messages.len() {
+            let m = f.messages[i]
+            if i > 0 { out.push_byte(',') }
+            out.push_str("{\"ruleId\":")
+            let name = name_of(m)
+            if name == "" { out.push_str("null") } else { push_json(mut out, name) }
+            if m.rule == NO && m.msg.starts_with("Parsing error") {
+                fatal += 1
+                out.push_str(",\"fatal\":true")
+            }
+            out.push_str(",\"severity\":${m.level},\"message\":")
+            push_json(mut out, m.msg)
+            out.push_str(",\"line\":${m.line},\"column\":${m.col}")
+            if m.end_line != 0 { out.push_str(",\"endLine\":${m.end_line},\"endColumn\":${m.end_col}") }
+            if m.fix is .Some(x) {
+                out.push_str(",\"fix\":{\"range\":[${x.start},${x.end}],\"text\":")
+                push_json(mut out, x.text)
+                out.push_str("}")
+            }
+            out.push_str("}")
+        }
+        let t = totals(f.messages)
+        out.push_str("],\"suppressedMessages\":[],\"errorCount\":${t.errors},\"fatalErrorCount\":$fatal,\"warningCount\":${t.warnings},\"fixableErrorCount\":${t.fix_errors},\"fixableWarningCount\":${t.fix_warnings},\"usedDeprecatedRules\":[]}")
+    }
+    out.push_str("]\n")
+}
+
+priv fn write_unix(files: Vec<Checked>, cwd: str, mut out: std.bytes.Bytes) {
+    let n: u64 = 0
+    for f in files {
+        for m in f.messages {
+            n += 1
+            let level = if m.level == ERROR { "Error" } else { "Warning" }
+            let name = name_of(m)
+            let tail = if name == "" { "" } else { "/$name" }
+            out.push_str("${full_path(cwd, f.path)}:${m.line}:${m.col}: ${m.msg} [$level$tail]\n")
+        }
+    }
+    if n > 0 { out.push_str("\n${plural(n, "problem")}\n") }
+}
+
+/// Escapes a workflow command's text; properties also escape `:` and `,`.
+priv fn github_text(mut out: std.bytes.Bytes, text: [u8], property: bool) {
+    for b in text {
+        if b == '%' { out.push_str("%25") } else if b == '\n' { out.push_str("%0A") } else if b == '\r' { out.push_str("%0D") } else if property && b == ':' {
+            out.push_str("%3A")
+        } else if property && b == ',' { out.push_str("%2C") } else { out.push_byte(b) }
+    }
+}
+
+priv fn write_github(files: Vec<Checked>, mut out: std.bytes.Bytes) {
+    for f in files {
+        for m in f.messages {
+            out.push_str(if m.level == ERROR { "::error file=" } else { "::warning file=" })
+            github_text(mut out, f.path, true)
+            out.push_str(",line=${m.line}")
+            if m.end_line != 0 { out.push_str(",endLine=${m.end_line}") }
+            out.push_str(",col=${m.col}")
+            if m.end_line != 0 { out.push_str(",endColumn=${m.end_col}") }
+            out.push_str(",title=")
+            let name = name_of(m)
+            github_text(mut out, if name == "" { "bloodlint" } else { name }, true)
+            out.push_str("::")
+            github_text(mut out, m.msg, false)
+            out.push_str("\n")
+        }
+    }
+}
+
+priv fn xml(mut out: std.bytes.Bytes, text: [u8]) {
+    for b in text {
+        if b == '&' { out.push_str("&amp;") } else if b == '<' { out.push_str("&lt;") } else if b == '>' { out.push_str("&gt;") } else if b == '"' {
+            out.push_str("&quot;")
+        } else if b == '\'' { out.push_str("&apos;") } else if b < 32 { out.push_str("&#${b};") } else { out.push_byte(b) }
+    }
+}
+
+priv fn write_checkstyle(files: Vec<Checked>, cwd: str, mut out: std.bytes.Bytes) {
+    out.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?><checkstyle version=\"4.3\">")
+    for f in files {
+        out.push_str("<file name=\"")
+        xml(mut out, full_path(cwd, f.path))
+        out.push_str("\">")
+        for m in f.messages {
+            let name = name_of(m)
+            out.push_str("<error line=\"${m.line}\" column=\"${m.col}\" severity=\"${if m.level == ERROR { "error" } else { "warning" }}\" message=\"")
+            xml(mut out, m.msg)
+            if name != "" { out.push_str(" ($name)") }
+            out.push_str("\" source=\"${if name == "" { "" } else { "eslint.rules.$name" }}\" />")
+        }
+        out.push_str("</file>")
+    }
+    out.push_str("</checkstyle>\n")
+}
+
+priv fn write_junit(files: Vec<Checked>, cwd: str, mut out: std.bytes.Bytes) {
+    out.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<testsuites>\n")
+    for f in files {
+        let n = f.messages.len()
+        out.push_str("<testsuite package=\"org.eslint\" time=\"0\" tests=\"${if n == 0 { 1 } else { n }}\" errors=\"0\" failures=\"$n\" name=\"")
+        let path = full_path(cwd, f.path)
+        xml(mut out, path)
+        out.push_str("\">\n")
+        if n == 0 {
+            out.push_str("<testcase time=\"0\" name=\"")
+            xml(mut out, path)
+            out.push_str("\" />\n")
+        }
+        for m in f.messages {
+            let name = name_of(m)
+            let id = if name == "" { "unknown" } else { name }
+            out.push_str("<testcase time=\"0\" name=\"org.eslint.$id\"><failure message=\"")
+            xml(mut out, m.msg)
+            out.push_str("\"><![CDATA[line ${m.line}, col ${m.col}, ${if m.level == ERROR { "Error" } else { "Warning" }} - ")
+            out.push_str(m.msg.replace("]]>", "]]]]><![CDATA[>"))
+            out.push_str(" ($id)]]></failure></testcase>\n")
+        }
+        out.push_str("</testsuite>\n")
+    }
+    out.push_str("</testsuites>\n")
+}

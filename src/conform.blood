@@ -5,25 +5,24 @@ namespace bloodlint
 pub fn conform() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
     let data = input.view_of()
-    let all = rules()
     let out = std.bytes.Bytes.with_capacity(1 << 20)
     let at: u64 = 0
     while at < data.len() {
         let end = at
         while end < data.len() && data[end] != '\n' { end += 1 }
-        if end > at { run_case(data[at..end], all, mut out) }
+        if end > at { run_case(data[at..end], mut out) }
         out.push_byte('\n')
         at = end + 1
     }
     std.sys.Stdio.write_out(out)?
 }
 
-priv fn run_case(line: [u8], all: Vec<Rule>, mut out: std.bytes.Bytes) {
+priv fn run_case(line: [u8], mut out: std.bytes.Bytes) {
     try {
         let v = std.json.Value.parse_bytes(line)?
         let name = v.get("rule")?.as_str() ?? ""
-        for r in 0..all.len() {
-            if all[r].name != name { continue }
+        for r in 0..RULES.len() {
+            if RULES[r].name != name { continue }
             let lo = v.get("lo")?
             let code = to_vec(v.get("code")?.as_str() ?? "")
             let lang = case_lang(v, lo)
@@ -31,8 +30,7 @@ priv fn run_case(line: [u8], all: Vec<Rule>, mut out: std.bytes.Bytes) {
             let (t2, s) = bind(move t, lang.opts)
             let c = Cx.new(move t2, move s, lang)
             let rep = Out {}
-            let run = all[r].run
-            run(c, Opts { v: v.get("options")? }, mut rep)
+            run_rule(r.to_u32(), c, Opts { v: v.get("options")? }, mut rep)
             write_reports(c, rep, mut out)
             return
         }

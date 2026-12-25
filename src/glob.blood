@@ -1,0 +1,179 @@
+/// Path globs as ESLint's configuration files write them: `**`, `*`, `?`, `[a-z]`, `{a,b}` and `@(a|b)`, `?(..)`,
+/// `*(..)`, `+(..)`, `!(..)`.
+namespace bloodlint
+
+/// Expands every `{a,b}` in a pattern, giving patterns without braces.
+pub fn expand_braces(pat: [u8], mut out: Vec<Vec<u8>>) {
+    let open: u64 = 0
+    while open < pat.len() && pat[open] != '{' { open += if pat[open] == '\\' { 2 } else { 1 } }
+    if open >= pat.len() {
+        out.push(to_vec(pat))
+        return
+    }
+    let depth: u64 = 0
+    let cuts: Vec<u64> = [open]
+    let close: u64 = 0
+    for i in open..pat.len() {
+        if pat[i] == '{' { depth += 1 } else if pat[i] == ',' && depth == 1 { cuts.push(i) } else if pat[i] == '}' {
+            depth -= 1
+            if depth == 0 {
+                close = i
+                break
+            }
+        }
+    }
+    if close == 0 || cuts.len() == 1 {
+        // Not a set after all: keep the brace as text and go on behind it.
+        let rest: Vec<Vec<u8>> = []
+        expand_braces(pat[open + 1..], mut rest)
+        for r in rest { out.push(joined(pat[..open + 1], r, [])) }
+        return
+    }
+    cuts.push(close)
+    for i in 0..cuts.len() - 1 {
+        let one = joined(pat[..open], pat[cuts[i] + 1..cuts[i + 1]], pat[close + 1..])
+        expand_braces(one, mut out)
+    }
+}
+
+priv fn joined(a: [u8], b: [u8], c: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(a.len() + b.len() + c.len())
+    out.push_bytes(a)
+    out.push_bytes(b)
+    out.push_bytes(c)
+    out.into_vec()
+}
+
+/// Whether a pattern without braces matches a whole relative path.
+pub fn glob_match(pat: [u8], text: [u8]) -> bool {
+    let p: u64 = 0
+    let i: u64 = 0
+    while p < pat.len() {
+        let c = pat[p]
+        if c == '*' && peek(pat, p + 1) == '*' && (p == 0 || pat[p - 1] == '/') && (p + 2 == pat.len() || pat[p + 2] == '/') {
+            if p + 2 == pat.len() { return i < text.len() }
+            // `**/` takes any number of whole segments.
+            let rest = pat[p + 3..]
+            let at = i
+            loop {
+                if glob_match(rest, text[at..]) { return true }
+                while at < text.len() && text[at] != '/' { at += 1 }
+                if at >= text.len() { return false }
+                at += 1
+            }
+        }
+        if peek(pat, p + 1) == '(' && (c == '@' || c == '?' || c == '*' || c == '+' || c == '!') {
+            let close = group_end(pat, p + 1)
+            if close != 0 { return group_match(c, pat[p + 2..close], pat[close + 1..], text[i..]) }
+        }
+        if c == '*' {
+            let rest = pat[p + 1..]
+            let at = i
+            loop {
+                if glob_match(rest, text[at..]) { return true }
+                if at >= text.len() || text[at] == '/' { return false }
+                at += 1
+            }
+        }
+        if i >= text.len() { return false }
+        if c == '?' {
+            if text[i] == '/' { return false }
+        } else if c == '[' {
+            let (ok, next) = class_match(pat, p, text[i])
+            if next == 0 {
+                if text[i] != '[' { return false }
+            } else {
+                if !ok { return false }
+                p = next - 1
+            }
+        } else {
+            if c == '\\' && p + 1 < pat.len() { p += 1 }
+            if pat[p] != text[i] { return false }
+        }
+        p += 1
+        i += 1
+    }
+    i == text.len()
+}
+
+priv fn group_end(pat: [u8], open: u64) -> u64 {
+    let depth: u64 = 0
+    for i in open..pat.len() {
+        if pat[i] == '(' { depth += 1 }
+        if pat[i] == ')' {
+            depth -= 1
+            if depth == 0 { return i }
+        }
+    }
+    0
+}
+
+/// Matches one extended group, then the rest of the pattern.
+priv fn group_match(kind: u8, body: [u8], rest: [u8], text: [u8]) -> bool {
+    if kind == '!' {
+        for n in 0..text.len() + 1 {
+            if n > 0 && text[n - 1] == '/' { return false }
+            if !any_option(body, text[..n]) && glob_match(rest, text[n..]) { return true }
+        }
+        return false
+    }
+    if (kind == '?' || kind == '*') && glob_match(rest, text) { return true }
+    for n in 0..text.len() + 1 {
+        if !any_option(body, text[..n]) { continue }
+        if glob_match(rest, text[n..]) { return true }
+        if n > 0 && (kind == '*' || kind == '+') && group_match('*', body, rest, text[n..]) { return true }
+    }
+    false
+}
+
+priv fn any_option(body: [u8], text: [u8]) -> bool {
+    let depth: u64 = 0
+    let from: u64 = 0
+    for i in 0..body.len() {
+        if body[i] == '(' { depth += 1 }
+        if body[i] == ')' && depth > 0 { depth -= 1 }
+        if body[i] == '|' && depth == 0 {
+            if glob_match(body[from..i], text) { return true }
+            from = i + 1
+        }
+    }
+    glob_match(body[from..], text)
+}
+
+/// Whether `[...]` at `p` has a byte, and where the class ends; 0 when it never closes.
+priv fn class_match(pat: [u8], p: u64, b: u8) -> (bool, u64) {
+    let i = p + 1
+    let negated = peek(pat, i) == '!' || peek(pat, i) == '^'
+    if negated { i += 1 }
+    let first = i
+    let hit = false
+    while i < pat.len() && (pat[i] != ']' || i == first) {
+        let lo = pat[i]
+        let hi = lo
+        if peek(pat, i + 1) == '-' && i + 2 < pat.len() && pat[i + 2] != ']' {
+            hi = pat[i + 2]
+            i += 2
+        }
+        if b >= lo && b <= hi { hit = true }
+        i += 1
+    }
+    if i >= pat.len() { return (false, 0) }
+    (hit != negated && b != '/', i + 1)
+}
+
+test "globs match the way minimatch does" {
+    assert hits("**/*.js", "a.js") && hits("**/*.js", "x/y/a.js") && !hits("*.js", "x/a.js")
+    assert hits("src/**", "src/a/b.ts") && !hits("src/**", "src")
+    assert hits("**/*.{js,ts}", "x/a.ts") && !hits("**/*.{js,ts}", "x/a.tsx")
+    assert hits("**/*.?([cm])[jt]s?(x)", "a/b.mts") && hits("**/*.?([cm])[jt]s?(x)", "b.jsx") && !hits("**/*.?([cm])[jt]s?(x)", "b.css")
+    assert hits("a/!(b)/c.js", "a/x/c.js") && !hits("a/!(b)/c.js", "a/b/c.js")
+    assert hits("**/__tests__/**/*.js", "p/__tests__/q/r.js") && hits("**/__tests__/**/*.js", "__tests__/r.js")
+    assert hits("x/{a,b/{c,d}}.js", "x/b/d.js") && hits("file{1}.js", "file{1}.js")
+}
+
+priv fn hits(pat: str, text: str) -> bool {
+    let pats: Vec<Vec<u8>> = []
+    expand_braces(pat, mut pats)
+    for p in pats { if glob_match(p, text) { return true } }
+    false
+}

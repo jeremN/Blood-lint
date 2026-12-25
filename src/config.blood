@@ -1,0 +1,362 @@
+/// Configuration: `.bloodlintrc.json`, `.oxlintrc.json` and `.eslintrc.json`, or the flat configuration that the Node
+/// launcher evaluates from `eslint.config.js`. All become one list of entries, later ones winning.
+namespace bloodlint
+
+/// One path pattern; braces are already expanded.
+pub struct Glob { pub alts: Vec<Vec<u8>>, pub negated: bool }
+
+pub const OFF: u8 = 0
+pub const WARN: u8 = 1
+pub const ERROR: u8 = 2
+
+/// A rule's level in one entry, and its options when the entry gives any.
+pub struct Setting { pub rule: u32, pub level: u8, pub opts: Option<std.json.Value> }
+
+pub struct Entry {
+    /// Any of these lists may match, each by all of its patterns; none at all means every file.
+    pub files: Vec<Vec<Glob>> = []
+    pub ignores: Vec<Glob> = []
+    pub rules: Vec<Setting> = []
+    pub globals: Vec<(Vec<u8>, u8)> = []
+    /// Environments as bits; those an entry turns off are in `env_off`.
+    pub env: u64 = 0
+    pub env_off: u64 = 0
+    pub ecma: Option<u32> = .None
+    pub source_type: Option<str> = .None
+    pub jsx: Option<bool> = .None
+    pub settings: Option<std.json.Value> = .None
+    pub report_unused: Option<u8> = .None
+}
+
+pub struct Config {
+    pub entries: Vec<Entry> = []
+    /// Files no entry applies to.
+    pub ignores: Vec<Glob> = []
+    /// Flat configurations only lint what a `files` pattern names, besides plain JavaScript.
+    pub flat: bool = false
+    /// Rules the configuration names that bloodlint doesn't have.
+    pub unknown: Vec<str> = []
+}
+
+/// A rule that's on for a file.
+pub struct Active { pub rule: u32, pub level: u8, pub opts: Opts }
+
+pub struct Ruleset {
+    pub active: Vec<Active>
+    pub globals: Map<Vec<u8>, u8>
+    pub envs: u64
+    pub ecma: u32
+    pub source_type: Option<str>
+    pub jsx: Option<bool>
+    pub settings: std.json.Value
+    pub report_unused: u8
+}
+
+/// A rule's name the way bloodlint spells it, whichever plugin prefix it's written with.
+pub fn canonical(name: str) -> str {
+    let aliases: [(str, str); 19] = [("@typescript-eslint/", "typescript/"), ("typescript-eslint/", "typescript/"), ("ts/", "typescript/"),
+        ("eslint/", ""), ("react-hooks/", "react/"), ("react-refresh/", "react/"), ("import-x/", "import/"), ("n/", "node/"),
+        ("jsx_a11y/", "jsx-a11y/"), ("jsx-a11y-x/", "jsx-a11y/"), ("react_perf/", "react-perf/"), ("@next/next/", "nextjs/"),
+        ("next/", "nextjs/"), ("@vitest/", "vitest/"), ("deepscan/", "oxc/"), ("jsdoc/", "jsdoc/"), ("@eslint/", ""),
+        ("unicorn/", "unicorn/"), ("vue/", "vue/")]
+    for a in aliases { if name.starts_with(a.0) { return "${a.1}${name[a.0.len()..]}" } }
+    name.clone()
+}
+
+/// The registry's index by name.
+pub fn rule_index() -> Map<str, u32> {
+    let out: Map<str, u32> = []
+    for i in 0..RULES.len() { out.insert(RULES[i].name.clone(), i.to_u32()) }
+    out
+}
+
+pub fn level_of(v: std.json.Value) -> Option<u8> {
+    if v.as_u64() is .Some(n) { return if n <= 2 { .Some(n.to_u8()) } else { .None } }
+    let s = v.as_str() ?? ""
+    match s {
+        "off" | "allow" => .Some(OFF),
+        "warn" => .Some(WARN),
+        "error" | "deny" => .Some(ERROR),
+        _ => .None,
+    }
+}
+
+/// `basename`: a pattern without a slash matches in every directory, as in `.gitignore` and `.eslintrc`.
+pub fn parse_glob(text: str, basename: bool) -> Glob {
+    let body = text.clone()
+    let negated = body.starts_with("!") && !body.starts_with("!(")
+    if negated { body = body[1..].clone() }
+    if body.starts_with("./") { body = body[2..].clone() }
+    if body.starts_with("/") { body = body[1..].clone() } else if basename && !body[..if body.len() > 0 { body.len() - 1 } else { 0 }].contains("/") { body = "**/$body" }
+    let alts: Vec<Vec<u8>> = []
+    expand_braces(body, mut alts)
+    Glob { alts: move alts, negated }
+}
+
+pub fn Glob.hits(g: Glob, path: [u8]) -> bool {
+    for a in g.alts { if glob_match(a, path) { return true } }
+    false
+}
+
+/// Whether a list of ignore patterns leaves a path out: the last pattern to match it, or a directory above it, decides.
+pub fn ignored_by(globs: Vec<Glob>, path: [u8]) -> bool {
+    let out = false
+    for g in globs {
+        if g.negated == out && g.covers(path) { out = !g.negated }
+    }
+    out
+}
+
+/// Whether a pattern matches a path or a directory it's in.
+priv fn Glob.covers(g: Glob, path: [u8]) -> bool {
+    for a in g.alts {
+        let dir = a.len() > 0 && a[a.len() - 1] == '/'
+        let pat = if dir { a[..a.len() - 1] } else { a[..] }
+        if !dir && glob_match(pat, path) { return true }
+        for i in 1..path.len() { if path[i] == '/' && glob_match(pat, path[..i]) { return true } }
+    }
+    false
+}
+
+pub fn Entry.applies(e: Entry, path: [u8]) -> bool {
+    if ignored_by(e.ignores, path) { return false }
+    if e.files.len() == 0 { return true }
+    for all in e.files {
+        let ok = true
+        for g in all { if g.hits(path) == g.negated { ok = false } }
+        if ok { return true }
+    }
+    false
+}
+
+priv fn globs_of(v: std.json.Value, basename: bool) -> Vec<Glob> {
+    if v.as_str() is .Some(s) { return [parse_glob(s, basename)] }
+    let out: Vec<Glob> = []
+    for s in strings(v) { out.push(parse_glob(s, basename)) }
+    out
+}
+
+/// Reads one configuration object, in either style; the parts they share have the same names.
+pub fn Config.add(mut cfg: Config, v: std.json.Value, index: Map<str, u32>, basename: bool) {
+    let e = Entry {}
+    if v.get_view("files") is .Some(f) {
+        if f.as_str() is .Some(s) { e.files.push([parse_glob(s, basename)]) }
+        for i in 0..f.len() {
+            if f.at_view(i) is .Some(x) {
+                let globs = globs_of(x, basename)
+                if globs.len() > 0 { e.files.push(move globs) }
+            }
+        }
+    }
+    for key in ["ignores", "excludeFiles", "excludedFiles"] {
+        if v.get_view(key) is .Some(x) { e.ignores = globs_of(x, basename) }
+    }
+    if v.get_view("rules") is .Some(std.json.Value.Object { keys, values }) {
+        for i in 0..keys.len() {
+            let name = canonical(keys[i])
+            let x = values[i]
+            let (level, opts): (Option<u8>, Option<std.json.Value>) = if x is std.json.Value.List { items } {
+                if items.len() == 0 { (.None, .None) } else {
+                    let rest = std.buf.new<std.json.Value>()
+                    for j in 1..items.len() { rest.push(items[j].clone()) }
+                    (level_of(items[0]), if items.len() > 1 { .Some(std.json.Value.List { items: move rest }) } else { .None })
+                }
+            } else { (level_of(x), .None) }
+            let .Some(l) = level else { continue }
+            let .Some(rule) = index.lookup(name) else {
+                if l != OFF { cfg.unknown.push(keys[i].clone()) }
+                continue
+            }
+            e.rules.push(Setting { rule, level: l, opts: move opts })
+        }
+    }
+    let lang: std.json.Value = v.get("languageOptions") ?? v.get("parserOptions") ?? std.json.Value.Null
+    let features: std.json.Value = lang.get("parserOptions") ?? lang.clone()
+    if lang.get_view("sourceType") is .Some(x) { e.source_type = x.as_str() }
+    if lang.get_view("ecmaVersion") is .Some(x) { e.ecma = .Some(edition(x)) }
+    if features.get_view("ecmaFeatures") is .Some(f) { if f.get_view("jsx") is .Some(x) { e.jsx = x.as_bool() } }
+    for from in [v.clone(), lang.clone()] {
+        if from.get_view("globals") is .Some(std.json.Value.Object { keys, values }) {
+            for i in 0..keys.len() {
+                let mode: u8 = if values[i].as_bool() is .Some(b) { if b { 2 } else { 1 } } else { global_mode(values[i].as_str() ?? "") }
+                e.globals.push((to_vec(keys[i]), mode))
+            }
+        }
+    }
+    if v.get_view("env") is .Some(std.json.Value.Object { keys, values }) {
+        for i in 0..keys.len() {
+            for j in 0..ENVS.len() {
+                if keys[i] != ENVS[j] { continue }
+                if values[i].as_bool() ?? false { e.env |= 1 << j } else { e.env_off |= 1 << j }
+            }
+        }
+    }
+    if v.get_view("settings") is .Some(x) { e.settings = .Some(x.to_owned()) }
+    if v.get_view("linterOptions") is .Some(x) {
+        if x.get_view("reportUnusedDisableDirectives") is .Some(r) {
+            e.report_unused = if r.as_bool() is .Some(b) { .Some(if b { WARN } else { OFF }) } else { level_of(r) }
+        }
+    }
+    let only_ignores = e.files.len() == 0 && e.ignores.len() > 0 && v.get_view("rules") is .None && v.get_view("languageOptions") is .None
+        && v.get_view("settings") is .None && v.get_view("linterOptions") is .None && v.get_view("plugins") is .None
+    if cfg.flat && only_ignores {
+        for g in move e.ignores { cfg.ignores.push(move g) }
+        return
+    }
+    if v.get_view("ignorePatterns") is .Some(x) { for g in move globs_of(x, true) { cfg.ignores.push(move g) } }
+    cfg.entries.push(move e)
+}
+
+pub fn edition(v: std.json.Value) -> u32 {
+    if v.as_u64() is .Some(n) { if n >= 6 && n < 1000 { n.to_u32() + 2009 } else { n.to_u32() } } else { 2026 }
+}
+
+/// What a set of matching entries adds up to.
+pub fn Config.resolve(cfg: Config, hit: Vec<bool>, rule_count: u64) -> Ruleset {
+    let level: Vec<u8> = Vec.filled<u8>(rule_count, OFF)
+    let opts: Vec<Option<std.json.Value>> = []
+    for i in 0..rule_count { opts.push(.None) }
+    let out = Ruleset {
+        active: [], globals: [], envs: 0, ecma: 2026, source_type: .None, jsx: .None, settings: std.json.Value.Null, report_unused: OFF,
+    }
+    for i in 0..cfg.entries.len() {
+        if !hit[i] { continue }
+        let e = cfg.entries[i]
+        for s in e.rules {
+            level[s.rule.to_u64()] = s.level
+            // A bare level keeps the options an earlier entry gave.
+            if s.opts is .Some(v) { opts[s.rule.to_u64()] = .Some(v.clone()) }
+        }
+        for g in e.globals { out.globals.insert(g.0.clone(), g.1) }
+        out.envs = out.envs & ~e.env_off | e.env
+        if e.ecma is .Some(x) { out.ecma = x }
+        if e.source_type is .Some(x) { out.source_type = .Some(x.clone()) }
+        if e.jsx is .Some(x) { out.jsx = .Some(x) }
+        if e.settings is .Some(x) { out.settings = x.clone() }
+        if e.report_unused is .Some(x) { out.report_unused = x }
+    }
+    for i in 0..rule_count {
+        if level[i] == OFF { continue }
+        let v = if opts[i] is .Some(x) { x.clone() } else { std.json.Value.List { items: std.buf.new<std.json.Value>() } }
+        out.active.push(Active { rule: i.to_u32(), level: level[i], opts: Opts { v: move v } })
+    }
+    out
+}
+
+/// The category oxlint files a rule under, as an index into `CATEGORIES`; 255 for a rule only ESLint has.
+pub fn category_of(name: str) -> u8 {
+    let lo: u64 = 0
+    let hi = RULE_NAMES.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if RULE_NAMES[mid] < name { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < RULE_NAMES.len() && RULE_NAMES[lo] == name { RULE_CATEGORIES[lo] } else { 255 }
+}
+
+/// The plugin a rule belongs to: what's before its slash.
+pub fn plugin_of(name: str) -> str { if (try name.find("/")).ok() is .Some(i) { name[..i].clone() } else { "eslint" } }
+
+/// Sets every rule of a category (or `all` of them) among the given plugins to a level.
+pub fn Entry.set_category(mut e: Entry, category: str, plugins: Vec<str>, level: u8) {
+    for i in 0..RULES.len() {
+        let c = category_of(RULES[i].name)
+        if c == 255 || !(category == "all" && CATEGORIES[c.to_u64()] != "nursery" || CATEGORIES[c.to_u64()] == category) { continue }
+        let plugin = plugin_of(RULES[i].name)
+        for p in plugins { if p == plugin { e.rules.push(Setting { rule: i.to_u32(), level, opts: .None }) } }
+    }
+}
+
+/// Reads an oxlint-style or `.eslintrc`-style object: a base entry, then its overrides.
+pub fn Config.add_rc(mut cfg: Config, v: std.json.Value, index: Map<str, u32>, eslintrc: bool) {
+    let base = Entry {}
+    if eslintrc {
+        if v.get_view("extends") is .Some(x) {
+            let names: Vec<str> = if x.as_str() is .Some(s) { [s] } else { strings(x) }
+            for i in 0..RULES.len() {
+                if has_name(names, "eslint:all") && plugin_of(RULES[i].name) == "eslint" && category_of(RULES[i].name) != 255
+                    || has_name(names, "eslint:recommended") && RULES[i].recommended {
+                    base.rules.push(Setting { rule: i.to_u32(), level: ERROR, opts: .None })
+                }
+            }
+        }
+    } else {
+        let plugins: Vec<str> = ["eslint", "typescript", "unicorn", "oxc"]
+        if v.get_view("plugins") is .Some(x) {
+            plugins = ["eslint"]
+            for p in strings(x) { plugins.push(canonical("$p/").replace("/", "")) }
+        }
+        let given = false
+        if v.get_view("categories") is .Some(std.json.Value.Object { keys, values }) {
+            for i in 0..keys.len() {
+                given = true
+                if level_of(values[i]) is .Some(l) { base.set_category(keys[i], plugins, l) }
+            }
+        }
+        if !given { base.set_category("correctness", plugins, WARN) }
+    }
+    cfg.entries.push(move base)
+    cfg.add(v, index, true)
+    if v.get_view("overrides") is .Some(x) {
+        for i in 0..x.len() { if x.at_view(i) is .Some(o) { cfg.add(o, index, true) } }
+    }
+}
+
+priv fn has_name(names: Vec<str>, name: str) -> bool {
+    for n in names { if n == name { return true } }
+    false
+}
+
+/// Turns JSON with comments, trailing commas, bare keys or single quotes into plain JSON.
+pub fn plain_json(b: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(b.len() + 16)
+    let i: u64 = if b.starts_with("\u{FEFF}") { 3 } else { 0 }
+    while i < b.len() {
+        let c = b[i]
+        if c == '"' || c == '\'' {
+            out.push_byte('"')
+            i += 1
+            while i < b.len() && b[i] != c {
+                if b[i] == '\\' && i + 1 < b.len() {
+                    if b[i + 1] != '\'' { out.push_byte('\\') }
+                    i += 1
+                } else if b[i] == '"' { out.push_byte('\\') }
+                out.push_byte(b[i])
+                i += 1
+            }
+            out.push_byte('"')
+            i += 1
+        } else if c == '/' && peek(b, i + 1) == '/' {
+            while i < b.len() && b[i] != '\n' { i += 1 }
+        } else if c == '/' && peek(b, i + 1) == '*' {
+            i += 2
+            while i + 1 < b.len() && !(b[i] == '*' && b[i + 1] == '/') { i += 1 }
+            i += 2
+        } else if c == ',' {
+            let j = i + 1
+            while j < b.len() && is_blank(b[j]) { j += 1 }
+            if !(peek(b, j) == '}' || peek(b, j) == ']') { out.push_byte(',') }
+            i += 1
+        } else if is_id_start(c) || c == '@' {
+            let from = i
+            while i < b.len() && (is_id_part(b[i]) || b[i] == '-' || b[i] == '/' || b[i] == '@') { i += 1 }
+            let word = b[from..i]
+            let j = i
+            while j < b.len() && is_blank(b[j]) { j += 1 }
+            let quote = peek(b, j) == ':' || !one_of(word, ["true", "false", "null"])
+            if quote { out.push_byte('"') }
+            out.push_bytes(word)
+            if quote { out.push_byte('"') }
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    out.into_vec()
+}
+
+test "relaxed JSON becomes plain JSON" {
+    let v = std.json.Value.parse_bytes(plain_json(b"{a: 1, 'b-c': [2,], // x\n \"d\": 'e\"f', no-x: warn, }"))?
+    assert (v.get("a")?.as_u64() ?? 0) == 1 && v.get("b-c")?.len() == 1
+    assert (v.get("d")?.as_str() ?? "") == r#"e"f"# && (v.get("no-x")?.as_str() ?? "") == "warn"
+}
