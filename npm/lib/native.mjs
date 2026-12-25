@@ -1,15 +1,36 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
-/** Where the native program is: `BLOODLINT_BINARY`, or the one built for this platform. */
+/** The oldest glibc the regular Linux programs run with. */
+const GLIBC = [2, 34];
+
+/** Whether this Linux has a glibc that's new enough. Reading `ldd` is much faster than asking Node for a report. */
+function recentGlibc() {
+	let version;
+	try {
+		version = /\) (\d+)\.(\d+)'?$/m.exec(readFileSync('/usr/bin/ldd', 'utf8'))?.slice(1);
+	} catch {
+		// Some images have no ldd.
+	}
+	version ??= process.report.getReport().header.glibcVersionRuntime?.split('.');
+	return !!version && (+version[0] - GLIBC[0] || +version[1] - GLIBC[1]) >= 0;
+}
+
+/**
+ * Where the native program is: `BLOODLINT_BINARY`, or the one built for this platform. Linux has two:
+ * the regular one is faster, the `-musl` one runs with any C library.
+ */
 export function binary() {
 	if (process.env.BLOODLINT_BINARY) return process.env.BLOODLINT_BINARY;
-	const exe = process.platform === 'win32' ? 'bloodlint.exe' : 'bloodlint';
-	const path = fileURLToPath(new URL(`../native/${process.platform}-${process.arch}/${exe}`, import.meta.url));
-	if (!existsSync(path)) {
-		throw new Error(`bloodlint has no build for ${process.platform}-${process.arch}; build one with "npm run build" in the package`);
-	}
+	const platform = `${process.platform}-${process.arch}`;
+	const find = (dir) => {
+		const path = fileURLToPath(new URL(`../native/${dir}/bloodlint${process.platform === 'win32' ? '.exe' : ''}`, import.meta.url));
+		return existsSync(path) && path;
+	};
+	const regular = (process.platform !== 'linux' || recentGlibc()) && find(platform);
+	const path = regular || (process.platform === 'linux' && find(`${platform}-musl`));
+	if (!path) throw new Error(`bloodlint has no build for ${platform}; build one with "npm run build" in the package`);
 	return path;
 }
 
