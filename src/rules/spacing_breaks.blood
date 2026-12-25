@@ -1,0 +1,462 @@
+/// Rules about line breaks inside expressions, lists and braces.
+namespace bloodlint
+
+/// When a list's items need line breaks.
+@derive(Copy)
+priv struct Breaks {
+    consistent: bool = false
+    multiline: bool = false
+    /// The number of items from which breaks are needed.
+    min: u64 = std.u64.MAX
+}
+
+priv fn breaks_from(v: std.json.Value) -> Breaks {
+    if v.as_str() is .Some(s) {
+        return if s == "always" { Breaks { min: 0 } } else { Breaks { consistent: s == "consistent" } }
+    }
+    let min = if v.get_view("minItems") is .Some(x) { x.as_u64() ?? std.u64.MAX } else { std.u64.MAX }
+    Breaks { multiline: min != 0 && json_flag(v, "multiline", false), min }
+}
+
+pub fn array_bracket_newline(c: Cx, o: Opts, mut out: Out) {
+    let want = if o.v.at_view(0) is .Some(v) { breaks_from(v) } else { Breaks { multiline: true } }
+    for k in [K.ArrayExpression, K.ArrayPattern] {
+        for i in c.all(k) {
+            let count = c.len(c.n(i).a).to_u64()
+            let first = c.first(i)
+            let last = c.last(i)
+            if last == first { continue }
+            let open = c.tok(first)
+            let close = c.tok(last)
+            let next = next_piece(c, first)
+            let prev = prev_piece(c, last)
+            let open_broken = c.tok(first + 1).nl
+            let needs = count >= want.min || want.consistent && open_broken
+                || count > 0 && want.multiline && !c.same_line(next.start, prev.end)
+                || count == 0 && next.com != NO && next.com == prev.com && !is_line_comment(c, next) && !c.same_line(next.start, next.end)
+            if needs {
+                if !open_broken { report_after(mut out, open, "A linebreak is required after '['.", "\n") }
+                if !close.nl { report_before(mut out, close, "A linebreak is required before ']'.", "\n") }
+            } else {
+                if open_broken {
+                    out.tok(open, "There should be no linebreak after '['.")
+                    if next.com == NO { out.fix(open.end, next.start, "") }
+                }
+                if close.nl {
+                    out.tok(close, "There should be no linebreak before ']'.")
+                    if prev.com == NO { out.fix(prev.end, close.start, "") }
+                }
+            }
+        }
+    }
+}
+
+/// What `array-element-newline` asks of a kind of array; none when its options leave the kind out.
+priv fn element_breaks(o: Opts, kind: str) -> Option<Breaks> {
+    if o.v.at_view(0) is .Some(v) {
+        if v.get_view("ArrayExpression") is .Some(_) || v.get_view("ArrayPattern") is .Some(_) {
+            return if v.get_view(kind) is .Some(x) { .Some(breaks_from(x)) } else { .None }
+        }
+        return .Some(breaks_from(v))
+    }
+    .Some(Breaks { min: 0 })
+}
+
+/// The comma after an array's item, given the item after it.
+priv fn comma_before(c: Cx, item: u32) -> u32 { c.find_back(c.before(item), .Comma) }
+
+pub fn array_element_newline(c: Cx, o: Opts, mut out: Out) {
+    for k in [K.ArrayExpression, K.ArrayPattern] {
+        let .Some(want) = element_breaks(o, if k == .ArrayExpression { "ArrayExpression" } else { "ArrayPattern" }) else { continue }
+        for i in c.all(k) {
+            let items = c.list(c.n(i).a)
+            if items.len() < 2 { continue }
+            let needs = items.len() >= want.min
+            if want.multiline && !needs {
+                for x in items { if x != 0 && !c.same_line(c.n(x).start, c.n(x).end) { needs = true } }
+            }
+            if want.consistent {
+                for j in 1..items.len() {
+                    if items[j] == 0 || items[j - 1] == 0 { continue }
+                    let comma = comma_before(c, items[j])
+                    if c.tok(comma).nl || c.tok(comma + 1).nl { needs = true }
+                }
+            }
+            for j in 1..items.len() {
+                if items[j] == 0 || items[j - 1] == 0 { continue }
+                let comma = comma_before(c, items[j])
+                let k = c.tok(comma + 1)
+                if (c.tok(comma).nl || k.nl) == needs { continue }
+                let prev = prev_piece(c, comma + 1)
+                out.span(prev.end, k.start, if needs { "There should be a linebreak after this element." } else { "There should be no linebreak here." })
+                if needs { out.fix(prev.end, k.start, "\n") }
+                else if prev.com != NO { continue }
+                else if k.nl { out.fix(prev.end, k.start, " ") }
+                else {
+                    let item_end = piece_before(c, prev)
+                    if item_end.com == NO { out.fix(item_end.end, prev.start, "") }
+                }
+            }
+        }
+    }
+}
+
+priv fn object_breaks(v: std.json.Value) -> Breaks {
+    if v.as_str() is .Some(s) { return if s == "always" { Breaks { min: 0 } } else { Breaks {} } }
+    let min = if v.get_view("minProperties") is .Some(x) { x.as_u64() ?? 0 } else { 0 }
+    Breaks { consistent: json_flag(v, "consistent", false), multiline: json_flag(v, "multiline", false), min: if min == 0 { std.u64.MAX } else { min } }
+}
+
+/// What `object-curly-newline` asks of a kind of node.
+priv fn curly_breaks(o: Opts, kind: str) -> Breaks {
+    let .Some(v) = o.v.at_view(0) else { return Breaks { consistent: true } }
+    for k in ["ObjectExpression", "ObjectPattern", "ImportDeclaration", "ExportDeclaration"] {
+        if v.get_view(k) is .Some(_) {
+            return if v.get_view(kind) is .Some(x) { object_breaks(x) } else { Breaks { consistent: true } }
+        }
+    }
+    object_breaks(v)
+}
+
+pub fn object_curly_newline(c: Cx, o: Opts, mut out: Out) {
+    for k in [K.ObjectExpression, K.ObjectPattern, K.ImportDeclaration, K.ExportNamedDeclaration] {
+        if c.all(k).len() == 0 { continue }
+        let want = curly_breaks(o, if k == .ExportNamedDeclaration { "ExportDeclaration" } else { k_name(k) })
+        for i in c.all(k) {
+            let x = c.n(i)
+            let items = c.list(if k == .ExportNamedDeclaration { x.b } else { x.a })
+            let count = items.len()
+            if k == .ImportDeclaration {
+                for s in items { if c.kind(s) != .ImportSpecifier { count -= 1 } }
+            }
+            if count == 0 && !is_object_like(k) { continue }
+            let first = c.find(c.first(i), .LBrace)
+            let last = if k == .ObjectPattern { pattern_close(c, i) } else { c.find_back(c.last(i), .RBrace) }
+            let open = c.tok(first)
+            let close = c.tok(last)
+            let next = next_piece(c, first)
+            let prev = prev_piece(c, last)
+            let open_broken = c.tok(first + 1).nl
+            if count >= want.min || want.multiline && count > 0 && !c.same_line(next.start, prev.end) {
+                if !open_broken {
+                    out.tok(open, "Expected a line break after this opening brace.")
+                    if next.com == NO { out.fix(open.end, open.end, "\n") }
+                }
+                if !close.nl {
+                    out.tok(close, "Expected a line break before this closing brace.")
+                    if prev.com == NO { out.fix(close.start, close.start, "\n") }
+                }
+                continue
+            }
+            if open_broken && !(want.consistent && close.nl) {
+                out.tok(open, "Unexpected line break after this opening brace.")
+                if next.com == NO { out.fix(open.end, next.start, "") }
+            }
+            if close.nl && !(want.consistent && open_broken) {
+                out.tok(close, "Unexpected line break before this closing brace.")
+                if prev.com == NO { out.fix(prev.end, close.start, "") }
+            }
+        }
+    }
+}
+
+pub fn object_property_newline(c: Cx, o: Opts, mut out: Out) {
+    let together = o.flag("allowAllPropertiesOnSameLine", false) || o.flag("allowMultiplePropertiesPerLine", false)
+    let msg = if together { "Object properties must go on a new line if they aren't all on the same line." } else { "Object properties must go on a new line." }
+    for i in c.all(.ObjectExpression) {
+        let items = c.list(c.n(i).a)
+        if items.len() < 2 { continue }
+        if together && c.same_line(c.tok(c.first(items[0])).end, c.tok(c.last(items[items.len() - 1])).start) { continue }
+        for j in 1..items.len() {
+            let start = c.n(items[j]).start
+            if gap_broken(c, c.n(items[j - 1]).end, start) { continue }
+            let at = c.first(items[j])
+            out.tok(c.tok(at), msg)
+            fix_gap(c, mut out, c.tok(at - 1).end, start, "\n")
+        }
+    }
+}
+
+pub fn function_call_argument_newline(c: Cx, o: Opts, mut out: Out) {
+    let mode = o.mode(0, "always")
+    for k in [K.CallExpression, K.NewExpression] {
+        for i in c.all(k) {
+            let args = c.list(c.n(i).b)
+            if args.len() < 2 { continue }
+            let want = mode == "always" || mode == "consistent" && gap_broken(c, c.n(args[0]).end, c.n(args[1]).start)
+            for j in 1..args.len() {
+                let start = c.n(args[j]).start
+                if gap_broken(c, c.n(args[j - 1]).end, start) == want { continue }
+                let prev = prev_piece(c, c.first(args[j]))
+                out.span(prev.end, start, if want { "There should be a line break after this argument." } else { "There should be no line break here." })
+                if !is_line_comment(c, prev) { out.fix(prev.end, start, if want { "\n" } else { " " }) }
+            }
+        }
+    }
+}
+
+/// The parentheses around a function's parameters or a call's arguments, or `NO`s when it has none.
+priv fn list_parens(c: Cx, n: u32) -> (u32, u32) {
+    let x = c.n(n)
+    if x.kind == .ImportExpression { return (c.first(n) + 1, c.last(n)) }
+    if x.kind is .CallExpression | .NewExpression {
+        let last = c.last(n)
+        if x.kind == .NewExpression && c.len(x.b) == 0
+            && !(c.tok(last).kind == .RParen && c.tok(last - 1).kind == .LParen && c.n(x.a).end < x.end) { return (NO, NO) }
+        return (c.find(c.after(x.a), .LParen), last)
+    }
+    let open = c.first(n)
+    if x.kind == .ArrowFunctionExpression {
+        if x.flags & ASYNC != 0 { open += 1 }
+        if c.tok(open).kind != .LParen { return (NO, NO) }
+    } else {
+        open = c.find(open, .LParen)
+    }
+    let params = c.len(x.b)
+    (open, if params > 0 { c.find(c.after(c.item(x.b, params - 1)), .RParen) } else { open + 1 })
+}
+
+pub fn function_paren_newline(c: Cx, o: Opts, mut out: Out) {
+    let mode = o.mode(0, if o.v.len() == 0 { "multiline" } else { "" })
+    let by_arguments = mode == "multiline-arguments"
+    let multiline = by_arguments || mode == "multiline"
+    let min = if mode == "always" { 0 } else if mode == "" { o.num("minItems", std.u64.MAX) } else { std.u64.MAX }
+    for k in [K.CallExpression, K.NewExpression, K.FunctionDeclaration, K.FunctionExpression, K.ArrowFunctionExpression, K.ImportExpression] {
+        for i in c.all(k) {
+            let x = c.n(i)
+            let items = c.list(if k == .ImportExpression { 0 } else { x.b })
+            let count = if k == .ImportExpression { 1 } else { items.len() }
+            let split = false
+            if multiline {
+                for j in 1..items.len() {
+                    if gap_broken(c, c.n(items[j - 1]).end, c.n(items[j]).start) {
+                        split = true
+                        break
+                    }
+                }
+            }
+            if !split && count < min {
+                // The usual `f(x)` and `function f(x)`, with nothing next to the parentheses.
+                if k is .CallExpression | .NewExpression {
+                    let paren = c.n(x.a).end
+                    if paren + 2 <= x.end && c.t.src[paren.to_u64()] == '(' && is_solid(c, paren + 1) && is_solid(c, x.end - 2) { continue }
+                } else if items.len() > 0 && peek(c.t.src, c.n(items[items.len() - 1]).end.to_u64()) == ')' {
+                    let from = c.n(items[0]).start
+                    if from > 0 && c.t.src[(from - 1).to_u64()] == '(' { continue }
+                }
+            }
+            let (left, right) = list_parens(c, i)
+            if left == NO { continue }
+            let open = c.tok(left)
+            let close = c.tok(right)
+            let after = c.tok(left + 1)
+            let needs = split || count >= min || mode == "consistent" && after.nl || by_arguments && count == 1 && after.nl
+            if after.nl && !needs {
+                out.tok(open, "Unexpected newline after '('.")
+                fix_gap(c, mut out, open.end, after.start, "")
+            } else if !after.nl && needs {
+                report_after(mut out, open, "Expected newline after '('.", "\n")
+            }
+            if close.nl && !needs {
+                out.tok(close, "Unexpected newline before ')'.")
+                fix_gap(c, mut out, c.tok(right - 1).end, close.start, "")
+            } else if !close.nl && needs {
+                report_before(mut out, close, "Expected newline before ')'.", "\n")
+            }
+            if !by_arguments || !needs { continue }
+            for j in 1..items.len() {
+                let next = c.n(items[j]).start
+                if gap_broken(c, c.n(items[j - 1]).end, next) { continue }
+                out.node(c.n(items[j - 1]), "Expected newline between arguments/params.")
+                out.fix(next, next, "\n")
+            }
+        }
+    }
+}
+
+pub fn brace_style(c: Cx, o: Opts, mut out: Out) {
+    let style = o.mode(0, "1tbs")
+    let allman = style == "allman"
+    let one_line = o.flag("allowSingleLine", false)
+    for k in [K.BlockStatement, K.StaticBlock, K.ClassBody, K.SwitchStatement] {
+        for i in c.all(k) {
+            if k == .BlockStatement && c.kind(c.up(i)) is .Program | .BlockStatement | .StaticBlock | .SwitchCase { continue }
+            let x = c.n(i)
+            // The usual `) {`, with the block's lines on their own.
+            if !allman && k != .StaticBlock && k != .SwitchStatement && x.start >= 2 && c.t.src[(x.start - 1).to_u64()] == ' '
+                && is_solid(c, x.start - 2) && is_open_block(c, x.start, x.end) { continue }
+            let (first, last) = braces_of(c, i)
+            let open = c.tok(first)
+            let close = c.tok(last)
+            let excused = one_line && c.same_line(open.end, close.start)
+            if open.nl && !allman {
+                out.tok(open, "Opening curly brace does not appear on the same line as controlling statement.")
+                fix_gap(c, mut out, c.tok(first.wrapping_sub(1)).end, open.start, " ")
+            }
+            if allman && !open.nl && !excused { report_before(mut out, open, "Opening curly brace appears on the same line as controlling statement.", "\n") }
+            if last == first + 1 || excused { continue }
+            if !c.tok(first + 1).nl { report_after(mut out, open, "Statement inside of curly braces should be on next line.", "\n") }
+            if !close.nl {
+                report_before(mut out, close, "Closing curly brace should be on the same line as opening curly brace or on the line after the previous block.", "\n")
+            }
+        }
+    }
+    for i in c.all(.IfStatement) {
+        let x = c.n(i)
+        if x.c != 0 && c.kind(x.b) == .BlockStatement { check_brace_before_word(c, mut out, c.last(x.b), style == "1tbs") }
+    }
+    for i in c.all(.TryStatement) {
+        let x = c.n(i)
+        check_brace_before_word(c, mut out, c.last(x.a), style == "1tbs")
+        if x.b != 0 && x.c != 0 { check_brace_before_word(c, mut out, c.last(c.n(x.b).b), style == "1tbs") }
+    }
+}
+
+/// Checks the break between a block's `}` and the `else`, `catch` or `finally` after it.
+priv fn check_brace_before_word(c: Cx, mut out: Out, at: u32, together: bool) {
+    let brace = c.tok(at)
+    let next = c.tok(at + 1)
+    if together && next.nl {
+        out.tok(brace, "Closing curly brace does not appear on the same line as the subsequent block.")
+        fix_gap(c, mut out, brace.end, next.start, " ")
+    } else if !together && !next.nl {
+        report_after(mut out, brace, "Closing curly brace appears on the same line as the subsequent block.", "\n")
+    }
+}
+
+pub fn dot_location(c: Cx, o: Opts, mut out: Out) {
+    let on_object = o.mode(0, "object") != "property"
+    for i in c.all(.MemberExpression) {
+        let x = c.n(i)
+        if x.flags & COMPUTED != 0 || c.n(x.b).start <= c.n(x.a).end + 1 { continue }
+        let at = c.before(x.b)
+        let dot = c.tok(at)
+        let text = if dot.kind == .QDot { "?." } else { "." }
+        if on_object && dot.nl {
+            let prev = c.tok(at - 1)
+            let joins = dot.kind == .Dot && prev.kind == .Num && is_decimal_integer(c.src(prev.start, prev.end))
+            out.tok(dot, "Expected dot to be on same line as object.")
+            out.fixes(c, [Fix { start: prev.end, end: prev.end, text: if joins { " ." } else { text } }, Fix { start: dot.start, end: dot.end, text: "" }])
+        } else if !on_object && c.tok(at + 1).nl {
+            let to = c.n(x.b).start
+            out.tok(dot, "Expected dot to be on same line as property.")
+            out.fixes(c, [Fix { start: dot.start, end: dot.end, text: "" }, Fix { start: to, end: to, text }])
+        }
+    }
+}
+
+pub fn implicit_arrow_linebreak(c: Cx, o: Opts, mut out: Out) {
+    let below = o.mode(0, "beside") == "below"
+    for i in c.all(.ArrowFunctionExpression) {
+        let body = c.n(i).c
+        if c.kind(body) == .BlockStatement { continue }
+        let at = c.first(body)
+        while at > 0 && c.tok(at - 1).kind == .LParen { at -= 1 }
+        let k = c.tok(at)
+        if k.nl != below {
+            if below { report_before(mut out, k, "Expected a linebreak before this expression.", "\n") } else {
+                out.tok(k, "Expected no linebreak before this expression.")
+                fix_gap(c, mut out, c.tok(at.wrapping_sub(1)).end, k.start, " ")
+            }
+        }
+    }
+}
+
+pub fn nonblock_statement_body_position(c: Cx, o: Opts, mut out: Out) {
+    for k in [K.IfStatement, K.WhileStatement, K.DoWhileStatement, K.ForStatement, K.ForInStatement, K.ForOfStatement] {
+        if c.all(k).len() == 0 { continue }
+        let mode = body_position(o, match k { .IfStatement => "if", .WhileStatement => "while", .DoWhileStatement => "do", _ => "for" })
+        let else_mode = body_position(o, "else")
+        for i in c.all(k) {
+            let x = c.n(i)
+            let body = match k { .DoWhileStatement => x.a, .ForStatement => x.d, .ForInStatement | .ForOfStatement => x.c, _ => x.b }
+            check_body_position(c, mut out, body, mode)
+            if k == .IfStatement && x.c != 0 && c.kind(x.c) != .IfStatement { check_body_position(c, mut out, x.c, else_mode) }
+        }
+    }
+}
+
+/// Where the statement after a keyword belongs: `beside` it, `below` it or `any`.
+priv fn body_position(o: Opts, keyword: str) -> str {
+    let mode = o.mode(0, "beside")
+    if o.get("overrides") is .Some(v) {
+        let own = json_text(v, keyword)
+        if own != "" { return own }
+    }
+    mode
+}
+
+priv fn check_body_position(c: Cx, mut out: Out, body: u32, mode: str) {
+    let x = c.n(body)
+    if x.kind == .BlockStatement || mode == "any" { return }
+    let at = c.first(body)
+    let broken = c.tok(at).nl
+    if !broken && mode == "below" {
+        out.node(x, "Expected a linebreak before this statement.")
+        out.fix(x.start, x.start, "\n")
+    } else if broken && mode == "beside" {
+        out.node(x, "Expected no linebreak before this statement.")
+        fix_gap(c, mut out, c.tok(at.wrapping_sub(1)).end, x.start, " ")
+    }
+}
+
+pub fn multiline_ternary(c: Cx, o: Opts, mut out: Out) {
+    let mode = o.mode(0, "always")
+    for i in c.all(.ConditionalExpression) {
+        let x = c.n(i)
+        if mode == "always-multiline" && c.same_line(x.start, x.end) { continue }
+        let question = c.after(x.a)
+        while c.tok(question).kind == .RParen { question += 1 }
+        let colon = c.after(x.b)
+        while c.tok(colon).kind == .RParen { colon += 1 }
+        check_ternary_part(c, mut out, x, x.start, question, mode == "never",
+            "Expected newline between test and consequent of ternary expression.", "Unexpected newline between test and consequent of ternary expression.")
+        check_ternary_part(c, mut out, x, c.tok(question + 1).start, colon, mode == "never",
+            "Expected newline between consequent and alternate of ternary expression.", "Unexpected newline between consequent and alternate of ternary expression.")
+    }
+}
+
+/// Checks the breaks around the `?` or `:` at `at`; the part before it starts at `start`.
+priv fn check_ternary_part(c: Cx, mut out: Out, x: Node, start: u32, at: u32, never: bool, missing: str, extra: str) {
+    let mark = c.tok(at)
+    let next = c.tok(at + 1)
+    if (mark.nl || next.nl) != never { return }
+    let end = c.tok(at.wrapping_sub(1)).end
+    out.span(start, end, if never { extra } else { missing })
+    if c.has_comment(x.start, x.end) { return }
+    if !never {
+        out.fix(end, mark.start, "\n")
+        return
+    }
+    let parts: Vec<Fix> = []
+    if mark.nl { parts.push(Fix { start: end, end: mark.start, text: "" }) }
+    if next.nl { parts.push(Fix { start: mark.end, end: next.start, text: "" }) }
+    out.fixes(c, move parts)
+}
+
+pub fn newline_per_chained_call(c: Cx, o: Opts, mut out: Out) {
+    let allowed = o.num("ignoreChainWithDepth", 2)
+    for i in c.all(.CallExpression) {
+        let callee = c.skip_chain(c.n(i).a)
+        let x = c.n(callee)
+        if x.kind != .MemberExpression { continue }
+        let depth: u64 = 1
+        let at = c.skip_chain(x.a)
+        while depth <= allowed && c.kind(at) is .CallExpression | .NewExpression {
+            depth += 1
+            let inner = c.skip_chain(c.n(at).a)
+            if c.kind(inner) != .MemberExpression { break }
+            at = c.skip_chain(c.n(inner).a)
+        }
+        if depth <= allowed || gap_broken(c, c.n(x.a).end, c.n(x.b).start) { continue }
+        let mark = c.after(x.a)
+        while c.tok(mark).kind == .RParen { mark += 1 }
+        let start = c.tok(mark).start
+        let computed = x.flags & COMPUTED != 0
+        let name = c.text(x.b)
+        let line = name[..line_end(name, 0)]
+        let lead = if x.flags & OPTIONAL != 0 { if computed { "?.[" } else { "?." } } else if computed { "[" } else { "." }
+        out.span(start, x.end, "Expected line break before `$lead${show(line)}${if computed && line.len() == name.len() { "]" } else { "" }}`.")
+        out.fix(start, start, "\n")
+    }
+}

@@ -1,0 +1,442 @@
+/// Rules about blank lines between statements, class members and blocks.
+namespace bloodlint
+
+/// The last token of a statement or member, leaving out a semicolon that starts the next one's line.
+priv fn own_last(c: Cx, n: u32) -> u32 {
+    let last = c.last(n)
+    let k = c.tok(last)
+    if k.kind == .Semi && k.nl && last > 0 && c.tok(last - 1).start >= c.n(n).start && c.tok(last + 1).kind != .Eof && !c.tok(last + 1).nl { last - 1 } else { last }
+}
+
+pub fn lines_around_directive(c: Cx, o: Opts, mut out: Out) {
+    let before = o.mode(0, o.text("before", "always"))
+    let after = o.mode(0, o.text("after", "always"))
+    for k in [K.Program, K.FunctionDeclaration, K.FunctionExpression, K.ArrowFunctionExpression] {
+        for i in c.all(k) {
+            let body = if k == .Program { i } else { c.n(i).c }
+            if !(c.kind(body) is .Program | .BlockStatement) { continue }
+            let list = c.list(c.n(body).a)
+            let count: u64 = 0
+            while count < list.len() && c.kind(list[count]) == .ExpressionStatement && is_literal(c.kind(c.n(list[count]).a)) { count += 1 }
+            if count == 0 { continue }
+            let first = c.n(list[0])
+            let prev = prev_piece(c, c.first(list[0]))
+            let gap = if prev.tok == NO { c.line_of(first.start) + 1 } else { lines_down(c, prev.end, first.start) }
+            if prev.com != NO && before == "always" && gap < 2 {
+                out.node(first, directive_message(c, list[0], "Expected newline before"))
+                out.fix(first.start, first.start, "\n")
+            }
+            if (prev.com != NO || k == .Program) && before == "never" && gap >= 2 {
+                out.node(first, directive_message(c, list[0], "Unexpected newline before"))
+                out.fix(first.start - 1, first.start, "")
+            }
+            if count == list.len() { continue }
+            let last = list[count - 1]
+            let at = c.last(last)
+            if c.tok(at).kind == .Semi && c.tok(at).nl { at -= 1 }
+            let end = c.tok(at).end
+            let padded = lines_down(c, end, next_piece(c, at).start) >= 2
+            if after == "always" && !padded {
+                out.node(c.n(last), directive_message(c, last, "Expected newline after"))
+                out.fix(end, end, "\n")
+            }
+            if after == "never" && padded {
+                out.node(c.n(last), directive_message(c, last, "Unexpected newline after"))
+                out.fix(end, end + 1, "")
+            }
+        }
+    }
+}
+
+priv fn directive_message(c: Cx, n: u32, lead: str) -> str { "$lead \"${show(c.static_str(c.n(n).a) ?? [])}\" directive." }
+
+/// Follows the pieces after `p` for as long as each starts at most `max` lines below the one before it, up to `end`.
+priv fn follow_down(c: Cx, p: Piece, end: u32, max: u32) -> Piece {
+    let at = p
+    loop {
+        let next = piece_after(c, at)
+        if next.start >= end || lines_down(c, at.end, next.start) > max { break at }
+        at = next
+    }
+}
+
+/// Follows the pieces before `p` for as long as each ends at most a line above the one after it, down to `start`.
+priv fn follow_up(c: Cx, p: Piece, start: u32) -> Piece {
+    let at = p
+    loop {
+        let prev = piece_before(c, at)
+        if prev.end <= start || lines_down(c, prev.end, at.start) > 1 { break at }
+        at = prev
+    }
+}
+
+/// What a class member rule asks between two kinds of members.
+priv struct MemberPadding { always: bool, prev: str, next: str }
+
+priv fn is_member_type(x: Node, name: str) -> bool {
+    name == "*" || name == "field" && is_concrete(x, .PropertyDefinition) || name == "method" && is_concrete(x, .MethodDefinition)
+}
+
+pub fn lines_between_class_members(c: Cx, o: Opts, mut out: Out) {
+    let excuse = o.flag("exceptAfterSingleLine", false)
+    let list: Vec<MemberPadding> = []
+    if o.get("enforce") is .Some(v) {
+        for i in 0..v.len() {
+            if v.at_view(i) is .Some(x) { list.push(MemberPadding { always: json_text(x, "blankLine") == "always", prev: json_text(x, "prev"), next: json_text(x, "next") }) }
+        }
+    } else {
+        list.push(MemberPadding { always: o.mode(0, "always") == "always", prev: "*", next: "*" })
+    }
+    for i in c.all(.ClassBody) {
+        let body = c.list(c.n(i).a)
+        for j in 1..body.len() {
+            let x = c.n(body[j - 1])
+            let y = c.n(body[j])
+            let at = list.len()
+            while at > 0 && !(is_member_type(x, list[at - 1].prev) && is_member_type(y, list[at - 1].next)) { at -= 1 }
+            if at == 0 { continue }
+            let always = list[at - 1].always
+            let last = c.last(body[j - 1])
+            let head = c.first(body[j])
+            if c.tok(last).kind == .Semi && c.tok(last).nl && last > 0 && c.same_line(c.tok(last).end, y.start) {
+                head = last
+                last -= 1
+            }
+            if always && excuse && c.same_line(c.tok(c.first(body[j - 1])).end, c.tok(last).start) { continue }
+            let tail_piece = piece(c, last)
+            let head_piece = piece(c, head)
+            let above = follow_down(c, tail_piece, head_piece.start, 1)
+            let below = follow_up(c, head_piece, tail_piece.end)
+            let padded = lines_down(c, above.end, below.start) > 1
+            if padded == always { continue }
+            out.node(y, if always { "Expected blank line between class members." } else { "Unexpected blank line between class members." })
+            if above.end <= below.start && piece_after(c, above).start < below.start { continue }
+            if always {
+                let end = follow_down(c, tail_piece, head_piece.start, 0).end
+                out.fix(end, end, "\n")
+            } else {
+                out.fix(above.end, below.start, "\n")
+            }
+        }
+    }
+}
+
+/// The last line of the run of comments starting on a line, each on the line after the one before; or `NO`.
+priv fn comments_from_line(c: Cx, line: u32) -> u32 {
+    let last = NO
+    let at = line
+    loop {
+        if at.to_u64() >= c.lines.len() { break last }
+        let from = c.lines[at.to_u64()]
+        let to = if at.to_u64() + 1 < c.lines.len() { c.lines[at.to_u64() + 1] } else { c.t.src.len().to_u32() + 1 }
+        let com = c.comments(to, to).0.wrapping_sub(1)
+        if com == NO || c.comment(com).start < from { break last }
+        last = c.line_of(c.comment(com).end)
+        at = last + 1
+    }
+}
+
+pub fn newline_after_var(c: Cx, o: Opts, mut out: Out) {
+    let never = o.mode(0, "always") == "never"
+    for i in c.all(.VariableDeclaration) {
+        let x = c.n(i)
+        if c.kind(x.parent) is .ForStatement | .ForInStatement | .ForOfStatement || is_export(c.kind(x.parent)) { continue }
+        let after = c.tok(c.after(i))
+        if after.kind is .Eof | .RBrace { continue }
+        let at = c.last(i)
+        if c.tok(at).kind == .Semi && c.tok(at).nl { at -= 1 }
+        let next = c.tok(at + 1)
+        if next.kind == .Name && !next.flag && one_of(c.src(next.start, next.end), ["var", "let", "const"]) { continue }
+        let end = c.tok(at).end
+        let end_line = c.line_of(end)
+        let next_line = c.line_of(next.start)
+        let apart = next_line > end_line + 1
+        let comments = comments_from_line(c, end_line + 1)
+        if never && apart && comments == NO {
+            out.node(x, "Unexpected blank line after variable declarations.")
+            let text = ""
+            for line in end_line..next_line {
+                let from = if line == end_line { end } else { c.lines[line.to_u64()] }
+                text.push(show(c.src(from, line_stop(c, line.to_u64()))))
+            }
+            out.fix(end, next.start, "$text\n${show(c.src(c.lines[next_line.to_u64()], next.start))}")
+        }
+        if !never && (!apart || comments != NO && next_line <= comments + 1) {
+            out.node(x, "Expected blank line after variable declarations.")
+            let above = if apart { comments } else { end_line }
+            if above == next_line { out.fix(next.start, next.start, "\n\n") } else {
+                let start = c.lines[next_line.to_u64()]
+                out.fix(start, start, "\n")
+            }
+        }
+    }
+}
+
+pub fn newline_before_return(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.ReturnStatement) {
+        let x = c.n(i)
+        let up = c.n(x.parent)
+        let list = match up.kind { .Program | .BlockStatement | .StaticBlock | .TSModuleBlock => up.a, .SwitchCase => up.b, _ => 0 }
+        let at = c.first(i)
+        if list == 0 || c.item(list, 0) == i || at == 0 { continue }
+        let end = c.tok(at - 1).end
+        let line = c.line_of(x.start)
+        let line_before = c.line_of(end)
+        // The lines the comments between take up, not counting the ones they share with code.
+        let taken: i64 = 0
+        let (a, b) = c.comments(end, x.start)
+        let last = line_before
+        for j in a..b {
+            let com = c.comment(j)
+            let from = c.line_of(com.start)
+            last = c.line_of(com.end)
+            taken += 1 + (last - from).to_i64()
+            if from == line_before { taken -= 1 }
+            if last == line { taken -= 1 }
+        }
+        if (line - line_before).to_i64() - taken > 1 { continue }
+        out.node(x, "Expected newline before return statement.")
+        if a == b || last == line_before && last != line { out.fix(x.start, x.start, if line == line_before { "\n\n" } else { "\n" }) }
+    }
+}
+
+/// Whether the first and the last line inside an open block have something on them.
+priv fn is_unpadded(src: [u8], open: u64, end: u64) -> bool {
+    let i = open + 2
+    if src[i - 1] == '\r' && peek(src, i) == '\n' { i += 1 }
+    while peek(src, i) == ' ' || peek(src, i) == '\t' { i += 1 }
+    let j = end - 2
+    while j > open && (src[j] == ' ' || src[j] == '\t') { j -= 1 }
+    if src[j] == '\n' && src[j - 1] == '\r' { j -= 1 }
+    j -= 1
+    while j > open && (src[j] == ' ' || src[j] == '\t') { j -= 1 }
+    j > open && src[j] > ' ' && src[j] < 0x80 && peek(src, i) > ' ' && peek(src, i) < 0x80
+}
+
+pub fn padded_blocks(c: Cx, o: Opts, mut out: Out) {
+    let one_line = o.flag("allowSingleLineBlocks", false)
+    for k in [K.BlockStatement, K.StaticBlock, K.SwitchStatement, K.ClassBody] {
+        let want = gap_option(o, match k { .SwitchStatement => "switches", .ClassBody => "classes", _ => "blocks" }, .Off)
+        if want == .Off { continue }
+        for i in c.all(k) {
+            let x = c.n(i)
+            if c.len(if k == .SwitchStatement { x.b } else { x.a }) == 0 { continue }
+            if want == .Never && k is .BlockStatement | .ClassBody && is_open_block(c, x.start, x.end) && is_unpadded(c.t.src, x.start.to_u64(), x.end.to_u64()) { continue }
+            let (open, close) = braces_of(c, i)
+            // Comments on the brace's own line belong to it.
+            let above = piece(c, open)
+            let first = piece_after(c, above)
+            while first.com != NO && !gap_broken(c, above.end, first.start) {
+                above = first
+                first = piece_after(c, first)
+            }
+            let below = piece(c, close)
+            let last = piece_before(c, below)
+            while last.com != NO && !gap_broken(c, last.end, below.start) {
+                below = last
+                last = piece_before(c, last)
+            }
+            if one_line && c.same_line(above.end, below.start) { continue }
+            let msg = if want == .Always { "Block must be padded by blank lines." } else { "Block must not be padded by blank lines." }
+            if (lines_down(c, above.end, first.start) >= 2) != (want == .Always) {
+                out.span(above.start, first.start, msg)
+                if want == .Always { out.fix(above.end, above.end, "\n") } else { out.fix(above.end, line_start(c, first.start), "\n") }
+            }
+            if (lines_down(c, last.end, below.start) >= 2) != (want == .Always) {
+                out.span(last.end, below.start, msg)
+                if want == .Always { out.fix(below.start, below.start, "\n") } else { out.fix(last.end, line_start(c, below.start), "\n") }
+            }
+        }
+    }
+}
+
+/// The statement types `padding-line-between-statements` knows; a statement's types are a set of bits in this order.
+const PAD_TYPES: [str; 38] = ["*", "block-like", "cjs-export", "cjs-import", "directive", "expression", "iife", "multiline-block-like",
+    "multiline-expression", "block", "empty", "function", "multiline-const", "multiline-let", "multiline-var", "singleline-const",
+    "singleline-let", "singleline-var", "break", "case", "class", "const", "continue", "debugger", "default", "do", "export", "for", "if",
+    "import", "let", "return", "switch", "throw", "try", "var", "while", "with"]
+
+/// Where the types that are a statement's first word start.
+const PAD_WORDS: u64 = 18
+
+@derive(Copy)
+priv struct Padding { always: bool, never: bool, prev: u64, next: u64 }
+
+/// The bits of a type, or of a list of types.
+priv fn pad_bits(v: std.json.Value) -> u64 {
+    let bits: u64 = 0
+    for i in 0..v.len() {
+        if v.at_view(i) is .Some(x) { bits = bits | pad_bits(x) }
+    }
+    if v.as_str() is .Some(s) {
+        for i in 0..PAD_TYPES.len() { if PAD_TYPES[i] == s { bits = bits | 1 << i } }
+    }
+    bits
+}
+
+priv fn pad_test(v: std.json.Value, key: str) -> u64 { if v.get_view(key) is .Some(x) { pad_bits(x) } else { 0 } }
+
+/// Which of the wanted types a statement has.
+priv fn pad_types(c: Cx, statement: u32, wanted: u64) -> u64 {
+    let n = statement
+    while c.kind(n) == .LabeledStatement { n = c.n(n).b }
+    let x = c.n(n)
+    let bits: u64 = 1
+    let shape: u64 = 0b1110_0000_0000
+    if wanted & shape != 0 {
+        if x.kind == .BlockStatement { bits = bits | 1 << 9 }
+        if x.kind == .EmptyStatement { bits = bits | 1 << 10 }
+        if x.kind == .FunctionDeclaration { bits = bits | 1 << 11 }
+    }
+    let one_line = c.same_line(x.start, x.end)
+    if x.kind == .ExpressionStatement {
+        if c.is_directive(n) { bits = bits | 1 << 4 } else { bits = bits | if one_line { 1 << 5 } else { 1 << 5 | 1 << 8 } }
+        let e = c.n(x.a)
+        if wanted & 1 << 2 != 0 && e.kind == .AssignmentExpression && is_cjs_export(c.text(e.a)) { bits = bits | 1 << 2 }
+        if wanted & (1 << 1 | 1 << 6 | 1 << 7) != 0 && is_iife_statement(c, x) { bits = bits | 1 << 6 }
+    }
+    if wanted & 1 << 3 != 0 && x.kind == .VariableDeclaration && c.len(x.a) > 0 {
+        let init = c.n(c.item(x.a, 0)).b
+        if init != 0 && c.text(init).starts_with("require(") { bits = bits | 1 << 3 }
+    }
+    if wanted & (1 << 1 | 1 << 7) != 0 && (bits & 1 << 6 != 0 || is_block_like(c, n)) { bits = bits | if one_line { 1 << 1 } else { 1 << 1 | 1 << 7 } }
+    if wanted >> 12 != 0 {
+        let text = c.text(n)
+        let end: u64 = 0
+        while end < text.len() && is_id_part(text[end]) { end += 1 }
+        for i in PAD_WORDS..PAD_TYPES.len() {
+            if !text[..end].eq(PAD_TYPES[i]) { continue }
+            bits = bits | 1 << i
+            let lines: u64 = if one_line { 15 } else { 12 }
+            if i == 21 { bits = bits | 1 << lines }
+            if i == 30 { bits = bits | 1 << (lines + 1) }
+            if i == 35 { bits = bits | 1 << (lines + 2) }
+            break
+        }
+    }
+    bits & wanted
+}
+
+/// Whether an assignment's target starts with `exports` or `module.exports`.
+priv fn is_cjs_export(text: [u8]) -> bool {
+    let at: u64 = 0
+    if text.starts_with("module") {
+        at = skip_space(text, 6)
+        if peek(text, at) != '.' { return false }
+        at = skip_space(text, at + 1)
+    }
+    if !text[at..].starts_with("exports") { return false }
+    if at + 7 == text.len() { return true }
+    at = skip_space(text, at + 7)
+    peek(text, at) == '.' || peek(text, at) == '['
+}
+
+priv fn skip_space(text: [u8], from: u64) -> u64 {
+    let i = from
+    while space_width(text, i) > 0 { i += space_width(text, i) }
+    if i > text.len() { text.len() } else { i }
+}
+
+/// Whether a statement calls a function where it's written, perhaps under a unary operator.
+priv fn is_iife_statement(c: Cx, x: Node) -> bool {
+    let call = c.skip_chain(x.a)
+    if c.kind(call) == .UnaryExpression { call = c.skip_chain(c.n(call).a) }
+    c.kind(call) == .CallExpression && is_function(c.kind(c.n(call).a))
+}
+
+/// Whether a statement ends with the brace of a block or `switch`.
+priv fn is_block_like(c: Cx, n: u32) -> bool {
+    let x = c.n(n)
+    if x.kind == .DoWhileStatement && c.kind(x.a) == .BlockStatement { return true }
+    let at = c.last(n)
+    while at > 0 && c.tok(at).kind == .Semi && c.tok(at).start > x.start { at -= 1 }
+    let k = c.tok(at)
+    k.kind == .RBrace && k.start >= x.start && c.kind(c.node_at_in(n, k.start)) is .BlockStatement | .SwitchStatement
+}
+
+pub fn padding_line_between_statements(c: Cx, o: Opts, mut out: Out) {
+    let list: Vec<Padding> = []
+    let wanted: u64 = 0
+    for i in 0..o.v.len() {
+        if o.v.at_view(i) is .Some(v) {
+            let blank = json_text(v, "blankLine")
+            let p = Padding { always: blank == "always", never: blank == "never", prev: pad_test(v, "prev"), next: pad_test(v, "next") }
+            wanted = wanted | p.prev | p.next
+            list.push(p)
+        }
+    }
+    if list.len() == 0 { return }
+    for k in [K.Program, K.BlockStatement, K.StaticBlock, K.SwitchStatement, K.SwitchCase] {
+        for i in c.all(k) {
+            let x = c.n(i)
+            let body = c.list(if k is .SwitchStatement | .SwitchCase { x.b } else { x.a })
+            if body.len() < 2 { continue }
+            let prev: u32 = 0
+            let types: u64 = 0
+            for n in body {
+                // ESLint doesn't take these for statements.
+                if c.kind(n) is .TSDeclareFunction | .TSExportAssignment { continue }
+                let own = pad_types(c, n, wanted)
+                if prev != 0 {
+                    let at = list.len()
+                    while at > 0 && (list[at - 1].prev & types == 0 || list[at - 1].next & own == 0) { at -= 1 }
+                    if at > 0 && list[at - 1].always { require_padding(c, mut out, prev, n) }
+                    if at > 0 && list[at - 1].never { refuse_padding(c, mut out, prev, n) }
+                }
+                prev = n
+                types = own
+            }
+        }
+    }
+}
+
+/// The gaps with blank lines between two statements: how many, and the first one's ends.
+priv fn padding_between(c: Cx, prev: u32, next: u32) -> (u32, u32, u32) {
+    let at = piece(c, own_last(c, prev))
+    let end = c.n(next).start
+    if lines_down(c, at.end, end) < 2 { return (0, 0, 0) }
+    let count: u32 = 0
+    let from: u32 = 0
+    let to: u32 = 0
+    while at.start < end {
+        let p = piece_after(c, at)
+        if lines_down(c, at.end, p.start) >= 2 {
+            if count == 0 {
+                from = at.end
+                to = p.start
+            }
+            count += 1
+        }
+        at = p
+    }
+    (count, from, to)
+}
+
+priv fn require_padding(c: Cx, mut out: Out, prev: u32, next: u32) {
+    if padding_between(c, prev, next).0 > 0 { return }
+    let end = c.n(next).start
+    let at = follow_down(c, piece(c, own_last(c, prev)), end, 0)
+    let after = piece_after(c, at)
+    out.node(c.n(next), "Expected blank line before this statement.")
+    out.fix(at.end, at.end, if gap_broken(c, at.end, after.start) { "\n" } else { "\n\n" })
+}
+
+priv fn refuse_padding(c: Cx, mut out: Out, prev: u32, next: u32) {
+    let (count, from, to) = padding_between(c, prev, next)
+    if count == 0 { return }
+    out.node(c.n(next), "Unexpected blank line before this statement.")
+    if count > 1 { return }
+    // Keeps the space up to the first line break, and what follows the last.
+    let first = from
+    let last = from
+    let i = from
+    while i < to {
+        let b = c.t.src[i.to_u64()]
+        let w: u32 = if b == '\n' || b == '\r' { 1 } else if b == 0xE2 && wide_space(c.t.src, i.to_u64()).1 { 3 } else { 0 }
+        i += if w == 0 { 1 } else { w }
+        if w == 0 { continue }
+        if first == from { first = i }
+        last = i
+    }
+    out.fix(from, to, "${show(c.src(from, first))}${show(c.src(last, to))}")
+}

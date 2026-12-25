@@ -14,6 +14,10 @@ pub struct Report {
     pub end: u32
     pub msg: str
     pub fix: Option<Fix> = .None
+    /// For the few ends ESLint puts outside the text: the column on the line after the one `end` is on.
+    pub end_past: Option<u32> = .None
+    /// What to do about it, for the rules that come from oxlint.
+    pub help: str = ""
 }
 
 pub struct Out {
@@ -28,6 +32,18 @@ pub fn Out.span(mut o: Out, start: u32, end: u32, msg: str) {
 pub fn Out.node(mut o: Out, n: Node, msg: str) { o.span(n.start, n.end, msg) }
 
 pub fn Out.tok(mut o: Out, k: Tok, msg: str) { o.span(k.start, k.end, msg) }
+
+/// Moves the latest report's end to a column of the line after the one its end is on.
+pub fn Out.end_past(mut o: Out, column: u32) {
+    let last = o.list.len() - 1
+    o.list[last].end_past = .Some(column)
+}
+
+/// Gives the latest report oxlint's advice on what to do.
+pub fn Out.help(mut o: Out, text: str) {
+    let last = o.list.len() - 1
+    o.list[last].help = text.clone()
+}
 
 /// Gives the latest report a fix.
 pub fn Out.fix(mut o: Out, start: u32, end: u32, text: str) {
@@ -65,6 +81,8 @@ pub struct Lang {
     pub svelte: bool = false
     /// Plugin settings from the configuration.
     pub settings: std.json.Value = std.json.Value.Null
+    /// The file's path, relative to the configuration's directory.
+    pub path: str = ""
 }
 
 pub struct Cx {
@@ -77,6 +95,7 @@ pub struct Cx {
     pub envs: u64
     pub svelte: bool
     pub settings: std.json.Value
+    pub path: str
     pub inline_globals: Vec<InlineGlobal>
     pub exported: Vec<Vec<u8>>
     /// Where each line starts.
@@ -181,7 +200,7 @@ pub fn Cx.new(move t: Ast, move s: Scopes, lang: Lang) -> Cx {
     let lines = line_starts(t.src)
     Cx {
         t: move t, s: move s, ecma: lang.ecma, opts, globals: move globals,
-        envs: lang.envs, svelte: lang.svelte, settings: lang.settings.clone(), inline_globals: move inline_globals,
+        envs: lang.envs, svelte: lang.svelte, settings: lang.settings.clone(), path: lang.path.clone(), inline_globals: move inline_globals,
         exported: move exported, lines: move lines, by_kind: move by_kind,
         kind_at: move kind_at, inner_scope: move inner_scope, ref_head: move ref_head, next_ref: move next_ref,
         def_head: move def_head, next_def: move next_def,

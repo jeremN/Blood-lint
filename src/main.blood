@@ -76,7 +76,8 @@ pub fn main() -> u8 {
             match if args.len() > 0 { args[0] } else { "" } {
                 "--dump-trees" => dump(false)?,
                 "--dump-scopes" => dump(true)?,
-                "--conform" => conform()?,
+                "--conform" => conform(false)?,
+                "--conform-ox" => conform(true)?,
                 _ => return cli(args)?,
             }
             0

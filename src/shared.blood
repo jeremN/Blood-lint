@@ -19,17 +19,50 @@ pub fn Cx.same_line(c: Cx, a: u32, b: u32) -> bool {
 }
 
 /// The deepest node around an offset: `getNodeByRangeIndex`.
-pub fn Cx.node_at(c: Cx, at: u32) -> u32 {
-    let n = c.t.root
-    let kids: Vec<u32> = []
+pub fn Cx.node_at(c: Cx, at: u32) -> u32 { c.node_at_in(c.t.root, at) }
+
+/// The deepest node around an offset that lies within `n`.
+pub fn Cx.node_at_in(c: Cx, n: u32, at: u32) -> u32 {
+    let deepest = n
     loop {
-        kids.clear()
-        c.t.children(n, mut kids)
-        let next: u32 = 0
-        for k in kids { if c.n(k).start <= at && at < c.n(k).end { next = k } }
-        if next == 0 { break n }
-        n = next
+        let next = c.child_at(deepest, at)
+        if next == 0 { break deepest }
+        deepest = next
     }
+}
+
+/// The first child of `n` around an offset, or 0.
+priv fn Cx.child_at(c: Cx, n: u32, at: u32) -> u32 {
+    let x = c.n(n)
+    let lists = list_slots(x.kind)
+    let slots: [u32; 4] = [x.a, x.b, x.c, x.d]
+    for i in 0..4u32 {
+        let v = slots[i.to_u64()]
+        if v == 0 { continue }
+        if (lists >> i) & 1 == 0 {
+            if c.n(v).start <= at && at < c.n(v).end { return v }
+            continue
+        }
+        let kids = c.list(v)
+        // Only the last slot mixes kinds of children, so the others are in source order. An array hole
+        // has no place, so meeting one means looking at every child.
+        let lo: u64 = 0
+        let hi = kids.len()
+        let holes = i == 3
+        while !holes && hi - lo > 8 {
+            let mid = (lo + hi) / 2
+            if kids[mid] == 0 { holes = true } else if c.n(kids[mid]).start <= at { lo = mid } else { hi = mid }
+        }
+        if holes {
+            lo = 0
+            hi = kids.len()
+        }
+        for j in lo..hi {
+            let k = kids[j]
+            if k != 0 && c.n(k).start <= at && at < c.n(k).end { return k }
+        }
+    }
+    0
 }
 
 /// Whether ESLint calls a token a keyword; `null`, `true` and `false` aren't.

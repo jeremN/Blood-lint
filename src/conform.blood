@@ -2,15 +2,16 @@
 namespace bloodlint
 
 /// Reads one JSON case per line and answers each with a line of `[line, column, endLine, endColumn, message, fix]` arrays.
-pub fn conform() needs { std.sys.Stdio } fails { std.sys.IoError } {
+pub fn conform(ox: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
     let data = input.view_of()
     let out = std.bytes.Bytes.with_capacity(1 << 20)
+    let l = Linter.new()
     let at: u64 = 0
     while at < data.len() {
         let end = at
         while end < data.len() && data[end] != '\n' { end += 1 }
-        if end > at { run_case(data[at..end], mut out) }
+        if end > at { if ox { run_ox(l, data[at..end], mut out) } else { run_case(data[at..end], mut out) } }
         out.push_byte('\n')
         at = end + 1
     }
@@ -37,6 +38,47 @@ priv fn run_case(line: [u8], mut out: std.bytes.Bytes) {
         out.push_str("null")
     } catch {
         SyntaxError { at, msg } => out.push_str("\"syntax error at $at: $msg\""),
+        std.json.Bad { .. } | NotFound { .. } => out.push_str("\"bad case\""),
+    }
+}
+
+/// Runs a case recorded from oxlint the way the command line would: `{"out": [[start, length, message, help]], "fixed": text}`.
+priv fn run_ox(l: Linter, line: [u8], mut out: std.bytes.Bytes) {
+    try {
+        let v = std.json.Value.parse_bytes(line)?
+        let .Some(rule) = l.index.lookup(v.get("rule")?.as_str() ?? "") else {
+            out.push_str("null")
+            return
+        }
+        let set = Ruleset {
+            active: [Active { rule, level: ERROR, opts: Opts { v: v.get("options")? } }], globals: [], envs: 0, ecma: 2026,
+            source_type: .None, jsx: .Some(true), settings: v.get("settings") ?? std.json.Value.Null, report_unused: OFF, shown: [],
+        }
+        let lang = Lang { ecma: 2026, opts: Options {} }
+        if v.get_view("globals") is .Some(g) { add_globals(g, mut lang) }
+        set.globals = lang.globals.clone()
+        if v.get_view("env") is .Some(std.json.Value.Object { keys, values }) {
+            for i in 0..keys.len() { for j in 0..ENVS.len() { if keys[i] == ENVS[j] && (values[i].as_bool() ?? false) { set.envs |= 1 << j } } }
+        }
+        let src = to_vec(v.get("code")?.as_str() ?? "")
+        let messages = l.lint(src, v.get("file")?.as_str() ?? "", set)
+        out.push_str("{\"out\":[")
+        for i in 0..messages.len() {
+            let m = messages[i]
+            if i > 0 { out.push_byte(',') }
+            out.push_str("[${m.at},${if m.end == NO || m.end < m.at { 0 } else { m.end - m.at }},")
+            push_json(mut out, m.msg)
+            out.push_byte(',')
+            push_json(mut out, m.help)
+            out.push_byte(']')
+        }
+        out.push_byte(']')
+        if apply_fixes(src, messages) is .Some(text) {
+            out.push_str(",\"fixed\":")
+            push_json(mut out, text)
+        }
+        out.push_byte('}')
+    } catch {
         std.json.Bad { .. } | NotFound { .. } => out.push_str("\"bad case\""),
     }
 }
@@ -92,6 +134,10 @@ priv fn write_reports(c: Cx, move rep: Out, mut out: std.bytes.Bytes) {
         out.push_str("[$line,$col,")
         if r.end == NO { out.push_str("0,0,") } else {
             let (to_line, to_col) = position(c.t.src, c.lines, r.end)
+            if r.end_past is .Some(col) {
+                to_line += 1
+                to_col = col
+            }
             out.push_str("$to_line,$to_col,")
         }
         out.push_str(std.json.encode(r.msg))

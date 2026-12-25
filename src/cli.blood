@@ -416,11 +416,30 @@ priv fn check_file(a: Args, l: Linter, sets: Vec<Ruleset>, j: Job) -> Checked ne
         src = move text
     } else { out.messages = l.lint(src, j.path, sets[j.set]) }
     if a.format == "json" {
+        let units = Units.new(src)
         for m in mut out.messages {
-            if m.fix is .Some(f) { m.fix = .Some(Fix { start: utf16_len(src[..f.start.to_u64()]), end: utf16_len(src[..f.end.to_u64()]), text: f.text.clone() }) }
+            if m.fix is .Some(f) { m.fix = .Some(Fix { start: units.at(src, f.start), end: units.at(src, f.end), text: f.text.clone() }) }
         }
     }
     out
+}
+
+/// How many UTF-16 units come before every 1024th byte.
+struct Units { sums: Vec<u32> }
+
+priv fn Units.new(src: [u8]) -> Units {
+    let sums: Vec<u32> = [0]
+    let i: u64 = 1024
+    while i <= src.len() {
+        sums.push(sums[sums.len() - 1] + utf16_len(src[i - 1024..i]))
+        i += 1024
+    }
+    Units { sums: move sums }
+}
+
+priv fn Units.at(u: Units, src: [u8], at: u32) -> u32 {
+    let block = at.to_u64() / 1024
+    u.sums[block] + utf16_len(src[block * 1024..at.to_u64()])
 }
 
 priv fn report(a: Args, l: Linter, move files: Vec<Checked>, cwd: str) -> u8 needs { std.sys.Stdio, std.sys.Env, std.os.Libc } fails { std.sys.IoError } {

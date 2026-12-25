@@ -1,4 +1,27 @@
+array-bracket-newline array_bracket_newline
+array-bracket-spacing array_bracket_spacing
+array-element-newline array_element_newline
+block-spacing block_spacing
+brace-style brace_style
+computed-property-spacing computed_property_spacing
+dot-location dot_location
+eol-last eol_last
 for-direction for_direction recommended
+func-call-spacing func_call_spacing
+function-call-argument-newline function_call_argument_newline
+function-paren-newline function_paren_newline
+generator-star-spacing generator_star_spacing
+implicit-arrow-linebreak implicit_arrow_linebreak
+jsx-a11y/scope jsx_a11y_scope
+jsx-quotes jsx_quotes
+linebreak-style linebreak_style
+lines-around-directive lines_around_directive
+lines-between-class-members lines_between_class_members
+multiline-ternary multiline_ternary
+new-parens new_parens
+newline-after-var newline_after_var
+newline-before-return newline_before_return
+newline-per-chained-call newline_per_chained_call
 no-async-promise-executor no_async_promise_executor recommended
 no-case-declarations no_case_declarations recommended
 no-class-assign no_class_assign recommended
@@ -15,17 +38,44 @@ no-empty-static-block no_empty_static_block recommended
 no-ex-assign no_ex_assign recommended
 no-func-assign no_func_assign recommended
 no-global-assign no_global_assign recommended
+no-mixed-spaces-and-tabs no_mixed_spaces_and_tabs
+no-multi-spaces no_multi_spaces
+no-multiple-empty-lines no_multiple_empty_lines
 no-prototype-builtins no_prototype_builtins recommended
 no-self-assign no_self_assign recommended
 no-setter-return no_setter_return recommended
 no-shadow-restricted-names no_shadow_restricted_names recommended
+no-spaced-func no_spaced_func
 no-sparse-arrays no_sparse_arrays recommended
+no-tabs no_tabs
+no-trailing-spaces no_trailing_spaces
 no-unsafe-finally no_unsafe_finally recommended
 no-unsafe-negation no_unsafe_negation recommended
 no-unsafe-optional-chaining no_unsafe_optional_chaining recommended
 no-unused-labels no_unused_labels recommended
 no-useless-catch no_useless_catch recommended
+no-whitespace-before-property no_whitespace_before_property
 no-with no_with recommended
+nonblock-statement-body-position nonblock_statement_body_position
+object-curly-newline object_curly_newline
+object-curly-spacing object_curly_spacing
+object-property-newline object_property_newline
+oxc/double-comparisons oxc_double_comparisons
+padded-blocks padded_blocks
+padding-line-between-statements padding_line_between_statements
 require-yield require_yield recommended
+rest-spread-spacing rest_spread_spacing
+space-before-blocks space_before_blocks
+space-before-function-paren space_before_function_paren
+space-in-parens space_in_parens
+space-infix-ops space_infix_ops
+space-unary-ops space_unary_ops
+switch-colon-spacing switch_colon_spacing
+template-curly-spacing template_curly_spacing
+template-tag-spacing template_tag_spacing
+unicorn/no-instanceof-array unicorn_no_instanceof_array
+unicorn/throw-new-error unicorn_throw_new_error
 use-isnan use_isnan recommended
 valid-typeof valid_typeof recommended
+wrap-iife wrap_iife
+yield-star-spacing yield_star_spacing

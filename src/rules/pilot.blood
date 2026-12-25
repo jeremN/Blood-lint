@@ -1,0 +1,69 @@
+/// Rules from oxlint's plugins: a first few.
+namespace bloodlint
+
+pub fn oxc_double_comparisons(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.LogicalExpression) {
+        let x = c.n(n)
+        if x.op == .QQ { continue }
+        let left = x.a
+        if c.kind(left) == .LogicalExpression && c.n(left).op == x.op { left = c.n(left).b }
+        if c.kind(left) != .BinaryExpression || c.kind(x.b) != .BinaryExpression { continue }
+        let l = c.n(left)
+        let r = c.n(x.b)
+        let op = r.op
+        if !(c.same_expr(l.a, r.a) && c.same_expr(l.b, r.b)) {
+            if !(c.same_expr(l.a, r.b) && c.same_expr(l.b, r.a)) { continue }
+            op = match op {
+                .Lt => .Gt,
+                .Gt => .Lt,
+                .Le => .Ge,
+                .Ge => .Le,
+                _ => op,
+            }
+        }
+        let equal = l.op is .EqEq | .EqEqEq || op is .EqEq | .EqEqEq
+        let less = l.op == .Lt || op == .Lt
+        let greater = l.op == .Gt || op == .Gt
+        let text = if x.op == .PipePipe {
+            if equal && less { "<=" } else if equal && greater { ">=" } else if less && greater { "!=" } else { continue }
+        } else if l.op == .Le && op == .Ge || l.op == .Ge && op == .Le { "==" } else { continue }
+        out.span(l.start, r.end, "Unexpected double comparisons.")
+        out.help("This logical expression can be simplified. Try using the `$text` operator instead.")
+    }
+}
+
+pub fn jsx_a11y_scope(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.JSXOpeningElement) {
+        let attr = c.attr_any_case(n, "scope")
+        if attr == 0 { continue }
+        let tag = c.element_type(n)
+        if same(tag, "th") || !in_sorted(HTML_TAGS, tag) { continue }
+        out.node(c.n(attr), "The `scope` prop can only be used on `<th>` elements")
+        out.help("Remove the `scope` prop on elements other than `<th>`.")
+    }
+}
+
+pub fn unicorn_no_instanceof_array(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.BinaryExpression) {
+        let x = c.n(n)
+        if x.op != .Instanceof || !c.is_id(x.b, "Array") { continue }
+        out.node(x, "Use `Array.isArray()` instead of `instanceof Array`.")
+        out.help("The instanceof Array check doesn't work across realms/contexts, for example, frames/windows in browsers or the vm module in Node.js.")
+        let (from, to) = c.with_parens(x.a)
+        out.fix(x.start, x.end, "Array.isArray(${show(c.src(from, to))})")
+    }
+}
+
+pub fn unicorn_throw_new_error(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.CallExpression) {
+        let x = c.n(n)
+        if c.kind(x.parent) == .Decorator || c.is_member(x.a, "Data", "TaggedError") { continue }
+        let id = if c.kind(x.a) == .MemberExpression && c.n(x.a).flags & COMPUTED == 0 { c.n(x.a).b } else { x.a }
+        if c.kind(id) != .Identifier { continue }
+        let name = c.name(id)
+        if name.len() < 5 || name[0] < 'A' || name[0] > 'Z' || !name.view_of().ends_with("Error") { continue }
+        out.node(x, "Require `new` when throwing an error.")
+        out.help("Using `new` ensures the error is correctly initialized.")
+        if !(c.kind(x.parent) is .ClassDeclaration | .ClassExpression) { out.fix(x.start, x.start, "new ") }
+    }
+}

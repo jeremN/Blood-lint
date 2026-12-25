@@ -1,0 +1,178 @@
+/// Rules that read a file line by line.
+namespace bloodlint
+
+/// Where a line's text ends, before its line break; the last line's end is the file's.
+priv fn line_stop(c: Cx, line: u64) -> u32 {
+    if line + 1 >= c.lines.len() { return c.t.src.len().to_u32() }
+    let next = c.lines[line + 1]
+    let src = c.t.src
+    let last = src[next.to_u64() - 1]
+    if last == '\n' { if next - c.lines[line] >= 2 && src[next.to_u64() - 2] == '\r' { next - 2 } else { next - 1 } }
+    else if last == '\r' { next - 1 } else { next - 3 }
+}
+
+/// The start of the first line's text, after a byte order mark.
+priv fn text_start(c: Cx) -> u32 { if c.t.src.view_of().starts_with(b"\xEF\xBB\xBF") { 3 } else { 0 } }
+
+/// The token an offset lies in, or `NO`.
+priv fn token_around(c: Cx, at: u32) -> u32 {
+    let i = c.tok_from(at + 1).wrapping_sub(1)
+    if i != NO && c.tok(i).end > at { i } else { NO }
+}
+
+/// The last comment starting before an offset, or `NO`.
+priv fn comment_until(c: Cx, at: u32) -> u32 { c.comments(at, at).0.wrapping_sub(1) }
+
+pub fn eol_last(c: Cx, o: Opts, mut out: Out) {
+    let src = c.t.src.view_of()
+    let end = src.len()
+    if end <= text_start(c).to_u64() { return }
+    let mode = o.mode(0, "always")
+    let has = src[end - 1] == '\n'
+    if mode != "never" && !has {
+        out.span(end.to_u32(), NO, "Newline required at end of file but not found.")
+        out.fix(end.to_u32(), end.to_u32(), if mode == "windows" { "\r\n" } else { "\n" })
+    } else if mode == "never" && has {
+        out.span(line_stop(c, c.lines.len() - 2), end.to_u32(), "Newline not allowed at end of file.")
+        let from = end
+        while from > 0 && src[from - 1] == '\n' { from -= if from > 1 && src[from - 2] == '\r' { 2 } else { 1 } }
+        out.fix(from.to_u32(), end.to_u32(), "")
+    }
+}
+
+pub fn linebreak_style(c: Cx, o: Opts, mut out: Out) {
+    let windows = o.mode(0, "unix") == "windows"
+    let want = if windows { "\r\n" } else { "\n" }
+    let msg = if windows { "Expected linebreaks to be 'CRLF' but found 'LF'." } else { "Expected linebreaks to be 'LF' but found 'CRLF'." }
+    for i in 1..c.lines.len() {
+        let next = c.lines[i]
+        let from = line_stop(c, i - 1)
+        let len = next - from
+        let right = if windows { len == 2 } else { len == 1 && c.t.src[from.to_u64()] == '\n' }
+        if right { continue }
+        out.span(from, next, msg)
+        out.fix(from, next, want)
+    }
+}
+
+pub fn no_tabs(c: Cx, o: Opts, mut out: Out) {
+    let indentation = o.flag("allowIndentationTabs", false)
+    let src = c.t.src.view_of()
+    let at = src.find_byte(0, src.len(), '\t')
+    while at < src.len() {
+        let end = at + 1
+        while peek(src, end) == '\t' { end += 1 }
+        if !indentation || !only_space(src, line_start(c, at.to_u32()).to_u64(), at) { out.span(at.to_u32(), end.to_u32(), "Unexpected tab character.") }
+        at = src.find_byte(end, src.len(), '\t')
+    }
+}
+
+/// Whether a range holds nothing but white space.
+priv fn only_space(src: [u8], from: u64, to: u64) -> bool {
+    let i = from
+    while i < to {
+        let w = space_width(src, i)
+        if w == 0 { return false }
+        i += w
+    }
+    true
+}
+
+pub fn no_mixed_spaces_and_tabs(c: Cx, o: Opts, mut out: Out) {
+    let smart = if o.v.at_view(0) is .Some(v) { v.as_bool() ?? (v.as_str() ?? "") == "smart-tabs" } else { false }
+    let src = c.t.src.view_of()
+    for i in 0..c.lines.len() {
+        let from = if i == 0 { text_start(c) } else { c.lines[i] }
+        let at = from.to_u64()
+        let lead = peek(src, at)
+        if lead != ' ' && lead != '\t' { continue }
+        if smart {
+            while peek(src, at) == '\t' { at += 1 }
+            let spaces = at
+            while peek(src, at) == ' ' { at += 1 }
+            if at == spaces || peek(src, at) != '\t' { continue }
+        } else {
+            while peek(src, at) == lead { at += 1 }
+            if peek(src, at) != ' ' && peek(src, at) != '\t' { continue }
+        }
+        let start = at.to_u32() - 1
+        let com = comment_until(c, from)
+        if com != NO && c.comment(com).end > from { continue }
+        let k = token_around(c, start)
+        if k != NO && c.tok(k).kind is .Str | .Template { continue }
+        out.span(start, start + 2, "Mixed spaces and tabs.")
+    }
+}
+
+pub fn no_trailing_spaces(c: Cx, o: Opts, mut out: Out) {
+    let skip_blank = o.flag("skipBlankLines", false)
+    let skip_comments = o.flag("ignoreComments", false)
+    let src = c.t.src.view_of()
+    for i in 0..c.lines.len() {
+        let end = line_stop(c, i)
+        let first = if i == 0 { text_start(c) } else { c.lines[i] }
+        let start = end
+        while start > first {
+            let w = trailing_width(src, start.to_u64())
+            if w == 0 || start - w < first { break }
+            start -= w
+        }
+        if start == end || skip_blank && start == first { continue }
+        let k = token_around(c, start)
+        if k != NO && c.tok(k).kind == .Template { continue }
+        if skip_comments {
+            let com = comment_until(c, end)
+            if com != NO && (if c.comment(com).block { c.comment(com).end > end } else { c.comment(com).end == end }) { continue }
+        }
+        report_gap(mut out, start, end, "Trailing spaces not allowed.")
+    }
+}
+
+/// The width of the trailing space that ends at an offset, or 0.
+priv fn trailing_width(src: [u8], end: u64) -> u32 {
+    let b = src[end - 1]
+    if b == ' ' || b == '\t' { return 1 }
+    if b < 0x80 || end < 2 { return 0 }
+    if b == 0xA0 && src[end - 2] == 0xC2 { return 2 }
+    if end < 3 { return 0 }
+    let lead = src[end - 3]
+    let mid = src[end - 2]
+    if mid == 0x80 && (lead == 0xE2 && b <= 0x8B || lead == 0xE3 && b == 0x80) { 3 } else { 0 }
+}
+
+pub fn no_multiple_empty_lines(c: Cx, o: Opts, mut out: Out) {
+    let max = o.num("max", 2)
+    let max_end = o.num("maxEOF", max)
+    let max_start = o.num("maxBOF", max)
+    let src = c.t.src.view_of()
+    let size = src.len().to_u32()
+    // A last line with nothing on it doesn't count.
+    let count = if c.lines[c.lines.len() - 1] == size { c.lines.len() - 1 } else { c.lines.len() }
+    let templates = c.all(.TemplateElement).len() > 0
+    let next: u64 = 0
+    for i in 0..count + 1 {
+        if i < count {
+            let from = if i == 0 { text_start(c) } else { c.lines[i] }
+            let end = line_stop(c, i)
+            if only_space(src, from.to_u64(), end.to_u64()) && !(templates && breaks_template(c, end)) { continue }
+        }
+        // Lines `next` to `i` are blank.
+        let most = if next == 0 { max_start } else if i == count { max_end } else { max }
+        if i - next > most {
+            let msg = if next == 0 { "Too many blank lines at the beginning of file. Max of $most allowed." }
+                else if i == count { "Too many blank lines at the end of file. Max of $most allowed." }
+                else { "More than $most blank ${if most == 1 { "line" } else { "lines" }} not allowed." }
+            let outside = i == c.lines.len()
+            out.span(c.lines[next + most], if outside { size } else { c.lines[i] }, msg)
+            if outside { out.end_past(1) }
+            out.fix(if next == 0 { text_start(c) } else { c.lines[next] }, if i - most < count { c.lines[i - most] } else { size }, "")
+        }
+        next = i + 1
+    }
+}
+
+/// Whether the line break at an offset is part of a template literal.
+priv fn breaks_template(c: Cx, at: u32) -> bool {
+    let k = token_around(c, at)
+    k != NO && c.tok(k).kind == .Template && c.kind(c.up(c.node_at(at))) == .TemplateLiteral
+}

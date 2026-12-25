@@ -17,6 +17,9 @@ pub struct Message {
     /// The name to print when it isn't the rule's own: a plugin prefix as the configuration spells it, or a rule that
     /// Node ran.
     pub name: str = ""
+    pub help: str = ""
+    /// Where it ends, as a byte offset, or `NO`.
+    pub end: u32 = NO
 }
 
 /// A script inside a file, or the whole file.
@@ -163,7 +166,7 @@ pub fn Linter.lint(l: Linter, src: Vec<u8>, path: str, set: Ruleset) -> Vec<Mess
         let kind = if set.source_type is .Some(k) { if part { "module" } else { k.clone() } } else if s.module { "module" } else { "commonjs" }
         let lang = Lang {
             ecma: set.ecma, opts: Options { ts: s.ts, jsx: s.jsx || (set.jsx ?? false) && !(ext == "ts" || ext == "mts" || ext == "cts"), module: kind == "module", commonjs: kind == "commonjs" },
-            globals: set.globals.clone(), envs: set.envs, used: used.clone(), svelte: ext == "svelte", settings: set.settings.clone(),
+            globals: set.globals.clone(), envs: set.envs, used: used.clone(), svelte: ext == "svelte", settings: set.settings.clone(), path: path.clone(),
         }
         if kind == "commonjs" {
             for n in ["global", "module", "require"] { lang.globals.insert(to_vec(n), 1) }
@@ -183,6 +186,7 @@ pub fn Linter.lint(l: Linter, src: Vec<u8>, path: str, set: Ruleset) -> Vec<Mess
                 seen += 1
                 if seen <= from { continue }
                 m.at += s.start
+                if m.end != NO { m.end += s.start }
                 let (line, col) = position(src, lines, m.at)
                 if m.end_line != 0 {
                     // The end moved with the start: only the first line's columns shift.
@@ -266,7 +270,11 @@ priv fn Linter.run(l: Linter, c: Cx, set: Ruleset, part: bool, mut out: Vec<Mess
         }
         if hidden { continue }
         let (end_line, end_col): (u32, u32) = if r.end == NO { (0, 0) } else { position(c.t.src, c.lines, r.end) }
-        out.push(Message { rule: r.rule, level: level[r.rule.to_u64()], line, col, end_line, end_col, msg: r.msg.clone(), fix: r.fix.clone(), at: r.start, name: set.shown.lookup(r.rule) ?? "" })
+        if r.end_past is .Some(x) {
+            end_line += 1
+            end_col = x
+        }
+        out.push(Message { rule: r.rule, level: level[r.rule.to_u64()], line, col, end_line, end_col, msg: r.msg.clone(), fix: r.fix.clone(), at: r.start, name: set.shown.lookup(r.rule) ?? "", help: r.help.clone(), end: r.end })
     }
     let extra = bad.len() > 0
     for m in move bad {

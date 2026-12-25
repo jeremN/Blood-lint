@@ -74,7 +74,7 @@ priv fn write_stylish(files: Vec<Checked>, cwd: str, color: bool, mut out: std.b
         for m in f.messages {
             wide_line = std.num.max<u64>(wide_line, std.text.decimal_len(m.line.to_u64()))
             wide_col = std.num.max<u64>(wide_col, std.text.decimal_len(m.col.to_u64()))
-            wide_msg = std.num.max<u64>(wide_msg, utf16_len(shown(m.msg)).to_u64())
+            wide_msg = std.num.max<u64>(wide_msg, utf16_len(shown(told(m))).to_u64())
             if m.level != ERROR { wide_level = 7 }
         }
         for m in f.messages {
@@ -84,7 +84,7 @@ priv fn write_stylish(files: Vec<Checked>, cwd: str, color: bool, mut out: std.b
             pad(mut out, wide_col - std.text.decimal_len(m.col.to_u64()) + 2)
             if m.level == ERROR { paint(mut out, color, "31", "error") } else { paint(mut out, color, "33", "warning") }
             pad(mut out, wide_level - (if m.level == ERROR { 5 } else { 7 }) + 2)
-            let msg = shown(m.msg)
+            let msg = shown(told(m))
             out.push_str(msg)
             let name = name_of(m)
             if name != "" {
@@ -105,6 +105,12 @@ priv fn write_stylish(files: Vec<Checked>, cwd: str, color: bool, mut out: std.b
         out.push_str("\n")
     }
     out.push_str("\n")
+}
+
+/// The message, and the advice when there is any.
+priv fn told(m: Message) -> str {
+    if m.help == "" { return m.msg.clone() }
+    if m.msg.ends_with(".") { "${m.msg} ${m.help}" } else { "${m.msg}. ${m.help}" }
 }
 
 /// ESLint drops the full stop at the end of a message here.
@@ -151,6 +157,10 @@ priv fn write_json(files: Vec<Checked>, cwd: str, mut out: std.bytes.Bytes) {
             }
             out.push_str(",\"severity\":${m.level},\"message\":")
             push_json(mut out, m.msg)
+            if m.help != "" {
+                out.push_str(",\"help\":")
+                push_json(mut out, m.help)
+            }
             out.push_str(",\"line\":${m.line},\"column\":${m.col}")
             if m.end_line != 0 { out.push_str(",\"endLine\":${m.end_line},\"endColumn\":${m.end_col}") }
             if m.fix is .Some(x) {
@@ -174,7 +184,7 @@ priv fn write_unix(files: Vec<Checked>, cwd: str, mut out: std.bytes.Bytes) {
             let level = if m.level == ERROR { "Error" } else { "Warning" }
             let name = name_of(m)
             let tail = if name == "" { "" } else { "/$name" }
-            out.push_str("${full_path(cwd, f.path)}:${m.line}:${m.col}: ${m.msg} [$level$tail]\n")
+            out.push_str("${full_path(cwd, f.path)}:${m.line}:${m.col}: ${told(m)} [$level$tail]\n")
         }
     }
     if n > 0 { out.push_str("\n${plural(n, "problem")}\n") }
@@ -202,7 +212,7 @@ priv fn write_github(files: Vec<Checked>, mut out: std.bytes.Bytes) {
             let name = name_of(m)
             github_text(mut out, if name == "" { "bloodlint" } else { name }, true)
             out.push_str("::")
-            github_text(mut out, m.msg, false)
+            github_text(mut out, told(m), false)
             out.push_str("\n")
         }
     }
@@ -225,7 +235,7 @@ priv fn write_checkstyle(files: Vec<Checked>, cwd: str, mut out: std.bytes.Bytes
         for m in f.messages {
             let name = name_of(m)
             out.push_str("<error line=\"${m.line}\" column=\"${m.col}\" severity=\"${if m.level == ERROR { "error" } else { "warning" }}\" message=\"")
-            xml(mut out, m.msg)
+            xml(mut out, told(m))
             if name != "" { out.push_str(" ($name)") }
             out.push_str("\" source=\"${if name == "" { "" } else { "eslint.rules.$name" }}\" />")
         }
@@ -251,9 +261,9 @@ priv fn write_junit(files: Vec<Checked>, cwd: str, mut out: std.bytes.Bytes) {
             let name = name_of(m)
             let id = if name == "" { "unknown" } else { name }
             out.push_str("<testcase time=\"0\" name=\"org.eslint.$id\"><failure message=\"")
-            xml(mut out, m.msg)
+            xml(mut out, told(m))
             out.push_str("\"><![CDATA[line ${m.line}, col ${m.col}, ${if m.level == ERROR { "Error" } else { "Warning" }} - ")
-            out.push_str(m.msg.replace("]]>", "]]]]><![CDATA[>"))
+            out.push_str(told(m).replace("]]>", "]]]]><![CDATA[>"))
             out.push_str(" ($id)]]></failure></testcase>\n")
         }
         out.push_str("</testsuite>\n")

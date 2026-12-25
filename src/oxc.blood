@@ -1,0 +1,186 @@
+/// Questions the rules from oxlint's plugins share.
+namespace bloodlint
+
+/// Whether a sorted list has a name.
+pub fn in_sorted(names: [str], x: [u8]) -> bool {
+    let lo: u64 = 0
+    let hi = names.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let at: [u8] = names[mid]
+        match at.cmp(x) {
+            .Less => { lo = mid + 1 },
+            .Greater => { hi = mid },
+            .Equal => return true,
+        }
+    }
+    false
+}
+
+pub fn same_ignoring_case(a: [u8], b: [u8]) -> bool { 
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if lower_byte(a[i]) != lower_byte(b[i]) { return false } }
+    true
+}
+
+pub fn lower_byte(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+/// A plugin's settings: `settings[plugin]`.
+pub fn Cx.setting(c: Cx, plugin: str, key: str) -> std.json.Value {
+    (c.settings.get(plugin) ?? std.json.Value.Null).get(key) ?? std.json.Value.Null
+}
+
+/// An expression without the TypeScript wrappers and optional-chain node around it.
+pub fn Cx.inner(c: Cx, n: u32) -> u32 {
+    let at = n
+    loop {
+        let x = c.n(at)
+        if x.kind == .ChainExpression || is_ts_wrapper(x.kind) || x.kind == .TSInstantiationExpression {
+            at = if x.kind == .TSTypeAssertion { x.b } else { x.a }
+        } else { return at }
+    }
+}
+
+/// An expression's start and end with the parentheses around it; oxlint counts those as part of it.
+pub fn Cx.with_parens(c: Cx, n: u32) -> (u32, u32) {
+    let x = c.n(n)
+    let p = c.n(x.parent)
+    // The parent's own parentheses: `f(x)`, `if (x)`, `for (a of x)`.
+    let owned = match p.kind {
+        .CallExpression | .NewExpression => p.a != n && c.len(p.b) == 1,
+        .ImportExpression => p.b == 0,
+        .IfStatement | .WhileStatement | .SwitchStatement | .WithStatement => p.a == n,
+        .DoWhileStatement => p.b == n,
+        _ => false,
+    }
+    let left = c.before(n)
+    let right = c.after(n)
+    let start = x.start
+    let end = x.end
+    while c.tok_is(left, .LParen) && c.tok_is(right, .RParen) {
+        if owned {
+            // Only counts when another pair follows further out.
+            let last = left == 0 || !(c.tok_is(left - 1, .LParen) && c.tok_is(right + 1, .RParen)) || c.tok(left - 1).start < p.start
+            if last || left - 1 < c.first(x.parent) { break }
+        }
+        if c.tok(left).start < p.start || c.tok(right).end > p.end { break }
+        start = c.tok(left).start
+        end = c.tok(right).end
+        if left == 0 { break }
+        left -= 1
+        right += 1
+    }
+    (start, end)
+}
+
+/// Whether two expressions are written to do the same: the same names, literals, members and operators.
+pub fn Cx.same_expr(c: Cx, a: u32, b: u32) -> bool {
+    let l = c.skip_chain(a)
+    let r = c.skip_chain(b)
+    let x = c.n(l)
+    let y = c.n(r)
+    if (x.kind == .StringLit || c.is_static_template(l)) && (y.kind == .StringLit || c.is_static_template(r)) {
+        return c.static_str(l) is .Some(p) && c.static_str(r) is .Some(q) && p.eq(q)
+    }
+    if x.kind != y.kind { return false }
+    match x.kind {
+        .Super | .ThisExpression | .NullLit => true,
+        .Identifier => c.same_name(l, r),
+        .NumberLit | .RegExpLit | .BoolLit => same(c.text(l), c.text(r)),
+        .TemplateLiteral => {
+            if c.len(x.a) != c.len(y.a) { return false }
+            for i in 0..c.len(x.a) { if !same(c.chunk(c.item(x.a, i)), c.chunk(c.item(y.a, i))) { return false } }
+            for i in 0..c.len(x.b) { if !c.same_expr(c.item(x.b, i), c.item(y.b, i)) { return false } }
+            true
+        },
+        .BinaryExpression | .LogicalExpression => x.op == y.op && c.same_expr(c.inner(x.a), c.inner(y.a)) && c.same_expr(c.inner(x.b), c.inner(y.b)),
+        .UnaryExpression => x.op == y.op && c.same_expr(c.inner(x.a), c.inner(y.a)),
+        .MemberExpression => c.same_member(l, r),
+        _ => false,
+    }
+}
+
+priv fn Cx.same_member(c: Cx, a: u32, b: u32) -> bool {
+    let x = c.n(a)
+    let y = c.n(b)
+    let p = c.static_name(a)
+    let q = c.static_name(b)
+    if p is .Some(s) && q is .Some(t) { if !s.eq(t) { return false } } else {
+        if p is .Some(_) || q is .Some(_) { return false }
+        let private = c.kind(x.b) == .PrivateIdentifier
+        if private != (c.kind(y.b) == .PrivateIdentifier) { return false }
+        if private { return same(c.text(x.b), c.text(y.b)) && c.same_expr(x.a, y.a) }
+    }
+    if x.flags & COMPUTED != 0 && y.flags & COMPUTED != 0 {
+        let l = c.kind(x.b)
+        let r = c.kind(y.b)
+        if (l == .RegExpLit) != (r == .RegExpLit) {
+            // `x['/a/']` reads the same property as `x[/a/]`.
+            let regex = if l == .RegExpLit { x.b } else { y.b }
+            let .Some(text) = c.static_str(if l == .RegExpLit { y.b } else { x.b }) else { return false }
+            if !same(text, c.text(regex)) { return false }
+        } else if !c.same_expr(c.inner(x.b), c.inner(y.b)) { return false }
+    }
+    c.same_expr(c.inner(x.a), c.inner(y.a))
+}
+
+/// A JSX attribute's name; a namespaced one reads `ns:name`.
+pub fn Cx.attr_name(c: Cx, attr: u32) -> [u8] { c.text(c.n(attr).a) }
+
+/// The attribute with a name on an opening element, or 0.
+pub fn Cx.attr(c: Cx, open: u32, name: [u8]) -> u32 {
+    for a in c.list(c.n(open).b) { if c.kind(a) == .JSXAttribute && same(c.attr_name(a), name) { return a } }
+    0
+}
+
+pub fn Cx.attr_any_case(c: Cx, open: u32, name: [u8]) -> u32 {
+    for a in c.list(c.n(open).b) { if c.kind(a) == .JSXAttribute && same_ignoring_case(c.attr_name(a), name) { return a } }
+    0
+}
+
+/// A JSX attribute's value when it's a plain string; entities stay as written.
+pub fn Cx.attr_text(c: Cx, attr: u32) -> Option<Vec<u8>> {
+    if attr == 0 { return .None }
+    let v = c.n(attr).b
+    if c.kind(v) != .StringLit { return .None }
+    let raw = c.text(v)
+    .Some(to_vec(raw[1..raw.len() - 1]))
+}
+
+/// The expression in a JSX attribute's braces, or 0.
+pub fn Cx.attr_expr(c: Cx, attr: u32) -> u32 {
+    if attr == 0 { return 0 }
+    let v = c.n(attr).b
+    if c.kind(v) == .JSXExpressionContainer && c.kind(c.n(v).a) != .JSXEmptyExpression { c.n(v).a } else { 0 }
+}
+
+/// An element's name as written: `Foo`, `a.B`, `this.X` or `ns:name`.
+pub fn Cx.element_name(c: Cx, open: u32) -> [u8] { c.text(c.n(open).a) }
+
+/// The element's type for accessibility rules, following the `jsx-a11y` settings for component names.
+pub fn Cx.element_type(c: Cx, open: u32) -> Vec<u8> {
+    let name = to_vec(c.element_name(open))
+    if c.settings.get_view("jsx-a11y") is .None { return name }
+    if c.setting("jsx-a11y", "polymorphicPropName").as_str() is .Some(prop) {
+        if c.attr_text(c.attr_any_case(open, prop)) is .Some(v) { name = v }
+    }
+    let mapped = c.setting("jsx-a11y", "components").get(show(name)) ?? std.json.Value.Null
+    if mapped.as_str() is .Some(tag) { return to_vec(tag) }
+    name
+}
+
+/// Every HTML tag, sorted.
+pub const HTML_TAGS: [str; 149] = [
+    "a", "abbr", "acronym", "address", "applet", "area", "article", "aside", "audio", "b", "base", "basefont", "bdi",
+    "bdo", "bgsound", "big", "blink", "blockquote", "body", "br", "button", "canvas", "caption", "center", "cite",
+    "code", "col", "colgroup", "command", "content", "data", "datalist", "dd", "del", "details", "dfn", "dialog",
+    "dir", "div", "dl", "dt", "element", "em", "embed", "fieldset", "figcaption", "figure", "font", "footer", "form",
+    "frame", "frameset", "h1", "h2", "h3", "h4", "h5", "h6", "head", "header", "hgroup", "hr", "html", "i", "iframe",
+    "image", "img", "input", "ins", "isindex", "kbd", "keygen", "label", "legend", "li", "link", "listing", "main",
+    "map", "mark", "marquee", "math", "menu", "menuitem", "meta", "meter", "multicol", "nav", "nextid", "nobr",
+    "noembed", "noframes", "noscript", "object", "ol", "optgroup", "option", "output", "p", "param", "picture",
+    "plaintext", "pre", "progress", "q", "rb", "rbc", "rp", "rt", "rtc", "ruby", "s", "samp", "script", "search",
+    "section", "select", "shadow", "slot", "small", "source", "spacer", "span", "strike", "strong", "style", "sub",
+    "summary", "sup", "svg", "table", "tbody", "td", "template", "textarea", "tfoot", "th", "thead", "time", "title",
+    "tr", "track", "tt", "u", "ul", "var", "video", "wbr", "xmp",
+]

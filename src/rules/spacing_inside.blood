@@ -1,0 +1,195 @@
+/// Rules about the space just inside brackets, braces and parentheses.
+namespace bloodlint
+
+pub fn array_bracket_spacing(c: Cx, o: Opts, mut out: Out) {
+    let spaced = o.mode(0, "never") == "always"
+    let single = o.flag("singleValue", spaced) != spaced
+    let objects = o.flag("objectsInArrays", spaced) != spaced
+    let arrays = o.flag("arraysInArrays", spaced) != spaced
+    for k in [K.ArrayExpression, K.ArrayPattern] {
+        for i in c.all(k) {
+            let items = c.list(c.n(i).a)
+            if spaced && items.len() == 0 { continue }
+            let open = c.first(i)
+            let close = pattern_close(c, i)
+            let head = if items.len() == 0 { K.None } else { c.kind(items[0]) }
+            let tail = if items.len() == 0 { K.None } else { c.kind(items[items.len() - 1]) }
+            let alone = single && items.len() == 1
+            let flip_open = objects && is_object_like(head) || arrays && is_array_like(head) || alone
+            let flip_close = objects && is_object_like(tail) || arrays && is_array_like(tail) || alone
+            if !c.tok(open + 1).nl {
+                check_opening(c, mut out, c.tok(open), c.tok(open + 1).start, spaced != flip_open,
+                    "A space is required after '['.", "There should be no space after '['.")
+            }
+            if close > open + 1 && !c.tok(close).nl {
+                check_closing(c, mut out, c.tok(close - 1).end, c.tok(close), spaced != flip_close,
+                    "A space is required before ']'.", "There should be no space before ']'.")
+            }
+        }
+    }
+}
+
+priv fn is_object_like(k: K) -> bool { k is .ObjectExpression | .ObjectPattern }
+
+priv fn is_array_like(k: K) -> bool { k is .ArrayExpression | .ArrayPattern }
+
+pub fn object_curly_spacing(c: Cx, o: Opts, mut out: Out) {
+    let spaced = o.mode(0, "never") == "always"
+    let arrays = o.flag("arraysInObjects", spaced) != spaced
+    let objects = o.flag("objectsInObjects", spaced) != spaced
+    for k in [K.ObjectExpression, K.ObjectPattern, K.ImportDeclaration, K.ExportNamedDeclaration] {
+        for i in c.all(k) {
+            let x = c.n(i)
+            let items = c.list(if k == .ExportNamedDeclaration { x.b } else { x.a })
+            if items.len() == 0 { continue }
+            let tail = items[items.len() - 1]
+            let open: u32 = 0
+            let close = c.after(tail)
+            if is_object_like(k) {
+                open = c.first(i)
+                close = c.find(close, .RBrace)
+            } else {
+                if k == .ImportDeclaration && c.kind(tail) != .ImportSpecifier { continue }
+                let head = if k == .ImportDeclaration && c.kind(items[0]) != .ImportSpecifier { items[1] } else { items[0] }
+                open = c.before(head)
+                if c.tok(close).kind == .Comma { close += 1 }
+            }
+            let next = next_piece(c, open)
+            if !gap_broken(c, c.tok(open).end, next.start) && (spaced || !is_line_comment(c, next)) {
+                check_opening(c, mut out, c.tok(open), next.start, spaced, "A space is required after '{'.", "There should be no space after '{'.")
+            }
+            let prev = prev_piece(c, close)
+            if gap_broken(c, prev.end, c.tok(close).start) { continue }
+            let flip = false
+            if prev.com == NO && (arrays && c.tok(prev.tok).kind == .RBrack || objects && c.tok(prev.tok).kind == .RBrace) {
+                let owner = c.kind(c.node_at_in(i, prev.start))
+                flip = arrays && owner == .ArrayExpression || objects && is_object_like(owner)
+            }
+            check_closing(c, mut out, prev.end, c.tok(close), spaced != flip, "A space is required before '}'.", "There should be no space before '}'.")
+        }
+    }
+}
+
+pub fn computed_property_spacing(c: Cx, o: Opts, mut out: Out) {
+    let spaced = o.mode(0, "never") == "always"
+    let members = o.flag("enforceForClassMembers", true)
+    for k in [K.Property, K.MemberExpression, K.MethodDefinition, K.PropertyDefinition] {
+        if !members && k is .MethodDefinition | .PropertyDefinition { continue }
+        for i in c.all(k) {
+            let x = c.n(i)
+            if x.flags & COMPUTED == 0 || x.flags & ABSTRACT != 0 { continue }
+            let key = if k == .MemberExpression { x.b } else { x.a }
+            if !spaced && c.t.src[(c.n(key).start - 1).to_u64()] == '[' && c.t.src[c.n(key).end.to_u64()] == ']' { continue }
+            let open = c.find_back(c.before(key), .LBrack)
+            let close = c.find(c.after(key), .RBrack)
+            if open == NO { continue }
+            let next = next_piece(c, open)
+            if !gap_broken(c, c.tok(open).end, next.start) {
+                check_opening(c, mut out, c.tok(open), next.start, spaced, "A space is required after '['.", "There should be no space after '['.")
+            }
+            let prev = prev_piece(c, close)
+            if !gap_broken(c, prev.end, c.tok(close).start) {
+                check_closing(c, mut out, prev.end, c.tok(close), spaced, "A space is required before ']'.", "There should be no space before ']'.")
+            }
+        }
+    }
+}
+
+pub fn block_spacing(c: Cx, o: Opts, mut out: Out) {
+    let always = o.mode(0, "always") != "never"
+    for k in [K.BlockStatement, K.StaticBlock, K.SwitchStatement] {
+        for i in c.all(k) {
+            if k == .BlockStatement && is_open_block(c, c.n(i).start, c.n(i).end) { continue }
+            let (open, close) = braces_of(c, i)
+            let next = next_piece(c, open)
+            if next.com == NO && next.tok == close || !always && is_line_comment(c, next) { continue }
+            if !gap_broken(c, c.tok(open).end, next.start) {
+                check_opening(c, mut out, c.tok(open), next.start, always, "Requires a space after '{'.", "Unexpected space(s) after '{'.")
+            }
+            let prev = prev_piece(c, close)
+            if !gap_broken(c, prev.end, c.tok(close).start) {
+                check_closing(c, mut out, prev.end, c.tok(close), always, "Requires a space before '}'.", "Unexpected space(s) before '}'.")
+            }
+        }
+    }
+}
+
+pub fn template_curly_spacing(c: Cx, o: Opts, mut out: Out) {
+    let always = o.mode(0, "never") == "always"
+    for i in c.all(.TemplateElement) {
+        let x = c.n(i)
+        let opens = c.t.src[x.start.to_u64()] == '}'
+        if !opens && x.flags & TAIL != 0 { continue }
+        let at = c.first(i)
+        if opens {
+            let prev = prev_piece(c, at)
+            if !gap_broken(c, prev.end, x.start) {
+                if always && prev.end == x.start {
+                    out.span(x.start, x.start + 1, "Expected space(s) before '}'.")
+                    out.fix(x.start, x.start, " ")
+                }
+                if !always && prev.end != x.start { report_gap(mut out, prev.end, x.start, "Unexpected space(s) before '}'.") }
+            }
+        }
+        if x.flags & TAIL == 0 {
+            let next = next_piece(c, at)
+            if !gap_broken(c, x.end, next.start) {
+                if always && next.start == x.end {
+                    out.span(x.end - 2, x.end, "Expected space(s) after '$${'.")
+                    out.fix(x.end, x.end, " ")
+                }
+                if !always && next.start != x.end { report_gap(mut out, x.end, next.start, "Unexpected space(s) after '$${'.") }
+            }
+        }
+    }
+}
+
+pub fn space_in_parens(c: Cx, o: Opts, mut out: Out) {
+    let always = o.mode(0, "never") == "always"
+    let after_open: Vec<u8> = []
+    let before_close: Vec<u8> = []
+    let empty = false
+    for name in o.names("exceptions") {
+        if name == "empty" {
+            empty = true
+            after_open.push(')')
+            before_close.push('(')
+        } else if name.len() == 2 {
+            after_open.push(to_vec(name)[0])
+            before_close.push(to_vec(name)[1])
+        }
+    }
+    let plain = !always && after_open.len() == 0
+    for j in 0..c.t.toks.len().to_u32() {
+        let k = c.tok(j)
+        if k.kind == .LParen {
+            if plain && c.tok(j + 1).start == k.end { continue }
+            let next = next_piece(c, j)
+            let excepted = has_byte(after_open, lone_byte(c, next))
+            if next.start == k.end {
+                if always != excepted && (empty || next.com != NO || c.tok(next.tok).kind != .RParen) {
+                    report_after(mut out, k, "There must be a space after this paren.", " ")
+                }
+            } else if always == excepted && !is_line_comment(c, next) && !gap_broken(c, k.end, next.start) {
+                report_gap(mut out, k.end, next.start, "There should be no space after this paren.")
+            }
+        } else if k.kind == .RParen {
+            if plain && c.tok(j.wrapping_sub(1)).end == k.start { continue }
+            let prev = prev_piece(c, j)
+            let excepted = has_byte(before_close, lone_byte(c, prev))
+            if prev.end == k.start {
+                if always != excepted && (empty || prev.com != NO || c.tok(prev.tok).kind != .LParen) {
+                    report_before(mut out, k, "There must be a space before this paren.", " ")
+                }
+            } else if always == excepted && !gap_broken(c, prev.end, k.start) {
+                report_gap(mut out, prev.end, k.start, "There should be no space before this paren.")
+            }
+        }
+    }
+}
+
+/// The only byte of a token or of a comment's text, or 0.
+priv fn lone_byte(c: Cx, p: Piece) -> u8 {
+    let text = if p.com != NO { c.comment_text(p.com) } else { c.src(p.start, p.end) }
+    if text.len() == 1 { text[0] } else { 0 }
+}

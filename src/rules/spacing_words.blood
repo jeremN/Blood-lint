@@ -1,0 +1,641 @@
+/// Rules about the space around operators, keywords, function names and other single tokens.
+namespace bloodlint
+
+/// The space and the line breaks in a call's gap, leaving out block comments that stay on one line.
+priv fn call_gap(src: [u8], from: u64, to: u64) -> (bool, bool) {
+    let i = from
+    let spaced = false
+    while i < to {
+        if src[i] == '/' && peek(src, i + 1) == '*' {
+            let close = src.find(i + 2, to, b"*/")
+            if close < to && line_end(src, i) >= close {
+                i = close + 2
+                continue
+            }
+        }
+        let w = space_width(src, i)
+        if w > 0 { spaced = true }
+        if src[i] == '\n' || src[i] == '\r' || w == 3 && wide_space(src, i).1 { return (true, true) }
+        i += if w == 0 { 1 } else { w }
+    }
+    (spaced, false)
+}
+
+pub fn func_call_spacing(c: Cx, o: Opts, mut out: Out) {
+    let never = o.mode(0, "never") != "always"
+    let newlines = o.flag("allowNewlines", false)
+    for k in [K.CallExpression, K.NewExpression, K.ImportExpression] {
+        for i in c.all(k) {
+            let x = c.n(i)
+            if never && k != .ImportExpression && peek(c.t.src, c.n(x.a).end.to_u64()) == '(' { continue }
+            let left: u32 = 0
+            let right: u32 = 0
+            if k == .ImportExpression {
+                left = c.first(i)
+                right = left + 1
+            } else {
+                right = c.after(x.a)
+                while c.tok(right).end < x.end && c.tok(right).kind != .LParen { right += 1 }
+                if right == 0 || c.tok(right).end >= x.end { continue }
+                left = if c.tok(right - 1).kind == .QDot && right > 1 { right - 2 } else { right - 1 }
+            }
+            let from = c.tok(left).end
+            let to = c.tok(right).start
+            if never && from == to { continue }
+            let (spaced, broken) = call_gap(c.t.src, from.to_u64(), to.to_u64())
+            let optional = x.flags & OPTIONAL != 0
+            if never && spaced {
+                out.span(from, to - 1, "Unexpected whitespace between function name and paren.")
+                if to == line_start(c, to) { out.end_past(0) }
+                if optional || !broken { fix_gap(c, mut out, from, to, if optional { "?." } else { "" }) }
+            } else if !never && !spaced {
+                out.span(from - 1, to, "Missing space between function name and paren.")
+                if !optional { out.fix(to, to, " ") }
+            } else if !never && !newlines && broken {
+                out.span(from, to, "Unexpected newline between function name and paren.")
+                if optional {
+                    let mark = c.tok(left + 1)
+                    fix_gap(c, mut out, from, to, if mark.start == from { "?. " } else if mark.end == to { " ?." } else { " ?. " })
+                }
+            }
+        }
+    }
+}
+
+pub fn no_spaced_func(c: Cx, o: Opts, mut out: Out) {
+    for k in [K.CallExpression, K.NewExpression] {
+        for i in c.all(k) {
+            let x = c.n(i)
+            if peek(c.t.src, c.n(x.a).end.to_u64()) == '(' { continue }
+            let at = c.after(x.a)
+            while c.tok(at).end < x.end && c.tok(at).kind != .LParen { at += 1 }
+            let paren = c.tok(at)
+            if paren.end >= x.end || at == 0 { continue }
+            let from = c.tok(at - 1).end
+            if gap_spaced(c, from, paren.start) {
+                out.span(c.tok(c.last(x.a)).start, NO, "Unexpected space between function name and paren.")
+                out.fix(from, paren.start, "")
+            }
+        }
+    }
+}
+
+/// Where a star wants space: yes, no, or, when an option leaves a side out, neither.
+@derive(Copy, Eq)
+priv enum StarSpace { Yes, No, Unset }
+
+@derive(Copy)
+priv struct StarSides { before: StarSpace, after: StarSpace }
+
+priv fn star_sides(v: std.json.Value, default: StarSides) -> StarSides {
+    if v.as_str() is .Some(s) {
+        return StarSides {
+            before: if s == "before" || s == "both" { .Yes } else { .No },
+            after: if s == "after" || s == "both" { .Yes } else { .No },
+        }
+    }
+    StarSides { before: star_side(v, "before", default.before), after: star_side(v, "after", default.after) }
+}
+
+priv fn star_side(v: std.json.Value, key: str, default: StarSpace) -> StarSpace {
+    if v.get_view(key) is .Some(x) { if x.as_bool() ?? false { .Yes } else { .No } } else { default }
+}
+
+/// Checks one side of the star at `star`; `spaced` is what's there now.
+priv fn check_star(c: Cx, mut out: Out, star: u32, after: bool, spaced: bool, want: StarSpace) {
+    if want == .Yes && spaced || want == .No && !spaced { return }
+    let k = c.tok(star)
+    if want == .Yes {
+        if after { report_after(mut out, k, "Missing space after *.", " ") } else { report_before(mut out, k, "Missing space before *.", " ") }
+    } else if after {
+        out.tok(k, "Unexpected space after *.")
+        out.fix(k.end, c.tok(star + 1).start, "")
+    } else {
+        out.tok(k, "Unexpected space before *.")
+        out.fix(c.tok(star.wrapping_sub(1)).end, k.start, "")
+    }
+}
+
+pub fn generator_star_spacing(c: Cx, o: Opts, mut out: Out) {
+    let base = StarSides { before: .Yes, after: .No }
+    let named = base
+    let anonymous = base
+    let method = base
+    if o.v.at_view(0) is .Some(v) {
+        base = star_sides(v, base)
+        named = if v.get_view("named") is .Some(x) { star_sides(x, base) } else { base }
+        anonymous = if v.get_view("anonymous") is .Some(x) { star_sides(x, base) } else { base }
+        method = if v.get_view("method") is .Some(x) { star_sides(x, base) } else { base }
+    }
+    for k in [K.FunctionDeclaration, K.FunctionExpression] {
+        for i in c.all(k) {
+            let x = c.n(i)
+            if x.flags & GENERATOR == 0 { continue }
+            let up = c.n(x.parent)
+            let is_method = is_concrete(up, .MethodDefinition) || up.kind == .Property && up.flags & METHOD != 0
+            let first = c.first(if is_method { x.parent } else { i })
+            let star = c.find(first, .Star)
+            let want = if is_method { method } else if x.a == 0 { anonymous } else { named }
+            let k = c.tok(star)
+            if !(is_method && star == first) && star > 0 { check_star(c, mut out, star, false, c.tok(star - 1).end != k.start, want.before) }
+            check_star(c, mut out, star, true, c.tok(star + 1).start != k.end, want.after)
+        }
+    }
+}
+
+pub fn yield_star_spacing(c: Cx, o: Opts, mut out: Out) {
+    let want = StarSides { before: .No, after: .Yes }
+    if o.v.at_view(0) is .Some(v) { want = star_sides(v, StarSides { before: .Unset, after: .Unset }) }
+    for i in c.all(.YieldExpression) {
+        if c.n(i).flags & GENERATOR == 0 { continue }
+        let star = c.first(i) + 1
+        let k = c.tok(star)
+        check_star(c, mut out, star, false, gap_spaced(c, c.tok(star - 1).end, k.start), want.before)
+        check_star(c, mut out, star, true, gap_spaced(c, k.end, c.tok(star + 1).start), want.after)
+    }
+}
+
+/// Whether a number is a decimal integer, which a following dot would become part of.
+priv fn is_decimal_integer(raw: [u8]) -> bool {
+    if raw.len() == 0 || !is_digit(raw[0]) || !is_digit(raw[raw.len() - 1]) { return false }
+    let old = raw[0] == '0' && raw.len() > 1
+    let eights = false
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b == '8' || b == '9' { eights = true }
+        if !is_digit(b) && (b != '_' || old || raw[i - 1] == '_') { return false }
+    }
+    !old || eights
+}
+
+pub fn no_whitespace_before_property(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.MemberExpression) {
+        let x = c.n(i)
+        let from = c.n(x.a).end
+        let to = c.n(x.b).start
+        if to <= from + 1 || gap_broken(c, from, to) { continue }
+        let computed = x.flags & COMPUTED != 0
+        let optional = x.flags & OPTIONAL != 0
+        let right = if computed { c.find_back(c.before(x.b), .LBrack) } else { c.first(x.b) }
+        let left = right.wrapping_sub(if computed && !optional { 1 } else { 2 })
+        let start = c.tok(left).end
+        let end = c.tok(right).start
+        let mark = c.tok(left + 1)
+        let spaced = if left + 1 == right { gap_spaced(c, start, end) } else { gap_spaced(c, start, mark.start) || gap_spaced(c, mark.end, end) }
+        if !spaced { continue }
+        out.node(x, "Unexpected whitespace before property ${c.show(x.b)}.")
+        if !computed && !optional && c.kind(x.a) == .NumberLit && is_decimal_integer(c.text(x.a)) { continue }
+        fix_gap(c, mut out, start, end, if optional { "?." } else if computed { "" } else { "." })
+    }
+}
+
+pub fn rest_spread_spacing(c: Cx, o: Opts, mut out: Out) {
+    let always = o.mode(0, "never") == "always"
+    for k in [K.SpreadElement, K.RestElement] {
+        for i in c.all(k) {
+            let x = c.n(i)
+            let at = c.first(i)
+            let op = c.tok(at)
+            let next = c.tok(at + 1).start
+            if gap_spaced(c, op.end, next) == always { continue }
+            let up = c.kind(x.parent)
+            let what = if k == .SpreadElement { if up == .ObjectExpression { "spread property" } else { "spread" } }
+                else if up == .ObjectPattern { "rest property" } else { "rest" }
+            if always {
+                out.tok(op, "Expected whitespace after $what operator.")
+                out.fix(op.end, next, " ")
+            } else {
+                report_gap(mut out, op.end, next, "Unexpected whitespace after $what operator.")
+            }
+        }
+    }
+}
+
+/// What a rule asks of a gap.
+@derive(Copy, Eq)
+priv enum Gap { Always, Never, Off }
+
+priv fn gap_mode(s: str) -> Gap { if s == "always" { .Always } else if s == "never" { .Never } else { .Off } }
+
+/// Reads options that are one mode for all, or a mode per key.
+priv fn gap_option(o: Opts, key: str, unset: Gap) -> Gap {
+    if o.v.at_view(0) is .Some(v) {
+        if v.as_str() is .Some(s) { return gap_mode(s) }
+        if v.get_view(key) is .Some(x) { return gap_mode(x.as_str() ?? "") }
+        return unset
+    }
+    .Always
+}
+
+pub fn space_before_blocks(c: Cx, o: Opts, mut out: Out) {
+    let functions = gap_option(o, "functions", .Off)
+    let keywords = gap_option(o, "keywords", .Off)
+    let classes = gap_option(o, "classes", .Off)
+    for k in [K.BlockStatement, K.ClassBody, K.SwitchStatement] {
+        for i in c.all(k) {
+            let x = c.n(i)
+            let body = k == .BlockStatement && is_function(c.kind(x.parent))
+            let want = if body { functions } else if k == .ClassBody { classes } else { keywords }
+            if want == .Off || want == .Always && k != .SwitchStatement && x.start > 0 && c.t.src[(x.start - 1).to_u64()] == ' ' { continue }
+            let open = if k == .SwitchStatement { braces_of(c, i).0 } else { c.first(i) }
+            let brace = c.tok(open)
+            if open == 0 || brace.nl { continue }
+            let prev = c.tok(open - 1)
+            let has = gap_spaced(c, prev.end, brace.start)
+            if has == (want == .Always) { continue }
+            if prev.kind == .Arrow || !body && c.is_keyword(open - 1) || prev.kind == .Colon && c.kind(x.parent) == .SwitchCase && k != .SwitchStatement { continue }
+            let (from, to) = if k == .SwitchStatement { (brace.start, brace.end) } else { (x.start, x.end) }
+            out.span(from, to, if has { "Unexpected space before opening brace." } else { "Missing space before opening brace." })
+            if has { out.fix(prev.end, brace.start, "") } else { out.fix(brace.start, brace.start, " ") }
+        }
+    }
+}
+
+pub fn space_before_function_paren(c: Cx, o: Opts, mut out: Out) {
+    let named = gap_option(o, "named", .Always)
+    let anonymous = gap_option(o, "anonymous", .Always)
+    let arrows = gap_option(o, "asyncArrow", .Always)
+    for k in [K.FunctionDeclaration, K.FunctionExpression, K.ArrowFunctionExpression] {
+        for i in c.all(k) {
+            let x = c.n(i)
+            let want = Gap.Off
+            if k == .ArrowFunctionExpression {
+                if x.flags & ASYNC == 0 || c.tok(c.first(i) + 1).kind != .LParen { continue }
+                want = arrows
+            } else {
+                let up = c.n(x.parent)
+                if x.a != 0 || is_concrete(up, .MethodDefinition) || up.kind == .Property && up.flags & (GET | SET | METHOD) != 0 { want = named }
+                else if x.flags & GENERATOR == 0 { want = anonymous }
+            }
+            if want == .Off { continue }
+            let at = c.find(c.first(i), .LParen)
+            if at == 0 { continue }
+            let left = c.tok(at - 1)
+            let paren = c.tok(at)
+            let has = gap_spaced(c, left.end, paren.start)
+            if has && want == .Never {
+                out.span(left.end, paren.start, "Unexpected space before function parentheses.")
+                fix_to_comments(c, mut out, left.end, paren.start)
+            } else if !has && want == .Always {
+                out.tok(paren, "Missing space before function parentheses.")
+                out.fix(left.end, left.end, " ")
+            }
+        }
+    }
+}
+
+pub fn template_tag_spacing(c: Cx, o: Opts, mut out: Out) {
+    let never = o.mode(0, "never") != "always"
+    for i in c.all(.TaggedTemplateExpression) {
+        let x = c.n(i)
+        let from = c.tok(c.before(x.b)).end
+        let to = c.n(x.b).start
+        let has = gap_spaced(c, from, to)
+        if never && has {
+            out.span(from, to, "Unexpected space between template tag and template literal.")
+            fix_to_comments(c, mut out, from, to)
+        } else if !never && !has {
+            out.span(x.start, to, "Missing space between template tag and template literal.")
+            out.fix(from, from, " ")
+        }
+    }
+}
+
+pub fn switch_colon_spacing(c: Cx, o: Opts, mut out: Out) {
+    let before = o.flag("before", false)
+    let after = o.flag("after", true)
+    for i in c.all(.SwitchCase) {
+        let x = c.n(i)
+        let at = if x.a != 0 { c.find(c.after(x.a), .Colon) } else { c.first(i) + 1 }
+        let colon = c.tok(at)
+        let prev = c.tok(at - 1)
+        if !colon.nl && gap_spaced(c, prev.end, colon.start) != before {
+            out.tok(colon, if before { "Expected space(s) before this colon." } else { "Unexpected space(s) before this colon." })
+            fix_colon(c, mut out, prev.end, colon.start, before)
+        }
+        let next = c.tok(at + 1)
+        if next.kind != .RBrace && !next.nl && gap_spaced(c, colon.end, next.start) != after {
+            out.tok(colon, if after { "Expected space(s) after this colon." } else { "Unexpected space(s) after this colon." })
+            fix_colon(c, mut out, colon.end, next.start, after)
+        }
+    }
+}
+
+priv fn fix_colon(c: Cx, mut out: Out, from: u32, to: u32, want: bool) {
+    if !c.has_comment(from, to) { out.fix(from, if want { from } else { to }, if want { " " } else { "" }) }
+}
+
+/// Whether the source between two operands is an operator with a space on both sides and nothing else.
+priv fn infix_fine(c: Cx, from: u32, to: u32) -> bool {
+    if to < from + 3 { return false }
+    let gap = c.src(from, to)
+    if gap[0] != ' ' || gap[gap.len() - 1] != ' ' { return false }
+    for b in gap { if b == '(' || b == ')' || b == '/' { return false } }
+    true
+}
+
+/// Checks the operator between two operands.
+priv fn check_infix(c: Cx, mut out: Out, whole: Node, left: u32, right: u32) {
+    if infix_fine(c, c.n(left).end, c.n(right).start) { return }
+    let at = c.after(left)
+    while c.tok(at).kind == .RParen { at += 1 }
+    check_infix_at(c, mut out, whole, at)
+}
+
+priv fn check_infix_at(c: Cx, mut out: Out, whole: Node, at: u32) {
+    let k = c.tok(at)
+    let prev = c.tok(at.wrapping_sub(1)).end
+    let next = c.tok(at + 1).start
+    if gap_spaced(c, prev, k.start) && gap_spaced(c, k.end, next) { return }
+    let op = show(c.src(k.start, k.end))
+    out.tok(k, "Operator '$op' must be spaced.")
+    out.fix(k.start, k.end, "${if prev == k.start { " " } else { "" }}$op${if next == k.end { " " } else { "" }}")
+}
+
+pub fn space_infix_ops(c: Cx, o: Opts, mut out: Out) {
+    let int32 = o.flag("int32Hint", false)
+    for k in [K.AssignmentExpression, K.AssignmentPattern, K.BinaryExpression, K.LogicalExpression] {
+        for i in c.all(k) {
+            let x = c.n(i)
+            if int32 && c.text(i).ends_with("|0") { continue }
+            check_infix(c, mut out, x, x.a, x.b)
+        }
+    }
+    for i in c.all(.ConditionalExpression) {
+        let x = c.n(i)
+        check_infix(c, mut out, x, x.a, x.b)
+        check_infix(c, mut out, x, x.b, x.c)
+    }
+    for i in c.all(.VariableDeclarator) {
+        let x = c.n(i)
+        if x.b != 0 { check_infix(c, mut out, x, x.a, x.b) }
+    }
+    for i in c.all(.PropertyDefinition) {
+        let x = c.n(i)
+        if x.b != 0 && x.flags & ABSTRACT == 0 { check_infix_at(c, mut out, x, c.find_back(c.before(x.b), .Eq)) }
+    }
+}
+
+priv fn is_punctuator(k: T) -> bool { !(k is .Name | .Private | .Num | .BigInt | .Str | .Template | .Regex | .JsxText | .Eof) }
+
+/// Whether two tokens may touch without becoming something else: `canTokensBeAdjacent`.
+priv fn tokens_may_touch(c: Cx, left: Tok, right: Tok) -> bool {
+    if is_punctuator(left.kind) && is_punctuator(right.kind) {
+        return !(left.kind is .Plus | .PlusPlus && right.kind is .Plus | .PlusPlus || left.kind is .Minus | .MinusMinus && right.kind is .Minus | .MinusMinus)
+    }
+    if left.kind == .Slash { return right.kind != .Regex }
+    if is_punctuator(left.kind) || is_punctuator(right.kind) || left.kind is .Str | .Template || right.kind is .Str | .Template | .Private { return true }
+    !(left.kind is .Num | .BigInt) && right.kind == .Num && c.t.src[right.start.to_u64()] == '.'
+}
+
+/// Checks the space after a word operator such as `typeof`.
+priv fn check_word_operator(c: Cx, mut out: Out, x: Node, at: u32, want: bool) {
+    let word = c.tok(at)
+    let next = c.tok(at + 1)
+    if want && next.start == word.end {
+        out.node(x, "Unary word operator '${show(c.src(word.start, word.end))}' must be followed by whitespace.")
+        out.fix(word.end, word.end, " ")
+    } else if !want && next.start > word.end && tokens_may_touch(c, word, next) {
+        out.node(x, "Unexpected space after unary word operator '${show(c.src(word.start, word.end))}'.")
+        out.fix(word.end, next.start, "")
+    }
+}
+
+/// Whether an operator has the usual spacing: `typeof x`, `!x`, `x++`.
+priv fn unary_fine(c: Cx, x: Node, postfix: bool, words: bool, nonwords: bool) -> bool {
+    if postfix { return !nonwords && c.n(x.a).end + 2 == x.end }
+    let at = x.start.to_u64()
+    while is_id_part(peek(c.t.src, at)) { at += 1 }
+    if at > x.start.to_u64() { return words && peek(c.t.src, at) == ' ' }
+    !nonwords && c.n(x.a).start == x.start + (if x.kind == .UpdateExpression { 2 } else { 1 })
+}
+
+pub fn space_unary_ops(c: Cx, o: Opts, mut out: Out) {
+    let words = o.flag("words", true)
+    let nonwords = o.flag("nonwords", false)
+    let overrides = o.has("overrides")
+    for k in [K.UnaryExpression, K.UpdateExpression, K.NewExpression, K.YieldExpression, K.AwaitExpression] {
+        for i in c.all(k) {
+            let x = c.n(i)
+            if k == .YieldExpression && (x.a == 0 || x.flags & GENERATOR != 0) { continue }
+            let postfix = k == .UpdateExpression && x.flags & PREFIX == 0
+            if !overrides && unary_fine(c, x, postfix, words, nonwords) { continue }
+            let at = if postfix { c.last(i) - 1 } else { c.first(i) }
+            let left = c.tok(at)
+            let right = c.tok(at + 1)
+            let op = if postfix { right } else { left }
+            let word = op.kind == .Name
+            let want = if word { words } else { nonwords }
+            if overrides {
+                if o.get("overrides") is .Some(v) { want = json_flag(v, show(c.src(op.start, op.end)), want) }
+            }
+            if word {
+                check_word_operator(c, mut out, x, at, want)
+                continue
+            }
+            let spaced = right.start != left.end
+            if spaced == want { continue }
+            let name = show(c.src(op.start, op.end))
+            if want {
+                // An operator may touch the bang after it, as in `!!x`.
+                if !postfix && k == .UnaryExpression && c.kind(x.a) == .UnaryExpression && c.n(x.a).op == .Bang { continue }
+                out.node(x, if postfix { "Space is required before unary expressions '$name'." } else { "Unary operator '$name' must be followed by whitespace." })
+                out.fix(left.end, left.end, " ")
+            } else {
+                out.node(x, if postfix { "Unexpected space before unary operator '$name'." } else { "Unexpected space after unary operator '$name'." })
+                if postfix || tokens_may_touch(c, left, right) { out.fix(left.end, right.start, "") }
+            }
+        }
+    }
+}
+
+pub fn new_parens(c: Cx, o: Opts, mut out: Out) {
+    let always = o.mode(0, "always") != "never"
+    for i in c.all(.NewExpression) {
+        let x = c.n(i)
+        if c.len(x.b) != 0 { continue }
+        let last = c.last(i)
+        let has = c.tok(last).kind == .RParen && c.tok(last - 1).kind == .LParen && c.n(x.a).end < x.end
+        if always && !has {
+            out.node(x, "Missing '()' invoking a constructor.")
+            out.fix(x.end, x.end, "()")
+        } else if !always && has {
+            out.node(x, "Unnecessary '()' invoking a constructor with no arguments.")
+            let open = c.tok(last - 1)
+            out.fixes(c, [
+                Fix { start: x.start, end: x.start, text: "(" }, Fix { start: open.start, end: open.end, text: "" },
+                Fix { start: x.end - 1, end: x.end, text: "" }, Fix { start: x.end, end: x.end, text: ")" },
+            ])
+        }
+    }
+}
+
+/// The paren the syntax itself puts before a node, as in `f(x)` or `if (x)`; or `NO`.
+priv fn syntax_paren(c: Cx, n: u32) -> u32 {
+    let up = c.up(n)
+    let x = c.n(up)
+    match x.kind {
+        .CallExpression | .NewExpression => if c.len(x.b) == 1 && c.item(x.b, 0) == n { c.find(c.after(if x.c != 0 { x.c } else { x.a }), .LParen) } else { NO },
+        .DoWhileStatement => if x.b == n { c.find(c.after(x.a), .LParen) } else { NO },
+        .IfStatement | .WhileStatement | .SwitchStatement | .WithStatement | .ImportExpression => if x.a == n { c.first(up) + 1 } else { NO },
+        _ => NO,
+    }
+}
+
+pub fn wrap_iife(c: Cx, o: Opts, mut out: Out) {
+    let style = o.mode(0, "outside")
+    let methods = o.flag("functionPrototypeMethods", false)
+    for i in c.all(.CallExpression) {
+        let x = c.n(i)
+        let f = c.skip_chain(x.a)
+        if methods && c.kind(f) == .MemberExpression && c.kind(c.n(f).a) == .FunctionExpression && (c.name_is(f, "call") || c.name_is(f, "apply")) { f = c.n(f).a }
+        if c.kind(f) != .FunctionExpression { continue }
+        let call_wrapped = c.in_parens(i)
+        let f_wrapped = c.in_parens(f)
+        let inner = c.n(f)
+        if !call_wrapped && !f_wrapped {
+            out.node(x, "Wrap an immediate function invocation in parentheses.")
+            let n = if style == "inside" { inner } else { x }
+            out.fix(n.start, n.end, "(${show(c.src(n.start, n.end))})")
+        } else if style == "inside" && !f_wrapped {
+            out.node(x, "Wrap only the function expression in parens.")
+            let outer = if c.kind(x.parent) == .ChainExpression { x.parent } else { i }
+            let up = c.n(c.up(outer))
+            if c.before(i) != syntax_paren(c, i) && !(up.kind == .NewExpression && up.a == outer) {
+                let paren = c.tok(c.after(i))
+                out.fix(inner.end, paren.end, ")${show(c.src(inner.end, paren.start))}")
+            } else {
+                out.fix(inner.start, inner.end, "(${show(c.src(inner.start, inner.end))})")
+            }
+        } else if style == "outside" && !call_wrapped {
+            out.node(x, "Move the invocation into the parens that contain the function.")
+            let paren = c.tok(c.after(f))
+            out.fix(paren.start, x.end, "${show(c.src(paren.end, x.end))})")
+        }
+    }
+}
+
+pub fn jsx_quotes(c: Cx, o: Opts, mut out: Out) {
+    let single = o.mode(0, "prefer-double") == "prefer-single"
+    let want: u8 = if single { '\'' } else { '"' }
+    for i in c.all(.JSXAttribute) {
+        let x = c.n(c.n(i).b)
+        if x.kind != .StringLit { continue }
+        let raw = c.src(x.start, x.end)
+        if raw[0] == want || jsx_says(raw, want) { continue }
+        out.node(x, if single { "Unexpected usage of doublequote." } else { "Unexpected usage of singlequote." })
+        out.fix(x.start, x.end, show(raw).replace(if single { "\"" } else { "'" }, if single { "'" } else { "\"" }))
+    }
+}
+
+/// Whether a JSX string holds a quote, plainly or as an entity.
+priv fn jsx_says(raw: [u8], quote: u8) -> bool {
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw[i] == quote { return true }
+        if raw[i] == '&' {
+            let end = raw.find_byte(i, raw.len(), ';')
+            if end >= raw.len() { return false }
+            let name = raw[i + 1..end]
+            if name.eq(if quote == '"' { "quot" } else { "apos" }) { return true }
+            if name.len() > 1 && name[0] == '#' && entity_number(name[1..]) == quote.to_u32() { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+/// The value of an entity's digits, `34` or `x22`; 0 when they aren't a small number.
+priv fn entity_number(d: [u8]) -> u32 {
+    let hex = d[0] == 'x'
+    let v: u32 = 0
+    let from: u64 = if hex { 1 } else { 0 }
+    for b in d[from..] {
+        if v > 0xFFFF || !(is_digit(b) || hex && is_hex(b)) { return 0 }
+        v = v * (if hex { 16 } else { 10 }) + (if is_digit(b) { b - '0' } else { (b | 32) - 'a' + 10 }).to_u32()
+    }
+    v
+}
+
+pub fn no_multi_spaces(c: Cx, o: Opts, mut out: Out) {
+    let ignore_eol = o.flag("ignoreEOLComments", false)
+    let excepted: Vec<str> = []
+    let properties = true
+    if o.get("exceptions") is .Some(std.json.Value.Object { keys, values }) {
+        for i in 0..keys.len() {
+            let on = values[i].as_bool() ?? false
+            if keys[i] == "Property" { properties = on } else if on { excepted.push(keys[i].clone()) }
+        }
+    }
+    let com: u32 = 0
+    let comments = c.t.comments.len().to_u32()
+    let left = NO
+    for j in 0..c.t.toks.len().to_u32() + 1 {
+        let k = c.tok(j)
+        while com < comments && c.comment(com).start < k.start {
+            if left != NO && has_wide_gap(c, left, c.comment(com).start) {
+                let p = comment_piece(c, com, j)
+                let next = piece_after(c, p)
+                let eol = next.com == NO && c.tok(next.tok).kind == .Eof || gap_broken(c, p.end, next.start)
+                if !(ignore_eol && eol) { report_wide_gap(c, mut out, left, p, properties, excepted) }
+            }
+            left = c.comment(com).end
+            com += 1
+        }
+        if k.kind == .Eof { break }
+        if left != NO && k.start > left + 1 && has_wide_gap(c, left, k.start) { report_wide_gap(c, mut out, left, piece(c, j), properties, excepted) }
+        left = k.end
+    }
+}
+
+/// Whether a gap without comments holds two spaces in a row and no line break.
+priv fn has_wide_gap(c: Cx, from: u32, to: u32) -> bool {
+    let wide = false
+    let last: u8 = 0
+    let i = from.to_u64()
+    while i < to.to_u64() {
+        let b = c.t.src[i]
+        if b == '\n' || b == '\r' || b == 0xE2 && wide_space(c.t.src, i).1 { return false }
+        if b == ' ' && last == ' ' { wide = true }
+        last = b
+        i += 1
+    }
+    wide
+}
+
+priv fn report_wide_gap(c: Cx, mut out: Out, from: u32, p: Piece, properties: bool, excepted: Vec<str>) {
+    if properties || excepted.len() > 0 {
+        let x = c.n(c.node_at(p.start - 1))
+        if properties && x.kind == .Property { return }
+        if excepted.len() > 0 && one_of(to_vec(estree_name(x)), excepted) { return }
+    }
+    let what = if p.com != NO { comment_label(c, p.com) } else {
+        let k = c.tok(p.tok)
+        if k.kind == .Private { show(c.src(p.start + 1, p.end)) } else if k.kind == .Name && k.flag { show(decode_name(c.src(p.start, p.end))) } else { show(c.src(p.start, p.end)) }
+    }
+    out.span(from, p.start, "Multiple spaces found before '$what'.")
+    out.fix(from, p.start, " ")
+}
+
+/// A node's type as ESTree names it.
+priv fn estree_name(x: Node) -> str {
+    if is_literal(x.kind) { return "Literal" }
+    let name = k_name(x.kind)
+    if x.flags & ABSTRACT != 0 && x.kind is .MethodDefinition | .PropertyDefinition | .AccessorProperty { "TSAbstract$name" } else { name }
+}
+
+/// A comment with its text cut to the first twelve characters.
+priv fn comment_label(c: Cx, com: u32) -> str {
+    let text = c.comment_text(com)
+    let end: u64 = 0
+    let units: u64 = 0
+    while end < text.len() && text[end] != '\n' {
+        let w: u64 = if text[end] < 0x80 { 1 } else if text[end] < 0xE0 { 2 } else if text[end] < 0xF0 { 3 } else { 4 }
+        if units + (if w == 4 { 2 } else { 1 }) > 12 { break }
+        units += if w == 4 { 2 } else { 1 }
+        end += w
+    }
+    if end > text.len() { end = text.len() }
+    let head = "${show(text[..end])}${if end < text.len() { "..." } else { "" }}"
+    if c.comment(com).block { "/*$head*/" } else { "//$head" }
+}
