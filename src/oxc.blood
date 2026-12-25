@@ -30,51 +30,58 @@ pub fn Cx.setting(c: Cx, plugin: str, key: str) -> std.json.Value {
     (c.settings.get(plugin) ?? std.json.Value.Null).get(key) ?? std.json.Value.Null
 }
 
-/// An expression without the TypeScript wrappers and optional-chain node around it.
-pub fn Cx.inner(c: Cx, n: u32) -> u32 {
-    let at = n
-    loop {
-        let x = c.n(at)
-        if x.kind == .ChainExpression || is_ts_wrapper(x.kind) || x.kind == .TSInstantiationExpression {
-            at = if x.kind == .TSTypeAssertion { x.b } else { x.a }
-        } else { return at }
-    }
-}
-
-/// An expression's start and end with the parentheses around it; oxlint counts those as part of it.
-pub fn Cx.with_parens(c: Cx, n: u32) -> (u32, u32) {
+/// How many pairs of parentheses stand around an expression, besides the ones its parent's syntax needs. oxc's tree has
+/// a node for each pair, so a check like "is an identifier" on `(a)` is only true once they are looked through.
+pub fn Cx.parens(c: Cx, n: u32) -> u32 {
     let x = c.n(n)
     let p = c.n(x.parent)
-    // The parent's own parentheses: `f(x)`, `if (x)`, `for (a of x)`.
-    let owned = match p.kind {
-        .CallExpression | .NewExpression => p.a != n && c.len(p.b) == 1,
-        .ImportExpression => p.b == 0,
-        .IfStatement | .WhileStatement | .SwitchStatement | .WithStatement => p.a == n,
-        .DoWhileStatement => p.b == n,
-        _ => false,
-    }
     let left = c.before(n)
     let right = c.after(n)
-    let start = x.start
-    let end = x.end
+    let pairs: u32 = 0
     while c.tok_is(left, .LParen) && c.tok_is(right, .RParen) {
-        if owned {
-            // Only counts when another pair follows further out.
-            let last = left == 0 || !(c.tok_is(left - 1, .LParen) && c.tok_is(right + 1, .RParen)) || c.tok(left - 1).start < p.start
-            if last || left - 1 < c.first(x.parent) { break }
-        }
-        if c.tok(left).start < p.start || c.tok(right).end > p.end { break }
-        start = c.tok(left).start
-        end = c.tok(right).end
+        pairs += 1
         if left == 0 { break }
         left -= 1
         right += 1
     }
-    (start, end)
+    if pairs == 0 { return 0 }
+    let owned = match p.kind {
+        .CallExpression | .NewExpression => p.a != n,
+        .ImportExpression => true,
+        .IfStatement | .WhileStatement | .SwitchStatement | .WithStatement => p.a == n,
+        .DoWhileStatement => p.b == n,
+        // The pair belongs to the chain around the expression, or is a parameter list.
+        .ChainExpression | .CatchClause | .FunctionDeclaration | .FunctionExpression => return 0,
+        .ArrowFunctionExpression => if p.c == n { false } else { return 0 },
+        _ => false,
+    }
+    if owned { pairs - 1 } else { pairs }
 }
 
-/// Whether two expressions are written to do the same: the same names, literals, members and operators.
-pub fn Cx.same_expr(c: Cx, a: u32, b: u32) -> bool {
+/// An expression's start and end with the parentheses around it, as oxc's spans have them.
+pub fn Cx.with_parens(c: Cx, n: u32) -> (u32, u32) {
+    let pairs = c.parens(n)
+    if pairs == 0 { return (c.n(n).start, c.n(n).end) }
+    (c.tok(c.before(n) + 1 - pairs).start, c.tok(c.after(n) + pairs - 1).end)
+}
+
+/// An expression without the TypeScript wrappers (and parentheses) around it: oxc's `get_inner_expression`.
+pub fn Cx.inner(c: Cx, n: u32) -> u32 {
+    let at = n
+    loop {
+        let x = c.n(at)
+        if !(is_ts_wrapper(x.kind) || x.kind == .TSInstantiationExpression) { return at }
+        at = if x.kind == .TSTypeAssertion { x.b } else { x.a }
+    }
+}
+
+/// Whether two expressions are written to do the same: oxc's `is_same_expression`. Parentheses make a difference.
+pub fn Cx.same_expr(c: Cx, a: u32, b: u32) -> bool { c.parens(a) == 0 && c.parens(b) == 0 && c.same_inner(a, b) }
+
+/// Whether two expressions are the same once the wrappers and parentheses around them are taken off.
+pub fn Cx.same_unwrapped(c: Cx, a: u32, b: u32) -> bool { c.same_inner(c.inner(a), c.inner(b)) }
+
+priv fn Cx.same_inner(c: Cx, a: u32, b: u32) -> bool {
     let l = c.skip_chain(a)
     let r = c.skip_chain(b)
     let x = c.n(l)
@@ -93,8 +100,8 @@ pub fn Cx.same_expr(c: Cx, a: u32, b: u32) -> bool {
             for i in 0..c.len(x.b) { if !c.same_expr(c.item(x.b, i), c.item(y.b, i)) { return false } }
             true
         },
-        .BinaryExpression | .LogicalExpression => x.op == y.op && c.same_expr(c.inner(x.a), c.inner(y.a)) && c.same_expr(c.inner(x.b), c.inner(y.b)),
-        .UnaryExpression => x.op == y.op && c.same_expr(c.inner(x.a), c.inner(y.a)),
+        .BinaryExpression | .LogicalExpression => x.op == y.op && c.same_unwrapped(x.a, y.a) && c.same_unwrapped(x.b, y.b),
+        .UnaryExpression => x.op == y.op && c.same_unwrapped(x.a, y.a),
         .MemberExpression => c.same_member(l, r),
         _ => false,
     }
@@ -119,9 +126,9 @@ priv fn Cx.same_member(c: Cx, a: u32, b: u32) -> bool {
             let regex = if l == .RegExpLit { x.b } else { y.b }
             let .Some(text) = c.static_str(if l == .RegExpLit { y.b } else { x.b }) else { return false }
             if !same(text, c.text(regex)) { return false }
-        } else if !c.same_expr(c.inner(x.b), c.inner(y.b)) { return false }
+        } else if !c.same_unwrapped(x.b, y.b) { return false }
     }
-    c.same_expr(c.inner(x.a), c.inner(y.a))
+    c.same_unwrapped(x.a, y.a)
 }
 
 /// A JSX attribute's name; a namespaced one reads `ns:name`.
