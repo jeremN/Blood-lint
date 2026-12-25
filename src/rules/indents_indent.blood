@@ -1,0 +1,991 @@
+/// `indent`: every line starts where its first token should, relative to the tokens it depends on.
+///
+/// Visiting the tree gives each token or comment (an item here) an offset from another item. The offsets sit in one
+/// flat table: a bit marks each item where a new offset starts, and an item without one shares its predecessor's.
+namespace bloodlint
+
+/// An offset option that isn't a number.
+priv const INDENT_FIRST: u32 = 0xFFFFFFFF
+priv const INDENT_OFF: u32 = 0xFFFFFFFE
+
+/// Marks the visit made when leaving a node.
+priv const INDENT_EXIT: u32 = 0x80000000
+
+@derive(Copy)
+priv struct IndentStep { from: u32, offset: u32, force: bool }
+
+/// The indentation an item should have: what an ignored item (`base`, or `NO`) has, then `more` spaces or tabs.
+@derive(Copy)
+priv struct IndentWant { base: u32, more: u64 }
+
+@derive(Copy)
+priv struct IndentOpts {
+    size: u32 = 4
+    tabs: bool = false
+    switch_case: u32 = 0
+    var_: u32 = 1
+    let_: u32 = 1
+    const_: u32 = 1
+    iife: u32 = 1
+    member: u32 = 1
+    decl_params: u32 = 1
+    decl_body: u32 = 1
+    expr_params: u32 = 1
+    expr_body: u32 = 1
+    static_body: u32 = 1
+    args: u32 = 1
+    array: u32 = 1
+    object: u32 = 1
+    imports: u32 = 1
+    flat_ternary: bool = false
+    offset_ternary: bool = false
+    ignore_comments: bool = false
+}
+
+priv struct IndentRun {
+    o: IndentOpts
+    /// Tokens and comments in source order, with the lines they start and end on.
+    start: Vec<u32>
+    end: Vec<u32>
+    line: Vec<u32>
+    end_line: Vec<u32>
+    /// The token at or after each item; a comment's differs from the item itself.
+    tok: Vec<u32>
+    comment: Vec<bool>
+    /// The first item starting at or after each byte.
+    at: Vec<u32>
+    /// Each token's item.
+    item: Vec<u32>
+    /// The first item on each line, or `NO`.
+    on_line: Vec<u32>
+    steps: Vec<IndentStep>
+    /// Bit `i` says that `step_of[i]` holds from item `i` on.
+    marks: Vec<u64>
+    step_of: Vec<u32>
+    ignored: Vec<bool>
+    /// The item whose column an item must share, plus one.
+    locked: Vec<u32>
+    /// Parentheses of parameters and arguments, by token.
+    own_parens: Vec<bool>
+    want: Vec<IndentWant>
+    known: Vec<bool>
+}
+
+priv fn indent_amount(x: std.json.Value) -> u32 {
+    if x.as_u64() is .Some(n) { return if n > 1000 { 1000 } else { n.to_u32() } }
+    if x.as_str() is .Some(s) { if s == "first" { INDENT_FIRST } else { INDENT_OFF } } else { 1 }
+}
+
+priv fn indent_option(o: Opts, key: str, default: u32) -> u32 {
+    if o.get(key) is .Some(x) { indent_amount(x) } else { default }
+}
+
+priv fn indent_option_in(o: Opts, key: str, inner: str) -> u32 {
+    if o.get(key) is .Some(x) {
+        if x.get_view(inner) is .Some(y) { return indent_amount(y) }
+    }
+    1
+}
+
+/// As in ESLint, "off" for one kind of declaration means no offset.
+priv fn indent_declarator(o: Opts, kind: str) -> u32 {
+    let n = indent_option_in(o, "VariableDeclarator", kind)
+    if n == INDENT_OFF { 0 } else { n }
+}
+
+priv fn indent_options(o: Opts) -> IndentOpts {
+    let r = IndentOpts {}
+    if o.v.at_view(0) is .Some(x) {
+        if x.as_str() is .Some(_) {
+            r.tabs = true
+            r.size = 1
+        } else if x.as_u64() is .Some(_) {
+            r.size = indent_amount(x)
+        }
+    }
+    r.switch_case = indent_option(o, "SwitchCase", 0)
+    if o.get("VariableDeclarator") is .Some(x) {
+        if x.is_object() {
+            r.var_ = indent_declarator(o, "var")
+            r.let_ = indent_declarator(o, "let")
+            r.const_ = indent_declarator(o, "const")
+        } else {
+            let n = indent_amount(x)
+            if n == INDENT_OFF { n = 1 }
+            r.var_ = n
+            r.let_ = n
+            r.const_ = n
+        }
+    }
+    r.iife = indent_option(o, "outerIIFEBody", 1)
+    r.member = indent_option(o, "MemberExpression", 1)
+    r.decl_params = indent_option_in(o, "FunctionDeclaration", "parameters")
+    r.decl_body = indent_option_in(o, "FunctionDeclaration", "body")
+    r.expr_params = indent_option_in(o, "FunctionExpression", "parameters")
+    r.expr_body = indent_option_in(o, "FunctionExpression", "body")
+    r.static_body = indent_option_in(o, "StaticBlock", "body")
+    r.args = indent_option_in(o, "CallExpression", "arguments")
+    r.array = indent_option(o, "ArrayExpression", 1)
+    r.object = indent_option(o, "ObjectExpression", 1)
+    r.imports = indent_option(o, "ImportDeclaration", 1)
+    r.flat_ternary = o.flag("flatTernaryExpressions", false)
+    r.offset_ternary = o.flag("offsetTernaryExpressions", false)
+    r.ignore_comments = o.flag("ignoreComments", false)
+    r
+}
+
+/// The length of the white space a piece of text starts with.
+pub fn js_space_len(b: [u8]) -> u64 {
+    let i: u64 = 0
+    while i < b.len() {
+        let x = b[i]
+        if x == ' ' || x >= 9 && x <= 13 { i += 1 } else if x >= 128 {
+            let w = wide_space(b, i).0
+            if w == 0 { break }
+            i += w
+        } else { break }
+    }
+    i
+}
+
+/// Where a line's text starts: after the byte order mark, which ESLint drops, on the first.
+pub fn line_text_start(c: Cx, line: u32) -> u32 {
+    let at = c.lines[line.to_u64()]
+    if at == 0 && c.t.src.len() >= 3 && c.t.src[0] == 0xEF && c.t.src[1] == 0xBB && c.t.src[2] == 0xBF { 3 } else { at }
+}
+
+/// Whether text holds only white space.
+pub fn js_blank(b: [u8]) -> bool { js_space_len(b) == b.len() }
+
+priv fn indent_run(c: Cx, o: IndentOpts) -> IndentRun {
+    let toks = c.t.toks.len()
+    while toks > 0 && c.t.toks[toks - 1].kind == .Eof { toks -= 1 }
+    let comments = c.t.comments.len()
+    let n = toks + comments
+    let size = c.t.src.len()
+    let s = IndentRun {
+        o, start: Vec.with_capacity(n), end: Vec.with_capacity(n), line: Vec.with_capacity(n), end_line: Vec.with_capacity(n),
+        tok: Vec.with_capacity(n + 1), comment: Vec.with_capacity(n), at: Vec.with_capacity(size + 2), item: Vec.with_capacity(toks),
+        on_line: Vec.filled<u32>(c.lines.len(), NO), steps: Vec.with_capacity(n), marks: Vec.filled<u64>(n / 64 + 1, 0),
+        step_of: Vec.filled<u32>(n + 1, 0), ignored: Vec.filled<bool>(n, false), locked: Vec.filled<u32>(n, 0),
+        own_parens: Vec.filled<bool>(toks, false), want: Vec.filled<IndentWant>(n, IndentWant { base: NO, more: 0 }), known: Vec.filled<bool>(n, false),
+    }
+    s.steps.push(IndentStep { from: NO, offset: 0, force: false })
+    s.marks[0] = 1
+    let t: u64 = 0
+    let k: u64 = 0
+    let line: u64 = 0
+    let lines = c.lines.len()
+    for i in 0..n {
+        let is_comment = k < comments && (t >= toks || c.t.comments[k].start < c.t.toks[t].start)
+        let (from, to) = if is_comment { (c.t.comments[k].start, c.t.comments[k].end) } else { (c.t.toks[t].start, c.t.toks[t].end) }
+        s.tok.push(t.to_u32())
+        if is_comment { k += 1 } else {
+            s.item.push(i.to_u32())
+            t += 1
+        }
+        while line + 1 < lines && c.lines[line + 1] <= from { line += 1 }
+        let last = line
+        while last + 1 < lines && c.lines[last + 1] <= to { last += 1 }
+        s.start.push(from)
+        s.end.push(to)
+        s.line.push(line.to_u32())
+        s.end_line.push(last.to_u32())
+        s.comment.push(is_comment)
+        while s.at.len() <= from.to_u64() { s.at.push(i.to_u32()) }
+        if s.on_line[line] == NO { s.on_line[line] = i.to_u32() }
+        if last != line && s.on_line[last] == NO && !js_blank(c.src(c.lines[last], to)) { s.on_line[last] = i.to_u32() }
+    }
+    s.tok.push(toks.to_u32())
+    while s.at.len() < size + 2 { s.at.push(n.to_u32()) }
+    s
+}
+
+@inline
+priv fn IndentRun.items(s: IndentRun) -> u32 { s.start.len().to_u32() }
+
+/// The first token starting at or after an offset.
+@inline
+priv fn IndentRun.tok_at(s: IndentRun, at: u32) -> u32 { s.tok[s.at[at.to_u64()].to_u64()] }
+
+@inline
+priv fn IndentRun.first(s: IndentRun, c: Cx, n: u32) -> u32 { s.tok_at(c.n(n).start) }
+
+@inline
+priv fn IndentRun.after(s: IndentRun, c: Cx, n: u32) -> u32 { s.tok_at(c.n(n).end) }
+
+@inline
+priv fn IndentRun.last(s: IndentRun, c: Cx, n: u32) -> u32 {
+    let t = s.tok_at(c.n(n).end)
+    if t == 0 { 0 } else { t - 1 }
+}
+
+/// A token's item, or the number of items for one past the end.
+@inline
+priv fn IndentRun.of(s: IndentRun, t: u32) -> u32 { if t.to_u64() < s.item.len() { s.item[t.to_u64()] } else { s.items() } }
+
+priv fn IndentRun.line_of_tok(s: IndentRun, t: u32) -> u32 {
+    let i = s.of(t).to_u64()
+    if i < s.line.len() { s.line[i] } else { NO }
+}
+
+priv fn IndentRun.end_line_of_tok(s: IndentRun, t: u32) -> u32 {
+    let i = s.of(t).to_u64()
+    if i < s.line.len() { s.end_line[i] } else { NO }
+}
+
+@inline
+priv fn IndentRun.mark(mut s: IndentRun, i: u32, step: u32) {
+    s.marks[(i >> 6).to_u64()] |= 1 << (i & 63).to_u64()
+    s.step_of[i.to_u64()] = step
+}
+
+/// The step that holds at an item.
+priv fn IndentRun.step_at(s: IndentRun, i: u32) -> u32 {
+    let w = (i >> 6).to_u64()
+    let bits = s.marks[w] & (0xFFFFFFFFFFFFFFFF >> (63 - (i & 63).to_u64()))
+    while bits == 0 {
+        if w == 0 { return 0 }
+        w -= 1
+        bits = s.marks[w]
+    }
+    s.step_of[w * 64 + 63 - bits.leading_zeros()]
+}
+
+/// Offsets the items `from..to` from `base` (an item, or `NO` for the first column); `base` itself keeps its offset.
+priv fn IndentRun.shift(mut s: IndentRun, from: u32, to: u32, base: u32, offset: u32, force: bool) {
+    let n = s.items()
+    let to = if to > n { n } else { to }
+    let inside = base != NO && base >= from && base < to
+    if from >= to || inside && to - from == 1 { return }
+    let after = s.step_at(if to < n { to } else { n - 1 })
+    let kept = if inside { s.step_at(base) } else { 0 }
+    let a = (from >> 6).to_u64()
+    let b = (to >> 6).to_u64()
+    let low: u64 = (1 << (from & 63).to_u64()) - 1
+    let high: u64 = 0xFFFFFFFFFFFFFFFF << (to & 63).to_u64()
+    if a == b {
+        s.marks[a] &= low | high
+    } else {
+        s.marks[a] &= low
+        for w in a + 1..b { s.marks[w] = 0 }
+        if b < s.marks.len() { s.marks[b] &= high }
+    }
+    let step = s.steps.len().to_u32()
+    s.steps.push(IndentStep { from: base, offset, force })
+    s.mark(from, step)
+    if inside {
+        s.mark(base, kept)
+        if base + 1 < to { s.mark(base + 1, step) }
+    }
+    if to < n { s.mark(to, after) }
+}
+
+/// Offsets what starts between two bytes from a token.
+@inline
+priv fn IndentRun.range(mut s: IndentRun, from: u32, to: u32, base: u32, offset: u32) {
+    s.shift(s.at[from.to_u64()], s.at[to.to_u64()], s.of(base), offset, false)
+}
+
+/// Offsets one token from another.
+@inline
+priv fn IndentRun.put(mut s: IndentRun, t: u32, base: u32, offset: u32) {
+    let i = s.of(t)
+    s.shift(i, i + 1, s.of(base), offset, false)
+}
+
+/// Accepts whatever indentation an item has, if it starts its line.
+priv fn IndentRun.ignore(mut s: IndentRun, i: u32) {
+    if i < s.items() && s.on_line[s.line[i.to_u64()].to_u64()] == i { s.ignored[i.to_u64()] = true }
+}
+
+priv fn IndentRun.ignore_tok(mut s: IndentRun, t: u32) { s.ignore(s.of(t)) }
+
+/// Makes a token share another's column.
+priv fn IndentRun.lock(mut s: IndentRun, base: u32, t: u32) {
+    let i = s.of(t)
+    if i < s.items() { s.locked[i.to_u64()] = s.of(base) + 1 }
+}
+
+priv fn IndentRun.indent_text(s: IndentRun, c: Cx, i: u32) -> [u8] {
+    c.src(line_text_start(c, s.line[i.to_u64()]), s.start[i.to_u64()])
+}
+
+/// The item whose indentation decides item `i`'s (or `NO`), and what to add to it.
+priv fn IndentRun.dependency(s: IndentRun, c: Cx, i: u32) -> (u32, u64) {
+    let locked = s.locked[i.to_u64()]
+    if locked != 0 {
+        let base = locked - 1
+        let first = s.on_line[s.line[base.to_u64()].to_u64()]
+        let a = s.start[first.to_u64()]
+        let b = s.start[base.to_u64()]
+        return (first, if a < b { utf16_len(c.src(a, b)).to_u64() } else { 0 })
+    }
+    let step = s.steps[s.step_at(i).to_u64()]
+    if step.from == NO { return (NO, step.offset.to_u64() * s.o.size.to_u64()) }
+    let same_line = s.line[step.from.to_u64()] == s.line[i.to_u64()]
+    if same_line && !step.force && !s.starts_with_break(c, i) { return (step.from, 0) }
+    (step.from, step.offset.to_u64() * s.o.size.to_u64())
+}
+
+/// Whether JSX text or a comment has a line break before anything else.
+priv fn IndentRun.starts_with_break(s: IndentRun, c: Cx, i: u32) -> bool {
+    let x = i.to_u64()
+    if s.line[x] == s.end_line[x] { return false }
+    let from = s.start[x]
+    if s.comment[x] { from += 2 } else if c.tok(s.tok[x]).kind != .JsxText { return false }
+    let text = c.src(from, s.end[x])
+    has_byte(text[..js_space_len(text)], '\n')
+}
+
+priv fn IndentRun.wanted(mut s: IndentRun, c: Cx, i: u32) -> IndentWant {
+    let path: Vec<u32> = []
+    let at = i
+    let w = IndentWant { base: NO, more: 0 }
+    while at != NO {
+        let x = at.to_u64()
+        if s.known[x] {
+            w = s.want[x]
+            break
+        }
+        // Set early, so that a cycle ends here.
+        s.known[x] = true
+        if s.ignored[x] {
+            w = IndentWant { base: at, more: 0 }
+            s.want[x] = w
+            break
+        }
+        let (from, more) = s.dependency(c, at)
+        s.want[x] = IndentWant { base: NO, more }
+        path.push(at)
+        at = from
+    }
+    let j = path.len()
+    while j > 0 {
+        j -= 1
+        let x = path[j].to_u64()
+        w = IndentWant { base: w.base, more: w.more + s.want[x].more }
+        s.want[x] = w
+    }
+    w
+}
+
+/// Whether an item's indentation is the wanted one, or mixes tabs and spaces, which is left to another rule.
+priv fn IndentRun.fits(s: IndentRun, c: Cx, i: u32, w: IndentWant) -> bool {
+    let have = s.indent_text(c, i)
+    let lead: [u8] = if w.base == NO { have[0..0] } else { s.indent_text(c, w.base) }
+    if have.len() == lead.len() + w.more && have.starts_with(lead) {
+        let char: u8 = if s.o.tabs { '\t' } else { ' ' }
+        let good = true
+        for b in have[lead.len()..] { if b != char { good = false } }
+        if good { return true }
+    }
+    has_byte(have, ' ') && has_byte(have, '\t')
+}
+
+/// The message and the indentation of a line that should start with `want`.
+pub fn indent_message(want: u64, tabs: bool, found: str) -> str {
+    "Expected indentation of $want ${if tabs { "tab" } else { "space" }}${if want == 1 { "" } else { "s" }} but found $found."
+}
+
+priv fn IndentRun.report(s: IndentRun, c: Cx, i: u32, w: IndentWant, mut out: Out) {
+    let have = s.indent_text(c, i)
+    let spaces: u64 = 0
+    let tabs: u64 = 0
+    for b in have { if b == ' ' { spaces += 1 } else if b == '\t' { tabs += 1 } }
+    let found = if spaces > 0 { if s.o.tabs { "$spaces space${if spaces == 1 { "" } else { "s" }}" } else { "$spaces" } }
+        else if tabs > 0 { if s.o.tabs { "$tabs" } else { "$tabs tab${if tabs == 1 { "" } else { "s" }}" } } else { "0" }
+    let text = std.bytes.Bytes.with_capacity(16)
+    let want = w.more
+    if w.base != NO {
+        let lead = s.indent_text(c, w.base)
+        want += utf16_len(lead).to_u64()
+        text.push_bytes(lead)
+    }
+    for _ in 0..w.more { text.push_byte(if s.o.tabs { '\t' } else { ' ' }) }
+    let from = line_text_start(c, s.line[i.to_u64()])
+    let to = s.start[i.to_u64()]
+    out.span(from, to, indent_message(want, s.o.tabs, found))
+    out.fix(from, to, show(text.view_of()))
+}
+
+// How each kind of node offsets its tokens
+
+/// The first token of a list's element, parentheses included.
+priv fn IndentRun.element_start(s: IndentRun, c: Cx, n: u32, open: u32) -> u32 {
+    let t = s.first(c, n)
+    while t > 0 && t - 1 != open && c.tok(t - 1).kind == .LParen { t -= 1 }
+    t
+}
+
+/// Offsets a list's elements from the token opening it.
+priv fn IndentRun.elements(mut s: IndentRun, c: Cx, items: [u32], open: u32, close: u32, offset: u32) {
+    s.range(c.tok(open).end, c.tok(close).start, open, if offset >= INDENT_OFF { 1 } else { offset })
+    s.put(close, open, 0)
+    if items.len() == 0 || offset == INDENT_FIRST && items[0] == 0 { return }
+    let open_line = s.end_line_of_tok(open)
+    for j in 0..items.len() {
+        let n = items[j]
+        if n == 0 { continue }
+        if offset == INDENT_OFF { s.ignore_tok(s.element_start(c, n, open)) }
+        if j == 0 { continue }
+        if offset == INDENT_FIRST {
+            let start = s.element_start(c, n, open)
+            if s.on_line[s.line_of_tok(start).to_u64()] == s.of(start) {
+                s.lock(s.element_start(c, items[0], open), start)
+                continue
+            }
+        }
+        let prev = items[j - 1]
+        if prev == 0 { continue }
+        let last = s.last(c, prev)
+        let line = s.end_line_of_tok(last)
+        if line <= open_line { continue }
+        if line - open_line > s.trailing_breaks(c, last) {
+            s.range(c.n(prev).end, c.n(n).end, s.element_start(c, prev, open), 0)
+        }
+    }
+}
+
+/// How many line breaks end JSX text.
+priv fn IndentRun.trailing_breaks(s: IndentRun, c: Cx, t: u32) -> u32 {
+    if c.tok(t).kind != .JsxText { return 0 }
+    let i = s.of(t).to_u64()
+    let line = s.end_line[i]
+    let n: u32 = 0
+    while line > s.line[i] && js_blank(c.src(c.lines[line.to_u64()], if n == 0 { s.end[i] } else { c.lines[line.to_u64() + 1] })) {
+        n += 1
+        line -= 1
+    }
+    n
+}
+
+/// Offsets a statement's body that has no braces.
+priv fn IndentRun.blockless(mut s: IndentRun, c: Cx, n: u32) {
+    if c.kind(n) == .BlockStatement { return }
+    let from = s.first(c, n)
+    let to = s.last(c, n)
+    let head = from
+    while head > 0 && c.tok(head - 1).kind == .LParen { head -= 1 }
+    while from > head && c.tok(to + 1).kind == .RParen {
+        from -= 1
+        to += 1
+    }
+    if head > 0 { s.range(c.tok(from).start, c.tok(to).end, head - 1, 1) }
+}
+
+/// How many `)` follow `t`.
+priv fn indent_closers(c: Cx, t: u32) -> u32 {
+    let n: u32 = 0
+    while c.tok(t + n).kind == .RParen { n += 1 }
+    n
+}
+
+priv fn IndentRun.own(mut s: IndentRun, open: u32, close: u32) {
+    if open.to_u64() < s.own_parens.len() { s.own_parens[open.to_u64()] = true }
+    if close.to_u64() < s.own_parens.len() { s.own_parens[close.to_u64()] = true }
+}
+
+priv fn IndentRun.call(mut s: IndentRun, c: Cx, n: u32) {
+    let x = c.n(n)
+    let close = s.last(c, n)
+    let open = if c.len(x.b) > 0 { c.find(s.after(c, x.a), .LParen) } else { close - 1 }
+    s.own(open, close)
+    if x.flags & OPTIONAL != 0 {
+        let after = s.after(c, x.a)
+        let dot = c.find(after, .QDot)
+        let first = s.first(c, x.a) - indent_closers(c, after)
+        s.put(dot, if s.end_line_of_tok(dot - 1) == s.line_of_tok(open) { dot - 1 } else { first }, 1)
+    }
+    let head = if c.kind(x.a) == .TaggedTemplateExpression { s.first(c, c.n(x.a).b) } else { open }
+    if head > 0 { s.put(open, head - 1, 0) }
+    s.elements(c, c.list(x.b), open, close, s.o.args)
+}
+
+/// Whether a node is called on the spot, in a statement of the file itself.
+pub fn is_outer_iife(c: Cx, n: u32) -> bool {
+    let up = c.up(n)
+    if c.kind(up) != .CallExpression || c.n(up).a != n { return false }
+    let at = c.up(up)
+    loop {
+        let x = c.n(at)
+        if !(x.kind == .UnaryExpression && x.op is .Bang | .Tilde | .Plus | .Minus
+            || x.kind is .AssignmentExpression | .LogicalExpression | .SequenceExpression | .VariableDeclarator) { break }
+        at = x.parent
+    }
+    c.kind(at) is .ExpressionStatement | .VariableDeclaration && c.kind(c.up(at)) == .Program
+}
+
+priv fn IndentRun.block(mut s: IndentRun, c: Cx, n: u32) {
+    let x = c.n(n)
+    let up = c.kind(x.parent)
+    let offset = if is_outer_iife(c, x.parent) { s.o.iife } else {
+        match up {
+            .FunctionExpression | .ArrowFunctionExpression => s.o.expr_body,
+            .FunctionDeclaration => s.o.decl_body,
+            _ => 1,
+        }
+    }
+    let open = s.first(c, n)
+    if !(up is .Program | .BlockStatement | .StaticBlock | .SwitchCase) { s.put(open, s.first(c, x.parent), 0) }
+    s.elements(c, c.list(x.a), open, s.last(c, n), offset)
+}
+
+/// Whether ESLint's name for a kind ends with `Statement` or `Declaration`.
+priv fn indent_statement(k: K) -> bool {
+    match k {
+        .ExpressionStatement | .BlockStatement | .EmptyStatement | .DebuggerStatement | .WithStatement | .ReturnStatement | .ThrowStatement
+        | .LabeledStatement | .BreakStatement | .ContinueStatement | .IfStatement | .SwitchStatement | .TryStatement | .WhileStatement
+        | .DoWhileStatement | .ForStatement | .ForInStatement | .ForOfStatement | .FunctionDeclaration | .VariableDeclaration | .ClassDeclaration
+        | .ImportDeclaration | .ExportNamedDeclaration | .ExportDefaultDeclaration | .ExportAllDeclaration | .TSTypeParameterDeclaration
+        | .TSCallSignatureDeclaration | .TSConstructSignatureDeclaration | .TSInterfaceDeclaration | .TSTypeAliasDeclaration
+        | .TSEnumDeclaration | .TSModuleDeclaration | .TSImportEqualsDeclaration | .TSNamespaceExportDeclaration => true,
+        _ => false,
+    }
+}
+
+/// Whether a token is on the first line of the statement around `n`.
+priv fn IndentRun.on_first_line(s: IndentRun, c: Cx, t: u32, n: u32) -> bool {
+    let at = c.up(n)
+    while at != 0 && !indent_statement(c.kind(at)) { at = c.up(at) }
+    at == 0 || c.same_line(c.n(at).start, c.tok(t).start)
+}
+
+priv fn indent_punctuator(k: T) -> bool { !(k is .Eof | .Name | .Private | .Num | .BigInt | .Str | .Template | .Regex | .JsxText) }
+
+priv fn IndentRun.ternary(mut s: IndentRun, c: Cx, n: u32) {
+    let x = c.n(n)
+    let first = s.first(c, n)
+    let after_test = s.after(c, x.a)
+    if s.o.flat_ternary && c.same_line(c.n(x.a).end, c.n(x.b).start) && !s.on_first_line(c, first, n) { return }
+    let question = after_test + indent_closers(c, after_test)
+    let after_then = s.after(c, x.b)
+    let colon = after_then + indent_closers(c, after_then)
+    s.put(question, first, 1)
+    s.put(colon, first, 1)
+    let twice = s.o.offset_ternary
+    s.put(question + 1, first, if twice && indent_punctuator(c.tok(question + 1).kind) { 2 } else { 1 })
+    if s.end_line_of_tok(colon - 1) == s.line_of_tok(colon + 1) {
+        s.put(colon + 1, question + 1, 0)
+    } else {
+        s.put(colon + 1, first, if twice && indent_punctuator(c.tok(colon + 1).kind) { 2 } else { 1 })
+    }
+}
+
+/// Aligns a `;` that starts a line, as in the semicolon-first style, with the statement whose body it ends.
+priv fn IndentRun.leading_semicolon(mut s: IndentRun, c: Cx, n: u32, body: u32) {
+    if body == 0 { return }
+    let t = s.last(c, body)
+    if c.tok(t).kind != .Semi || t == 0 || c.tok(t + 1).kind == .Eof { return }
+    if s.end_line_of_tok(t - 1) != s.line_of_tok(t) && s.line_of_tok(t) == s.line_of_tok(t + 1) { s.put(t, s.first(c, n), 0) }
+}
+
+priv fn IndentRun.import(mut s: IndentRun, c: Cx, n: u32) {
+    let x = c.n(n)
+    let first = s.first(c, n)
+    let last = s.last(c, n)
+    let named: Vec<u32> = []
+    for i in c.list(x.a) { if c.kind(i) == .ImportSpecifier { named.push(i) } }
+    if named.len() > 0 { s.elements(c, named, c.find(first, .LBrace), c.find_back(last, .RBrace), s.o.imports) }
+    let from = last
+    while from > first && !(c.tok(from).kind == .Name && c.tok_text(from).eq("from")) { from -= 1 }
+    if from == first { return }
+    let source = c.find_back(last, .Str)
+    if source != NO && source > first { s.range(c.tok(from).start, c.tok(source).end, first, 1) }
+}
+
+priv fn IndentRun.member(mut s: IndentRun, c: Cx, n: u32) {
+    let x = c.n(n)
+    let after = s.after(c, x.a)
+    let closers = indent_closers(c, after)
+    let dot = after + closers
+    let computed = x.kind == .MemberExpression && x.flags & COMPUTED != 0
+    let key = if computed { dot } else { dot + 1 }
+    if computed {
+        s.put(s.last(c, n), dot, 0)
+        s.range(c.n(x.b).start, c.n(x.b).end, dot, 1)
+    }
+    let base = if s.end_line_of_tok(dot - 1) == s.line_of_tok(key) { dot - 1 } else { s.first(c, x.a) - closers }
+    if s.o.member == INDENT_OFF {
+        s.ignore_tok(dot)
+        s.ignore_tok(dot + 1)
+        s.put(dot, base, 0)
+        s.put(dot + 1, dot, 0)
+    } else {
+        s.put(dot, base, s.o.member)
+        s.put(dot + 1, if computed { dot } else { base }, s.o.member)
+    }
+}
+
+priv fn IndentRun.class_field(mut s: IndentRun, c: Cx, n: u32) {
+    let x = c.n(n)
+    let first = s.first(c, n)
+    let last = s.last(c, n)
+    let key_end: u32 = 0
+    if x.flags & COMPUTED != 0 {
+        let open = c.find_back(s.first(c, x.a), .LBrack)
+        if open == NO { return }
+        key_end = c.find(s.after(c, x.a), .RBrack)
+        s.put(open, first, 0)
+        s.range(c.tok(open).end, c.tok(key_end).start, open, 1)
+        s.put(key_end, open, 0)
+    } else {
+        key_end = s.first(c, x.a)
+        s.put(key_end, first, 1)
+    }
+    if x.b != 0 {
+        let eq = c.find_back(s.first(c, x.b), .Eq)
+        if eq == NO { return }
+        s.put(eq, key_end, 1)
+        s.put(eq + 1, eq, 1)
+        if c.tok(last).kind == .Semi { s.put(last, eq, 1) }
+    } else if c.tok(last).kind == .Semi {
+        s.put(last, key_end, 1)
+    }
+}
+
+priv fn IndentRun.template(mut s: IndentRun, c: Cx, n: u32) {
+    let quasis = c.list(c.n(n).a)
+    for j in 1..quasis.len() {
+        let prev = c.n(quasis[j - 1])
+        let next = s.first(c, quasis[j])
+        let base = if c.same_line(prev.start, prev.end) { s.of(s.first(c, quasis[j - 1])) } else { NO }
+        s.shift(s.at[prev.end.to_u64()], s.of(next), base, 1, false)
+        s.shift(s.of(next), s.of(next) + 1, base, 0, false)
+    }
+}
+
+priv fn IndentRun.declaration(mut s: IndentRun, c: Cx, n: u32) {
+    let x = c.n(n)
+    let offset = if x.flags & LET != 0 { s.o.let_ } else if x.flags & CONST != 0 { s.o.const_ } else if x.flags & USING != 0 { 1 } else { s.o.var_ }
+    let first = s.first(c, n)
+    let last = s.last(c, n)
+    let count = c.len(x.a)
+    if offset == INDENT_FIRST {
+        if count > 1 {
+            s.elements(c, c.list(x.a), first, last, INDENT_FIRST)
+            return
+        }
+        offset = 1
+    }
+    // With a later declarator on its own line, even what shares the first line counts as indented.
+    let force = count > 0 && !c.same_line(x.start, c.n(c.item(x.a, count - 1)).start)
+    s.shift(s.of(first), s.at[x.end.to_u64()], s.of(first), offset, force)
+    if c.tok(last).kind == .Semi { s.ignore_tok(last) }
+}
+
+/// Everything but the opening token of a node's own brackets.
+priv fn IndentRun.braces(mut s: IndentRun, c: Cx, n: u32) {
+    let open = s.first(c, n)
+    s.range(c.tok(open).end, c.tok(s.last(c, n)).start, open, 1)
+}
+
+priv fn IndentRun.enter(mut s: IndentRun, c: Cx, n: u32) {
+    let x = c.n(n)
+    match x.kind {
+        .ArrayExpression | .ArrayPattern => {
+            let items = c.list(x.a)
+            let open = s.first(c, n)
+            let from = open + 1
+            let j = items.len()
+            while j > 0 {
+                j -= 1
+                if items[j] != 0 {
+                    from = s.after(c, items[j])
+                    break
+                }
+            }
+            s.elements(c, items, open, c.find(from, .RBrack), s.o.array)
+        },
+        .ObjectExpression | .ObjectPattern => {
+            let count = c.len(x.a)
+            let open = s.first(c, n)
+            s.elements(c, c.list(x.a), open, c.find(if count > 0 { s.after(c, c.item(x.a, count - 1)) } else { open + 1 }, .RBrace), s.o.object)
+        },
+        .ArrowFunctionExpression => {
+            let open = s.first(c, n) + if x.flags & ASYNC != 0 { 1 } else { 0 }
+            if c.tok(open).kind == .LParen {
+                let close = c.find_back(s.first(c, x.c), .RParen)
+                if close != NO {
+                    s.own(open, close)
+                    s.elements(c, c.list(x.b), open, close, s.o.expr_params)
+                }
+            }
+            s.blockless(c, x.c)
+        },
+        .AssignmentExpression => {
+            let after = s.after(c, x.a)
+            let op = after + indent_closers(c, after)
+            s.range(c.tok(op).start, x.end, after - 1, 1)
+            s.ignore_tok(op)
+            s.ignore_tok(op + 1)
+        },
+        .BinaryExpression | .LogicalExpression => {
+            let after = s.after(c, x.a)
+            let op = after + indent_closers(c, after)
+            s.ignore_tok(op)
+            s.ignore_tok(op + 1)
+            s.put(op + 1, op, 0)
+        },
+        .BlockStatement | .ClassBody => s.block(c, n),
+        .CallExpression => s.call(c, n),
+        .ClassDeclaration | .ClassExpression => {
+            if x.b == 0 { return }
+            let word = s.first(c, x.b)
+            loop {
+                if word == 0 { return }
+                word -= 1
+                if c.tok(word).kind != .LParen { break }
+            }
+            s.range(c.tok(word).start, c.n(x.c).start, s.first(c, n), 1)
+        },
+        .ConditionalExpression => s.ternary(c, n),
+        .DoWhileStatement => s.blockless(c, x.a),
+        .WhileStatement | .WithStatement => s.blockless(c, x.b),
+        .ForInStatement | .ForOfStatement => s.blockless(c, x.c),
+        .ForStatement => {
+            let open = s.first(c, n) + 1
+            for part in [x.a, x.b, x.c] { if part != 0 { s.range(c.n(part).start, c.n(part).end, open, 1) } }
+            s.blockless(c, x.d)
+        },
+        .ExportNamedDeclaration => {
+            if x.a != 0 { return }
+            let first = s.first(c, n)
+            let close = c.find_back(s.last(c, n), .RBrace)
+            if close == NO || close <= first { return }
+            s.elements(c, c.list(x.b), first + 1, close, 1)
+            if x.c != 0 { s.range(c.tok(close).end, x.end, first, 1) }
+        },
+        .FunctionDeclaration | .FunctionExpression => {
+            let close = s.first(c, x.c)
+            if close == 0 { return }
+            close -= 1
+            let open = if c.len(x.b) > 0 { s.first(c, c.item(x.b, 0)) } else { close }
+            if open == 0 { return }
+            open -= 1
+            s.own(open, close)
+            s.elements(c, c.list(x.b), open, close, if x.kind == .FunctionDeclaration { s.o.decl_params } else { s.o.expr_params })
+        },
+        .IfStatement => {
+            s.blockless(c, x.b)
+            if x.c != 0 { s.blockless(c, x.c) }
+        },
+        .ImportDeclaration => s.import(c, n),
+        .ImportExpression => {
+            let open = s.first(c, n) + 1
+            let close = s.last(c, n)
+            s.own(open, close)
+            s.put(open, open - 1, 0)
+            s.elements(c, [x.a], open, close, s.o.args)
+        },
+        .MemberExpression | .JSXMemberExpression | .MetaProperty => s.member(c, n),
+        .NewExpression => {
+            let last = s.last(c, n)
+            if c.len(x.b) > 0 || last > 0 && c.tok(last).kind == .RParen && c.tok(last - 1).kind == .LParen { s.call(c, n) }
+        },
+        .Property => {
+            if x.flags & (SHORTHAND | METHOD | GET | SET) == 0 { s.ignore_tok(c.find(s.after(c, x.a), .Colon) + 1) }
+        },
+        .PropertyDefinition => s.class_field(c, n),
+        .StaticBlock => s.elements(c, c.list(x.a), s.first(c, n) + 1, s.last(c, n), s.o.static_body),
+        .SwitchStatement => {
+            let open = c.find(s.after(c, x.a), .LBrace)
+            let close = s.last(c, n)
+            s.range(c.tok(open).end, c.tok(close).start, open, s.o.switch_case)
+            let count = c.len(x.b)
+            if count > 0 {
+                for i in s.at[c.n(c.item(x.b, count - 1)).end.to_u64()]..s.of(close) { if s.comment[i.to_u64()] { s.ignore(i) } }
+            }
+        },
+        .SwitchCase => {
+            if c.len(x.b) == 1 && c.kind(c.item(x.b, 0)) == .BlockStatement { return }
+            let word = s.first(c, n)
+            s.range(c.tok(word).end, c.tok(s.after(c, n)).start, word, 1)
+        },
+        .TemplateLiteral => s.template(c, n),
+        .VariableDeclaration => s.declaration(c, n),
+        .VariableDeclarator => {
+            if x.b == 0 { return }
+            let eq = s.first(c, x.b)
+            loop {
+                if eq == 0 { return }
+                eq -= 1
+                if c.tok(eq).kind != .LParen { break }
+            }
+            s.ignore_tok(eq)
+            s.ignore_tok(eq + 1)
+            s.range(c.tok(eq + 1).start, x.end, eq, 1)
+            s.put(eq, s.last(c, x.a), 0)
+        },
+        .JSXAttribute => if x.b != 0 { s.range(c.tok(s.after(c, x.a)).start, c.n(x.b).end, s.first(c, x.a), 1) },
+        .JSXElement => if x.c != 0 { s.elements(c, c.list(x.b), s.first(c, x.a), s.first(c, x.c), 1) },
+        .JSXOpeningElement => {
+            let first = s.first(c, n)
+            let close = s.last(c, n)
+            if x.flags & SELF_CLOSING != 0 {
+                close -= 1
+                s.put(close + 1, close, 0)
+            }
+            s.range(c.n(x.a).start, c.n(x.a).end, first, 0)
+            s.elements(c, c.list(x.b), first, close, 1)
+        },
+        .JSXClosingElement => s.range(c.n(x.a).start, c.n(x.a).end, s.first(c, n), 1),
+        .JSXFragment => s.elements(c, c.list(x.b), s.first(c, x.a), s.first(c, x.c), 1),
+        .JSXOpeningFragment => {
+            let first = s.first(c, n)
+            s.range(x.start, x.end, first, 1)
+            s.lock(first, s.last(c, n))
+        },
+        .JSXClosingFragment => {
+            let first = s.first(c, n)
+            let last = s.last(c, n)
+            s.range(x.start, x.end, first, 1)
+            s.lock(first, if last > 0 && s.end_line_of_tok(last - 1) == s.line_of_tok(last) { last - 1 } else { last })
+        },
+        .JSXExpressionContainer | .JSXSpreadAttribute => s.braces(c, n),
+        _ => {},
+    }
+}
+
+/// The nodes in the order the rule visits them; statements with a body come again on the way out, as do unknown nodes.
+priv fn indent_order(c: Cx) -> Vec<u32> {
+    let order: Vec<u32> = Vec.with_capacity(c.t.nodes.len() + 16)
+    let stack: Vec<u32> = [c.t.root]
+    let kids: Vec<u32> = []
+    while (try stack.pop()).ok() is .Some(n) {
+        order.push(n)
+        if n & INDENT_EXIT != 0 { continue }
+        let x = c.n(n)
+        if is_loop(x.kind) || x.kind is .IfStatement | .WithStatement || !indent_knows(x) { stack.push(n | INDENT_EXIT) }
+        kids.clear()
+        c.t.children(n, mut kids)
+        let i = kids.len()
+        while i > 0 {
+            i -= 1
+            stack.push(kids[i])
+        }
+    }
+    order
+}
+
+/// Whether the rule knows how a node's tokens relate; the others keep the indentation they have.
+priv fn indent_knows(x: Node) -> bool {
+    match x.kind {
+        .ImportAttribute | .AccessorProperty | .Decorator | .JSXSpreadChild | .TSDeclareFunction | .TSEmptyBodyFunctionExpression => false,
+        .MethodDefinition | .PropertyDefinition => x.flags & ABSTRACT == 0,
+        k => k.index() < K.TSTypeAnnotation.index(),
+    }
+}
+
+/// Lets the tokens of an ignored node that depend on nothing inside it stay where they are.
+priv fn IndentRun.ignore_node(mut s: IndentRun, c: Cx, n: u32) {
+    let from = s.at[c.n(n).start.to_u64()]
+    let to = s.at[c.n(n).end.to_u64()]
+    for i in from..to {
+        let base = s.steps[s.step_at(i).to_u64()].from
+        if base != NO && base >= from && base < to { continue }
+        let first = s.on_line[s.line[i.to_u64()].to_u64()]
+        if i == first { s.ignore(i) } else { s.shift(i, i + 1, first, 0, false) }
+    }
+}
+
+/// Offsets what is inside parentheses around expressions.
+priv fn IndentRun.parens(mut s: IndentRun, c: Cx) {
+    let stack: Vec<u32> = []
+    let pairs: Vec<(u32, u32)> = []
+    for t in 0..s.item.len().to_u32() {
+        let k = c.tok(t).kind
+        if k == .LParen { stack.push(t) } else if k == .RParen {
+            if (try stack.pop()).ok() is .Some(open) { pairs.push((open, t)) }
+        }
+    }
+    let j = pairs.len()
+    while j > 0 {
+        j -= 1
+        let (open, close) = pairs[j]
+        if !s.own_parens[open.to_u64()] && !s.own_parens[close.to_u64()] {
+            let a = s.of(open)
+            let b = s.of(close)
+            for t in open + 1..close {
+                let i = s.of(t)
+                let base = s.steps[s.step_at(i).to_u64()].from
+                if base == NO || base <= a || base >= b || s.comment[base.to_u64()] { s.shift(i, i + 1, a, 1, false) }
+            }
+        }
+        s.put(close, open, 0)
+    }
+}
+
+priv fn IndentRun.blank_between(s: IndentRun, a: u32, b: u32) -> bool {
+    let from = s.end_line[a.to_u64()] + 1
+    for l in from..s.line[b.to_u64()] { if s.on_line[l.to_u64()] == NO { return true } }
+    false
+}
+
+pub fn indent(c: Cx, o: Opts, mut out: Out) {
+    if c.t.toks.len() == 0 && c.t.comments.len() == 0 { return }
+    let s = indent_run(c, indent_options(o))
+    if s.items() == 0 { return }
+    if s.o.ignore_comments { for i in 0..s.items() { if s.comment[i.to_u64()] { s.ignore(i) } } }
+    let order = indent_order(c)
+    let picked: Vec<bool> = Vec.filled<bool>(c.t.nodes.len(), false)
+    for text in o.names("ignoredNodes") {
+        try { for n in EsSelector.parse(text)?.find(c) { picked[n.to_u64()] = true } } catch {
+            BadSelector { why, .. } => out.span(0, 0, "Invalid selector '$text': $why"),
+        }
+    }
+    let skipped: Vec<u32> = []
+    let skip: Vec<bool> = Vec.filled<bool>(c.t.nodes.len(), false)
+    let skip_first: Vec<bool> = Vec.filled<bool>(s.item.len() + 1, false)
+    for v in order {
+        let n = v & ~INDENT_EXIT
+        let hit = if v == n { picked[n.to_u64()] } else { !indent_knows(c.n(n)) }
+        if hit && !skip[n.to_u64()] {
+            skip[n.to_u64()] = true
+            skip_first[s.first(c, n).to_u64()] = true
+            skipped.push(n)
+        }
+    }
+    for v in order {
+        let n = v & ~INDENT_EXIT
+        if skip[n.to_u64()] { continue }
+        let x = c.n(n)
+        if v != n {
+            match x.kind {
+                .IfStatement => {
+                    s.leading_semicolon(c, n, x.b)
+                    s.leading_semicolon(c, n, x.c)
+                },
+                .DoWhileStatement => s.leading_semicolon(c, n, x.a),
+                .WhileStatement | .WithStatement => s.leading_semicolon(c, n, x.b),
+                .ForStatement => s.leading_semicolon(c, n, x.d),
+                _ => s.leading_semicolon(c, n, x.c),
+            }
+            continue
+        }
+        let first = s.first(c, n)
+        if !skip_first[first.to_u64()] && first.to_u64() < s.item.len() && c.tok(first).start < x.end {
+            s.shift(s.of(first), s.at[x.end.to_u64()], s.of(first), 0, false)
+        }
+        s.enter(c, n)
+    }
+    for n in skipped { s.ignore_node(c, n) }
+    s.parens(c)
+    for l in 0..s.on_line.len() {
+        let i = s.on_line[l]
+        if i == NO || s.line[i.to_u64()].to_u64() != l { continue }
+        if s.comment[i.to_u64()] && s.comment_fits(c, i) { continue }
+        let w = s.wanted(c, i)
+        if !s.fits(c, i, w) { s.report(c, i, w, mut out) }
+    }
+}
+
+/// Whether a comment lines up with the token before or after it.
+priv fn IndentRun.comment_fits(mut s: IndentRun, c: Cx, i: u32) -> bool {
+    let t = s.tok[i.to_u64()]
+    let next = s.of(t)
+    let has_next = next < s.items()
+    if has_next && c.tok(t).kind == .Semi && s.end_line[i.to_u64()] != s.line[next.to_u64()] { s.shift(i, i + 1, next, 0, false) }
+    if t > 0 && !s.blank_between(s.of(t - 1), i) && s.fits(c, i, s.wanted(c, s.of(t - 1))) { return true }
+    has_next && !s.blank_between(i, next) && s.fits(c, i, s.wanted(c, next))
+}

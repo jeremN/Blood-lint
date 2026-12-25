@@ -162,10 +162,12 @@ pub fn Linter.lint(l: Linter, src: Vec<u8>, path: str, set: Ruleset) -> Vec<Mess
     let used = if part { template_words(src, scripts, ext == "svelte") } else { [] }
     let out: Vec<Message> = []
     let lines: Vec<u32> = if part || scripts.len() == 1 && scripts[0].start > 0 { line_starts(src) } else { [] }
+    let units = if lines.len() > 0 { Units.new(src) } else { Units.few() }
     for s in scripts {
         let kind = if set.source_type is .Some(k) { if part { "module" } else { k.clone() } } else if s.module { "module" } else { "commonjs" }
         let lang = Lang {
-            ecma: set.ecma, opts: Options { ts: s.ts, jsx: s.jsx || (set.jsx ?? false) && !(ext == "ts" || ext == "mts" || ext == "cts"), module: kind == "module", commonjs: kind == "commonjs" },
+            ecma: set.ecma, opts: Options { ts: s.ts, jsx: s.jsx || (set.jsx ?? false) && !(ext == "ts" || ext == "mts" || ext == "cts"), module: kind == "module", commonjs: kind == "commonjs" || set.global_return, implied_strict: set.implied_strict, es5: set.ecma <= 5 },
+            dts: is_dts(path),
             globals: set.globals.clone(), envs: set.envs, used: used.clone(), svelte: ext == "svelte", settings: set.settings.clone(), path: path.clone(),
         }
         if kind == "commonjs" {
@@ -187,7 +189,7 @@ pub fn Linter.lint(l: Linter, src: Vec<u8>, path: str, set: Ruleset) -> Vec<Mess
                 if seen <= from { continue }
                 m.at += s.start
                 if m.end != NO { m.end += s.start }
-                let (line, col) = position(src, lines, m.at)
+                let (line, col) = position(src, lines, units, m.at)
                 if m.end_line != 0 {
                     // The end moved with the start: only the first line's columns shift.
                     if m.end_line == m.line { m.end_col = m.end_col + col - m.col }
@@ -199,7 +201,7 @@ pub fn Linter.lint(l: Linter, src: Vec<u8>, path: str, set: Ruleset) -> Vec<Mess
             }
         } catch {
             SyntaxError { at, msg } => {
-                let (line, col) = position(src, line_starts(src), at + s.start)
+                let (line, col) = position(src, line_starts(src), Units.few(), at + s.start)
                 out.push(Message { rule: NO, level: ERROR, line, col, end_line: 0, end_col: 0, msg: "Parsing error: $msg", fix: .None, at: at + s.start })
             },
         }
@@ -252,7 +254,7 @@ priv fn Linter.run(l: Linter, c: Cx, set: Ruleset, part: bool, mut out: Vec<Mess
     list.sort_by { a, b => a.start.cmp(b.start) }
     for r in move list {
         if c.svelte && r.start.to_u64() < c.t.src.len() && c.t.src[r.start.to_u64()] == '$' && one_of(RULES[r.rule.to_u64()].name, ["no-unused-labels", "no-labels"]) { continue }
-        let (line, col) = position(c.t.src, c.lines, r.start)
+        let (line, col) = c.place(r.start)
         let hidden = false
         let last = NO
         for i in 0..toggles.len() {
@@ -269,7 +271,7 @@ priv fn Linter.run(l: Linter, c: Cx, set: Ruleset, part: bool, mut out: Vec<Mess
             }
         }
         if hidden { continue }
-        let (end_line, end_col): (u32, u32) = if r.end == NO { (0, 0) } else { position(c.t.src, c.lines, r.end) }
+        let (end_line, end_col): (u32, u32) = if r.end == NO { (0, 0) } else { c.place(r.end) }
         if r.end_past is .Some(x) {
             end_line += 1
             end_col = x
@@ -329,7 +331,7 @@ priv fn Cx.report_unused(c: Cx, toggles: Vec<Toggle>, line_offs: Vec<LineOff>, l
     }
     for g in groups {
         let x = c.comment(g.0)
-        let (line, col) = position(c.t.src, c.lines, x.start)
+        let (line, col) = c.place(x.start)
         let total: u64 = 0
         for t in toggles { if t.comment == g.0 { total += 1 } }
         for t in line_offs { if t.comment == g.0 { total += 1 } }
@@ -405,8 +407,8 @@ priv fn Linter.read_comments(l: Linter, c: Cx, mut toggles: Vec<Toggle>, mut lin
         if word > 0 {
             // ESLint refuses one that spans lines.
             if c.line_of(x.start) != c.line_of(x.end) {
-                let (line, col) = position(c.t.src, c.lines, x.start)
-                let (end_line, end_col) = position(c.t.src, c.lines, x.end)
+                let (line, col) = c.place(x.start)
+                let (end_line, end_col) = c.place(x.end)
                 bad.push(Message { rule: NO, level: ERROR, line, col, end_line, end_col, msg: "eslint-disable-line comment should not span multiple lines.", fix: .None, at: x.start })
                 continue
             }
@@ -442,7 +444,7 @@ priv fn Linter.read_comments(l: Linter, c: Cx, mut toggles: Vec<Toggle>, mut lin
             }
         } catch {
             _ => {
-                let (line, col) = position(c.t.src, c.lines, x.start)
+                let (line, col) = c.place(x.start)
                 bad.push(Message { rule: NO, level: ERROR, line, col, end_line: 0, end_col: 0, msg: "This configuration comment isn't valid.", fix: .None, at: x.start })
             },
         }

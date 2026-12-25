@@ -1,0 +1,747 @@
+/// ESLint rules about names, scopes and references.
+namespace bloodlint
+
+// Scopes
+
+/// The nearest scope that a `var` in scope `s` would declare into: `variableScope`.
+priv fn vars_scope(c: Cx, s: u32) -> u32 {
+    let at = s
+    while at != 0 && !(c.s.scopes[at.to_u64()].kind is .Module | .Function | .ClassField | .ClassStaticBlock | .TsModule) {
+        at = c.s.scopes[at.to_u64()].up
+    }
+    at
+}
+
+/// Whether scope `s` is `outer` or sits inside it.
+priv fn vars_scope_in(c: Cx, s: u32, outer: u32) -> bool {
+    let at = s
+    while at != outer {
+        if at == 0 { return false }
+        at = c.s.scopes[at.to_u64()].up
+    }
+    true
+}
+
+/// The variable a name means in scope `s`, or `NO`.
+priv fn vars_find(c: Cx, s: u32, sym: u32) -> u32 {
+    let at = s
+    loop {
+        let v = c.var_in(at, sym)
+        if v != NO { break v }
+        if at == 0 { break NO }
+        at = c.s.scopes[at.to_u64()].up
+    }
+}
+
+priv fn vars_scope_node(c: Cx, s: u32) -> u32 { c.s.scopes[s.to_u64()].node }
+
+/// Whether a name read at `n` means any variable, configured globals included.
+priv fn vars_is_bound(c: Cx, n: u32, name: [u8]) -> bool { c.lookup(n, name) != NO || c.global(name) != 0 || c.opts.ts && is_ts_lib_name(name) }
+
+/// The types of TypeScript's own library, up to ES2018, that aren't also JavaScript globals.
+priv fn is_ts_lib_name(name: [u8]) -> bool {
+    if name.len() < 4 || name[0] < 'A' || name[0] > 'Z' { return false }
+    if name.ends_with("Constructor") {
+        return one_of(name[..name.len() - 11], ["Object", "Function", "String", "Boolean", "Number", "Date", "RegExp", "Error", "EvalError", "RangeError",
+            "ReferenceError", "SyntaxError", "TypeError", "URIError", "Array", "ArrayBuffer", "DataView", "Int8Array", "Uint8Array",
+            "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array", "Uint32Array", "Float32Array", "Float64Array", "Map", "WeakMap",
+            "Set", "WeakSet", "Symbol", "Promise", "GeneratorFunction", "Proxy", "SharedArrayBuffer", "AsyncGeneratorFunction"])
+    }
+    one_of(name, ["ClassMemberDecoratorContext", "DecoratorContext", "DecoratorMetadataObject", "DecoratorMetadata", "ClassDecoratorContext",
+        "ClassMethodDecoratorContext", "ClassGetterDecoratorContext", "ClassSetterDecoratorContext", "ClassAccessorDecoratorContext",
+        "ClassAccessorDecoratorTarget", "ClassAccessorDecoratorResult", "ClassFieldDecoratorContext", "ClassDecorator", "PropertyDecorator",
+        "MethodDecorator", "ParameterDecorator", "PropertyKey", "PropertyDescriptor", "PropertyDescriptorMap", "ThisParameterType",
+        "OmitThisParameter", "CallableFunction", "NewableFunction", "IArguments", "TemplateStringsArray", "ImportMeta", "ImportCallOptions",
+        "ImportAssertions", "ImportAttributes", "RegExpMatchArray", "RegExpExecArray", "ReadonlyArray", "ConcatArray",
+        "TypedPropertyDescriptor", "PromiseConstructorLike", "PromiseLike", "Awaited", "ArrayLike", "Partial", "Required", "Readonly",
+        "Pick", "Record", "Exclude", "Extract", "Omit", "NonNullable", "Parameters", "ConstructorParameters", "ReturnType", "InstanceType",
+        "Uppercase", "Lowercase", "Capitalize", "Uncapitalize", "NoInfer", "ThisType", "WeakKeyTypes", "WeakKey", "ArrayBufferTypes",
+        "ArrayBufferLike", "ArrayBufferView", "ReadonlyMap", "ReadonlySet", "IteratorYieldResult", "IteratorReturnResult", "IteratorResult",
+        "Iterable", "IterableIterator", "IteratorObject", "BuiltinIteratorReturn", "ArrayIterator", "MapIterator", "SetIterator",
+        "StringIterator", "Generator", "GeneratorFunction", "ProxyHandler", "AsyncIterator", "AsyncIterable", "AsyncIterableIterator",
+        "AsyncIteratorObject", "AsyncGenerator", "AsyncGeneratorFunction"])
+}
+
+/// The name of variable `v` and where it was first declared, as messages give it: `line 3 column 5`.
+priv fn vars_place(c: Cx, v: u32) -> str {
+    let (line, col) = c.place(c.n(c.def(c.defs(v)[0]).name).start)
+    "line $line column $col"
+}
+
+/// Whether an offset falls in a `declare module` or `declare namespace`, as ESLint tracks it: leaving a nested one leaves them all.
+priv fn vars_in_declared_module(c: Cx, at: u32) -> bool {
+    let last: u32 = 0
+    let entered = false
+    for i in c.all(.TSModuleDeclaration) {
+        let x = c.n(i)
+        if x.start > at { break }
+        if x.flags & DECLARE == 0 { continue }
+        if x.end <= at {
+            if x.end >= last {
+                last = x.end
+                entered = false
+            }
+        } else if x.start >= last {
+            last = x.start
+            entered = true
+        }
+    }
+    entered
+}
+
+// Names that `global` comments declare
+
+/// A name declared by `global` comments, with every comment that does.
+priv struct VarsInline {
+    name: Vec<u8>
+    was: u8
+    comments: Vec<u32>
+}
+
+priv fn vars_inline_globals(c: Cx) -> Vec<VarsInline> {
+    let out: Vec<VarsInline> = []
+    if c.inline_globals.len() == 0 { return out }
+    let at: Map<Vec<u8>, u64> = []
+    for g in c.inline_globals {
+        if c.global(g.name) == 0 { continue }
+        if at.lookup(g.name) is .Some(i) {
+            let last = out[i].comments.len() - 1
+            if out[i].comments[last] != g.comment { out[i].comments.push(g.comment) }
+        } else {
+            at.insert(g.name.clone(), out.len())
+            out.push(VarsInline { name: g.name.clone(), was: g.was, comments: [g.comment] })
+        }
+    }
+    out
+}
+
+/// Where a `global` comment names a variable: `getNameLocationInGlobalDirectiveComment`.
+priv fn vars_in_comment(c: Cx, comment: u32, name: [u8]) -> (u32, u32) {
+    let x = c.comment(comment)
+    let text = c.src(x.start + 2, x.end)
+    // The text still ends with the comment's closing mark, which no name can reach.
+    let end = text.len() - 2
+    let at: u64 = 0
+    while at < end && !text[at..].starts_with("global") { at += 1 }
+    at = if at < end { at + 6 } else { 5 }
+    while at + 1 + name.len() <= end {
+        let to = at + 1 + name.len()
+        if (is_blank(text[at]) || text[at] == ',') && text[at + 1..to].eq(name) && (to == end || is_blank(text[to]) || text[to] == ',' || text[to] == ':') {
+            let start = x.start + 3 + at.to_u32()
+            return (start, start + name.len().to_u32())
+        }
+        at += 1
+    }
+    (x.start + 2, x.start + 3)
+}
+
+// Rules
+
+pub fn no_undef(c: Cx, o: Opts, mut out: Out) {
+    let with_typeof = o.flag("typeof", false)
+    // What each name turned out to be: 0 not looked up yet, 1 unknown, 2 known.
+    let known: Vec<u8> = Vec.filled<u8>(c.s.names.len(), 0)
+    for r in c.s.refs {
+        if r.var != NO { continue }
+        let sym = c.s.sym_of[r.ident.to_u64()].to_u64()
+        if known[sym] == 0 { known[sym] = if c.global(c.s.names[sym]) != 0 { 2 } else { 1 } }
+        if known[sym] == 2 { continue }
+        let up = c.n(c.up(r.ident))
+        if !with_typeof && up.kind == .UnaryExpression && up.op == .Typeof { continue }
+        if c.opts.ts && r.flags & TYPE_REF != 0 && is_ts_lib_name(c.s.names[sym]) { continue }
+        out.node(c.n(r.ident), "'${show(c.s.names[sym])}' is not defined.")
+    }
+}
+
+pub fn no_undefined(c: Cx, o: Opts, mut out: Out) {
+    let sym = c.sym("undefined")
+    if sym == 0 { return }
+    let known = c.global("undefined") != 0
+    for r in c.s.refs {
+        if c.s.sym_of[r.ident.to_u64()] == sym && r.flags & INIT == 0 && (r.var != NO || known) { out.node(c.n(r.ident), "Unexpected use of undefined.") }
+    }
+    for d in c.s.defs {
+        if c.var(d.var).sym == sym { out.node(c.n(d.name), "Unexpected use of undefined.") }
+    }
+}
+
+pub fn no_label_var(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.LabeledStatement) {
+        if vars_is_bound(c, i, c.name(c.n(i).a)) { out.node(c.n(i), "Found identifier with same name as label.") }
+    }
+}
+
+pub fn no_catch_shadow(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.CatchClause) {
+        let x = c.n(i)
+        if x.a == 0 || c.kind(x.a) != .Identifier { continue }
+        let name = c.name(x.a)
+        if vars_is_bound(c, x.parent, name) { out.node(x, "Value of '${show(name)}' may be overwritten in IE 8 and earlier.") }
+    }
+}
+
+pub fn no_dupe_args(c: Cx, o: Opts, mut out: Out) {
+    for k in [K.FunctionDeclaration, K.FunctionExpression] {
+        for i in c.all(k) {
+            let x = c.n(i)
+            if c.len(x.b) < 2 && (c.len(x.b) == 0 || c.kind(c.item(x.b, 0)) == .Identifier) { continue }
+            for v in c.declared(i) {
+                let count: u32 = 0
+                for d in c.defs(v) { if c.def(d).kind == .Parameter { count += 1 } }
+                if count < 2 { continue }
+                out.span(c.tok(c.params_paren(i)).start, c.tok(c.before(x.c)).end, "Duplicate param '${show(c.var_name(v))}'.")
+            }
+        }
+    }
+}
+
+pub fn prefer_rest_params(c: Cx, o: Opts, mut out: Out) {
+    let sym = c.sym("arguments")
+    if sym == 0 { return }
+    for v in 0..c.s.vars.len().to_u32() {
+        let x = c.var(v)
+        if x.sym != sym || x.defs != 0 || x.refs == 0 || !(c.kind(vars_scope_node(c, x.scope)) is .FunctionDeclaration | .FunctionExpression) { continue }
+        for r in c.refs(v) {
+            let id = c.ref_at(r).ident
+            let up = c.n(c.up(id))
+            if up.kind == .MemberExpression && up.a == id && up.flags & COMPUTED == 0 { continue }
+            out.node(c.n(id), "Use the rest parameters instead of 'arguments'.")
+        }
+    }
+}
+
+pub fn no_extend_native(c: Cx, o: Opts, mut out: Out) {
+    let exceptions = o.names("exceptions")
+    for i in c.all(.MemberExpression) {
+        let id = c.n(i).a
+        if c.kind(id) != .Identifier || !c.name_is(i, "prototype") { continue }
+        let name = c.name(id)
+        if name[0] < 'A' || name[0] > 'Z' || builtin_since(name) == 0 || one_of(name, exceptions) || c.ref_of(id) == NO { continue }
+        let v = c.var_of(id)
+        if if v == NO { c.global(name) == 0 } else { c.var(v).scope != 0 } { continue }
+        let proto = if c.kind(c.up(i)) == .ChainExpression { c.up(i) } else { i }
+        let up = c.up(proto)
+        let x = c.n(up)
+        let hit: u32 = 0
+        if x.kind == .MemberExpression && x.a == proto && c.kind(x.parent) == .AssignmentExpression && c.n(x.parent).a == up {
+            hit = x.parent
+        } else if x.kind == .CallExpression && c.len(x.b) > 0 && c.item(x.b, 0) == proto
+            && (c.is_member(x.a, "Object", "defineProperty") || c.is_member(x.a, "Object", "defineProperties")) {
+            hit = up
+        }
+        if hit != 0 { out.node(c.n(hit), "${show(name)} prototype is read only, properties should not be added.") }
+    }
+}
+
+pub fn no_unassigned_vars(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.VariableDeclarator) {
+        let x = c.n(i)
+        if x.b != 0 || c.kind(x.a) != .Identifier || c.n(x.parent).flags & (CONST | DECLARE) != 0 { continue }
+        let vars = c.declared(i)
+        if vars.len() == 0 { continue }
+        let any: u8 = 0
+        for r in c.refs(vars[0]) { any |= c.ref_at(r).flags }
+        if any & WRITE != 0 || any & READ == 0 || vars_in_declared_module(c, x.start) { continue }
+        out.node(x, "'${show(c.name(x.a))}' is always 'undefined' because it's never assigned.")
+    }
+}
+
+/// Whether ESLint's walk up from a modified property stops at a kind: statements, declarations and functions.
+priv fn vars_stops_props(k: K) -> bool {
+    is_statement_or_declaration(k) || is_function(k) || k is .TSDeclareFunction | .TSEmptyBodyFunctionExpression | .Program | .None
+}
+
+/// Whether ESTree calls a kind a `..Statement` or `..Declaration`.
+priv fn is_statement_or_declaration(k: K) -> bool {
+    is_statement(k) || k is .FunctionDeclaration | .VariableDeclaration
+        | .ClassDeclaration | .ImportDeclaration | .ExportNamedDeclaration | .ExportDefaultDeclaration | .ExportAllDeclaration
+        | .TSTypeParameterDeclaration | .TSCallSignatureDeclaration | .TSConstructSignatureDeclaration | .TSInterfaceDeclaration
+        | .TSTypeAliasDeclaration | .TSEnumDeclaration | .TSModuleDeclaration | .TSImportEqualsDeclaration | .TSNamespaceExportDeclaration
+}
+
+/// Whether a property of what `id` holds is written, as in `id.a.b = 1` or `for (id.x of y)`.
+priv fn vars_modifies_prop(c: Cx, id: u32) -> bool {
+    let at = id
+    loop {
+        let up = c.up(at)
+        let x = c.n(up)
+        if vars_stops_props(x.kind) && !(x.kind is .ForInStatement | .ForOfStatement) { break false }
+        match x.kind {
+            .AssignmentExpression | .ForInStatement | .ForOfStatement => break x.a == at,
+            .UpdateExpression => break true,
+            .UnaryExpression => { if x.op == .Delete { break true } },
+            .CallExpression => { if x.a != at { break false } },
+            .MemberExpression | .AssignmentPattern => { if x.b == at { break false } },
+            .Property | .ConditionalExpression => { if x.a == at { break false } },
+            _ => (),
+        }
+        at = up
+    }
+}
+
+pub fn no_param_reassign(c: Cx, o: Opts, mut out: Out) {
+    let props = o.flag("props", false)
+    let ignored = o.names("ignorePropertyModificationsFor")
+    let patterns: Vec<JsRegex> = []
+    if props {
+        for p in o.names("ignorePropertyModificationsForRegex") {
+            if option_regex(p, "u", mut out) is .Some(m) { patterns.push(move m) }
+        }
+    }
+    for v in 0..c.s.vars.len().to_u32() {
+        let x = c.var(v)
+        if x.defs == 0 || x.refs == 0 { continue }
+        let d = c.def(c.defs(v)[0])
+        if d.kind != .Parameter || !is_function(c.kind(d.node)) { continue }
+        let last: u32 = 0
+        for i in c.refs(v) {
+            let r = c.ref_at(i)
+            let again = r.ident == last
+            last = r.ident
+            if again || r.flags & INIT != 0 { continue }
+            if r.flags & WRITE != 0 {
+                out.node(c.n(r.ident), "Assignment to function parameter '${show(c.var_name(v))}'.")
+            } else if props && vars_modifies_prop(c, r.ident) {
+                let name = c.var_name(v)
+                let skip = one_of(name, ignored)
+                for p in patterns { if !skip && p.test(name) { skip = true } }
+                if !skip { out.node(c.n(r.ident), "Assignment to property of function parameter '${show(name)}'.") }
+            }
+        }
+    }
+}
+
+pub fn no_import_assign(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.ImportDeclaration) {
+        for v in c.declared(i) {
+            let whole = false
+            for d in c.defs(v) { if c.kind(c.def(d).node) == .ImportNamespaceSpecifier { whole = true } }
+            let last: u32 = 0
+            for k in c.refs(v) {
+                let r = c.ref_at(k)
+                if r.ident == last { continue }
+                last = r.ident
+                if r.flags & WRITE != 0 {
+                    out.node(c.n(imports_write_node(c, last)), "'${show(c.name(last))}' is read-only.")
+                } else if whole && imports_member_write(c, last) {
+                    out.node(c.n(imports_write_node(c, last)), "The members of '${show(c.name(last))}' are read-only.")
+                }
+            }
+        }
+    }
+}
+
+priv fn imports_write_node(c: Cx, id: u32) -> u32 {
+    let at = c.up(id)
+    while at != 0 && !(c.kind(at) is .AssignmentExpression | .UpdateExpression | .UnaryExpression | .CallExpression | .ForInStatement | .ForOfStatement) {
+        at = c.up(at)
+    }
+    if at == 0 { id } else { at }
+}
+
+/// Whether a use of a namespace import writes one of its members, or hands it to a function such as `Object.assign` that does.
+priv fn imports_member_write(c: Cx, id: u32) -> bool {
+    let up = c.up(id)
+    let x = c.n(up)
+    if x.kind == .MemberExpression && x.a == id {
+        let y = c.n(x.parent)
+        match y.kind {
+            .AssignmentExpression | .AssignmentPattern | .ForInStatement | .ForOfStatement => return y.a == up,
+            .ArrayPattern | .RestElement | .UpdateExpression => return true,
+            .Property => return y.b == up && c.kind(y.parent) == .ObjectPattern,
+            .UnaryExpression => return y.op == .Delete,
+            .ChainExpression => {
+                let z = c.n(y.parent)
+                return z.kind == .UpdateExpression || z.kind == .UnaryExpression && z.op == .Delete
+            },
+            _ => return false,
+        }
+    }
+    if x.kind != .CallExpression || c.len(x.b) == 0 || c.item(x.b, 0) != id { return false }
+    let callee = c.skip_chain(x.a)
+    if c.kind(callee) != .MemberExpression { return false }
+    let object = c.n(callee).a
+    let names: Vec<str> = if c.is_id(object, "Object") { ["assign", "defineProperty", "defineProperties", "freeze", "setPrototypeOf"] }
+        else if c.is_id(object, "Reflect") { ["defineProperty", "deleteProperty", "set", "setPrototypeOf"] } else { return false }
+    let hit = false
+    for n in names { if c.name_is(callee, n) { hit = true } }
+    if !hit { return false }
+    let v = c.lookup(object, c.name(object))
+    if v == NO { c.global(c.name(object)) != 0 } else { c.var(v).scope == 0 }
+}
+
+pub fn no_redeclare(c: Cx, o: Opts, mut out: Out) {
+    let builtins = o.flag("builtinGlobals", true)
+    let inline = vars_inline_globals(c)
+    let by_comment: Map<Vec<u8>, bool> = []
+    for g in inline { by_comment.insert(g.name.clone(), true) }
+    for v in 0..c.s.vars.len().to_u32() {
+        let x = c.var(v)
+        if x.defs == 0 || x.defs < 2 && x.scope != 0 { continue }
+        if !(c.s.scopes[x.scope.to_u64()].kind is .Global | .Module | .Function | .Block | .For | .Switch | .ClassStaticBlock) { continue }
+        let name = c.var_name(v)
+        let builtin = false
+        if x.scope == 0 {
+            if inline.len() > 0 && (by_comment.lookup(to_vec(name)) ?? false) { continue }
+            builtin = builtins && (c.global(name) != 0 || c.opts.ts && is_ts_lib_name(name))
+        }
+        redeclared_defs(c, v, name, builtin, mut out)
+    }
+    for g in inline {
+        let v = c.var_in(0, c.sym(g.name))
+        let builtin = builtins && g.was != 0
+        let defined = v != NO && c.var(v).defs > 0
+        if defined { redeclared_defs(c, v, g.name, builtin, mut out) }
+        for i in 0..g.comments.len() {
+            if i == 0 && !builtin && !defined { continue }
+            let (start, end) = vars_in_comment(c, g.comments[i], g.name)
+            out.span(start, end, redeclared_msg(g.name, builtin, defined))
+        }
+    }
+}
+
+/// Reports every definition of a variable but the one that came first.
+priv fn redeclared_defs(c: Cx, v: u32, name: [u8], builtin: bool, mut out: Out) {
+    let first = !builtin
+    for d in c.defs(v) {
+        if first {
+            first = false
+            continue
+        }
+        out.node(c.n(c.def(d).name), redeclared_msg(name, builtin, false))
+    }
+}
+
+priv fn redeclared_msg(name: [u8], builtin: bool, by_syntax: bool) -> str {
+    let n = show(name)
+    if builtin { "'$n' is already defined as a built-in global variable." }
+    else if by_syntax { "'$n' is already defined by a variable declaration." }
+    else { "'$n' is already defined." }
+}
+
+pub fn no_implicit_globals(c: Cx, o: Opts, mut out: Out) {
+    let lexical = o.flag("lexicalBindings", false)
+    for d in c.s.defs {
+        if c.var(d.var).scope != 0 { continue }
+        let decl = if d.kind == .Variable { c.n(c.up(d.node)).flags } else { 0 }
+        let kind = if d.kind == .FunctionName { "function" }
+            else if d.kind == .ClassName { "class" }
+            else if d.kind != .Variable || decl & USING != 0 { continue }
+            else if decl & LET != 0 { "'let'" } else if decl & CONST != 0 { "'const'" } else { "'var'" }
+        let scoped = d.kind == .ClassName || decl & (LET | CONST) != 0
+        if scoped && !lexical { continue }
+        let name = c.var_name(d.var)
+        let mode = c.global(name)
+        if mode == 2 || vars_exported(c, d.var) { continue }
+        if mode == 1 {
+            out.node(c.n(d.node), "Unexpected redeclaration of read-only global variable.")
+        } else if scoped {
+            out.node(c.n(d.node), "Unexpected $kind declaration in the global scope, wrap in a block or in an IIFE.")
+        } else {
+            out.node(c.n(d.node), "Unexpected $kind declaration in the global scope, wrap in an IIFE for a local variable, assign as global property for a global variable.")
+        }
+    }
+    for r in c.s.refs {
+        if r.var != NO || r.flags & (READ | WRITE) != WRITE { continue }
+        let mode = c.global(c.name(r.ident))
+        if mode == 2 || mode == 0 && c.s.scopes[r.scope.to_u64()].strict { continue }
+        if mode == 1 && names_global(c, c.name(r.ident)) { continue }
+        let at = c.up(r.ident)
+        while at != 0 && !(c.kind(at) is .AssignmentExpression | .ForInStatement | .ForOfStatement) { at = c.up(at) }
+        out.node(c.n(if at == 0 { r.ident } else { at }), if mode == 1 { "Unexpected assignment to read-only global variable." }
+            else { "Global variable leak, declare the variable if it is intended to be local." })
+    }
+}
+
+/// Whether an `exported` comment names a global.
+priv fn names_global(c: Cx, name: [u8]) -> bool {
+    for e in c.exported { if same(e, name) { return true } }
+    false
+}
+
+/// Whether an `exported` comment marks a variable as used elsewhere; only globals can be.
+priv fn vars_exported(c: Cx, v: u32) -> bool { c.exported.len() > 0 && c.var(v).scope == 0 && names_global(c, c.var_name(v)) }
+
+pub fn block_scoped_var(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.VariableDeclaration) {
+        if c.n(i).flags & (LET | CONST | USING) != 0 { continue }
+        let at = c.up(i)
+        while at != 0 && !(c.kind(at) is .Program | .BlockStatement | .ForStatement | .ForInStatement | .ForOfStatement | .SwitchStatement
+            | .CatchClause | .StaticBlock) { at = c.up(at) }
+        if c.kind(at) == .Program { continue }
+        for v in c.declared(i) {
+            for r in c.refs(v) {
+                let id = c.ref_at(r).ident
+                if c.inside(id, at) { continue }
+                let here: u32 = 0
+                for d in c.defs(v) { if here == 0 && c.up(c.def(d).node) == i { here = c.def(d).name } }
+                if here == 0 { continue }
+                let (line, col) = c.place(c.n(here).start)
+                out.node(c.n(id), "'${show(c.name(id))}' declared on line $line column $col is used outside of binding context.")
+            }
+        }
+    }
+}
+
+// no-use-before-define
+
+pub fn no_use_before_define(c: Cx, o: Opts, mut out: Out) {
+    let functions = o.flag("functions", o.mode(0, "") != "nofunc")
+    let classes = o.flag("classes", true)
+    let variables = o.flag("variables", true)
+    let enums = o.flag("enums", true)
+    let typedefs = o.flag("typedefs", true)
+    let skip_types = o.flag("ignoreTypeReferences", true)
+    let skip_exports = o.flag("allowNamedExports", false)
+    for r in c.s.refs {
+        if r.var == NO || r.flags & INIT != 0 || c.var(r.var).defs == 0 { continue }
+        let id = c.n(r.ident)
+        let d = c.def(c.defs(r.var)[0])
+        let early = id.end < c.n(d.name).end
+        let up = c.n(id.parent)
+        // Past its definition, a name is only unusable while that definition is being evaluated.
+        if !early && !use_in_initializer(c, r, d) { continue }
+        if skip_exports && up.kind == .ExportSpecifier && up.a == r.ident { continue }
+        let on = match d.kind {
+            .FunctionName => functions,
+            .Variable => variables || !use_is_elsewhere(c, r),
+            .ClassName => classes || !use_is_elsewhere(c, r),
+            .TSEnumName => enums,
+            .Type => typedefs,
+            _ => true,
+        }
+        if !on { continue }
+        let typed = use_is_type(c, r.ident)
+        if typed && (skip_types || !early) { continue }
+        if up.kind == .TSQualifiedName {
+            if up.a != r.ident { continue }
+        } else if d.kind == .ClassName && use_in_decorator(c, r.ident, d.node) {
+            continue
+        }
+        out.node(id, "'${show(c.name(r.ident))}' was used before it was defined.")
+    }
+}
+
+priv fn use_is_type(c: Cx, id: u32) -> bool {
+    let at = c.up(id)
+    while c.kind(at) is .TSQualifiedName | .MemberExpression { at = c.up(at) }
+    c.kind(at) is .TSTypeReference | .TSTypeQuery | .TSClassImplements | .TSInterfaceHeritage
+}
+
+priv fn use_in_decorator(c: Cx, id: u32, class: u32) -> bool {
+    let extras = c.list(c.n(class).d)
+    for i in 2..std.num.max<u64>(extras.len(), 2) {
+        if c.kind(extras[i]) == .Decorator && c.inside(id, extras[i]) { return true }
+    }
+    false
+}
+
+/// Whether a reference runs in another function than its variable's: `isFromSeparateExecutionContext`.
+priv fn use_is_elsewhere(c: Cx, r: Ref) -> bool {
+    let home = vars_scope(c, c.var(r.var).scope)
+    let at = vars_scope(c, r.scope)
+    while at != home {
+        let s = c.s.scopes[at.to_u64()]
+        let x = c.n(s.node)
+        let up = c.n(x.parent)
+        let inline = match s.kind {
+            .ClassStaticBlock => true,
+            .ClassField => up.flags & STATIC != 0,
+            .Function => up.kind == .CallExpression && up.a == s.node && x.flags & (GENERATOR | ASYNC) == 0,
+            _ => false,
+        }
+        if !inline || at == 0 { return true }
+        at = vars_scope(c, s.up)
+    }
+    false
+}
+
+priv fn holds(x: Node, at: u32) -> bool { x.start <= at && at <= x.end }
+
+/// Whether an offset falls in a value that's computed before the name `d` declares is usable, as in `let a = a`.
+priv fn within_initializer(c: Cx, name: u32, at: u32) -> bool {
+    let n = c.up(name)
+    while n != 0 {
+        let x = c.n(n)
+        match x.kind {
+            .VariableDeclarator => {
+                if x.b != 0 && holds(c.n(x.b), at) { return true }
+                let loops = c.n(c.up(x.parent))
+                return loops.kind is .ForInStatement | .ForOfStatement && holds(c.n(loops.b), at)
+            },
+            .AssignmentPattern => { if holds(c.n(x.b), at) { return true } },
+            .FunctionDeclaration | .FunctionExpression | .ClassDeclaration | .ClassExpression | .ArrowFunctionExpression | .CatchClause
+            | .ImportDeclaration | .ExportNamedDeclaration => return false,
+            _ => (),
+        }
+        n = x.parent
+    }
+    false
+}
+
+/// Whether a reference is evaluated while its variable is still being initialized: `isEvaluatedDuringInitialization`.
+priv fn use_in_initializer(c: Cx, r: Ref, d: Def) -> bool {
+    let at = c.n(r.ident).end
+    if d.kind == .ClassName {
+        if !holds(c.n(d.node), at) { return false }
+        for m in c.list(c.n(c.n(d.node).c).a) {
+            let x = c.n(m)
+            if x.kind == .StaticBlock && holds(x, at) { return false }
+            if x.kind == .PropertyDefinition && x.flags & STATIC != 0 && x.b != 0 && holds(c.n(x.b), at) { return false }
+        }
+    } else if !within_initializer(c, d.name, at) {
+        return false
+    }
+    !use_is_elsewhere(c, r)
+}
+
+// no-shadow
+
+priv struct ShadowOpts {
+    builtins: bool
+    hoist: str
+    on_init: bool
+    type_value: bool
+    fn_type_names: bool
+}
+
+pub fn no_shadow(c: Cx, o: Opts, mut out: Out) {
+    let allow = o.names("allow")
+    let w = ShadowOpts {
+        builtins: o.flag("builtinGlobals", false), hoist: o.text("hoist", "functions"), on_init: o.flag("ignoreOnInitialization", false),
+        type_value: o.flag("ignoreTypeValueShadow", true), fn_type_names: o.flag("ignoreFunctionTypeParameterNameValueShadow", true),
+    }
+    // A name only one scope declares can't shadow anything but a configured global.
+    let count: Vec<u32> = Vec.filled<u32>(c.s.names.len(), 0)
+    for v in c.s.vars { count[v.sym.to_u64()] += 1 }
+    for v in 0..c.s.vars.len().to_u32() {
+        let x = c.var(v)
+        if x.scope == 0 || x.defs == 0 || count[x.sym.to_u64()] < 2 && !w.builtins { continue }
+        let outer = vars_find(c, c.s.scopes[x.scope.to_u64()].up, x.sym)
+        let name = c.var_name(v)
+        let named = outer != NO && c.var(outer).defs > 0
+        if !named {
+            if !w.builtins { continue }
+            if outer == NO && c.global(name) == 0 && !(c.opts.ts && is_ts_lib_name(name)) || outer != NO && !c.opts.ts { continue }
+        }
+        if one_of(name, allow) || name.eq("this") { continue }
+        let d = c.def(c.defs(v)[0])
+        let block = vars_scope_node(c, x.scope)
+        if c.kind(block) is .ClassDeclaration | .TSEnumDeclaration && c.n(block).a == d.name { continue }
+        if c.dts && shadow_is_declared(c, v) || shadow_in_global(c, x.scope) || shadow_ok(c, v, outer, d, named, w) { continue }
+        out.node(c.n(d.name), if named { "'${show(name)}' is already declared in the upper scope on ${vars_place(c, outer)}." }
+            else { "'${show(name)}' is already a global variable." })
+    }
+}
+
+/// Whether a scope sits in a `declare global` block.
+priv fn shadow_in_global(c: Cx, s: u32) -> bool {
+    if !c.opts.ts { return false }
+    let at = s
+    while at != 0 {
+        let x = c.s.scopes[at.to_u64()]
+        if x.kind == .TsModule && c.n(x.node).flags & GLOBAL != 0 { return true }
+        at = x.up
+    }
+    false
+}
+
+priv fn shadow_is_declared(c: Cx, v: u32) -> bool {
+    for i in c.defs(v) {
+        let d = c.def(i)
+        let at = if d.kind == .Variable { c.up(d.node) } else { d.node }
+        if d.kind is .Variable | .ClassName | .TSEnumName | .TSModuleName && c.n(at).flags & DECLARE != 0 { return true }
+    }
+    false
+}
+
+/// Whether options or the kinds of the two names allow `v`, defined by `d`, to shadow `outer`; `named` tells whether that one has a declaration.
+priv fn shadow_ok(c: Cx, v: u32, outer: u32, d: Def, named: bool, w: ShadowOpts) -> bool {
+    let x = c.var(v)
+    if c.opts.ts {
+        if w.type_value {
+            let value = !named || c.var(outer).is_value && !shadow_is_type_import(c, c.def(c.defs(outer)[0]))
+            if x.is_value != value { return true }
+        }
+        if w.fn_type_names {
+            for i in c.defs(v) {
+                if c.kind(c.def(i).node) is .TSCallSignatureDeclaration | .TSFunctionType | .TSMethodSignature | .TSEmptyBodyFunctionExpression
+                    | .TSDeclareFunction | .TSConstructSignatureDeclaration | .TSConstructorType { return true }
+            }
+        }
+    }
+    if !named { return false }
+    let e = c.def(c.defs(outer)[0])
+    if shadow_names_initializer(c, d, e) { return true }
+    if w.on_init && shadow_in_init_callback(c, x.scope, c.var(outer).scope, e.name) { return true }
+    if w.hoist != "all" && shadow_in_tdz(c, d, e, w.hoist) { return true }
+    c.opts.ts && (shadow_static_generic(c, d, outer, e) || shadow_merges_module(c, d, e, c.var_name(outer)))
+}
+
+priv fn shadow_is_type_import(c: Cx, d: Def) -> bool {
+    let up = c.n(c.up(d.node))
+    up.kind == .ImportDeclaration && up.flags & TYPE_ONLY != 0 || c.kind(d.node) is .ImportSpecifier | .TSImportEqualsDeclaration && c.n(d.node).flags & TYPE_ONLY != 0
+}
+
+/// Whether the inner name belongs to the function or class expression that initializes the outer one: `const a = function a() {}`.
+priv fn shadow_names_initializer(c: Cx, d: Def, e: Def) -> bool {
+    if !(d.kind == .FunctionName && c.kind(d.node) == .FunctionExpression || d.kind == .ClassName && c.kind(d.node) == .ClassExpression) { return false }
+    let up = c.n(c.up(e.name))
+    if !(up.kind is .VariableDeclarator | .AssignmentPattern) || up.b == 0 { return false }
+    let at = d.node
+    loop {
+        let x = c.n(c.up(at))
+        if !(x.kind == .LogicalExpression || x.kind == .ConditionalExpression && x.a != at) { break }
+        at = c.up(at)
+    }
+    at == up.b
+}
+
+/// Whether the inner scope is a callback of a call that computes the outer variable's value.
+priv fn shadow_in_init_callback(c: Cx, inner: u32, outer: u32, name: u32) -> bool {
+    let s = vars_scope(c, inner)
+    let f = vars_scope_node(c, s)
+    if !(c.kind(f) is .FunctionExpression | .ArrowFunctionExpression) || s == 0 { return false }
+    let up = c.s.scopes[s.to_u64()].up
+    if c.s.scopes[up.to_u64()].kind == .FunctionName { up = c.s.scopes[up.to_u64()].up }
+    if up != outer { return false }
+    let call = c.up(f)
+    while call != 0 && !(c.kind(call) is .CallExpression | .NewExpression) { call = c.up(call) }
+    call != 0 && within_initializer(c, name, c.n(call).end)
+}
+
+priv fn shadow_in_tdz(c: Cx, d: Def, e: Def, hoist: str) -> bool {
+    if c.n(d.name).end >= c.n(e.name).start { return false }
+    let hoisted_type = c.kind(e.node) is .TSInterfaceDeclaration | .TSTypeAliasDeclaration
+    let hoisted_fn = c.kind(e.node) == .FunctionDeclaration
+    if hoist == "types" { !hoisted_type }
+    else if hoist == "functions-and-types" { !hoisted_fn && !hoisted_type }
+    else { hoist != "functions" || !hoisted_fn }
+}
+
+/// Whether the inner name is a type parameter of a static method and the outer one a type parameter of its class.
+priv fn shadow_static_generic(c: Cx, d: Def, outer: u32, e: Def) -> bool {
+    let list = c.up(c.up(d.name))
+    let above = c.up(c.up(e.name))
+    if c.kind(list) != .TSTypeParameterDeclaration || c.kind(above) != .TSTypeParameterDeclaration { return false }
+    let method = c.up(c.up(list))
+    let class = c.up(above)
+    c.n(method).flags & STATIC != 0 && c.var(outer).is_type && c.kind(class) is .ClassDeclaration | .ClassExpression && c.up(c.up(method)) == class
+}
+
+/// Whether the inner name augments, in `declare module "x"`, a type that the outer one imports from `"x"`.
+priv fn shadow_merges_module(c: Cx, d: Def, e: Def, name: [u8]) -> bool {
+    if e.kind != .ImportBinding || c.kind(c.up(e.node)) != .ImportDeclaration { return false }
+    let from = c.n(c.up(e.node))
+    let typed = from.flags & TYPE_ONLY != 0
+    for s in c.list(from.a) {
+        if c.kind(s) == .ImportSpecifier && c.n(s).flags & TYPE_ONLY != 0 && same(c.name(c.n(s).b), name) { typed = true }
+    }
+    if !typed { return false }
+    let at = c.up(d.name)
+    while at != 0 && c.kind(at) != .TSModuleDeclaration { at = c.up(at) }
+    if at == 0 { return false }
+    let id = c.n(at).a
+    let module = if c.kind(id) == .StringLit { c.str_value(id) } else if c.kind(id) == .Identifier { c.name(id) } else { return false }
+    c.str_value(from.b).eq(module)
+}

@@ -1,0 +1,20 @@
+namespace bloodlint
+
+priv fn hit(pattern: str, flags: str, text: str) -> bool {
+    try { js_regex(pattern, flags)?.test(text) } catch { BadRegex { .. } => false }
+}
+
+test "JavaScript's own readings" {
+    assert !hit("a$", "", "a\n") && hit("a$", "m", "a\n")
+    assert hit(r"^\s$", "", "\u{feff}") && !hit(r"\w", "u", "é")
+    assert hit("[^]", "", "\n") && !hit("[]", "", "a")
+    assert hit(r"^\u0061\x62\cJ$", "", "ab\n") && hit(r"^\u{1F600}$", "u", "😀")
+    assert hit(r"(?<y>a)\k<y>", "", "aa") && hit("foo(?!bar)", "", "foobaz")
+}
+
+test "patterns JavaScript refuses" {
+    for p in ["(", "a**", "[b-a]"] {
+        let refused = try { js_regex(p, "u")?; false } catch { BadRegex { .. } => true }
+        assert refused
+    }
+}

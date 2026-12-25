@@ -155,19 +155,6 @@ pub fn yield_star_spacing(c: Cx, o: Opts, mut out: Out) {
     }
 }
 
-/// Whether a number is a decimal integer, which a following dot would become part of.
-priv fn is_decimal_integer(raw: [u8]) -> bool {
-    if raw.len() == 0 || !is_digit(raw[0]) || !is_digit(raw[raw.len() - 1]) { return false }
-    let old = raw[0] == '0' && raw.len() > 1
-    let eights = false
-    for i in 0..raw.len() {
-        let b = raw[i]
-        if b == '8' || b == '9' { eights = true }
-        if !is_digit(b) && (b != '_' || old || raw[i - 1] == '_') { return false }
-    }
-    !old || eights
-}
-
 pub fn no_whitespace_before_property(c: Cx, o: Opts, mut out: Out) {
     for i in c.all(.MemberExpression) {
         let x = c.n(i)

@@ -1,0 +1,857 @@
+/// ESLint's rules against risky or needless constructs, and a few on error handling and switches.
+namespace bloodlint
+
+/// The identifiers that refer to a name in the global scope; `known` leaves out names no configuration declares.
+priv fn Cx.global_uses(c: Cx, name: [u8], known: bool) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let sym = c.sym(name)
+    if sym == 0 { return out }
+    let own = c.var_in(0, sym)
+    if own == NO && known && c.global(name) == 0 { return out }
+    if own != NO {
+        for r in c.refs(own) { out.push(c.ref_at(r).ident) }
+        return out
+    }
+    for r in c.s.refs {
+        if r.var == NO && c.s.sym_of[r.ident.to_u64()] == sym { out.push(r.ident) }
+    }
+    out
+}
+
+/// Whether the file's top level declares a name for every script to see.
+priv fn Cx.declares_global(c: Cx, name: [u8]) -> bool {
+    let sym = c.sym(name)
+    if sym == 0 { return false }
+    let v = c.var_in(0, sym)
+    v != NO && c.var(v).defs > 0
+}
+
+/// Whether an identifier means a variable the file declares.
+priv fn Cx.is_declared_here(c: Cx, id: u32) -> bool {
+    let v = c.var_of(id)
+    v != NO && c.var(v).defs > 0
+}
+
+/// The call whose callee is `n`, looking through an optional chain around it; or 0.
+priv fn Cx.call_of(c: Cx, n: u32) -> u32 {
+    let callee = if c.kind(c.up(n)) == .ChainExpression { c.up(n) } else { n }
+    if c.is_callee(callee) { c.up(callee) } else { 0 }
+}
+
+pub fn no_alert(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.CallExpression) {
+        let callee = c.skip_chain(c.n(i).a)
+        let x = c.n(callee)
+        if x.kind == .Identifier {
+            for name in ["alert", "confirm", "prompt"] {
+                if c.is_id(callee, name) && !c.is_declared_here(callee) { out.node(c.n(i), "Unexpected $name.") }
+            }
+        } else if x.kind == .MemberExpression && alert_object(c, i, x.a) {
+            for name in ["alert", "confirm", "prompt"] {
+                if c.name_is(callee, name) { out.node(c.n(i), "Unexpected $name.") }
+            }
+        }
+    }
+}
+
+priv fn alert_object(c: Cx, call: u32, n: u32) -> bool {
+    if c.kind(n) == .ThisExpression { return c.scope_of(call) == 0 }
+    if c.is_id(n, "window") { return !c.is_declared_here(n) }
+    c.is_id(n, "globalThis") && c.global("globalThis") != 0 && !c.is_declared_here(n)
+}
+
+pub fn no_array_constructor(c: Cx, o: Opts, mut out: Out) {
+    for k in [K.CallExpression, K.NewExpression] {
+        for i in c.all(k) {
+            let x = c.n(i)
+            let args = c.list(x.b)
+            if !c.is_id(x.a, "Array") || x.c != 0 || args.len() == 1 && c.kind(args[0]) != .SpreadElement { continue }
+            if !c.sees_global(i, "Array") { continue }
+            out.node(x, "The array literal notation [] is preferable.")
+            let plain: u64 = 0
+            for a in args { if c.kind(a) != .SpreadElement { plain += 1 } }
+            if x.flags & OPTIONAL != 0 || args.len() > 0 && plain < 2 { continue }
+            let first = c.first(i)
+            let last = c.last(i)
+            let open = c.last(x.a)
+            while open != last && c.tok(open).kind != .LParen { open += 1 }
+            if open > first && c.has_comment(c.tok(first).end, c.tok(open).start) { continue }
+            let inner = if open < last && c.tok(last).kind == .RParen { show(c.src(c.tok(open).end, c.tok(last).start)) } else { "" }
+            let semi = if c.starts_statement(i) && c.needs_semicolon(i) { ";" } else { "" }
+            out.fix(x.start, x.end, "$semi[$inner]")
+        }
+    }
+}
+
+pub fn no_bitwise(c: Cx, o: Opts, mut out: Out) {
+    let allow = o.names("allow")
+    let hint = o.flag("int32Hint", false)
+    for k in [K.AssignmentExpression, K.BinaryExpression, K.UnaryExpression] {
+        for i in c.all(k) {
+            let x = c.n(i)
+            if !(x.op is .Caret | .Pipe | .Amp | .Shl | .Shr | .UShr | .CaretEq | .PipeEq | .AmpEq | .ShlEq | .ShrEq | .UShrEq | .Tilde) { continue }
+            let op = op_text(x.op)
+            if allow.contains(op) { continue }
+            if hint && x.op == .Pipe && c.kind(x.b) == .NumberLit && c.num_value(x.b) == 0.0 { continue }
+            out.node(x, "Unexpected use of '$op'.")
+        }
+    }
+}
+
+pub fn no_caller(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.MemberExpression) {
+        let x = c.n(i)
+        if x.flags & COMPUTED != 0 || !c.is_id(x.a, "arguments") { continue }
+        let name = c.name(x.b)
+        if one_of(name, ["callee", "caller"]) { out.node(x, "Avoid arguments.${show(name)}.") }
+    }
+}
+
+pub fn no_console(c: Cx, o: Opts, mut out: Out) {
+    let uses = c.global_uses("console", false)
+    if uses.len() == 0 || c.declares_global("console") { return }
+    let allow = o.names("allow")
+    let names = std.text.join(allow, ", ")
+    let msg = if allow.len() > 0 {
+        "Unexpected console statement. Only these console methods are allowed: $names."
+    } else {
+        "Unexpected console statement."
+    }
+    for id in uses {
+        let up = c.up(id)
+        if c.kind(up) != .MemberExpression || c.n(up).a != id { continue }
+        if allow.len() > 0 && c.static_name(up) is .Some(name) { if one_of(name, allow) { continue } }
+        out.node(c.n(up), msg)
+    }
+}
+
+pub fn no_continue(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.ContinueStatement) { out.node(c.n(i), "Unexpected use of continue statement.") }
+}
+
+pub fn no_eq_null(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.BinaryExpression) {
+        let x = c.n(i)
+        if x.op is .EqEq | .NotEq && (c.kind(x.a) == .NullLit || c.kind(x.b) == .NullLit) {
+            out.node(x, "Use '${op_text(x.op)}=' to compare with null.")
+        }
+    }
+}
+
+/// Whether `n` reads a property of this name from anything.
+priv fn Cx.reads(c: Cx, n: u32, name: [u8]) -> bool { c.kind(c.skip_chain(n)) == .MemberExpression && c.name_is(n, name) }
+
+/// The first expression around `id` that isn't another read of the same global object, as in `window.window.x`.
+priv fn Cx.past_self(c: Cx, id: u32, name: [u8]) -> u32 {
+    let at = c.up(id)
+    while c.reads(at, name) { at = c.up(at) }
+    at
+}
+
+const EVAL_MSG: str = "`eval` can be harmful."
+
+pub fn no_eval(c: Cx, o: Opts, mut out: Out) {
+    let indirect = o.flag("allowIndirect", false)
+    for i in c.all(.CallExpression) {
+        let x = c.n(i)
+        if c.is_id(x.a, "eval") && !(indirect && x.flags & OPTIONAL != 0) { out.node(c.n(x.a), EVAL_MSG) }
+    }
+    if indirect { return }
+    for id in c.global_uses("eval", true) {
+        if !c.is_callee(id) { out.node(c.n(id), EVAL_MSG) }
+    }
+    for name in ["global", "window", "globalThis"] {
+        for id in c.global_uses(name, true) {
+            let at = c.past_self(id, name)
+            if c.reads(at, "eval") { out.node(c.n(c.key_of(at)), EVAL_MSG) }
+        }
+    }
+    for i in c.all(.ThisExpression) {
+        let up = c.up(i)
+        if c.kind(up) == .MemberExpression && c.name_is(up, "eval") && this_is_global(c, i) { out.node(c.n(c.n(up).b), EVAL_MSG) }
+    }
+}
+
+/// Whether `this` could be the global object.
+priv fn this_is_global(c: Cx, n: u32) -> bool {
+    let at = n
+    loop {
+        let up = c.up(at)
+        let x = c.n(up)
+        if x.kind is .FunctionDeclaration | .FunctionExpression {
+            return !c.is_strict(up) && c.is_default_this(up, true)
+        }
+        // Classes are strict, so their `this` never falls back to the global object.
+        if x.kind == .StaticBlock || x.kind == .PropertyDefinition && x.b == at { return false }
+        if up == 0 || x.kind == .Program {
+            return !c.opts.module && !(c.opts.commonjs && c.is_strict(n))
+        }
+        at = up
+    }
+}
+
+priv fn Cx.is_timer_id(c: Cx, n: u32) -> bool {
+    c.is_id(n, "setTimeout") || c.is_id(n, "setInterval") || c.is_id(n, "execScript")
+}
+
+pub fn no_implied_eval(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.CallExpression) {
+        let callee = c.n(i).a
+        if c.kind(callee) == .Identifier && c.is_timer_id(callee) && c.is_global(callee) { implied_eval(c, i, mut out) }
+    }
+    for name in ["global", "window", "globalThis", "self"] {
+        if c.declares_global(name) { continue }
+        for id in c.global_uses(name, true) {
+            let at = c.past_self(id, name)
+            if !(c.reads(at, "setTimeout") || c.reads(at, "setInterval") || c.reads(at, "execScript")) { continue }
+            let call = c.call_of(at)
+            if call != 0 { implied_eval(c, call, mut out) }
+        }
+    }
+}
+
+priv fn implied_eval(c: Cx, call: u32, mut out: Out) {
+    let x = c.n(call)
+    if c.len(x.b) == 0 { return }
+    let arg = c.item(x.b, 0)
+    if !is_text(c, arg) && !(c.value(arg) is .Some(.Str(_))) { return }
+    let exec = c.is_id(x.a, "execScript") || c.reads(x.a, "execScript")
+    out.node(x, if exec { "Implied eval. Do not use execScript()." } else { "Implied eval. Consider passing a function instead of a string." })
+}
+
+/// Whether an expression is plainly a string: a literal, a template, or either one added to something.
+priv fn is_text(c: Cx, n: u32) -> bool {
+    let x = c.n(n)
+    x.kind is .StringLit | .TemplateLiteral || x.kind == .BinaryExpression && x.op == .Plus && (is_text(c, x.a) || is_text(c, x.b))
+}
+
+pub fn no_iterator(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.MemberExpression) {
+        if c.name_is(i, "__iterator__") { out.node(c.n(i), "Reserved name '__iterator__'.") }
+    }
+}
+
+pub fn no_labels(c: Cx, o: Opts, mut out: Out) {
+    let labels = c.all(.LabeledStatement)
+    if labels.len() == 0 { return }
+    let loops = o.flag("allowLoop", false)
+    let switches = o.flag("allowSwitch", false)
+    for i in labels {
+        if !label_allowed(c, i, loops, switches) { out.node(c.n(i), "Unexpected labeled statement.") }
+    }
+    for k in [K.BreakStatement, K.ContinueStatement] {
+        for i in c.all(k) {
+            let label = c.n(i).a
+            if label == 0 { continue }
+            let at = c.up(i)
+            while at != 0 && !(c.kind(at) == .LabeledStatement && c.same_name(c.n(at).a, label)) { at = c.up(at) }
+            if at != 0 && label_allowed(c, at, loops, switches) { continue }
+            out.node(c.n(i), if k == .BreakStatement { "Unexpected label in break statement." } else { "Unexpected label in continue statement." })
+        }
+    }
+}
+
+priv fn label_allowed(c: Cx, n: u32, loops: bool, switches: bool) -> bool {
+    let body = c.kind(c.n(n).b)
+    loops && is_loop(body) || switches && body == .SwitchStatement
+}
+
+pub fn no_extra_label(c: Cx, o: Opts, mut out: Out) {
+    if c.all(.LabeledStatement).len() == 0 { return }
+    for k in [K.BreakStatement, K.ContinueStatement] {
+        for i in c.all(k) {
+            let label = c.n(i).a
+            if label == 0 { continue }
+            let at = c.up(i)
+            while at != 0 {
+                let kind = c.kind(at)
+                let breakable = is_loop(kind) || kind == .SwitchStatement
+                let named = if breakable { c.up(at) } else { at }
+                let hit = c.kind(named) == .LabeledStatement && c.same_name(c.n(named).a, label)
+                if breakable && hit {
+                    let word = c.tok(c.first(i))
+                    let y = c.n(label)
+                    out.node(y, "This label '${show(c.name(label))}' is unnecessary.")
+                    if !c.has_comment(word.end, y.start) { out.fix(word.end, y.end, "") }
+                }
+                if breakable || hit { break }
+                at = c.up(at)
+            }
+        }
+    }
+}
+
+pub fn no_lone_blocks(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.BlockStatement) {
+        let x = c.n(i)
+        let up = c.n(x.parent)
+        let nested = up.kind is .BlockStatement | .StaticBlock
+        let lone = nested || up.kind == .Program || up.kind == .SwitchCase && !(c.len(up.b) == 1 && c.item(up.b, 0) == i)
+        if !lone || c.ecma >= 2015 && !(nested && c.len(up.a) == 1) && has_block_names(c, x.a) { continue }
+        out.node(x, if nested { "Nested block is redundant." } else { "Block is redundant." })
+    }
+}
+
+/// Whether a statement list declares something its block keeps to itself.
+priv fn has_block_names(c: Cx, list: u32) -> bool {
+    for s in c.list(list) {
+        let x = c.n(s)
+        if x.kind == .ClassDeclaration || x.kind == .VariableDeclaration && x.flags & (LET | CONST | USING) != 0 { return true }
+        if x.kind == .FunctionDeclaration && c.is_strict(s) { return true }
+    }
+    false
+}
+
+pub fn no_multi_assign(c: Cx, o: Opts, mut out: Out) {
+    let assigns = c.all(.AssignmentExpression)
+    let plain = !o.flag("ignoreNonDeclaration", false)
+    for i in assigns {
+        let up = c.n(c.up(i))
+        if up.b == i && (up.kind is .VariableDeclarator | .PropertyDefinition || plain && up.kind == .AssignmentExpression) {
+            out.node(c.n(i), "Unexpected chained assignment.")
+        }
+    }
+}
+
+pub fn no_new(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.NewExpression) {
+        let up = c.n(c.up(i))
+        if up.kind == .ExpressionStatement { out.node(up, "Do not use 'new' for side effects.") }
+    }
+}
+
+pub fn no_new_func(c: Cx, o: Opts, mut out: Out) {
+    if c.declares_global("Function") { return }
+    for id in c.global_uses("Function", true) {
+        let up = c.up(id)
+        let x = c.n(up)
+        if x.a != id { continue }
+        let call: u32 = 0
+        if x.kind is .CallExpression | .NewExpression {
+            call = up
+        } else if x.kind == .MemberExpression && (c.name_is(up, "apply") || c.name_is(up, "bind") || c.name_is(up, "call")) {
+            call = c.call_of(up)
+        }
+        if call != 0 { out.node(c.n(call), "The Function constructor is eval.") }
+    }
+}
+
+priv fn new_native(c: Cx, name: str, mut out: Out) {
+    if c.all(.NewExpression).len() == 0 || c.declares_global(name) { return }
+    for id in c.global_uses(name, true) {
+        let up = c.n(c.up(id))
+        if up.kind == .NewExpression && up.a == id { out.node(c.n(id), "`$name` cannot be called as a constructor.") }
+    }
+}
+
+pub fn no_new_native_nonconstructor(c: Cx, o: Opts, mut out: Out) {
+    new_native(c, "Symbol", mut out)
+    new_native(c, "BigInt", mut out)
+}
+
+pub fn no_new_symbol(c: Cx, o: Opts, mut out: Out) { new_native(c, "Symbol", mut out) }
+
+pub fn no_new_object(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.NewExpression) {
+        if !c.is_id(c.n(i).a, "Object") { continue }
+        let v = c.lookup(i, "Object")
+        if v == NO || c.var(v).defs == 0 { out.node(c.n(i), "The object literal notation {} is preferable.") }
+    }
+}
+
+pub fn no_new_wrappers(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.NewExpression) {
+        for name in ["String", "Number", "Boolean"] {
+            if c.is_id(c.n(i).a, name) && c.sees_global(i, name) { out.node(c.n(i), "Do not use $name as a constructor.") }
+        }
+    }
+}
+
+const NOT_CALLABLE: [str; 7] = ["Atomics", "JSON", "Math", "Reflect", "Intl", "Temporal", "globalThis"]
+/// Stands for the global object itself where an index into `NOT_CALLABLE` is expected.
+const WHOLE: u64 = 7
+
+pub fn no_obj_calls(c: Cx, o: Opts, mut out: Out) {
+    let seen: Vec<u32> = []
+    for i in 0..NOT_CALLABLE.len() { track_global(c, NOT_CALLABLE[i], i, mut seen, mut out) }
+    for name in ["global", "globalThis", "self", "window"] { track_global(c, name, WHOLE, mut seen, mut out) }
+}
+
+/// Follows a global that nothing in the file writes to.
+priv fn track_global(c: Cx, name: str, what: u64, mut seen: Vec<u32>, mut out: Out) {
+    if c.declares_global(name) { return }
+    let sym = c.sym(name)
+    if sym == 0 || c.global(name) == 0 { return }
+    for r in c.s.refs { if r.var == NO && r.flags & WRITE != 0 && c.s.sym_of[r.ident.to_u64()] == sym { return } }
+    track_reads(c, NO, sym, what, mut seen, mut out)
+}
+
+/// Follows every read of a variable; `NO` stands for the global named `sym`.
+priv fn track_reads(c: Cx, v: u32, sym: u32, what: u64, mut seen: Vec<u32>, mut out: Out) {
+    // A global is told apart from a variable by its high bit.
+    let mark = if v == NO { sym | 0x80000000 } else { v }
+    for s in seen { if s == mark { return } }
+    seen.push(mark)
+    if v != NO {
+        for r in c.refs(v) { if c.ref_at(r).flags & READ != 0 { track_value(c, c.ref_at(r).ident, what, mut seen, mut out) } }
+    } else {
+        for r in c.s.refs {
+            if r.var == NO && r.flags & READ != 0 && c.s.sym_of[r.ident.to_u64()] == sym { track_value(c, r.ident, what, mut seen, mut out) }
+        }
+    }
+    seen.truncate(seen.len() - 1)
+}
+
+/// Follows an expression that evaluates to the tracked object to where it's called, read from or stored.
+priv fn track_value(c: Cx, from: u32, what: u64, mut seen: Vec<u32>, mut out: Out) {
+    let n = from
+    loop {
+        let up = c.up(n)
+        let x = c.n(up)
+        let same_value = match x.kind {
+            .ConditionalExpression => x.b == n || x.c == n,
+            .SequenceExpression => c.item(x.a, c.len(x.a) - 1) == n,
+            .LogicalExpression | .ChainExpression => true,
+            _ => is_ts_wrapper(x.kind),
+        }
+        if !same_value { break }
+        n = up
+    }
+    let up = c.up(n)
+    let x = c.n(up)
+    match x.kind {
+        .MemberExpression => {
+            if x.a == n && what == WHOLE && tracked_key(c, up) is .Some(k) { track_value(c, up, k, mut seen, mut out) }
+        },
+        .CallExpression | .NewExpression => {
+            if x.a != n || what == WHOLE { return }
+            let callee = c.skip_chain(x.a)
+            let name = match c.kind(callee) {
+                .MemberExpression => if c.static_name(callee) is .Some(s) { show(s) } else { "null" },
+                .Identifier => show(c.name(callee)),
+                _ => "undefined",
+            }
+            let object = NOT_CALLABLE[what]
+            out.node(x, if name == object { "'$name' is not a function." } else { "'$name' is reference to '$object', which is not a function." })
+        },
+        .AssignmentExpression => {
+            if x.b != n { return }
+            track_target(c, x.a, what, mut seen, mut out)
+            track_value(c, up, what, mut seen, mut out)
+        },
+        .AssignmentPattern | .VariableDeclarator => if x.b == n { track_target(c, x.a, what, mut seen, mut out) },
+        _ => {},
+    }
+}
+
+/// Follows what a pattern takes out of the tracked object.
+priv fn track_target(c: Cx, n: u32, what: u64, mut seen: Vec<u32>, mut out: Out) {
+    let x = c.n(n)
+    match x.kind {
+        .Identifier => {
+            let name = c.name(n)
+            let v = c.lookup(n, name)
+            if v != NO || c.global(name) != 0 { track_reads(c, v, c.sym(name), what, mut seen, mut out) }
+        },
+        .AssignmentPattern => track_target(c, x.a, what, mut seen, mut out),
+        .ObjectPattern => {
+            if what != WHOLE { return }
+            for p in c.list(x.a) {
+                if c.kind(p) == .Property && tracked_key(c, p) is .Some(k) { track_target(c, c.n(p).b, k, mut seen, mut out) }
+            }
+        },
+        _ => {},
+    }
+}
+
+/// Which uncallable object a member or property of the global object names.
+priv fn tracked_key(c: Cx, n: u32) -> Option<u64> {
+    let key = c.key_of(n)
+    if c.kind(key) == .PrivateIdentifier { return .None }
+    let name = if c.n(n).flags & COMPUTED == 0 { c.static_name(n) } else if names_nothing(c, key) { c.string_if_constant(key) } else { Option<Vec<u8>>.None }
+    if name is .Some(s) {
+        for i in 0..NOT_CALLABLE.len() { if same(s, NOT_CALLABLE[i]) { return .Some(i) } }
+    }
+    .None
+}
+
+/// Whether an expression mentions no variables, so its value needs no scope.
+priv fn names_nothing(c: Cx, n: u32) -> bool {
+    let kids: Vec<u32> = [n]
+    while (try kids.pop()).ok() is .Some(at) {
+        if c.kind(at) == .Identifier && c.ref_of(at) != NO { return false }
+        c.t.children(at, mut kids)
+    }
+    true
+}
+
+pub fn no_object_constructor(c: Cx, o: Opts, mut out: Out) {
+    for k in [K.CallExpression, K.NewExpression] {
+        for i in c.all(k) {
+            let x = c.n(i)
+            if c.len(x.b) == 0 && c.is_id(x.a, "Object") && c.sees_global(i, "Object") {
+                out.node(x, "The object literal notation {} is preferable.")
+            }
+        }
+    }
+}
+
+pub fn no_plusplus(c: Cx, o: Opts, mut out: Out) {
+    let loops = o.flag("allowForLoopAfterthoughts", false)
+    for i in c.all(.UpdateExpression) {
+        if loops {
+            let at = i
+            while c.kind(c.up(at)) == .SequenceExpression { at = c.up(at) }
+            let up = c.n(c.up(at))
+            if up.kind == .ForStatement && up.c == at { continue }
+        }
+        out.node(c.n(i), "Unary operator '${op_text(c.n(i).op)}' used.")
+    }
+}
+
+pub fn no_proto(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.MemberExpression) {
+        if c.name_is(i, "__proto__") { out.node(c.n(i), "The '__proto__' property is deprecated.") }
+    }
+    for i in c.all(.ObjectPattern) {
+        for p in c.list(c.n(i).a) {
+            if c.kind(p) == .Property && c.name_is(p, "__proto__") { out.node(c.n(c.n(p).a), "The '__proto__' property is deprecated.") }
+        }
+    }
+}
+
+pub fn no_return_assign(c: Cx, o: Opts, mut out: Out) {
+    let always = o.mode(0, "except-parens") != "except-parens"
+    for i in c.all(.AssignmentExpression) {
+        let at = i
+        let up = c.up(i)
+        while up != 0 && !is_statement(c.kind(up)) && !(c.kind(up) is .ArrowFunctionExpression | .FunctionExpression | .ClassExpression) {
+            at = up
+            up = c.up(up)
+        }
+        let x = c.n(up)
+        let arrow = x.kind == .ArrowFunctionExpression && x.c == at
+        if !arrow && x.kind != .ReturnStatement || !always && c.in_parens(i) { continue }
+        out.node(x, if arrow { "Arrow function should not return assignment." } else { "Return statement should not contain assignment." })
+    }
+}
+
+pub fn no_script_url(c: Cx, o: Opts, mut out: Out) {
+    for k in [K.StringLit, K.TemplateLiteral] {
+        for i in c.all(k) {
+            let x = c.n(i)
+            // Too short to spell `javascript:`, or plainly starting with something else.
+            if x.end - x.start < 13 { continue }
+            let first = c.t.src[x.start.to_u64() + 1]
+            if !(first == 'j' || first == 'J' || first == '\\') { continue }
+            if k == .TemplateLiteral && c.kind(x.parent) == .TaggedTemplateExpression { continue }
+            if c.static_str(i) is .Some(s) {
+                if starts_no_case(s, "javascript:") { out.node(x, "Script URL is a form of eval.") }
+            }
+        }
+    }
+}
+
+/// Whether text opens with a lower-case word, in any case.
+priv fn starts_no_case(s: [u8], word: [u8]) -> bool {
+    if s.len() < word.len() { return false }
+    for i in 0..word.len() {
+        let b = if s[i] >= 'A' && s[i] <= 'Z' { s[i] | 32 } else { s[i] }
+        if b != word[i] { return false }
+    }
+    true
+}
+
+pub fn no_throw_literal(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.ThrowStatement) {
+        let arg = c.n(i).a
+        if !c.could_be_error(arg) {
+            out.node(c.n(i), "Expected an error object to be thrown.")
+        } else if c.is_id(arg, "undefined") && c.is_global(arg) {
+            out.node(c.n(i), "Do not throw undefined.")
+        }
+    }
+}
+
+/// Reports the token that continues an expression from a line below it.
+priv fn break_after(c: Cx, n: u32, msg: str, mut out: Out) {
+    // Nearly always the bracket follows at once.
+    if peek(c.t.src, c.n(n).end.to_u64()) is '(' | '[' { return }
+    let i = c.after(n)
+    while c.tok(i).kind == .RParen { i += 1 }
+    if c.tok(i).nl { out.tok(c.tok(i), msg) }
+}
+
+pub fn no_unexpected_multiline(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.MemberExpression) {
+        let x = c.n(i)
+        if x.flags & COMPUTED != 0 && x.flags & OPTIONAL == 0 { break_after(c, x.a, "Unexpected newline between object and [ of property access.", mut out) }
+    }
+    for i in c.all(.CallExpression) {
+        let x = c.n(i)
+        if c.len(x.b) > 0 && x.flags & OPTIONAL == 0 { break_after(c, x.a, "Unexpected newline between function and ( of function call.", mut out) }
+    }
+    for i in c.all(.TaggedTemplateExpression) {
+        let quasi = c.n(c.n(i).b).start
+        if !c.same_line(c.tok(c.before(c.n(i).b)).end, quasi) {
+            out.span(quasi, quasi + 1, "Unexpected newline between template tag and template literal.")
+        }
+    }
+    for i in c.all(.BinaryExpression) {
+        let x = c.n(i)
+        let up = c.n(x.parent)
+        if x.op != .Slash || up.kind != .BinaryExpression || up.op != .Slash || up.a != i { continue }
+        let slash = c.find(c.after(i), .Slash)
+        let flags = c.tok(slash + 1)
+        if flags.kind != .Name || flags.start != c.tok(slash).end { continue }
+        let regex = true
+        for b in c.src(flags.start, flags.end) { if !has_byte("dgimsuvy", b) { regex = false } }
+        if regex { break_after(c, x.a, "Unexpected newline between numerator and division operator.", mut out) }
+    }
+}
+
+pub fn no_void(c: Cx, o: Opts, mut out: Out) {
+    let statement = o.flag("allowAsStatement", false)
+    for i in c.all(.UnaryExpression) {
+        let x = c.n(i)
+        if x.op == .Void && !(statement && c.kind(x.parent) == .ExpressionStatement) {
+            out.node(x, "Expected 'undefined' and instead saw 'void'.")
+        }
+    }
+}
+
+/// The default groups of operators that shouldn't mix without parentheses.
+priv fn op_group(op: T) -> u32 {
+    match op {
+        .Plus | .Minus | .Star | .Slash | .Percent | .StarStar => 1,
+        .Amp | .Pipe | .Caret | .Tilde | .Shl | .Shr | .UShr => 2,
+        .EqEq | .NotEq | .EqEqEq | .NotEqEq | .Gt | .Ge | .Lt | .Le => 3,
+        .AmpAmp | .PipePipe => 4,
+        .In | .Instanceof => 5,
+        _ => 0,
+    }
+}
+
+priv fn mixed_op_text(x: Node) -> str { if x.kind == .ConditionalExpression { "?:" } else { op_text(x.op) } }
+
+pub fn no_mixed_operators(c: Cx, o: Opts, mut out: Out) {
+    let groups: Vec<Vec<str>> = []
+    if o.get("groups") is .Some(list) {
+        for i in 0..list.len() { if list.at_view(i) is .Some(g) { groups.push(strings(g)) } }
+    }
+    let same_ok = o.flag("allowSamePrecedence", true)
+    for k in [K.BinaryExpression, K.LogicalExpression] {
+        for i in c.all(k) {
+            let x = c.n(i)
+            let up = c.n(x.parent)
+            if !(up.kind is .BinaryExpression | .LogicalExpression | .ConditionalExpression) || x.op == up.op { continue }
+            if same_ok && c.precedence(i) == c.precedence(x.parent) { continue }
+            let mixed = false
+            if groups.len() == 0 {
+                mixed = up.kind != .ConditionalExpression && op_group(x.op) != 0 && op_group(x.op) == op_group(up.op)
+            } else {
+                let a = op_text(x.op)
+                let b = mixed_op_text(up)
+                for g in groups { if g.contains(a) && g.contains(b) { mixed = true } }
+            }
+            if !mixed || c.in_parens(i) { continue }
+            let first = up.a == i
+            let (l, r) = if first { (x, up) } else { (up, x) }
+            let msg = "Unexpected mix of '${mixed_op_text(l)}' and '${mixed_op_text(r)}'. Use parentheses to clarify the intended order of operations."
+            for y in [l, r] {
+                let at = c.after(y.a)
+                while c.tok(at).kind == .RParen { at += 1 }
+                out.tok(c.tok(at), msg)
+            }
+        }
+    }
+}
+
+pub fn no_confusing_arrow(c: Cx, o: Opts, mut out: Out) {
+    let parens = o.flag("allowParens", true)
+    let simple = o.flag("onlyOneSimpleParam", false)
+    for i in c.all(.ArrowFunctionExpression) {
+        let x = c.n(i)
+        if c.kind(x.c) != .ConditionalExpression || parens && c.in_parens(x.c) { continue }
+        if simple && !(c.len(x.b) == 1 && c.kind(c.item(x.b, 0)) == .Identifier) { continue }
+        out.node(x, "Arrow function used ambiguously with a conditional expression.")
+        let body = c.n(x.c)
+        if parens { out.fix(body.start, body.end, "(${c.show(x.c)})") }
+    }
+}
+
+pub fn guard_for_in(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.ForInStatement) {
+        let body = c.n(c.n(i).c)
+        if body.kind is .EmptyStatement | .IfStatement { continue }
+        if body.kind == .BlockStatement {
+            if c.len(body.a) == 0 { continue }
+            let first = c.n(c.item(body.a, 0))
+            if first.kind == .IfStatement {
+                if c.len(body.a) == 1 { continue }
+                let then = c.n(first.b)
+                if then.kind == .ContinueStatement { continue }
+                if then.kind == .BlockStatement && c.len(then.a) == 1 && c.kind(c.item(then.a, 0)) == .ContinueStatement { continue }
+            }
+        }
+        out.node(c.n(i), "The body of a for-in should be wrapped in an if statement to filter unwanted properties from the prototype.")
+    }
+}
+
+pub fn default_case(c: Cx, o: Opts, mut out: Out) {
+    if c.all(.SwitchStatement).len() == 0 { return }
+    let pattern = o.text("commentPattern", "")
+    let custom = if pattern == "" { Option<JsRegex>.None } else { option_regex(pattern, "u", mut out) }
+    for i in c.all(.SwitchStatement) {
+        let x = c.n(i)
+        let cases = c.list(x.b)
+        if cases.len() == 0 { continue }
+        let has = false
+        for k in cases { if c.n(k).a == 0 { has = true } }
+        if has { continue }
+        let last = cases[cases.len() - 1]
+        let (from, to) = c.comments(c.n(last).end, c.tok(c.after(last)).start)
+        if from != to {
+            let text = js_trim(c.comment_text(to - 1))
+            let said = if custom is .Some(m) { m.test(text) } else { text.len() == 10 && starts_no_case(text, "no default") }
+            if said { continue }
+        }
+        out.span(x.start, c.tok(c.find_back(c.before(cases[0]), .RParen)).end, "Expected a default case.")
+    }
+}
+
+/// Text without the blanks JavaScript's `trim` takes off its ends.
+pub fn js_trim(b: [u8]) -> [u8] {
+    let from: u64 = 0
+    while from < b.len() {
+        if is_blank(b[from]) { from += 1 } else {
+            let w = wide_space(b, from).0
+            if w == 0 { break }
+            from += w
+        }
+    }
+    let to = b.len()
+    while to > from {
+        if is_blank(b[to - 1]) { to -= 1 }
+        else if to - from >= 3 && wide_space(b, to - 3).0 == 3 { to -= 3 }
+        else if to - from >= 2 && wide_space(b, to - 2).0 == 2 { to -= 2 }
+        else { break }
+    }
+    b[from..to]
+}
+
+pub fn default_case_last(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.SwitchStatement) {
+        let cases = c.list(c.n(i).b)
+        for j in 0..cases.len() {
+            if c.n(cases[j]).a != 0 { continue }
+            if j + 1 != cases.len() { out.node(c.n(cases[j]), "Default clause should be the last clause.") }
+            break
+        }
+    }
+}
+
+const ERROR_TYPES: [str; 8] = ["Error", "EvalError", "RangeError", "ReferenceError", "SyntaxError", "TypeError", "URIError", "AggregateError"]
+
+pub fn preserve_caught_error(c: Cx, o: Opts, mut out: Out) {
+    if c.all(.CatchClause).len() == 0 { return }
+    let require = o.flag("requireCatchParameter", false)
+    // Error classes to check, each with the index of its options argument.
+    let names: Vec<str> = []
+    let places: Vec<u64> = []
+    if o.get("errorClassNames") is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(item) = list.at_view(i) else { continue }
+            if item.as_str() is .Some(s) {
+                names.push(s)
+                places.push(1)
+            } else if item.get_view("name") is .Some(n) {
+                names.push(n.as_str() ?? "")
+                let at = if item.get_view("argumentPosition") is .Some(p) { p.as_u64() ?? 2 } else { 2 }
+                places.push(if at == 0 { 0 } else { at - 1 })
+            }
+        }
+    }
+    for i in c.all(.ThrowStatement) {
+        let error = c.n(c.n(i).a)
+        if !(error.kind is .NewExpression | .CallExpression) { continue }
+        let clause = catch_around(c, i)
+        if clause == 0 { continue }
+        let callee = c.n(error.a)
+        let target = if callee.kind == .MemberExpression && callee.flags & COMPUTED == 0 { callee.b } else { error.a }
+        if c.kind(target) != .Identifier { continue }
+        let name = c.name(target)
+        let place: u64 = 0
+        if callee.kind == .Identifier && one_of(name, ERROR_TYPES) && c.is_global(error.a) {
+            place = if same(name, "AggregateError") { 2 } else { 1 }
+        } else {
+            // The last mention of a class wins.
+            let found = false
+            for j in 0..names.len() {
+                if same(name, names[j]) {
+                    place = places[j]
+                    found = true
+                }
+            }
+            if !found { continue }
+        }
+        let caught = c.n(clause).a
+        if caught == 0 {
+            if require { out.node(c.n(i), "The caught error is not accessible because the catch clause lacks the error parameter. Start referencing the caught error using the catch parameter.") }
+            continue
+        }
+        if c.kind(caught) != .Identifier {
+            out.node(c.n(clause), "Re-throws cannot preserve the caught error as a part of it is being lost due to destructuring.")
+            continue
+        }
+        let (known, cause) = error_cause(c, error.b, place)
+        if !known { continue }
+        if cause == 0 {
+            out.node(c.n(i), "There is no `cause` attached to the symptom error being thrown.")
+        } else if c.kind(cause) != .Identifier || !c.same_name(cause, caught) {
+            out.node(c.n(cause), "The symptom error is being thrown with an incorrect `cause`.")
+        } else {
+            let v = c.lookup(i, c.name(caught))
+            if v == NO || c.s.scopes[c.var(v).scope.to_u64()].node != clause {
+                out.node(c.n(i), "The caught error is being attached as `cause`, but is shadowed by a closer scoped redeclaration.")
+            }
+        }
+    }
+}
+
+/// The catch clause a statement runs in, or 0.
+priv fn catch_around(c: Cx, n: u32) -> u32 {
+    let at = n
+    while at != 0 && c.kind(at) != .CatchClause {
+        if is_function(c.kind(at)) || c.kind(at) == .StaticBlock { return 0 }
+        at = c.up(at)
+    }
+    at
+}
+
+/// The `cause` in an error's arguments, or 0; the first answer is false when it can't be known.
+priv fn error_cause(c: Cx, args: u32, place: u64) -> (bool, u32) {
+    let list = c.list(args)
+    for i in 0..list.len() { if i <= place && c.kind(list[i]) == .SpreadElement { return (false, 0) } }
+    if place >= list.len() { return (true, 0) }
+    if c.kind(list[place]) != .ObjectExpression { return (false, 0) }
+    let cause: u32 = 0
+    for p in c.list(c.n(list[place]).a) {
+        if c.kind(p) == .SpreadElement { return (false, 0) }
+        if c.name_is(p, "cause") { cause = c.n(p).b }
+    }
+    (true, cause)
+}
+
+pub fn unicode_bom(c: Cx, o: Opts, mut out: Out) {
+    let has = std.bytes.starts_with(c.t.src, b"\xEF\xBB\xBF")
+    let want = o.mode(0, "never") == "always"
+    if has == want { return }
+    if want {
+        out.span(0, NO, "Expected Unicode BOM (Byte Order Mark).")
+        out.fix(0, 0, "\u{FEFF}")
+    } else {
+        out.span(3, NO, "Unexpected Unicode BOM (Byte Order Mark).")
+        out.fix(0, 3, "")
+    }
+}

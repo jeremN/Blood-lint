@@ -1,0 +1,280 @@
+/// Gitignore patterns, matched the way the `ignore` npm package matches them: `[!a]` isn't a negation there, for one.
+///
+/// Paths use `/` and are relative to the patterns' directory; a directory's path ends in `/`.
+namespace bloodlint
+
+@derive(Copy, Eq)
+priv enum Ig {
+    Byte(u8)
+    /// One character that isn't `/`.
+    Any
+    /// `[^/]*`
+    Star
+    /// `[^/]+`
+    Plus
+    /// Any number of whole `/name` steps.
+    Steps
+    /// Whatever directories lead up to here, or none.
+    Lead
+    /// Everything that's left, at least one character of it.
+    Deep
+    /// Everything that's left.
+    Rest
+    /// One character of the set `sets[i]`.
+    Set(u32)
+    Never
+}
+
+priv struct IgRule {
+    negative: bool
+    /// The pattern matches from the path's start only, not from any segment.
+    anchored: bool
+    toks: Vec<Ig>
+    sets: Vec<Vec<(u32, u32)>>
+    /// The byte every match starts with, or 0.
+    first: u8 = 0
+}
+
+/// An ordered list of patterns, of which the last one matching a path decides.
+pub struct Ignore {
+    priv rules: Vec<IgRule>
+    priv fold: bool
+}
+
+/// No patterns yet; `ignore_case` compares ASCII letters without case, as the npm package does unless told otherwise.
+pub fn Ignore.new(ignore_case: bool) -> Ignore { Ignore { rules: [], fold: ignore_case } }
+
+pub fn Ignore.is_empty(g: Ignore) -> bool { g.rules.len() == 0 }
+
+/// Adds every line of an ignore file.
+pub fn Ignore.add_lines(mut g: Ignore, text: [u8]) {
+    let at: u64 = 0
+    while at <= text.len() {
+        let end = at
+        while end < text.len() && text[end] != '\n' { end += 1 }
+        let to = if end < text.len() && end > at && text[end - 1] == '\r' { end - 1 } else { end }
+        g.add(text[at..to])
+        at = end + 1
+    }
+}
+
+/// Adds one pattern; blank ones and comments add nothing.
+pub fn Ignore.add(mut g: Ignore, pattern: [u8]) {
+    let p = if pattern.starts_with("\u{FEFF}") { pattern[3..] } else { pattern }
+    let n = p.len()
+    if n == 0 || p[0] == '#' || ig_trim_end(p) == 0 { return }
+    if p[n - 1] == '\\' && (n == 1 || p[n - 2] != '\\') { return }
+    let negative = p[0] == '!'
+    if negative { p = p[1..] }
+    if p.len() > 1 && p[0] == '\\' && (p[1] == '!' || p[1] == '#') { p = p[1..] }
+    g.rules.push(ig_rule(p, negative, g.fold))
+}
+
+/// Where trailing blanks start.
+priv fn ig_trim_end(p: [u8]) -> u64 {
+    let n = p.len()
+    while n > 0 && is_blank(p[n - 1]) { n -= 1 }
+    n
+}
+
+priv fn ig_fold(b: u8, fold: bool) -> u8 { if fold && b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+priv fn ig_rule(whole: [u8], negative: bool, fold: bool) -> IgRule {
+    let toks: Vec<Ig> = []
+    let sets: Vec<Vec<(u32, u32)>> = []
+    let end = ig_trim_end(whole)
+    let slashes: u64 = 0
+    while slashes < end && whole[end - 1 - slashes] == '\\' { slashes += 1 }
+    // A backslash keeps the first of the trailing blanks.
+    let kept = end < whole.len() && slashes % 2 == 1
+    let p = whole[..if kept { end - 1 } else { end }]
+    let anchored = false
+    if whole.len() > 1 {
+        for b in whole[..whole.len() - 1] { if b == '/' { anchored = true } }
+    }
+    let i: u64 = 0
+    // The pattern so far is just a `/`, which only anchors.
+    let rooted = p.len() > 0 && p[0] == '/'
+    if rooted {
+        anchored = true
+        i = 1
+    }
+    if p[i..].starts_with("**/") {
+        anchored = true
+        toks.push(.Lead)
+        i += 3
+        rooted = false
+    }
+    if p.len() == 0 && !kept { toks.push(.Rest) }
+    while i < p.len() {
+        let b = p[i]
+        match b {
+            '/' => {
+                if p[i..].starts_with("/**") && (i + 3 == p.len() && !kept || i + 3 < p.len() && p[i + 3] == '/') {
+                    if i + 3 == p.len() {
+                        toks.push(.Byte('/'))
+                        toks.push(.Deep)
+                    } else {
+                        toks.push(.Steps)
+                    }
+                    i += 3
+                    continue
+                }
+                toks.push(.Byte(b))
+            },
+            '*' | '\\' if b == '*' || i + 2 == p.len() && p[i + 1] == '*' && !kept => {
+                // The package reads a final `\*` as a plain `*`.
+                let from = i
+                while i < p.len() && p[i] == b { i += 1 }
+                if b == '\\' { i += 1 }
+                let after_slash = from > 0 && p[from - 1] == '/' && (rooted && from == 1 || toks.len() > 0 && toks[toks.len() - 1] == .Byte('/'))
+                toks.push(if i == p.len() && !kept && (i - from == 1 || b == '\\') && after_slash { .Plus } else { .Star })
+                continue
+            },
+            '?' => toks.push(.Any),
+            '\\' => {
+                i += 1
+                if i < p.len() { toks.push(.Byte(ig_fold(p[i], fold))) }
+            },
+            '[' => {
+                let to = i + 1
+                while to < p.len() && p[to] != ']' { to += 1 }
+                let set: Vec<(u32, u32)> = []
+                if to < p.len() { ig_set(p[i + 1..to], fold, mut set) }
+                if set.len() == 0 { toks.push(.Never) } else {
+                    toks.push(.Set(sets.len().to_u32()))
+                    sets.push(move set)
+                }
+                i = to
+            },
+            _ => toks.push(.Byte(if is_blank(b) { ' ' } else { ig_fold(b, fold) })),
+        }
+        i += 1
+    }
+    if kept { toks.push(.Byte(' ')) }
+    let first: u8 = 0
+    if toks.len() > 0 && toks[0] is .Byte(b) { first = b }
+    IgRule { negative, anchored, toks: move toks, sets: move sets, first }
+}
+
+/// Reads a `[..]` set's contents; one cut off by an escaped `]` stays empty and matches nothing.
+priv fn ig_set(s: [u8], fold: bool, mut out: Vec<(u32, u32)>) {
+    let slashes: u64 = 0
+    while slashes < s.len() && s[s.len() - 1 - slashes] == '\\' { slashes += 1 }
+    if slashes % 2 == 1 { return }
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] == '\\' && i + 1 < s.len() { i += 1 }
+        let (a, len) = scalar_at(s, i)
+        i += len
+        let z = a
+        if i + 1 < s.len() && s[i] == '-' {
+            let (b, len) = scalar_at(s, i + 1)
+            i += 1 + len
+            z = b
+        }
+        if a > z { continue }
+        out.push((a, z))
+        if fold {
+            // A range over letters covers their other case too.
+            let (lo, hi) = (std.num.max<u32>(a, 'A'), std.num.min<u32>(z, 'Z'))
+            if lo <= hi { out.push((lo + 32, hi + 32)) }
+        }
+    }
+}
+
+/// Whether the patterns ignore a path, by itself or through a directory above it.
+pub fn Ignore.ignores(g: Ignore, path: [u8]) -> bool {
+    if g.rules.len() == 0 { return false }
+    for i in 0..path.len() {
+        if path[i] == '/' && i + 1 < path.len() && (g.verdict(path[..i + 1]) ?? false) { return true }
+    }
+    g.verdict(path) ?? false
+}
+
+/// What the last pattern matching a path itself says, leaving the directories above it to the caller:
+/// ignored, kept by a `!` pattern, or nothing.
+pub fn Ignore.verdict(g: Ignore, path: [u8]) -> Option<bool> {
+    let i = g.rules.len()
+    while i > 0 {
+        i -= 1
+        let r = g.rules[i]
+        if ig_matches(r, path, g.fold) { return .Some(!r.negative) }
+    }
+    .None
+}
+
+priv fn ig_matches(r: IgRule, path: [u8], fold: bool) -> bool {
+    if ig_at(r, 0, path, 0, fold) { return true }
+    if r.anchored { return false }
+    for i in 0..path.len() {
+        if path[i] != '/' || r.first != 0 && (i + 1 >= path.len() || ig_fold(path[i + 1], fold) != r.first) { continue }
+        if ig_at(r, 0, path, i + 1, fold) { return true }
+    }
+    false
+}
+
+/// Whether the tokens from `t` on match the path from `at` on, a slash at its end aside.
+priv fn ig_at(r: IgRule, from: u64, path: [u8], start: u64, fold: bool) -> bool {
+    let t = from
+    let at = start
+    while t < r.toks.len() {
+        let k = r.toks[t]
+        t += 1
+        match k {
+            .Byte(b) => {
+                if at >= path.len() || ig_fold(path[at], fold) != b { return false }
+                at += 1
+            },
+            .Any => {
+                if at >= path.len() || path[at] == '/' { return false }
+                at += scalar_at(path, at).1
+            },
+            .Set(i) => {
+                if at >= path.len() { return false }
+                let (cp, len) = scalar_at(path, at)
+                if !ig_in(r.sets[i.to_u64()], cp, fold) { return false }
+                at += len
+            },
+            .Star | .Plus => {
+                if k == .Plus {
+                    if at >= path.len() || path[at] == '/' { return false }
+                    at += 1
+                }
+                loop {
+                    if ig_at(r, t, path, at, fold) { return true }
+                    if at >= path.len() || path[at] == '/' { return false }
+                    at += 1
+                }
+            },
+            .Steps => {
+                loop {
+                    if ig_at(r, t, path, at, fold) { return true }
+                    if at + 1 >= path.len() || path[at] != '/' || path[at + 1] == '/' { return false }
+                    at += 1
+                    while at < path.len() && path[at] != '/' { at += 1 }
+                }
+            },
+            .Lead => {
+                loop {
+                    if ig_at(r, t, path, at, fold) { return true }
+                    while at < path.len() && path[at] != '/' { at += 1 }
+                    if at >= path.len() { return false }
+                    at += 1
+                }
+            },
+            .Deep => return at < path.len(),
+            .Rest => return true,
+            .Never => return false,
+        }
+    }
+    // A pattern ending in `/` names a directory, so it has used up the final slash.
+    let done = r.toks.len() > 0 && r.toks[r.toks.len() - 1] == .Byte('/')
+    at == path.len() || !done && at + 1 == path.len() && path[at] == '/'
+}
+
+priv fn ig_in(set: Vec<(u32, u32)>, cp: u32, fold: bool) -> bool {
+    let x = if fold && cp >= 'A' && cp <= 'Z' { cp + 32 } else { cp }
+    for s in set { if s.0 <= x && x <= s.1 { return true } }
+    false
+}

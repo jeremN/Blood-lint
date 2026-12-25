@@ -1,0 +1,699 @@
+/// ESLint's rules about names, and the list of every rule in the `naming*` files.
+namespace bloodlint
+
+/// Whether an identifier or private name is one of these.
+priv fn naming_has(c: Cx, n: u32, names: [str]) -> bool {
+    let x = c.n(n)
+    if x.flags & ESCAPED != 0 { return one_of(c.name(n), names) }
+    let raw = c.t.name_raw(n)
+    one_of(if x.kind == .PrivateIdentifier { raw[1..] } else { raw }, names)
+}
+
+/// The name of an identifier, and nothing for any other node.
+priv fn naming_id(c: Cx, n: u32) -> Option<Vec<u8>> { if n != 0 && c.kind(n) == .Identifier { .Some(c.name(n)) } else { .None } }
+
+/// Whether a name is a key in an import's `with { type: "json" }`, static or dynamic: `isImportAttributeKey`.
+priv fn naming_is_attribute_key(c: Cx, n: u32) -> bool {
+    let up = c.up(n)
+    let p = c.n(up)
+    if p.kind == .ImportAttribute { return p.a == n }
+    if p.kind != .Property || p.flags & COMPUTED != 0 || !(p.a == n || p.b == n && p.flags & SHORTHAND != 0) { return false }
+    let object = c.up(up)
+    if c.kind(object) != .ObjectExpression { return false }
+    let outer = c.n(c.up(object))
+    if outer.kind == .ImportExpression { return outer.b == object }
+    outer.kind == .Property && outer.b == object && naming_is_attribute_key(c, outer.a)
+}
+
+/// Whether a node is written to as part of an assignment or a pattern.
+priv fn naming_is_target(c: Cx, n: u32) -> bool {
+    let p = c.n(c.up(n))
+    match p.kind {
+        .AssignmentExpression | .AssignmentPattern => p.a == n,
+        .Property => p.b == n && c.kind(p.parent) == .ObjectPattern,
+        .ArrayPattern | .RestElement => true,
+        _ => false,
+    }
+}
+
+// camelcase
+
+priv struct CamelCase {
+    allow: Vec<str>
+    /// The same entries as regular expressions, compiled when a name first needs them.
+    patterns: Vec<JsRegex> = []
+    compiled: bool = false
+    skip_destructured: bool
+    /// Where reported names start.
+    seen: Map<u32, bool>
+}
+
+/// Whether a name has an underscore inside and isn't written in capitals.
+priv fn camel_underscored(name: [u8]) -> bool {
+    let (from, to) = (0u64, name.len())
+    while from < to && name[from] == '_' { from += 1 }
+    while to > from && name[to - 1] == '_' { to -= 1 }
+    let body = name[from..to]
+    if !has_byte(body, '_') { return false }
+    let ascii = true
+    for b in body {
+        if b >= 'a' && b <= 'z' { return true }
+        if b >= 0x80 { ascii = false }
+    }
+    if ascii { return false }
+    let text = show(body)
+    std.text.upper(text) != text
+}
+
+priv fn CamelCase.is_good(mut r: CamelCase, name: [u8], mut out: Out) -> bool {
+    if !camel_underscored(name) || one_of(name, r.allow) { return true }
+    if !r.compiled {
+        r.compiled = true
+        for p in r.allow { if option_regex(p, "u", mut out) is .Some(re) { r.patterns.push(move re) } }
+    }
+    for re in r.patterns { if re.test(name) { return true } }
+    false
+}
+
+/// Whether the node may be a name worth reporting, without copying it.
+priv fn camel_suspect(c: Cx, n: u32) -> bool { has_byte(c.t.name_raw(n), '_') || c.n(n).flags & ESCAPED != 0 }
+
+/// Whether a name is the one its import or destructured property already had.
+priv fn camel_is_original(c: Cx, n: u32) -> bool {
+    let value = if c.kind(c.up(n)) == .AssignmentPattern { c.up(n) } else { n }
+    let p = c.n(c.up(value))
+    match p.kind {
+        .Property => p.b == value && p.flags & COMPUTED == 0 && c.kind(p.parent) is .ObjectPattern | .ObjectExpression && c.kind(p.a) == .Identifier
+            && c.same_name(p.a, n),
+        .ImportSpecifier => p.b == n && same(module_name(c, p.a), c.name(n)),
+        _ => false,
+    }
+}
+
+priv fn CamelCase.report(mut r: CamelCase, c: Cx, n: u32, mut out: Out) {
+    let x = c.n(n)
+    if r.seen.contains(x.start) { return }
+    r.seen.insert(x.start, true)
+    let name = show(c.name(n))
+    out.node(x, if x.kind == .PrivateIdentifier { "#$name is not in camel case." } else { "Identifier '$name' is not in camel case." })
+}
+
+priv fn CamelCase.reference(mut r: CamelCase, c: Cx, n: u32, mut out: Out) {
+    let p = c.n(c.up(n))
+    if p.kind is .CallExpression | .NewExpression || p.kind == .AssignmentPattern && p.b == n { return }
+    if r.skip_destructured && camel_is_original(c, n) || naming_is_attribute_key(c, n) { return }
+    r.report(c, n, mut out)
+}
+
+pub fn camelcase(c: Cx, o: Opts, mut out: Out) {
+    let r = CamelCase { allow: o.names("allow"), skip_destructured: o.flag("ignoreDestructuring", false), seen: Map.new() }
+    let properties = o.text("properties", "always") != "never"
+    let skip_globals = o.flag("ignoreGlobals", false)
+    let skip_imports = o.flag("ignoreImports", false)
+    for x in c.s.refs {
+        if x.var != NO || !camel_suspect(c, x.ident) { continue }
+        let name = c.name(x.ident)
+        if skip_globals && c.global(name) != 0 || r.is_good(name, mut out) { continue }
+        r.reference(c, x.ident, mut out)
+    }
+    for v in 0..c.s.vars.len().to_u32() {
+        if c.var(v).defs == 0 || !has_byte(c.var_name(v), '_') || r.is_good(c.var_name(v), mut out) { continue }
+        let (declared, imported) = (false, false)
+        for d in c.defs(v) {
+            let n = c.def(d).node
+            match c.kind(n) {
+                .VariableDeclarator | .FunctionDeclaration | .FunctionExpression | .ArrowFunctionExpression | .ClassDeclaration | .ClassExpression
+                    | .CatchClause => { declared = true },
+                .ImportSpecifier | .ImportDefaultSpecifier | .ImportNamespaceSpecifier => { imported = true },
+                _ => {},
+            }
+        }
+        let id = c.def(c.defs(v)[0]).name
+        if declared && !(r.skip_destructured && camel_is_original(c, id)) || imported && !(skip_imports && camel_is_original(c, id)) { r.report(c, id, mut out) }
+        if !declared && !imported { continue }
+        for f in c.refs(v) {
+            let x = c.ref_at(f)
+            if imported || x.flags & INIT == 0 { r.reference(c, x.ident, mut out) }
+        }
+    }
+    for kind in [K.Identifier, K.PrivateIdentifier] {
+        for n in c.all(kind) {
+            if !camel_suspect(c, n) { continue }
+            let p = c.n(c.up(n))
+            let look = match p.kind {
+                .Property => properties && p.a == n && p.flags & COMPUTED == 0 && c.kind(p.parent) == .ObjectExpression && !naming_is_attribute_key(c, n),
+                .MethodDefinition | .PropertyDefinition => properties && p.a == n && p.flags & (COMPUTED | ABSTRACT) == 0,
+                .MemberExpression => properties && p.b == n && p.flags & COMPUTED == 0 && kind == .Identifier && naming_is_target(c, c.up(n)),
+                .ExportAllDeclaration | .LabeledStatement | .BreakStatement | .ContinueStatement => p.a == n,
+                .ExportSpecifier => p.b == n,
+                _ => false,
+            }
+            if look && !r.is_good(c.name(n), mut out) { r.report(c, n, mut out) }
+        }
+    }
+}
+
+// id-denylist and id-blacklist
+
+/// Whether a specifier or destructured property gives this outside name another one here.
+priv fn denied_is_renamed(c: Cx, n: u32) -> bool {
+    let p = c.n(c.up(n))
+    match p.kind {
+        // `import { a }` has two nodes for one name; the local one counts.
+        .ImportSpecifier => p.a == n,
+        .ExportSpecifier => p.a == n && c.n(p.parent).c != 0,
+        .Property => p.a == n && p.flags & COMPUTED == 0 && c.kind(p.parent) == .ObjectPattern,
+        _ => false,
+    }
+}
+
+priv fn denied_names(c: Cx, o: Opts, old: bool, mut out: Out) {
+    let names = strings(o.v)
+    if names.len() == 0 { return }
+    let last = NO
+    for kind in [K.Identifier, K.PrivateIdentifier] {
+        if old && kind == .PrivateIdentifier { break }
+        for n in c.all(kind) {
+            if !naming_has(c, n, names) || c.n(n).start == last { continue }
+            let p = c.n(c.up(n))
+            if !old && (p.kind == .MetaProperty || naming_is_attribute_key(c, n)) { continue }
+            if p.kind == .MemberExpression && p.b == n && p.flags & COMPUTED == 0 {
+                if !naming_is_target(c, c.up(n)) { continue }
+            } else {
+                if p.kind is .CallExpression | .NewExpression || denied_is_renamed(c, n) || c.is_global(n) { continue }
+            }
+            last = c.n(n).start
+            out.node(c.n(n), "Identifier '${if kind == .PrivateIdentifier { "#" } else { "" }}${show(c.name(n))}' is restricted.")
+        }
+    }
+}
+
+pub fn id_denylist(c: Cx, o: Opts, mut out: Out) { denied_names(c, o, false, mut out) }
+
+pub fn id_blacklist(c: Cx, o: Opts, mut out: Out) { denied_names(c, o, true, mut out) }
+
+// id-length
+
+priv fn id_length_looks(c: Cx, n: u32, properties: bool) -> bool {
+    let up = c.up(n)
+    let p = c.n(up)
+    match p.kind {
+        .MemberExpression => {
+            if !properties || p.flags & COMPUTED != 0 { return false }
+            let q = c.n(p.parent)
+            if q.kind == .AssignmentExpression { return q.a == up }
+            if q.kind != .Property || q.b != up || c.kind(q.parent) != .ObjectPattern { return false }
+            let r = c.n(c.up(q.parent))
+            r.kind is .AssignmentExpression | .AssignmentPattern | .ForInStatement | .ForOfStatement && r.a == q.parent
+        },
+        .AssignmentPattern | .VariableDeclarator => p.a == n,
+        .Property => {
+            let is_same = c.kind(p.a) == .Identifier && c.kind(p.b) == .Identifier && c.same_name(p.a, p.b)
+            if c.kind(p.parent) == .ObjectPattern { return if is_same { p.a == n && properties } else { p.b == n } }
+            properties && p.flags & COMPUTED == 0 && c.kind(p.a) == .Identifier && c.same_name(p.a, n) && !naming_is_attribute_key(c, n)
+        },
+        .ImportSpecifier => p.b == n && !same(module_name(c, p.a), c.name(n)),
+        .MethodDefinition | .PropertyDefinition => p.flags & ABSTRACT == 0,
+        .ImportDefaultSpecifier | .ImportNamespaceSpecifier | .RestElement | .FunctionExpression | .ArrowFunctionExpression | .ClassDeclaration
+            | .FunctionDeclaration | .CatchClause | .ArrayPattern => true,
+        _ => false,
+    }
+}
+
+pub fn id_length(c: Cx, o: Opts, mut out: Out) {
+    let min = o.num("min", 2)
+    let max = o.num("max", std.u64.MAX)
+    let properties = o.text("properties", "always") != "never"
+    let exceptions = o.names("exceptions")
+    let patterns: Vec<JsRegex> = []
+    for p in o.names("exceptionPatterns") { if option_regex(p, "u", mut out) is .Some(re) { patterns.push(move re) } }
+    let last = NO
+    for kind in [K.Identifier, K.PrivateIdentifier] {
+        for n in c.all(kind) {
+            let x = c.n(n)
+            let raw = c.t.name_raw(n)
+            if kind == .PrivateIdentifier { raw = raw[1..] }
+            let len = raw.len()
+            let plain = x.flags & ESCAPED == 0
+            // An ASCII name of an allowed length is the usual case.
+            let ascii = plain
+            for b in raw { if b >= 0x80 { ascii = false } }
+            if !ascii { len = std.text.grapheme_count(show(c.name(n))) }
+            if len >= min && len <= max || x.start == last || !id_length_looks(c, n, properties) { continue }
+            let name = c.name(n)
+            if one_of(name, exceptions) { continue }
+            let skip = false
+            for re in patterns { if re.test(name) { skip = true } }
+            if skip { continue }
+            last = x.start
+            let hash = if kind == .PrivateIdentifier { "#" } else { "" }
+            out.node(x, if len < min { "Identifier name '$hash${show(name)}' is too short (< $min)." } else { "Identifier name '$hash${show(name)}' is too long (> $max)." })
+        }
+    }
+}
+
+// id-match
+
+priv struct IdMatch {
+    re: JsRegex
+    pattern: str
+    /// What the pattern said about each name the scopes know: 0 not asked, 1 fine, 2 bad.
+    known: Vec<u8>
+    last: u32 = 0xFFFFFFFF
+}
+
+priv fn IdMatch.is_bad(mut r: IdMatch, c: Cx, n: u32) -> bool {
+    let sym = c.s.sym_of[n.to_u64()].to_u64()
+    if sym != 0 && r.known[sym] != 0 { return r.known[sym] == 2 }
+    let bad = !r.re.test(c.name(n))
+    if sym != 0 { r.known[sym] = if bad { 2 } else { 1 } }
+    bad
+}
+
+priv fn IdMatch.report(mut r: IdMatch, c: Cx, n: u32, mut out: Out) {
+    let x = c.n(n)
+    if x.start == r.last || !r.is_bad(c, n) { return }
+    r.last = x.start
+    out.node(x, "Identifier '${if x.kind == .PrivateIdentifier { "#" } else { "" }}${show(c.name(n))}' does not match the pattern '${r.pattern}'.")
+}
+
+pub fn id_match(c: Cx, o: Opts, mut out: Out) {
+    let pattern = o.mode(0, "^.+$")
+    let .Some(re) = option_regex(pattern, "u", mut out) else { return }
+    let r = IdMatch { re: move re, pattern: move pattern, known: Vec.filled<u8>(c.s.names.len() + 1, 0) }
+    let properties = o.flag("properties", false)
+    let fields = o.flag("classFields", false)
+    let only_declarations = o.flag("onlyDeclarations", false)
+    let skip_destructured = o.flag("ignoreDestructuring", false)
+    for n in c.all(.Identifier) {
+        let up = c.up(n)
+        let p = c.n(up)
+        if !r.is_bad(c, n) || p.kind == .MetaProperty || c.is_global(n) || naming_is_attribute_key(c, n) { continue }
+        let owner = p.kind
+        let look = match p.kind {
+            .MemberExpression => {
+                let q = c.n(p.parent)
+                let assigned = q.kind == .AssignmentExpression
+                let named_left = assigned && c.kind(q.a) == .MemberExpression && c.kind(c.n(q.a).b) is .Identifier | .PrivateIdentifier && same(c.name(c.n(q.a).b), c.name(n))
+                properties && (c.kind(p.a) == .Identifier && c.same_name(p.a, n) || named_left || assigned && c.kind(q.b) != .MemberExpression)
+            },
+            .Property | .AssignmentPattern => {
+                if p.kind == .Property && p.a == n && p.flags & COMPUTED == 0 && c.kind(p.parent) == .ObjectExpression {
+                    properties
+                } else {
+                    let found = false
+                    if p.kind == .Property && c.kind(p.parent) == .ObjectPattern {
+                        if !skip_destructured && p.flags & SHORTHAND != 0 && c.kind(p.b) == .AssignmentPattern { found = true }
+                        let (key, value) = (naming_id(c, p.a), naming_id(c, p.b))
+                        let is_same = if key is .Some(a) { if value is .Some(b) { a.eq(b) } else { false } } else { value is .None }
+                        if !is_same && p.a == n {
+                            if found { r.report(c, n, mut out) }
+                            continue
+                        }
+                        if value is .Some(_) && !(is_same && skip_destructured) { found = true }
+                    }
+                    if !found && !(!properties && !(p.kind == .Property && p.flags & COMPUTED != 0)) && !(skip_destructured && id_match_in_pattern(c, n)) {
+                        found = !(p.kind == .AssignmentPattern && p.b == n) && !only_declarations
+                    }
+                    found
+                }
+            },
+            .ImportSpecifier => c.same_name(p.b, n) && c.kind(p.b) == .Identifier,
+            .ImportNamespaceSpecifier | .ImportDefaultSpecifier => c.same_name(p.a, n),
+            _ => {
+                if owner == .PropertyDefinition && p.flags & ABSTRACT == 0 { fields }
+                else { (!only_declarations || owner is .FunctionDeclaration | .VariableDeclarator) && !(owner is .CallExpression | .NewExpression) }
+            },
+        }
+        if look { r.report(c, n, mut out) }
+    }
+    for n in c.all(.PrivateIdentifier) {
+        let p = c.n(c.up(n))
+        if p.kind == .PropertyDefinition && p.flags & ABSTRACT == 0 && !fields { continue }
+        r.report(c, n, mut out)
+    }
+}
+
+priv fn id_match_in_pattern(c: Cx, n: u32) -> bool {
+    let at = c.up(n)
+    while at != 0 {
+        if c.kind(at) == .ObjectPattern { return true }
+        at = c.up(at)
+    }
+    false
+}
+
+// no-underscore-dangle
+
+/// The name a node spells, when it starts or ends with an underscore and isn't `_` or allowed.
+priv fn dangling(c: Cx, n: u32, allow: [str]) -> Option<Vec<u8>> {
+    if !(c.kind(n) is .Identifier | .PrivateIdentifier) { return .None }
+    let raw = c.t.name_raw(n)
+    if c.kind(n) == .PrivateIdentifier { raw = raw[1..] }
+    if raw.len() < 2 || raw[0] != '_' && raw[raw.len() - 1] != '_' && c.n(n).flags & ESCAPED == 0 { return .None }
+    let name = c.name(n)
+    if name.len() < 2 || name[0] != '_' && name[name.len() - 1] != '_' || one_of(name, allow) { return .None }
+    .Some(move name)
+}
+
+priv fn dangling_report(c: Cx, at: u32, hash: str, name: [u8], mut out: Out) { out.node(c.n(at), "Unexpected dangling '_' in '$hash${show(name)}'.") }
+
+pub fn no_underscore_dangle(c: Cx, o: Opts, mut out: Out) {
+    let allow = o.names("allow")
+    let after_this = o.flag("allowAfterThis", false)
+    let after_super = o.flag("allowAfterSuper", false)
+    let after_constructor = o.flag("allowAfterThisConstructor", false)
+    let in_array = o.flag("allowInArrayDestructuring", true)
+    let in_object = o.flag("allowInObjectDestructuring", true)
+    let params = o.flag("allowFunctionParams", true)
+    for i in c.all(.FunctionDeclaration) {
+        if dangling(c, c.n(i).a, allow) is .Some(name) { dangling_report(c, i, "", name, mut out) }
+    }
+    if !params {
+        for kind in [K.FunctionDeclaration, K.FunctionExpression, K.ArrowFunctionExpression] {
+            for i in c.all(kind) {
+                for p in c.list(c.n(i).b) {
+                    let id = if c.kind(p) is .RestElement | .AssignmentPattern { c.n(p).a } else { p }
+                    if dangling(c, id, allow) is .Some(name) { dangling_report(c, p, "", name, mut out) }
+                }
+            }
+        }
+    }
+    for i in c.all(.VariableDeclarator) {
+        let id = c.n(i).a
+        if c.kind(id) == .Identifier {
+            if dangling(c, id, allow) is .Some(name) { dangling_report(c, i, "", name, mut out) }
+            continue
+        }
+        if in_array && in_object { continue }
+        for v in c.declared(i) {
+            for d in c.defs(v) {
+                if c.def(d).node != i { continue }
+                let n = c.def(d).name
+                let up = c.up(n)
+                while !(c.kind(up) is .VariableDeclarator | .ArrayPattern | .ObjectPattern) { up = c.up(up) }
+                if !(if c.kind(up) == .ArrayPattern { in_array } else { c.kind(up) == .ObjectPattern && in_object }) {
+                    if dangling(c, n, allow) is .Some(name) { dangling_report(c, i, "", name, mut out) }
+                }
+                break
+            }
+        }
+    }
+    for i in c.all(.MemberExpression) {
+        let x = c.n(i)
+        let .Some(name) = dangling(c, x.b, allow) else { continue }
+        let y = c.n(x.a)
+        if y.kind == .ThisExpression && after_this || y.kind == .Super && after_super || same(name, "__proto__") { continue }
+        if after_constructor && y.kind == .MemberExpression && c.kind(y.a) == .ThisExpression && c.kind(y.b) is .Identifier | .PrivateIdentifier
+            && same(c.name(y.b), "constructor") { continue }
+        dangling_report(c, i, "", name, mut out)
+    }
+    let methods = o.flag("enforceInMethodNames", false)
+    let fields = o.flag("enforceInClassFields", false)
+    for kind in [K.MethodDefinition, K.Property, K.PropertyDefinition] {
+        if !(if kind == .PropertyDefinition { fields } else { methods }) { continue }
+        for i in c.all(kind) {
+            let x = c.n(i)
+            if x.flags & ABSTRACT != 0 || kind == .Property && x.flags & METHOD == 0 { continue }
+            if dangling(c, x.a, allow) is .Some(name) { dangling_report(c, i, if c.kind(x.a) == .PrivateIdentifier { "#" } else { "" }, name, mut out) }
+        }
+    }
+}
+
+// consistent-this
+
+pub fn consistent_this(c: Cx, o: Opts, mut out: Out) {
+    let aliases = strings(o.v)
+    if aliases.len() == 0 { aliases = ["that"] }
+    for kind in [K.VariableDeclarator, K.AssignmentExpression] {
+        for i in c.all(kind) {
+            let x = c.n(i)
+            if x.b == 0 || c.kind(x.a) != .Identifier { continue }
+            let is_this = c.kind(x.b) == .ThisExpression
+            if naming_has(c, x.a, aliases) {
+                if !is_this || kind == .AssignmentExpression && x.op != .Eq { this_not_assigned(c, i, c.name(x.a), mut out) }
+            } else if is_this {
+                out.node(x, "Unexpected alias '${show(c.name(x.a))}' for 'this'.")
+            }
+        }
+    }
+    for name in aliases {
+        let sym = c.sym(name)
+        if sym == 0 { continue }
+        for v in 0..c.s.vars.len().to_u32() {
+            let x = c.var(v)
+            if x.sym != sym || x.defs == 0 { continue }
+            let s = c.s.scopes[x.scope.to_u64()]
+            if !(s.kind is .Global | .Module || s.kind == .Function && c.kind(s.node) is .FunctionDeclaration | .FunctionExpression) { continue }
+            let ok = false
+            for d in c.defs(v) {
+                let n = c.n(c.def(d).node)
+                if n.kind == .VariableDeclarator && n.b != 0 { ok = true }
+            }
+            for r in c.refs(v) {
+                let f = c.ref_at(r)
+                if f.scope == x.scope && f.flags & WRITE != 0 && f.value != 0 && c.kind(f.value) == .ThisExpression && c.n(c.up(f.value)).op == .Eq { ok = true }
+            }
+            if !ok { for d in c.defs(v) { this_not_assigned(c, c.def(d).node, name, mut out) } }
+        }
+    }
+}
+
+priv fn this_not_assigned(c: Cx, n: u32, name: [u8], mut out: Out) { out.node(c.n(n), "Designated alias '${show(name)}' is not assigned to 'this'.") }
+
+// new-cap
+
+/// Whether a name starts with an upper-case (1) or lower-case (2) letter, or with no letter that has a case (0).
+priv fn cap_of(name: [u8]) -> u32 {
+    let b = name[0]
+    if b >= 'A' && b <= 'Z' { return 1 }
+    if b >= 'a' && b <= 'z' { return 2 }
+    if b < 0x80 { return 0 }
+    let first = show(name[..scalar_at(name, 0).1])
+    let low = std.text.lower(first)
+    if low == std.text.upper(first) { 0 } else if first == low { 2 } else { 1 }
+}
+
+/// Whether a callee is the builtin itself, as `Date` or `window.Date`.
+priv fn cap_is_builtin(c: Cx, callee: u32, name: [u8]) -> bool {
+    let e = c.skip_chain(callee)
+    if c.kind(e) == .MemberExpression {
+        let from = c.n(e).a
+        return c.name_is(e, name) && c.kind(from) == .Identifier && naming_has(c, from, ["global", "globalThis", "self", "window"]) && c.is_global(from)
+    }
+    c.is_id(e, name) && c.is_global(e)
+}
+
+priv struct NewCap {
+    names: Vec<str>
+    pattern: Option<JsRegex>
+    properties: bool
+}
+
+priv fn NewCap.allows(r: NewCap, c: Cx, callee: u32, name: [u8]) -> bool {
+    let text = c.text(callee)
+    if one_of(name, r.names) || one_of(text, r.names) { return true }
+    if r.pattern is .Some(re) { if re.test(text) { return true } }
+    let e = c.skip_chain(callee)
+    c.kind(e) == .MemberExpression && (!r.properties || same(name, "UTC") && cap_is_builtin(c, c.n(e).a, "Date"))
+}
+
+pub fn new_cap(c: Cx, o: Opts, mut out: Out) {
+    for kind in [K.NewExpression, K.CallExpression] {
+        let is_new = kind == .NewExpression
+        if !o.flag(if is_new { "newIsCap" } else { "capIsNew" }, true) { continue }
+        let r = NewCap { names: o.names(if is_new { "newIsCapExceptions" } else { "capIsNewExceptions" }), pattern: .None, properties: o.flag("properties", true) }
+        let pattern = o.text(if is_new { "newIsCapExceptionPattern" } else { "capIsNewExceptionPattern" }, "")
+        if pattern != "" { r.pattern = option_regex(pattern, "u", mut out) }
+        for i in c.all(kind) {
+            let callee = c.n(i).a
+            if c.kind(callee) == .Identifier && c.n(callee).flags & ESCAPED == 0 {
+                let b = c.t.name_raw(callee)[0]
+                if b < 0x80 && (b >= 'A' && b <= 'Z') == is_new { continue }
+            }
+            let name: Vec<u8> = if c.kind(callee) == .Identifier { c.name(callee) } else { c.static_name(callee) ?? [] }
+            if name.len() == 0 || cap_of(name) != (if is_new { 2 } else { 1 }) || r.allows(c, callee, name) { continue }
+            if !is_new && one_of(name, ["Array", "Boolean", "Date", "Error", "Function", "Number", "Object", "RegExp", "String", "Symbol", "BigInt"])
+                && cap_is_builtin(c, callee, name) { continue }
+            let at = c.skip_chain(callee)
+            if c.kind(at) == .MemberExpression { at = c.n(at).b }
+            out.node(c.n(at), if is_new { "A constructor name should not start with a lowercase letter." }
+                else { "A function with a name starting with an uppercase letter should only be used as a constructor." })
+        }
+    }
+}
+
+// func-names
+
+/// Whether a function gets a name from where it sits.
+priv fn func_name_inferred(c: Cx, n: u32) -> bool {
+    let up = c.up(n)
+    let p = c.n(up)
+    match p.kind {
+        .MethodDefinition => true,
+        .VariableDeclarator => p.b == n && c.kind(p.a) == .Identifier,
+        .Property => p.b == n && (p.flags & COMPUTED != 0 || !c.name_is(up, "__proto__")),
+        .PropertyDefinition => p.b == n && p.flags & ABSTRACT == 0,
+        .AssignmentExpression => p.b == n && p.op is .Eq | .AndAndEq | .OrOrEq | .QQEq && c.kind(p.a) == .Identifier && !c.in_parens(p.a),
+        .AssignmentPattern => p.b == n && c.kind(p.a) == .Identifier && !c.in_parens(p.a),
+        _ => false,
+    }
+}
+
+pub fn func_names(c: Cx, o: Opts, mut out: Out) {
+    let normal = o.mode(0, "always")
+    let generators = o.text("generators", normal)
+    for kind in [K.FunctionExpression, K.FunctionDeclaration] {
+        for i in c.all(kind) {
+            let x = c.n(i)
+            let p = c.n(x.parent)
+            if kind == .FunctionDeclaration && p.kind != .ExportDefaultDeclaration { continue }
+            let named = x.a != 0
+            let mode: [u8] = if x.flags & GENERATOR != 0 { generators } else { normal }
+            let method = p.kind == .MethodDefinition || p.kind == .Property && p.flags & (METHOD | GET | SET) != 0
+            let bad = if mode.eq("never") { named && kind != .FunctionDeclaration }
+                else if mode.eq("as-needed") { !named && !method && !func_name_inferred(c, i) }
+                else { !named && !method }
+            if !bad { continue }
+            if named {
+                let own = c.declared(i)
+                if own.len() > 0 && c.def(c.defs(own[0])[0]).kind == .FunctionName && c.var(own[0]).refs > 0 { continue }
+            }
+            let (start, end) = c.func_head(i)
+            out.span(start, end, "Unexpected ${if named { "named" } else { "unnamed" }} ${c.func_label(i)}.")
+        }
+    }
+}
+
+// func-name-matching
+
+const FUNC_RESERVED: [str; 38] = ["null", "true", "false", "if", "in", "do", "var", "for", "new", "try", "this", "else", "case", "void", "with", "enum",
+    "while", "break", "catch", "throw", "const", "class", "super", "return", "typeof", "delete", "switch", "export", "import", "default", "finally",
+    "extends", "function", "continue", "debugger", "instanceof", "yield", ""]
+
+/// Whether a string could name a function.
+priv fn func_could_name(c: Cx, name: [u8]) -> bool {
+    if one_of(name, FUNC_RESERVED) && !(c.ecma < 2015 && same(name, "yield")) || is_digit(peek(name, 0)) { return false }
+    let ascii = true
+    for b in name {
+        if !is_id_part(b) { return false }
+        if b >= 0x80 { ascii = false }
+    }
+    if ascii { return true }
+    let old = c.ecma < 2015
+    let pattern = if old { r"^[\p{L}\p{Nl}$_][\p{L}\p{Nl}\p{Mn}\p{Mc}\p{Nd}\p{Pc}$\u200c\u200d]*$" } else { r"^[\p{ID_Start}$_][\p{ID_Continue}$\u200c\u200d]*$" }
+    // ES5 knows only the characters up to U+FFFF.
+    if old { for b in name { if b >= 0xF0 { return false } } }
+    let ok = try { js_regex(pattern, "u")? } catch { BadRegex { .. } => return false }
+    ok.test(name)
+}
+
+/// The name a property's key gives, when a function could have it.
+priv fn func_key_name(c: Cx, n: u32) -> Option<Vec<u8>> {
+    let x = c.n(n)
+    if c.kind(x.a) == .Identifier && x.flags & COMPUTED == 0 { return .Some(c.name(x.a)) }
+    func_string_name(c, x.a)
+}
+
+priv fn func_string_name(c: Cx, n: u32) -> Option<Vec<u8>> {
+    if n == 0 || c.kind(n) != .StringLit { return .None }
+    let s = c.str_value(n)
+    if func_could_name(c, s) { .Some(move s) } else { .None }
+}
+
+pub fn func_name_matching(c: Cx, o: Opts, mut out: Out) {
+    let never = o.mode(0, "always") == "never"
+    let descriptors = o.flag("considerPropertyDescriptor", false)
+    let exports = o.flag("includeCommonJSModuleExports", false)
+    for f in c.all(.FunctionExpression) {
+        if c.n(f).a == 0 { continue }
+        let up = c.up(f)
+        let p = c.n(up)
+        let is_property = false
+        let name: Option<Vec<u8>> = .None
+        if p.kind == .VariableDeclarator {
+            name = naming_id(c, p.a)
+        } else if p.kind == .AssignmentExpression && p.b == f {
+            let left = c.n(p.a)
+            if left.kind == .Identifier {
+                name = .Some(c.name(p.a))
+            } else if left.kind == .MemberExpression {
+                if left.flags & COMPUTED != 0 && !is_literal(c.kind(left.b)) { continue }
+                if !exports && c.is_id(left.a, "module") && (c.is_id(left.b, "exports") || c.kind(left.b) == .StringLit && same(c.str_value(left.b), "exports")) { continue }
+                is_property = true
+                name = c.static_name(p.a)
+            }
+            if name is .Some(s) { if !func_could_name(c, s) { continue } }
+        } else if p.kind is .Property | .PropertyDefinition && p.b == f && p.flags & ABSTRACT == 0 {
+            is_property = true
+            name = func_key_name(c, up)
+            let object = p.parent
+            if descriptors && c.kind(object) == .ObjectExpression {
+                let value = if name is .Some(s) { same(s, "value") } else { false }
+                if value && c.is_descriptor(object) {
+                    let call = c.up(object)
+                    name = if c.kind(call) == .CallExpression { func_string_name(c, c.item(c.n(call).b, 1)) } else { func_key_name(c, call) }
+                }
+            }
+        }
+        let .Some(want) = name else { continue }
+        let own = c.name(c.n(f).a)
+        if want.eq(own) != never { continue }
+        out.node(p, "Function name `${show(own)}` should ${if never { "not " } else { "" }}match ${if is_property { "property" } else { "variable" }} name `${show(want)}`.")
+    }
+}
+
+// func-style
+
+/// The overloads declared around each function: the list's node and the name, and whether they're exported.
+priv struct FuncOverloads { plain: Map<u64, bool>, exported: Map<u64, bool> }
+
+priv fn func_overload_key(c: Cx, n: u32) -> u64 {
+    let up = c.up(n)
+    if c.kind(up) is .ExportNamedDeclaration | .SwitchCase { up = c.up(up) }
+    up.to_u64() << 32 | c.sym(c.name(c.n(n).a)).to_u64()
+}
+
+priv fn FuncOverloads.has(r: FuncOverloads, c: Cx, n: u32) -> bool {
+    if r.plain.len() == 0 && r.exported.len() == 0 || c.n(n).a == 0 { return false }
+    let key = func_overload_key(c, n)
+    if c.kind(c.up(n)) == .ExportNamedDeclaration { r.exported.contains(key) } else { r.plain.contains(key) }
+}
+
+pub fn func_style(c: Cx, o: Opts, mut out: Out) {
+    let declare = o.mode(0, "expression") == "declaration"
+    let typed_ok = o.flag("allowTypeAnnotation", false)
+    let exported = ""
+    if o.get("overrides") is .Some(x) { if x.get_view("namedExports") is .Some(s) { exported = s.as_str() ?? "" } }
+    if !declare || exported == "expression" {
+        let r = FuncOverloads { plain: Map.new(), exported: Map.new() }
+        for n in c.all(.TSDeclareFunction) {
+            if c.n(n).a == 0 { continue }
+            if c.kind(c.up(n)) == .ExportNamedDeclaration { r.exported.insert(func_overload_key(c, n), true) } else { r.plain.insert(func_overload_key(c, n), true) }
+        }
+        for i in c.all(.FunctionDeclaration) {
+            let up = c.kind(c.up(i))
+            let named_export = up == .ExportNamedDeclaration
+            let bad = if named_export && exported != "" { exported == "expression" } else { !declare && up != .ExportDefaultDeclaration }
+            if bad && !r.has(c, i) { out.node(c.n(i), "Expected a function expression.") }
+        }
+    }
+    if !declare && exported != "declaration" { return }
+    let with_this: Map<u32, bool> = Map.new()
+    let arrows = !o.flag("allowArrowFunctions", false)
+    if arrows && c.all(.ArrowFunctionExpression).len() > 0 {
+        for kind in [K.ThisExpression, K.Super] { for n in c.all(kind) { with_this.insert(c.fn_around(n), true) } }
+    }
+    for kind in [K.FunctionExpression, K.ArrowFunctionExpression] {
+        if kind == .ArrowFunctionExpression && !arrows { break }
+        for i in c.all(kind) {
+            let up = c.up(i)
+            if c.kind(up) != .VariableDeclarator || with_this.contains(i) && kind == .ArrowFunctionExpression { continue }
+            let id = c.n(c.n(up).a)
+            let type_at = if id.kind == .Identifier { id.a } else { id.b }
+            if typed_ok && type_at != 0 { continue }
+            let named_export = c.kind(c.up(c.up(up))) == .ExportNamedDeclaration
+            if if named_export && exported != "" { exported == "declaration" } else { declare } { out.node(c.n(up), "Expected a function declaration.") }
+        }
+    }
+}

@@ -1,0 +1,773 @@
+/// ESLint's rules about comments: where they stand and how they're written.
+namespace bloodlint
+
+/// The length of the space character at `i`, Unicode ones included, or 0.
+priv fn note_space(b: [u8], i: u64) -> u64 {
+    if i >= b.len() { return 0 }
+    if b[i] < 0x80 { return if is_blank(b[i]) { 1 } else { 0 } }
+    wide_space(b, i).0
+}
+
+/// The first position from `i` on that isn't space.
+priv fn note_skip(b: [u8], i: u64) -> u64 {
+    let at = i
+    loop {
+        let len = note_space(b, at)
+        if len == 0 { break at }
+        at += len
+    }
+}
+
+/// Where a text's trailing space starts.
+priv fn note_end(b: [u8]) -> u64 {
+    let to = b.len()
+    loop {
+        if to > 0 && is_blank(b[to - 1]) {
+            to -= 1
+        } else if to >= 2 && note_space(b, to - 2) == 2 {
+            to -= 2
+        } else if to >= 3 && note_space(b, to - 3) == 3 {
+            to -= 3
+        } else {
+            break to
+        }
+    }
+}
+
+/// `text.trim()`
+priv fn note_trim(b: [u8]) -> [u8] {
+    let from = note_skip(b, 0)
+    if from >= b.len() { [] } else { b[from..note_end(b)] }
+}
+
+priv fn note_blank(b: [u8]) -> bool { note_skip(b, 0) >= b.len() }
+
+/// Whether a comment talks to a linter: `COMMENTS_IGNORE_PATTERN`.
+priv fn note_ignored(text: [u8]) -> bool {
+    let t = text[note_skip(text, 0)..]
+    if t.starts_with("eslint") || t.starts_with("jscs") { return true }
+    for w in ["jshint", "jslint", "istanbul", "global", "globals", "exported"] {
+        if t.starts_with(w) && note_space(t, w.len()) > 0 { return true }
+    }
+    false
+}
+
+/// `isDirectiveComment`
+priv fn note_directive(c: Cx, i: u32) -> bool {
+    let t = note_trim(c.comment_text(i))
+    if !c.comment(i).block { return t.starts_with("eslint-") }
+    for w in ["eslint-", "eslint ", "global ", "globals ", "exported "] { if t.starts_with(w) { return true } }
+    false
+}
+
+/// What stands before and after a comment: a token or another comment. `NO` marks the ends of the file.
+priv struct NoteAround {
+    /// Where the neighbour before ends and the one after starts.
+    before: u32 = 0xFFFFFFFF
+    after: u32 = 0xFFFFFFFF
+    before_is_note: bool = false
+    after_is_note: bool = false
+    /// The same for the nearest tokens, past any comments.
+    token_before: u32 = 0xFFFFFFFF
+    token_after: u32 = 0xFFFFFFFF
+}
+
+priv fn note_around(c: Cx, i: u32) -> NoteAround {
+    let x = c.comment(i)
+    let r = NoteAround {}
+    let next = c.tok_from(x.end)
+    if c.tok(next).kind != .Eof {
+        r.token_after = c.tok(next).start
+        r.after = r.token_after
+    }
+    if next > 0 {
+        r.token_before = c.tok(next - 1).end
+        r.before = r.token_before
+    }
+    if i > 0 && (r.before == NO || c.comment(i - 1).end > r.before) {
+        r.before = c.comment(i - 1).end
+        r.before_is_note = true
+    }
+    if i.to_u64() + 1 < c.t.comments.len() && c.comment(i + 1).start < (if r.after == NO { x.end + 0x7FFFFFFF } else { r.after }) {
+        r.after = c.comment(i + 1).start
+        r.after_is_note = true
+    }
+    r
+}
+
+priv fn note_same_line(c: Cx, a: u32, b: u32) -> bool { a != NO && b != NO && c.same_line(a, b) }
+
+/// The first real comment: a `#!` line is one too in our list.
+priv fn note_first(c: Cx) -> u32 { if c.t.src.view_of().starts_with("#!") && c.t.comments.len() > 0 { 1 } else { 0 } }
+
+priv fn note_count(c: Cx) -> u32 { c.t.comments.len().to_u32() }
+
+// Placement
+
+pub fn no_inline_comments(c: Cx, o: Opts, mut out: Out) {
+    let re = note_pattern(o.text("ignorePattern", ""), "u", mut out)
+    let jsx = c.all(.JSXEmptyExpression).len() > 0
+    for i in note_first(c)..note_count(c) {
+        let x = c.comment(i)
+        let a = note_around(c, i)
+        let (left, right) = (note_same_line(c, a.before, x.start), note_same_line(c, x.end, a.after))
+        if !left && !right || note_directive(c, i) { continue }
+        if re is .Some(r) { if r.test(c.comment_text(i)) { continue } }
+        if jsx && c.kind(c.node_at(x.start)) == .JSXEmptyExpression {
+            let from = c.lines[c.line_of(x.start).to_u64()]
+            let to = line_end(c.t.src, x.end.to_u64()).to_u32()
+            if (!left || note_trim(c.src(from, x.start)).eq("{")) && (!right || note_trim(c.src(x.end, to)).eq("}")) { continue }
+        }
+        out.span(x.start, x.end, "Unexpected comment inline with code.")
+    }
+}
+
+/// An `ignorePattern` option, when there is one.
+priv fn note_pattern(source: str, flags: str, mut out: Out) -> Option<JsRegex> { if source == "" { .None } else { option_regex(source, flags, mut out) } }
+
+/// `/^\s*falls?\s?through/`
+priv fn note_falls_through(text: [u8]) -> bool {
+    let i = note_skip(text, 0)
+    if !text[i..].starts_with("fall") { return false }
+    i += 4
+    if peek(text, i) == 's' { i += 1 }
+    i += note_space(text, i)
+    text[i..].starts_with("through")
+}
+
+pub fn line_comment_position(c: Cx, o: Opts, mut out: Out) {
+    let place = o.mode(0, o.text("position", "above"))
+    let above = place != "beside"
+    let defaults = o.flag("applyDefaultIgnorePatterns", o.flag("applyDefaultPatterns", true))
+    let re = note_pattern(o.text("ignorePattern", ""), "u", mut out)
+    for i in note_first(c)..note_count(c) {
+        let x = c.comment(i)
+        if x.block || note_same_line(c, note_around(c, i).before, x.start) != above { continue }
+        let text = c.comment_text(i)
+        if defaults && (note_ignored(text) || note_falls_through(text)) { continue }
+        if re is .Some(r) { if r.test(text) { continue } }
+        out.span(x.start, x.end, if above { "Expected comment to be above code." } else { "Expected comment to be beside code." })
+    }
+}
+
+// lines-around-comment
+
+priv struct NoteLines {
+    ignore: Option<JsRegex>
+    defaults: bool
+    block_start: bool
+    block_end: bool
+    class_start: Option<bool>
+    class_end: Option<bool>
+    object_start: bool
+    object_end: bool
+    array_start: bool
+    array_end: bool
+    /// Lines where a comment starts or ends.
+    taken: Vec<bool>
+}
+
+priv fn note_choice(o: Opts, key: str) -> Option<bool> { if o.get(key) is .Some(x) { x.as_bool() } else { .None } }
+
+/// Whether the node around a comment is of a kind, or has a body of that kind.
+priv fn note_parent_is(c: Cx, n: u32, kinds: [K]) -> bool {
+    let k = c.kind(n)
+    for x in kinds { if k == x { return true } }
+    for key in ["body", "consequent"] {
+        if c.es_field(n, key) is .Node(m) { for x in kinds { if c.kind(m) == x { return true } } }
+    }
+    false
+}
+
+/// Whether a comment sits one line below the start, or above the end, of a node of one of the kinds.
+priv fn note_at_edge(c: Cx, x: Comment, n: u32, kinds: [K], at_end: bool) -> bool {
+    if n == 0 || !note_parent_is(c, n, kinds) { return false }
+    let p = c.n(n)
+    if at_end { return c.line_of(p.end) == c.line_of(x.end) + 1 }
+    let from = if p.kind == .StaticBlock { c.tok(c.first(n) + 1).start } else if p.kind == .SwitchStatement { c.tok(c.find(c.after(p.a), .LBrace)).start } else { p.start }
+    c.line_of(x.start) == c.line_of(from) + 1
+}
+
+priv fn NoteLines.allows(r: NoteLines, c: Cx, x: Comment, at_end: bool) -> bool {
+    let block = if at_end { r.block_end } else { r.block_start }
+    let class = if at_end { r.class_end } else { r.class_start }
+    let object = if at_end { r.object_end } else { r.object_start }
+    let array = if at_end { r.array_end } else { r.array_start }
+    if !block && !(class ?? false) && !object && !array { return false }
+    let n = c.node_at(x.start)
+    if c.kind(n) == .StaticBlock && x.start < c.tok(c.first(n) + 1).start { return false }
+    let in_class = note_at_edge(c, x, n, [K.ClassBody], at_end)
+    if in_class && ((class ?? false) || block && !(class is .Some(false))) { return true }
+    // A `false` for classes also takes back what the option for blocks allows there.
+    block && !in_class && note_at_edge(c, x, n, [K.BlockStatement, K.StaticBlock, K.SwitchCase, K.SwitchStatement], at_end)
+        || object && note_at_edge(c, x, n, [K.ObjectExpression, K.ObjectPattern], at_end)
+        || array && note_at_edge(c, x, n, [K.ArrayExpression, K.ArrayPattern], at_end)
+}
+
+/// Whether a line has a comment's edge on it, or nothing at all.
+priv fn NoteLines.is_free(r: NoteLines, c: Cx, line: u32) -> bool {
+    let i = line.to_u64()
+    if r.taken[i] { return true }
+    let from = c.lines[i].to_u64()
+    note_blank(c.t.src.view_of()[from..line_end(c.t.src, from)])
+}
+
+priv fn NoteLines.look(r: NoteLines, c: Cx, x: Comment, text: [u8], a: NoteAround, before: bool, after: bool, mut out: Out) {
+    if r.defaults && note_ignored(text) { return }
+    if r.ignore is .Some(re) { if re.test(text) { return } }
+    if note_same_line(c, a.token_before, x.start) || note_same_line(c, x.end, a.token_after) { return }
+    let (first, last) = (c.line_of(x.start), c.line_of(x.end))
+    if before && first > 0 && !r.is_free(c, first - 1) && !(a.before_is_note && note_same_line(c, a.before, x.start)) && !r.allows(c, x, false) {
+        out.span(x.start, x.end, "Expected line before comment.")
+        let at = c.lines[first.to_u64()]
+        out.fix(at, at, "\n")
+    }
+    if after && last.to_u64() + 1 < c.lines.len() && !r.is_free(c, last + 1) && !(a.after_is_note && note_same_line(c, x.end, a.after)) && !r.allows(c, x, true) {
+        out.span(x.start, x.end, "Expected line after comment.")
+        out.fix(x.end, x.end, "\n")
+    }
+}
+
+pub fn lines_around_comment(c: Cx, o: Opts, mut out: Out) {
+    let (before_block, after_block) = (o.flag("beforeBlockComment", true), o.flag("afterBlockComment", false))
+    let (before_line, after_line) = (o.flag("beforeLineComment", false), o.flag("afterLineComment", false))
+    if c.t.comments.len() == 0 { return }
+    let r = NoteLines {
+        ignore: note_pattern(o.text("ignorePattern", ""), "u", mut out), defaults: o.flag("applyDefaultIgnorePatterns", true),
+        block_start: o.flag("allowBlockStart", false), block_end: o.flag("allowBlockEnd", false),
+        class_start: note_choice(o, "allowClassStart"), class_end: note_choice(o, "allowClassEnd"),
+        object_start: o.flag("allowObjectStart", false), object_end: o.flag("allowObjectEnd", false),
+        array_start: o.flag("allowArrayStart", false), array_end: o.flag("allowArrayEnd", false),
+        taken: Vec.filled<bool>(c.lines.len(), false),
+    }
+    for x in c.t.comments {
+        r.taken[c.line_of(x.start).to_u64()] = true
+        r.taken[c.line_of(x.end).to_u64()] = true
+    }
+    if note_first(c) == 1 && o.flag("afterHashbangComment", false) {
+        r.look(c, c.comment(0), c.comment_text(0), note_around(c, 0), false, true, mut out)
+    }
+    for i in note_first(c)..note_count(c) {
+        let x = c.comment(i)
+        let (before, after) = if x.block { (before_block, after_block) } else { (before_line, after_line) }
+        if before || after { r.look(c, x, c.comment_text(i), note_around(c, i), before, after, mut out) }
+    }
+}
+
+// capitalized-comments
+
+priv struct NoteCase { ignore: Option<JsRegex>, inline_ok: bool, next_ok: bool }
+
+priv fn note_case_options(o: Opts, key: str, mut out: Out) -> NoteCase {
+    let r = NoteCase { ignore: .None, inline_ok: false, next_ok: false }
+    let .Some(all) = o.v.at_view(1) else { return r }
+    let x = all.get_view(key) ?? all
+    let pattern = if x.get_view("ignorePattern") is .Some(p) { p.as_str() ?? "" } else { "" }
+    if pattern != "" { r.ignore = option_regex("^\\s*(?:$pattern)", "u", mut out) }
+    r.inline_ok = if x.get_view("ignoreInlineComments") is .Some(b) { b.as_bool() ?? false } else { false }
+    r.next_ok = if x.get_view("ignoreConsecutiveComments") is .Some(b) { b.as_bool() ?? false } else { false }
+    r
+}
+
+/// `/^\s*[^:/?#\s]+:\/\/[^?#]/`
+priv fn note_is_url(t: [u8]) -> bool {
+    let i = note_skip(t, 0)
+    let from = i
+    while i < t.len() && !has_byte(":/?#", t[i]) && note_space(t, i) == 0 { i += 1 }
+    i > from && t[i..].starts_with("://") && i + 3 < t.len() && !has_byte("?#", t[i + 3])
+}
+
+pub fn capitalized_comments(c: Cx, o: Opts, mut out: Out) {
+    if c.t.comments.len() == 0 { return }
+    let never = o.mode(0, "always") == "never"
+    let (line, block) = (note_case_options(o, "line", mut out), note_case_options(o, "block", mut out))
+    let letters: Option<JsRegex> = .None
+    for i in note_first(c)..note_count(c) {
+        let x = c.comment(i)
+        let text = c.comment_text(i)
+        let at: u64 = 0
+        loop {
+            at = note_skip(text, at)
+            if peek(text, at) != '*' { break }
+            at += 1
+        }
+        if at >= text.len() { continue }
+        let len = if text[at] < 0x80 { 1 } else { scalar_at(text, at).1 }
+        let first = show(text[at..at + len])
+        let other = if never { std.text.lower(first) } else { std.text.upper(first) }
+        if other == first { continue }
+        if len > 1 {
+            // Some signs that aren't letters have a case too.
+            if letters is .None { letters = try { .Some(js_regex(r"^\p{L}", "u")?) } catch { BadRegex { .. } => return } }
+            if letters is .Some(re) { if !re.test(first) { continue } }
+        }
+        if note_ignored(text) { continue }
+        let bare: Vec<u8> = []
+        for b in text { if b != '*' { bare.push(b) } }
+        if note_is_url(bare) { continue }
+        let r = if x.block { block } else { line }
+        if r.ignore is .Some(re) { if re.test(bare) { continue } }
+        if r.inline_ok || r.next_ok {
+            let a = note_around(c, i)
+            if r.next_ok && a.before_is_note && i > note_first(c) || r.inline_ok && note_same_line(c, a.before, x.start) && note_same_line(c, x.end, a.after) { continue }
+        }
+        out.span(x.start, x.end, if never { "Comments should not begin with an uppercase character." } else { "Comments should not begin with a lowercase character." })
+        let from = (if x.block { x.start + 2 } else { x.end - text.len().to_u32() }) + at.to_u32()
+        out.fix(from, from + len.to_u32(), other)
+    }
+}
+
+// no-warning-comments
+
+priv struct NoteTerm {
+    text: str
+    /// Lower-case bytes, when the term is ASCII; otherwise a regular expression does the work.
+    low: Vec<u8>
+    re: Option<JsRegex> = .None
+}
+
+/// Whether a term is at `at`, ending where a word may end.
+priv fn NoteTerm.is_at(t: NoteTerm, text: [u8], at: u64) -> bool {
+    let len = t.low.len()
+    if at + len > text.len() { return false }
+    for j in 0..len {
+        let b = text[at + j]
+        if (if b >= 'A' && b <= 'Z' { b + 32 } else { b }) != t.low[j] { return false }
+    }
+    len == 0 || !is_word_byte(t.low[len - 1]) || at + len >= text.len() || !is_word_byte(text[at + len])
+}
+
+/// `s` with every character a regular expression gives a meaning escaped.
+priv fn note_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    let bytes: [u8] = s
+    for b in bytes {
+        if b == '-' {
+            out.push_str(r"\x2d")
+            continue
+        }
+        if has_byte(r"|\{}()[]^$+*?.", b) { out.push_byte('\\') }
+        out.push_byte(b)
+    }
+    show(out.view_of())
+}
+
+pub fn no_warning_comments(c: Cx, o: Opts, mut out: Out) {
+    if c.t.comments.len() == 0 { return }
+    let names: Vec<str> = if o.has("terms") { o.names("terms") } else { ["todo", "fixme", "xxx"] }
+    let decoration = o.names("decoration")
+    let anywhere = o.text("location", "start") == "anywhere"
+    let terms: Vec<NoteTerm> = []
+    for s in names {
+        let bytes: [u8] = s
+        let ascii = true
+        for b in bytes { if b >= 0x80 { ascii = false } }
+        let t = NoteTerm { text: s.clone(), low: es_lower(bytes) }
+        if !ascii {
+            let more = ""
+            for d in decoration { more.push(note_escape(d)) }
+            let pattern = if !anywhere { "^[\\s$more]*" } else if is_word_byte(bytes[0]) { r"\b" } else { "" }
+            pattern.push(note_escape(s))
+            if is_word_byte(bytes[bytes.len() - 1]) { pattern.push(r"\b") }
+            t.re = option_regex(pattern, "iu", mut out)
+        }
+        terms.push(move t)
+    }
+    for i in note_first(c)..note_count(c) {
+        let text = c.comment_text(i)
+        // Where the text itself starts, past space and decoration.
+        let start: u64 = 0
+        while start < text.len() && !anywhere {
+            let step = note_space(text, start)
+            for d in decoration { if step == 0 && text[start..].starts_with(d) { step = d.len() } }
+            if step == 0 { break }
+            start += step
+        }
+        for t in terms {
+            if !note_has_term(t, text, start, anywhere) { continue }
+            if note_directive(c, i) && note_names_itself(text) { break }
+            out.span(c.comment(i).start, c.comment(i).end, "Unexpected '${t.text}' comment: '${note_shortened(text)}'.")
+        }
+    }
+}
+
+priv fn note_has_term(t: NoteTerm, text: [u8], start: u64, anywhere: bool) -> bool {
+    if t.re is .Some(re) { return re.test(text) }
+    if t.low.len() == 0 { return true }
+    if !anywhere {
+        // A term may itself start with decoration.
+        for at in 0..=start { if t.is_at(text, at) { return true } }
+        return false
+    }
+    let word = is_word_byte(t.low[0])
+    for at in 0..text.len() {
+        if text[at] | 32 != t.low[0] | 32 { continue }
+        if !(word && at > 0 && is_word_byte(text[at - 1])) && t.is_at(text, at) { return true }
+    }
+    false
+}
+
+/// `/\bno-warning-comments\b/`
+priv fn note_names_itself(text: [u8]) -> bool {
+    let name: [u8] = "no-warning-comments"
+    for at in 0..text.len() {
+        if text[at] == 'n' && text[at..].starts_with(name) && !(at > 0 && is_word_byte(text[at - 1])) && !is_word_byte(peek(text, at + name.len())) { return true }
+    }
+    false
+}
+
+/// A comment's words up to 40 characters.
+priv fn note_shortened(text: [u8]) -> str {
+    let t = note_trim(text)
+    let out = std.bytes.Bytes.with_capacity(48)
+    let units: u32 = 0
+    let at: u64 = 0
+    while at < t.len() {
+        let from = at
+        while at < t.len() && note_space(t, at) == 0 { at += 1 }
+        let word = t[from..at]
+        let more = utf16_len(word) + if units > 0 { 1 } else { 0 }
+        if units + more > 40 {
+            out.push_str("...")
+            break
+        }
+        if units > 0 { out.push_byte(' ') }
+        out.push_bytes(word)
+        units += more
+        at = note_skip(t, at)
+    }
+    show(out.view_of())
+}
+
+// spaced-comment
+
+priv struct NoteSpacing { markers: Vec<str>, exceptions: Vec<str> }
+
+/// A list for one type of comment, or else the one for both.
+priv fn note_spacing_list(o: Opts, kind: str, key: str) -> Vec<str> {
+    let .Some(x) = o.v.at_view(1) else { return [] }
+    if x.get_view(kind) is .Some(own) { if own.get_view(key) is .Some(list) { return strings(list) } }
+    if x.get_view(key) is .Some(list) { strings(list) } else { [] }
+}
+
+priv fn note_spacing(o: Opts, kind: str) -> NoteSpacing {
+    let markers = note_spacing_list(o, kind, "markers")
+    if !one_of("*", markers) { markers.push("*") }
+    NoteSpacing { markers: move markers, exceptions: note_spacing_list(o, kind, "exceptions") }
+}
+
+/// Whether space, or a run of one exception up to the end of a line, is at `at`.
+priv fn NoteSpacing.is_spaced(r: NoteSpacing, text: [u8], at: u64) -> bool {
+    if note_space(text, at) > 0 { return true }
+    for e in r.exceptions {
+        if e == "" { if at >= text.len() { return true } else { continue } }
+        let i = at
+        while text[i..].starts_with(e) {
+            i += e.len()
+            if i >= text.len() || text[i] == '\n' || text[i] == '\r' || wide_space(text, i).1 { return true }
+        }
+    }
+    false
+}
+
+pub fn spaced_comment(c: Cx, o: Opts, mut out: Out) {
+    if c.t.comments.len() == 0 { return }
+    let never = o.mode(0, "always") == "never"
+    let (line, block) = (note_spacing(o, "line"), note_spacing(o, "block"))
+    let balanced = false
+    if o.get("block") is .Some(b) { balanced = restricted_flag(b, "balanced") }
+    for i in note_first(c)..note_count(c) {
+        let x = c.comment(i)
+        let text = c.comment_text(i)
+        let r = if x.block { block } else { line }
+        if text.len() == 0 { continue }
+        let open = if x.block { "/*" } else { "//" }
+        if never { note_unspaced(c, x, text, open, r, balanced, mut out) } else { note_spaced(c, x, text, open, r, balanced, mut out) }
+    }
+}
+
+priv fn note_spaced(c: Cx, x: Comment, text: [u8], open: str, r: NoteSpacing, balanced: bool, mut out: Out) {
+    let good = r.is_spaced(text, 0)
+    let marker = ""
+    for m in r.markers {
+        if !text.starts_with(m) { continue }
+        if text.len() == m.len() { return }
+        if marker == "" { marker = m.clone() }
+        if !good { good = r.is_spaced(text, m.len()) }
+    }
+    if !good {
+        out.span(x.start, x.end, "Expected ${if r.exceptions.len() > 0 { "exception block, " } else { "" }}space or tab after '$open$marker' in comment.")
+        let at = x.start + 2 + marker.len().to_u32()
+        out.fix(at, at, " ")
+    }
+    if !balanced || !x.block { return }
+    let closed = note_end(text) < text.len()
+    for e in r.exceptions { if text.ends_with(e) { closed = true } }
+    if closed { return }
+    out.span(x.start, x.end, "Expected space or tab before '*/' in comment.")
+    out.fix(x.end - 2, x.end - 2, " ")
+}
+
+priv fn note_unspaced(c: Cx, x: Comment, text: [u8], open: str, r: NoteSpacing, balanced: bool, mut out: Out) {
+    for m in r.markers { if same(text, m) { return } }
+    let marker = ""
+    let end = note_tabs(text, 0)
+    for m in r.markers {
+        if !text.starts_with(m) { continue }
+        let to = note_tabs(text, m.len())
+        if to > m.len() {
+            marker = m.clone()
+            end = to
+            break
+        }
+    }
+    if end > 0 {
+        out.span(x.start, x.end, if marker == "" { "Unexpected space or tab after '$open' in comment." } else { "Unexpected space or tab after marker ($marker) in comment." })
+        out.fix(x.start, x.start + 2 + end.to_u32(), "$open$marker")
+    }
+    if !balanced || !x.block { return }
+    let from = text.len()
+    while from > 0 && (text[from - 1] == ' ' || text[from - 1] == '\t') { from -= 1 }
+    if from == text.len() { return }
+    out.span(x.start, x.end, "Unexpected space or tab before '*/' in comment.")
+    out.fix(x.end - 2 - (text.len() - from).to_u32(), x.end - 2, "")
+}
+
+priv fn note_tabs(text: [u8], at: u64) -> u64 {
+    let i = at
+    while peek(text, i) == ' ' || peek(text, i) == '\t' { i += 1 }
+    i
+}
+
+// multiline-comment-style
+
+/// Where the lines of a text start and end.
+priv fn note_lines(text: [u8]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    loop {
+        let end = line_end(text, at)
+        out.push((at, end))
+        if end >= text.len() { break }
+        at = end + if text[end] == '\r' && peek(text, end + 1) == '\n' { 2 } else if text[end] < 0x80 { 1 } else { 3 }
+    }
+    out
+}
+
+/// The end of `\s*\*` at a line's start, or 0.
+priv fn note_star(line: [u8]) -> u64 {
+    let i = note_skip(line, 0)
+    if peek(line, i) == '*' { i + 1 } else { 0 }
+}
+
+/// A comment, or a run of line comments on lines of their own.
+priv struct NoteGroup { from: u32, to: u32 }
+
+/// Whether every line of a block comment but the first and last starts with a star, and those are empty.
+priv fn note_is_starred(text: [u8], lines: [(u64, u64)]) -> bool {
+    for i in 0..lines.len() {
+        let line = text[lines[i].0..lines[i].1]
+        if !(if i == 0 || i + 1 == lines.len() { note_blank(line) } else { note_star(line) > 0 }) { return false }
+    }
+    true
+}
+
+/// `isJSDocComment`
+priv fn note_is_jsdoc(text: [u8], lines: [(u64, u64)]) -> bool {
+    let last = lines.len() - 1
+    let first = text[lines[0].0..lines[0].1]
+    if peek(first, 0) != '*' || !note_blank(first[1..]) || !note_blank(text[lines[last].0..lines[last].1]) { return false }
+    for i in 1..last {
+        let line = text[lines[i].0..lines[i].1]
+        if !has_byte(line[..note_skip(line, 0)], ' ') { return false }
+    }
+    true
+}
+
+/// The end of `\s*\*?\s*` at a line's start.
+priv fn note_margin(line: [u8]) -> u64 {
+    let i = note_skip(line, 0)
+    if peek(line, i) == '*' { note_skip(line, i + 1) } else { i }
+}
+
+/// What a group says, line by line, without stars and margins.
+priv fn note_content(c: Cx, g: NoteGroup) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let first = c.comment(g.from)
+    if !first.block {
+        let lead = true
+        for i in g.from..=g.to { if !note_blank(c.comment_text(i)) && !c.comment_text(i).starts_with(" ") { lead = false } }
+        for i in g.from..=g.to {
+            let line = c.comment_text(i)
+            out.push(to_vec(if lead && line.starts_with(" ") { line[1..] } else { line }))
+        }
+        return out
+    }
+    let text = c.comment_text(g.from)
+    let lines = note_lines(text)
+    if note_is_starred(text, lines) {
+        let lead = true
+        for i in 1..std.num.max<u64>(lines.len(), 2) - 1 {
+            let line = text[lines[i].0..lines[i].1]
+            let rest = line[note_star(line)..]
+            if !note_blank(rest) && !rest.starts_with(" ") { lead = false }
+        }
+        for i in 1..std.num.max<u64>(lines.len(), 2) - 1 {
+            let line = text[lines[i].0..lines[i].1]
+            let rest = line[note_star(line)..]
+            out.push(to_vec(if lead && rest.starts_with(" ") { rest[1..] } else { rest }))
+        }
+        return out
+    }
+    let margin = note_indent(c, first).len() + 3
+    // The widest gap between a line's own margin and the one it should have.
+    let gap: u64 = 0
+    for i in 1..lines.len() {
+        let line = text[lines[i].0..lines[i].1]
+        if !note_blank(line) { gap = std.num.max<u64>(gap, margin.saturating_sub(note_margin(line))) }
+    }
+    for x in lines {
+        let line = text[x.0..x.1]
+        if note_blank(line) {
+            out.push([])
+            continue
+        }
+        let own = note_margin(line)
+        let keep = if own > margin { std.num.min<u64>(gap + own - margin, own) } else { 0 }
+        out.push(to_vec(line[own - keep..]))
+    }
+    out
+}
+
+/// The source before a comment on its line.
+priv fn note_indent(c: Cx, x: Comment) -> [u8] { c.src(c.lines[c.line_of(x.start).to_u64()], x.start) }
+
+priv fn note_joined(lines: Vec<Vec<u8>>, open: str, each: str, between: str, close: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str(open)
+    for i in 0..lines.len() {
+        if i > 0 { out.push_str(between) }
+        out.push_str(each)
+        out.push_bytes(lines[i])
+    }
+    out.push_str(close)
+    show(out.view_of())
+}
+
+pub fn multiline_comment_style(c: Cx, o: Opts, mut out: Out) {
+    if c.t.comments.len() == 0 { return }
+    let style = o.mode(0, "starred-block")
+    let check_jsdoc = o.flag("checkJSDoc", false)
+    let groups: Vec<NoteGroup> = []
+    for i in note_first(c)..note_count(c) {
+        if note_ignored(c.comment_text(i)) { continue }
+        let x = c.comment(i)
+        let a = note_around(c, i)
+        if note_same_line(c, a.before, x.start) { continue }
+        if groups.len() > 0 && !x.block && a.before_is_note {
+            let g = groups[groups.len() - 1]
+            if g.to + 1 == i && !c.comment(g.to).block && c.line_of(a.before) + 1 == c.line_of(x.start) {
+                groups[groups.len() - 1].to = i
+                continue
+            }
+        }
+        groups.push(NoteGroup { from: i, to: i })
+    }
+    for g in groups {
+        if g.from == g.to && c.same_line(c.comment(g.from).start, c.comment(g.from).end) { continue }
+        if style == "separate-lines" { note_separate(c, g, check_jsdoc, mut out) }
+        else if style == "bare-block" { note_bare(c, g, mut out) }
+        else { note_starred(c, g, mut out) }
+    }
+}
+
+priv fn note_closes(lines: Vec<Vec<u8>>) -> bool {
+    for line in lines { if show(line).contains("*/") { return true } }
+    false
+}
+
+priv fn note_separate(c: Cx, g: NoteGroup, check_jsdoc: bool, mut out: Out) {
+    let x = c.comment(g.from)
+    if !x.block || note_same_line(c, x.end, note_around(c, g.from).after) { return }
+    let text = c.comment_text(g.from)
+    let jsdoc = note_is_jsdoc(text, note_lines(text))
+    if jsdoc && !check_jsdoc { return }
+    let lines = note_content(c, g)
+    if jsdoc { lines = lines.slice(1, lines.len() - 1) }
+    out.span(x.start, x.start + 2, "Expected multiple line comments instead of a block comment.")
+    out.fix(x.start, x.end, note_joined(lines, "", "// ", "\n${show(note_indent(c, x))}", ""))
+}
+
+priv fn note_bare(c: Cx, g: NoteGroup, mut out: Out) {
+    let x = c.comment(g.from)
+    let between = "\n${show(note_indent(c, x))}   "
+    if !x.block {
+        let lines = note_content(c, g)
+        if note_closes(lines) { return }
+        out.span(x.start, c.comment(g.to).end, "Expected a block comment instead of consecutive line comments.")
+        out.fix(x.start, c.comment(g.to).end, note_joined(lines, "/* ", "", between, " */"))
+        return
+    }
+    let text = c.comment_text(g.from)
+    if !note_is_starred(text, note_lines(text)) { return }
+    out.span(x.start, x.start + 2, "Expected a block comment without padding stars.")
+    out.fix(x.start, x.end, note_joined(note_content(c, g), "/* ", "", between, " */"))
+}
+
+priv fn note_starred(c: Cx, g: NoteGroup, mut out: Out) {
+    let x = c.comment(g.from)
+    let content = note_content(c, g)
+    if note_closes(content) { return }
+    let indent = show(note_indent(c, x))
+    if g.to > g.from {
+        out.span(x.start, c.comment(g.to).end, "Expected a block comment instead of consecutive line comments.")
+        for line in content { if line.view_of().starts_with("/") { return } }
+        out.fix(x.start, c.comment(g.to).end, note_joined(content, "/*\n", "$indent * ", "\n", "\n$indent */"))
+        return
+    }
+    let text = c.comment_text(g.from)
+    let lines = note_lines(text)
+    let prefix = "$indent *"
+    let first = text[lines[0].0..lines[0].1]
+    if !note_blank(if peek(first, 0) == '*' { first[1..] } else { first }) {
+        out.span(x.start, x.start + 2, "Expected a linebreak after '/*'.")
+        let at = x.start + if text.starts_with("*") { 3 } else { 2 }
+        out.fix(at, at, "\n$prefix")
+    }
+    let last = lines[lines.len() - 1]
+    if !note_blank(text[last.0..last.1]) {
+        out.span(x.end - 2, x.end, "Expected a linebreak before '*/'.")
+        out.fix(x.end - 2, x.end, "\n$prefix/")
+    }
+    let top = c.line_of(x.start).to_u64()
+    // The gap between the first line with any text and its margin, which lines without a star keep.
+    let model = 0u64
+    while model + 1 < lines.len() && note_blank(text[lines[model].0..lines[model].1]) { model += 1 }
+    let shape = note_line(c, top + model)
+    let lead = note_skip(shape, 0)
+    if peek(shape, lead) == '/' && peek(shape, lead + 1) == '*' { lead += 2 } else if peek(shape, lead) == '*' { lead += 1 }
+    let whole = note_skip(shape, lead)
+    for i in top + 1..top + lines.len() {
+        let line = note_line(c, i)
+        if line.starts_with(prefix) { continue }
+        let from = c.lines[i]
+        let star = note_star(line)
+        out.span(from, from + line.len().to_u32(), if star > 0 { "Expected this line to be aligned with the start of the comment." } else { "Expected a '*' at the start of this line." })
+        if star > 0 {
+            out.fix(from, from + star.to_u32(), prefix)
+            continue
+        }
+        let own = note_skip(line, 0)
+        let gap = to_vec(line[std.num.min<u64>(whole, own)..own])
+        for b in shape[lead..whole] { gap.push(b) }
+        if gap.len() == 0 && peek(line, own) == '/' { gap.push(' ') }
+        out.fix(from, from + own.to_u32(), "$prefix${show(gap)}")
+    }
+}
+
+/// A line of the file, without its line break.
+priv fn note_line(c: Cx, i: u64) -> [u8] {
+    if i >= c.lines.len() { return [] }
+    let from = c.lines[i]
+    c.src(from, line_end(c.t.src, from.to_u64()).to_u32())
+}

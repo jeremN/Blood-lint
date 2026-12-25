@@ -1,0 +1,48 @@
+namespace bloodlint
+
+/// The source of every node a selector matches.
+priv fn found(selector: str, code: str) -> str {
+    try {
+        let q = EsSelector.parse(selector)?
+        let opts = Options { ts: false, jsx: false, module: true, commonjs: false }
+        let t = parse(to_vec(code), opts)?
+        let (t2, s) = bind(move t, opts)
+        let c = Cx.new(move t2, move s, Lang { opts, globals: Map.new() })
+        let out: Vec<str> = []
+        for n in q.find(c) { out.push(c.show(n)) }
+        std.text.join(out, " | ")
+    } catch {
+        BadSelector { at, .. } => "bad at $at",
+        SyntaxError { .. } => "syntax error",
+    }
+}
+
+test "types, fields and attributes" {
+    assert found("Literal", "a(1, 'b')") == "1 | 'b'"
+    assert found("identifier.callee", "a(b)") == "a"
+    assert found("CallExpression[arguments.length>1]", "a(1); b(1, 2)") == "b(1, 2)"
+    assert found("VariableDeclaration[kind='let']", "let a; var b;") == "let a;"
+    assert found("Literal[value=/^x/i]", "f('Xy', 'ax')") == "'Xy'"
+    assert found("Property[shorthand=true]", "({ a, b: 1 })") == "a"
+}
+
+test "combinators" {
+    assert found("CallExpression > Identifier", "a(b.c)") == "a"
+    assert found("CallExpression Identifier", "a(b.c)") == "a | b | c"
+    assert found("Literal ~ Identifier", "[a, 1, b, c]") == "b | c"
+    assert found("Literal + Identifier", "[a, 1, b, c]") == "b"
+}
+
+test "pseudo-classes" {
+    assert found("ArrayExpression > :nth-child(2)", "[a, b, c]") == "b"
+    assert found("ArrayExpression > :last-child", "[a, b, c]") == "c"
+    assert found(":is(Super, ThisExpression)", "f(this)") == "this"
+    assert found("ArrowFunctionExpression:has(> CallExpression)", "a = () => b(); c = () => d") == "() => b()"
+    assert found("Identifier:not([name='a'])", "a(b)") == "b"
+}
+
+test "broken selectors" {
+    assert found("A >", "a") == "bad at 3"
+    assert found("[a=", "a") == "bad at 3"
+    assert found(":nope", "a").starts_with("bad")
+}

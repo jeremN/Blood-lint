@@ -164,7 +164,7 @@ priv fn write_json(files: Vec<Checked>, cwd: str, mut out: std.bytes.Bytes) {
             out.push_str(",\"line\":${m.line},\"column\":${m.col}")
             if m.end_line != 0 { out.push_str(",\"endLine\":${m.end_line},\"endColumn\":${m.end_col}") }
             if m.fix is .Some(x) {
-                out.push_str(",\"fix\":{\"range\":[${x.start},${x.end}],\"text\":")
+                out.push_str(",\"fix\":{\"range\":[${if x.start == NO { -1 } else { x.start.to_i64() }},${x.end}],\"text\":")
                 push_json(mut out, x.text)
                 out.push_str("}")
             }

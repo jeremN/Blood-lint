@@ -1,0 +1,226 @@
+/// `key-spacing`: the space around the colon of a property, and the alignment of properties on neighbouring lines.
+namespace bloodlint
+
+/// How many spaces one side of a colon takes; `NO` when an alignment object leaves it out, which ESLint then doesn't check.
+@derive(Copy)
+priv struct KeySpace { before: u32, after: u32, minimum: bool }
+
+@derive(Copy, Eq)
+priv enum KeyAlign { Colon, Value, Unsaid }
+
+@derive(Copy)
+priv struct KeyLines { space: KeySpace, align: Option<(KeyAlign, KeySpace)> }
+
+priv fn key_flag(v: std.json.Value, key: str, default: u32) -> u32 {
+    if v.get_view(key) is .Some(x) { if x.as_bool() ?? false { 1 } else { 0 } } else { default }
+}
+
+priv fn key_minimum(v: std.json.Value, default: bool) -> bool { if v.get_view("mode") is .Some(x) { (x.as_str() ?? "") == "minimum" } else { default } }
+
+priv fn key_align_on(v: std.json.Value) -> KeyAlign { if (v.as_str() ?? "") == "value" { .Value } else { .Colon } }
+
+/// The settings of one options object, which may give an alignment by name or as another object.
+priv fn key_lines(v: std.json.Value) -> KeyLines {
+    let space = KeySpace { before: key_flag(v, "beforeColon", 0), after: key_flag(v, "afterColon", 1), minimum: key_minimum(v, false) }
+    let align: Option<(KeyAlign, KeySpace)> = .None
+    if v.get_view("align") is .Some(a) {
+        if a.is_object() {
+            let on = if a.get_view("on") is .Some(x) { key_align_on(x) } else { KeyAlign.Unsaid }
+            align = .Some((on, KeySpace { before: key_flag(a, "beforeColon", NO), after: key_flag(a, "afterColon", NO), minimum: key_minimum(a, space.minimum) }))
+        } else {
+            align = .Some((key_align_on(a), space))
+        }
+    }
+    KeyLines { space, align }
+}
+
+/// The length of the white space a piece of text ends with.
+priv fn key_space_before(b: [u8]) -> u64 {
+    let i = b.len()
+    while i > 0 {
+        let x = b[i - 1]
+        if x == ' ' || x >= 9 && x <= 13 { i -= 1 }
+        else if i >= 2 && wide_space(b, i - 2).0 == 2 { i -= 2 }
+        else if i >= 3 && wide_space(b, i - 3).0 == 3 { i -= 3 }
+        else { break }
+    }
+    b.len() - i
+}
+
+/// The white space around the first `:` between two offsets: `(before, colon, after)`; `colon` is `NO` without one.
+priv fn key_colon(c: Cx, from: u32, to: u32) -> (u32, u32, u32) {
+    if from >= to { return (0, NO, 0) }
+    let b = c.src(from, to)
+    for i in 0..b.len() {
+        if b[i] == ':' { return (key_space_before(b[..i]).to_u32(), from + i.to_u32(), js_space_len(b[i + 1..]).to_u32()) }
+    }
+    (0, NO, 0)
+}
+
+/// Where a run of `n` UTF-16 units starting at an offset ends; white space takes one unit a character.
+priv fn key_skip(c: Cx, at: u32, n: u32) -> u32 {
+    let b = c.src(at, c.t.src.len().to_u32())
+    let i: u64 = 0
+    for _ in 0..n {
+        i += 1
+        while i < b.len() && b[i] & 0xC0 == 0x80 { i += 1 }
+    }
+    at + i.to_u32()
+}
+
+priv fn key_name(c: Cx, n: u32) -> str {
+    let x = c.n(n)
+    if x.flags & COMPUTED != 0 { return c.show(x.a) }
+    if c.static_name(n) is .Some(s) { show(s) } else { "null" }
+}
+
+/// Compares the white space on one side of a property's colon with what it should be.
+priv fn key_side(c: Cx, n: u32, is_key: bool, from: u32, to: u32, want: u32, minimum: bool, mut out: Out) {
+    if want == NO || to - from == want && want == 0 { return }
+    let text = c.src(from, to)
+    let have = utf16_len(text)
+    if have == want || minimum && have > want && want > 0 { return }
+    if want > 0 {
+        for i in 0..text.len() { if text[i] == '\n' || text[i] == '\r' || wide_space(text, i).1 { return } }
+    }
+    let x = c.n(n)
+    let colon = c.find(c.after(x.a), .Colon)
+    let at = c.tok(colon)
+    let prev = c.tok(colon - 1)
+    let next = c.tok(colon + 1)
+    if is_key {
+        let (a, b) = c.comments(prev.end, at.start)
+        if a != b { prev = Tok { kind: .Eof, start: c.comment(b - 1).start, end: c.comment(b - 1).end } }
+    } else {
+        let (a, b) = c.comments(at.end, next.start)
+        if a != b { next = Tok { kind: .Eof, start: c.comment(a).start, end: c.comment(a).end } }
+    }
+    let what = "${if x.flags & COMPUTED != 0 { "computed " } else { "" }}key '${key_name(c, n)}'."
+    if have > want {
+        if is_key {
+            out.span(prev.end, at.start, "Extra space after $what")
+            out.fix(prev.end, key_skip(c, prev.end, have - want), "")
+        } else {
+            out.span(at.start, next.start, "Extra space before value for $what")
+            // The white space ends where the next token starts, so what stays is `want` units at its front.
+            out.fix(if next.start == to { key_skip(c, from, want) } else { next.start - std.num.min<u32>(have - want, next.start) }, next.start, "")
+        }
+        return
+    }
+    let spaces = " ".repeat((want - have).to_u64())
+    if is_key {
+        out.tok(prev, "Missing space after $what")
+        out.fix(prev.end, prev.end, spaces)
+    } else {
+        out.tok(next, "Missing space before value for $what")
+        out.fix(next.start, next.start, spaces)
+    }
+}
+
+priv fn key_check(c: Cx, n: u32, s: KeySpace, mut out: Out) {
+    let x = c.n(n)
+    let (before, colon, after) = key_colon(c, c.n(x.a).end, c.n(x.b).start)
+    if colon == NO { return }
+    key_side(c, n, true, colon - before, colon, s.before, s.minimum, mut out)
+    key_side(c, n, false, colon + 1, colon + 1 + after, s.after, s.minimum, mut out)
+}
+
+priv fn key_is_pair(x: Node) -> bool { x.kind == .Property && x.flags & (METHOD | SHORTHAND | GET | SET) == 0 }
+
+/// Whether a property goes on the group of the one before it: no blank line parts them, other than next to comments.
+priv fn key_continues(c: Cx, prev: u32, n: u32) -> bool {
+    let line = c.line_of(c.n(prev).start)
+    let x = c.n(n)
+    let value = c.line_of(if key_is_pair(x) { c.tok(c.find(c.after(x.a), .Colon) + 1).start } else { x.start })
+    if value <= line + 1 { return true }
+    let before = c.before(n)
+    let (a, b) = c.comments(if before == NO { 0 } else { c.tok(before).end }, x.start)
+    if a == b || c.line_of(c.comment(a).start) > line + 1 || value > c.line_of(c.comment(b - 1).end) + 1 { return false }
+    for i in a + 1..b { if c.line_of(c.comment(i).start) > c.line_of(c.comment(i - 1).end) + 1 { return false } }
+    true
+}
+
+/// How many characters a reader sees in a property's key, brackets included.
+priv fn key_width(c: Cx, n: u32) -> u32 {
+    let x = c.n(n)
+    let b = c.src(x.start, c.tok(c.find(c.after(x.a), .Colon) - 1).end)
+    let ascii = true
+    for y in b { if y >= 128 { ascii = false } }
+    if ascii { return b.len().to_u32() }
+    let n: u32 = 0
+    let at: u64 = 0
+    while at < b.len() {
+        at = std.text.next_grapheme_bytes(b, at)
+        n += 1
+    }
+    n
+}
+
+/// Checks properties on neighbouring lines, whose colons or values should line up.
+priv fn key_group(c: Cx, group: [u32], lines: KeySpace, on: KeyAlign, aligned: KeySpace, mut out: Out) {
+    if group.len() == 0 { return }
+    if c.same_line(c.n(group[0]).start, c.n(group[group.len() - 1]).end) {
+        for n in group { key_check(c, n, lines, mut out) }
+        return
+    }
+    let s = if group.len() > 1 { aligned } else { lines }
+    let widths: Vec<u32> = []
+    let widest: u32 = 0
+    for n in group {
+        let w = key_width(c, n)
+        if w > widest { widest = w }
+        widths.push(w)
+    }
+    let extra = if on == .Colon { s.before } else { s.after }
+    for i in 0..group.len() {
+        let pad = if extra == NO { NO } else { widest + extra - widths[i] }
+        let sides = if on == .Value { KeySpace { before: s.before, after: pad, minimum: aligned.minimum } }
+            else { KeySpace { before: pad, after: s.after, minimum: aligned.minimum } }
+        key_check(c, group[i], sides, mut out)
+    }
+}
+
+pub fn key_spacing(c: Cx, o: Opts, mut out: Out) {
+    let none = std.json.Value.Null
+    let one = KeyLines { space: KeySpace { before: 0, after: 1, minimum: false }, align: .None }
+    let many = one
+    let align: Option<(KeyAlign, KeySpace)> = .None
+    if o.v.at_view(0) is .Some(v) {
+        one = if v.get_view("singleLine") is .Some(x) { key_lines(x) } else { key_lines(v) }
+        many = if v.get_view("multiLine") is .Some(x) { key_lines(x) } else { key_lines(v) }
+        align = many.align
+        if v.get_view("align") is .Some(a) {
+            if a.is_object() {
+                let own = key_lines(a)
+                align = .Some((if a.get_view("on") is .Some(x) { key_align_on(x) } else { KeyAlign.Colon }, own.space))
+            }
+        }
+    }
+    let .Some(pair) = align else {
+        let same = one.space.before == many.space.before && one.space.after == many.space.after && one.space.minimum == many.space.minimum
+        for n in c.all(.Property) {
+            let up = c.n(c.up(n))
+            key_check(c, n, if same || c.same_line(up.start, up.end) { one.space } else { many.space }, mut out)
+        }
+        return
+    }
+    let group: Vec<u32> = []
+    for i in c.all(.ObjectExpression) {
+        let x = c.n(i)
+        if c.same_line(x.start, x.end) {
+            for n in c.list(x.a) { if key_is_pair(c.n(n)) { key_check(c, n, one.space, mut out) } }
+            continue
+        }
+        group.clear()
+        let prev: u32 = 0
+        for n in c.list(x.a) {
+            if prev != 0 && !key_continues(c, prev, n) {
+                key_group(c, group, many.space, pair.0, pair.1, mut out)
+                group.clear()
+            }
+            if key_is_pair(c.n(n)) { group.push(n) }
+            prev = n
+        }
+        key_group(c, group, many.space, pair.0, pair.1, mut out)
+    }
+}

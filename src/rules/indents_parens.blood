@@ -1,0 +1,494 @@
+/// `no-extra-parens`: parentheses around expressions that mean the same without them.
+namespace bloodlint
+
+priv struct ExtraParens {
+    /// Checks every expression, not only functions.
+    all: bool = true
+    keep_cond_assign: bool = false
+    keep_ternary_binary: bool = false
+    keep_nested_binary: bool = false
+    keep_return_assign: bool = false
+    keep_arrow_ternary: bool = false
+    keep_sequences: bool = false
+    keep_new_member: bool = false
+    keep_prototype_calls: bool = false
+    keep_jsx: str = "none"
+    after_comment: Option<JsRegex> = .None
+    /// The start of each token whose parentheses keep a statement or an arrow's body from being read as something else.
+    needed: Vec<u32> = []
+    found: Vec<u32> = []
+}
+
+/// How many pairs of parentheses surround a node, counted up to two; those its parent's syntax demands don't count.
+priv fn paren_depth(c: Cx, n: u32) -> u32 {
+    let x = c.n(n)
+    if n == 0 { return 0 }
+    // Most nodes aren't followed by `)`, or by a comment that could hide one.
+    let i = x.end.to_u64()
+    let b = peek(c.t.src, i)
+    while b == ' ' || b >= 9 && b <= 13 {
+        i += 1
+        b = peek(c.t.src, i)
+    }
+    if b != ')' && b != '/' && b != '<' && b != '-' && b < 128 { return 0 }
+    let after = c.after(n)
+    if c.tok(after).kind != .RParen { return 0 }
+    let first = c.first(n)
+    if first == 0 || c.tok(first - 1).kind != .LParen { return 0 }
+    let own = NO
+    let up = c.n(x.parent)
+    match up.kind {
+        .CallExpression | .NewExpression => {
+            if c.len(up.b) == 1 && c.item(up.b, 0) == n { own = c.find(c.after(if up.c != 0 { up.c } else { up.a }), .LParen) }
+        },
+        .DoWhileStatement => if up.b == n { own = c.find(c.after(up.a), .LParen) },
+        .IfStatement | .WhileStatement | .ImportExpression | .SwitchStatement | .WithStatement => {
+            if up.a == n { own = c.first(x.parent) + 1 }
+        },
+        .CatchClause => if up.a == n { return 0 },
+        _ => {},
+    }
+    if first - 1 == own { return 0 }
+    if first < 2 || c.tok(first - 2).kind != .LParen || c.tok(after + 1).kind != .RParen || first - 2 == own { 1 } else { 2 }
+}
+
+/// Whether two tokens may touch without being read as one; a comment has the kind `Eof`. ESLint's `canTokensBeAdjacent`.
+priv fn parens_may_touch(left: T, a: [u8], right: T, b: [u8]) -> bool {
+    if indent_punctuator(left) {
+        if indent_punctuator(right) { return !(left is .Plus | .PlusPlus && right is .Plus | .PlusPlus || left is .Minus | .MinusMinus && right is .Minus | .MinusMinus) }
+        return left != .Slash || !(right is .Eof | .Regex)
+    }
+    if indent_punctuator(right) || left is .Str | .Template | .Eof || right is .Str | .Template | .Eof | .Private { return true }
+    right == .Num && b.len() > 0 && b[0] == '.' && !(left is .Num | .BigInt)
+}
+
+/// `function () {}.call(..)` or `.apply(..)`.
+priv fn is_prototype_call(c: Cx, n: u32) -> bool {
+    let call = c.skip_chain(n)
+    if c.kind(call) != .CallExpression { return false }
+    let callee = c.skip_chain(c.n(call).a)
+    c.kind(callee) == .MemberExpression && c.kind(c.n(callee).a) == .FunctionExpression && (c.name_is(callee, "call") || c.name_is(callee, "apply"))
+}
+
+priv fn paren_target(c: Cx, n: u32) -> bool { n != 0 && c.kind(n) is .Identifier | .MemberExpression }
+
+priv fn is_new_with_parens(c: Cx, n: u32) -> bool {
+    let x = c.n(n)
+    if c.len(x.b) > 0 { return true }
+    let last = c.last(n)
+    last > 0 && c.tok(last).kind == .RParen && c.tok(last - 1).kind == .LParen && c.n(x.a).end < x.end
+}
+
+/// Whether a member chain starts with a call: `f().a.b`.
+priv fn chain_has_call(c: Cx, n: u32) -> bool {
+    let at = c.n(n).a
+    while c.kind(at) == .MemberExpression { at = c.n(at).a }
+    c.kind(at) == .CallExpression
+}
+
+/// Whether a member chain is what `new` calls.
+priv fn is_new_callee(c: Cx, n: u32) -> bool {
+    let at = n
+    while c.kind(at) == .MemberExpression {
+        let up = c.n(c.up(at))
+        if up.a != at { return false }
+        if up.kind == .NewExpression { return true }
+        at = c.up(at)
+    }
+    false
+}
+
+priv fn has_assignment(c: Cx, n: u32) -> bool {
+    let x = c.n(n)
+    match x.kind {
+        .AssignmentExpression => true,
+        .ConditionalExpression => c.kind(x.b) == .AssignmentExpression || c.kind(x.c) == .AssignmentExpression,
+        .BinaryExpression | .LogicalExpression => c.kind(x.a) == .AssignmentExpression || c.kind(x.b) == .AssignmentExpression,
+        _ => false,
+    }
+}
+
+priv fn ExtraParens.applies(s: ExtraParens, c: Cx, n: u32) -> bool {
+    let x = c.n(n)
+    if !s.all { return x.kind is .FunctionExpression | .ArrowFunctionExpression }
+    match x.kind {
+        .JSXElement | .JSXFragment => {
+            if s.keep_jsx == "all" { return false }
+            if s.keep_jsx == "multi-line" { return c.same_line(x.start, x.end) }
+            s.keep_jsx != "single-line" || !c.same_line(x.start, x.end)
+        },
+        .SequenceExpression => !s.keep_sequences,
+        .CallExpression | .ChainExpression => !s.keep_prototype_calls || !is_prototype_call(c, n),
+        _ => true,
+    }
+}
+
+/// How many pairs of parentheses surround a node the options don't exempt.
+priv fn ExtraParens.around(s: ExtraParens, c: Cx, n: u32) -> u32 {
+    let d = paren_depth(c, n)
+    if d > 0 && !s.applies(c, n) { 0 } else { d }
+}
+
+/// Reports a node whose parentheses aren't needed where only what binds as tightly as `limit` goes without.
+priv fn ExtraParens.bound(mut s: ExtraParens, c: Cx, n: u32, limit: u32) {
+    let d = s.around(c, n)
+    if d == 2 || d == 1 && c.precedence(n) >= limit { s.add(c, n) }
+}
+
+/// Reports a node that never needs parentheses here.
+priv fn ExtraParens.free(mut s: ExtraParens, c: Cx, n: u32) { if s.around(c, n) > 0 { s.add(c, n) } }
+
+/// Reports what follows `return` and the like, where a first pair may hold a line break the statement can't have.
+priv fn ExtraParens.after_word(mut s: ExtraParens, c: Cx, word: u32, n: u32) {
+    let d = s.around(c, n)
+    if d == 2 || d == 1 && c.same_line(word, c.n(n).start) { s.add(c, n) }
+}
+
+priv fn ExtraParens.add(mut s: ExtraParens, c: Cx, n: u32) {
+    if paren_depth(c, n) < 2 {
+        let x = c.n(n)
+        if (try s.needed.binary_search(x.start)).ok() is .Some(_) { return }
+        let call = c.skip_chain(n)
+        if c.kind(call) == .CallExpression && c.kind(c.n(call).a) == .FunctionExpression && (call != n || paren_depth(c, c.n(call).a) == 0) { return }
+        if s.after_comment is .Some(r) {
+            let open = c.before(n)
+            let (a, b) = c.comments(if open == 0 { 0 } else { c.tok(open - 1).end }, c.tok(open).start)
+            if a != b && r.test(c.comment_text(b - 1)) { return }
+        }
+    }
+    s.found.push(n)
+}
+
+priv fn report_parens(c: Cx, n: u32, mut out: Out) {
+    let i = c.before(n)
+    let j = c.after(n)
+    let open = c.tok(i)
+    let close = c.tok(j)
+    out.tok(open, "Unnecessary parentheses around expression.")
+    if c.kind(n) == .StringLit && paren_depth(c, n) < 2 && c.is_top_statement(c.up(n)) { return }
+    let text = std.bytes.Bytes.with_capacity((close.start - open.end + 2).to_u64())
+    if parens_part_words(c, i) { text.push_byte(' ') }
+    text.push_bytes(c.src(open.end, close.start))
+    let next = c.tok(j + 1)
+    if next.kind != .Eof && !c.space_between(close.end, next.start) {
+        if !parens_may_touch(c.tok(j - 1).kind, c.tok_text(j - 1), next.kind, c.tok_text(j + 1)) { text.push_byte(' ') }
+    }
+    out.fix(open.start, close.end, show(text.view_of()))
+}
+
+/// Whether what precedes and follows an opening parenthesis would run together without it.
+priv fn parens_part_words(c: Cx, i: u32) -> bool {
+    let open = c.tok(i)
+    if i == 0 { return false }
+    let prev = c.tok(i - 1)
+    let next = c.tok(i + 1)
+    if prev.end != open.start { return false }
+    if prev.kind == .Slash && c.src(open.end, next.start).starts_with("/") { return true }
+    open.end == next.start && !parens_may_touch(prev.kind, c.tok_text(i - 1), next.kind, c.tok_text(i + 1))
+}
+
+/// Notes a leading `{`, `function`, `class`, `let [` or `async function` that would start another kind of statement.
+priv fn ExtraParens.statement_start(mut s: ExtraParens, c: Cx, first: u32) {
+    if c.tok(first).kind != .LParen { return }
+    let i = first
+    while c.tok(i).kind == .LParen { i += 1 }
+    let k = c.tok(i)
+    let needed = k.kind == .LBrace || c.tok_eq(i, "function") || c.tok_eq(i, "class") || c.tok_eq(i, "async") && c.tok_eq(i + 1, "function")
+    if !needed && !c.opts.ts && c.tok_eq(i, "let") {
+        let next = i + 1
+        while c.tok(next).kind == .RParen { next += 1 }
+        needed = c.tok(next).kind == .LBrack
+            || c.tok(next).kind == .Name && !c.is_keyword(next) && !one_of(c.tok_text(next), ["null", "true", "false"])
+    }
+    if needed { s.needed.push(k.start) }
+}
+
+/// Notes a `let` that a loop's head would read as a declaration.
+priv fn ExtraParens.loop_start(mut s: ExtraParens, c: Cx, n: u32, any: bool) {
+    if n == 0 || c.kind(n) == .VariableDeclaration { return }
+    let i = c.first(n)
+    while c.tok(i).kind == .LParen { i += 1 }
+    if !c.tok_eq(i, "let") { return }
+    let next = i + 1
+    while c.tok(next).kind == .RParen { next += 1 }
+    if any || c.tok(next).kind == .LBrack { s.needed.push(c.tok(i).start) }
+}
+
+/// Whether an assignment in a returned value keeps its parentheses; `n` is the return, the arrow or the expression.
+priv fn ExtraParens.returns_assign(s: ExtraParens, c: Cx, n: u32) -> bool {
+    if !s.keep_return_assign { return false }
+    let x = c.n(n)
+    if x.kind == .ReturnStatement { return x.a != 0 && has_assignment(c, x.a) }
+    if x.kind == .ArrowFunctionExpression && c.kind(x.c) != .BlockStatement { return has_assignment(c, x.c) }
+    if !has_assignment(c, n) { return false }
+    let at = n
+    while at != 0 {
+        let k = c.kind(at)
+        if k == .ReturnStatement || k == .ArrowFunctionExpression && c.kind(c.n(at).c) != .BlockStatement { return true }
+        at = c.up(at)
+    }
+    false
+}
+
+/// Whether an arrow's body is one the options leave alone.
+priv fn ExtraParens.skips_arrow(s: ExtraParens, c: Cx, n: u32) -> bool {
+    let body = c.kind(c.n(n).c)
+    body == .BlockStatement || s.keep_arrow_ternary && body == .ConditionalExpression || s.returns_assign(c, n)
+}
+
+/// A loop's or an `if`'s condition.
+priv fn ExtraParens.condition(mut s: ExtraParens, c: Cx, n: u32) {
+    if n != 0 && !(s.keep_cond_assign && c.kind(n) == .AssignmentExpression) { s.free(c, n) }
+}
+
+priv fn ExtraParens.call(mut s: ExtraParens, c: Cx, n: u32) {
+    let x = c.n(n)
+    for a in c.list(x.b) { s.bound(c, a, 1) }
+    let d = s.around(c, x.a)
+    if d == 0 || d == 1 && c.precedence(x.a) < c.precedence(n) { return }
+    if d == 1 {
+        let k = c.kind(x.a)
+        let is_new = x.kind == .NewExpression
+        if !is_new && k == .FunctionExpression || k == .NewExpression && !is_new_with_parens(c, x.a) && !(is_new && !is_new_with_parens(c, n))
+            || is_new && k == .MemberExpression && chain_has_call(c, x.a) || x.flags & OPTIONAL == 0 && k == .ChainExpression { return }
+    }
+    s.add(c, x.a)
+}
+
+/// Whether two operators may not be mixed without parentheses: `??` with `&&` or `||`.
+priv fn mixes_coalesce(a: Node, b: Node) -> bool {
+    a.kind == .LogicalExpression && b.kind == .LogicalExpression && (a.op == .QQ) != (b.op == .QQ)
+}
+
+priv fn ExtraParens.operands(mut s: ExtraParens, c: Cx, n: u32) {
+    let x = c.n(n)
+    let power = x.op == .StarStar
+    for side in [x.a, x.b] {
+        let y = c.n(side)
+        if s.keep_nested_binary && y.kind is .BinaryExpression | .LogicalExpression { continue }
+        let d = s.around(c, side)
+        if d == 0 { continue }
+        if d == 1 {
+            if mixes_coalesce(y, x) || side == x.a && power && y.kind is .AwaitExpression | .UnaryExpression { continue }
+            let mine = c.precedence(side)
+            let outer = c.precedence(n)
+            if mine < outer || mine == outer && (side == x.a) == power { continue }
+        }
+        s.add(c, side)
+    }
+}
+
+priv fn ExtraParens.member(mut s: ExtraParens, c: Cx, n: u32) {
+    let x = c.n(n)
+    let computed = x.flags & COMPUTED != 0
+    if computed { s.free(c, x.b) }
+    let d = s.around(c, x.a)
+    if d == 0 { return }
+    if is_new_callee(c, n) && chain_has_call(c, n) {
+        if d < 2 { return }
+    } else if s.keep_prototype_calls && c.n(x.parent).a == n && c.kind(x.parent) == .CallExpression && is_prototype_call(c, x.parent) {
+        return
+    }
+    let k = c.kind(x.a)
+    let extra = match k {
+        .CallExpression => true,
+        .NewExpression => !s.keep_new_member && is_new_with_parens(c, x.a),
+        .ChainExpression => x.flags & OPTIONAL != 0,
+        .RegExpLit => computed,
+        .NumberLit => computed || !is_decimal_integer(c.text(x.a)),
+        _ => c.precedence(x.a) >= 20,
+    }
+    if extra { s.add(c, x.a) }
+}
+
+priv fn ExtraParens.assignment(mut s: ExtraParens, c: Cx, n: u32) {
+    let x = c.n(n)
+    if paren_target(c, x.a) {
+        let d = s.around(c, x.a)
+        // Without its parentheses, the name on the left would name the function on the right.
+        let names = c.kind(x.a) == .Identifier && x.op is .Eq | .AndAndEq | .OrOrEq | .QQEq
+            && (c.kind(x.b) == .ArrowFunctionExpression || c.kind(x.b) is .FunctionExpression | .ClassExpression && c.n(x.b).a == 0)
+        if d == 2 || d == 1 && !names { s.add(c, x.a) }
+    }
+    if paren_depth(c, x.b) > 0 && !s.returns_assign(c, n) { s.bound(c, x.b, 1) }
+}
+
+priv fn ExtraParens.ternary(mut s: ExtraParens, c: Cx, n: u32) {
+    let x = c.n(n)
+    if s.returns_assign(c, n) { return }
+    for part in [x.a, x.b, x.c] {
+        let k = c.kind(part)
+        if s.keep_ternary_binary && k is .BinaryExpression | .LogicalExpression { continue }
+        if part == x.a && s.keep_cond_assign && k == .AssignmentExpression { continue }
+        s.bound(c, part, if part == x.a { 4 } else { 1 })
+    }
+}
+
+/// Whether `child` sits in `n` where an `in` can't be mistaken for a loop's.
+priv fn hides_in(c: Cx, n: u32, child: u32) -> bool {
+    let x = c.n(n)
+    match x.kind {
+        .ArrayExpression | .ArrayPattern | .BlockStatement | .ObjectExpression | .ObjectPattern | .TemplateLiteral => true,
+        .ArrowFunctionExpression | .FunctionExpression | .CallExpression | .NewExpression => {
+            for y in c.list(x.b) { if y == child { return true } }
+            false
+        },
+        .MemberExpression => x.flags & COMPUTED != 0 && x.b == child,
+        .ConditionalExpression => x.b == child,
+        _ => false,
+    }
+}
+
+/// Keeps the outermost parentheses around each `in` operator of a `for` loop's first part, where a bare `in` would end it.
+priv fn ExtraParens.keep_in(mut s: ExtraParens, c: Cx) {
+    if s.found.len() == 0 || c.all(.ForStatement).len() == 0 { return }
+    let ins: Vec<u32> = []
+    for n in c.all(.BinaryExpression) { if c.n(n).op == .In { ins.push(n) } }
+    if ins.len() == 0 { return }
+    let reported: Vec<bool> = Vec.filled<bool>(c.t.nodes.len(), false)
+    for n in s.found { reported[n.to_u64()] = true }
+    let loops = c.all(.ForStatement)
+    let path: Vec<u32> = []
+    // Inner loops come first.
+    let j = loops.len()
+    while j > 0 {
+        j -= 1
+        let init = c.n(loops[j]).a
+        if init == 0 { continue }
+        let i: u64 = 0
+        let hi = ins.len()
+        while i < hi {
+            let mid = (i + hi) / 2
+            if c.n(ins[mid]).start < c.n(init).start { i = mid + 1 } else { hi = mid }
+        }
+        while i < ins.len() && c.n(ins[i]).start < c.n(init).end {
+            path.clear()
+            let at = ins[i]
+            i += 1
+            while at != 0 && at != init {
+                path.push(at)
+                at = c.up(at)
+            }
+            if at == 0 { continue }
+            path.push(init)
+            let keep = paren_to_keep(c, path, reported)
+            if keep != 0 { reported[keep.to_u64()] = false }
+        }
+    }
+    s.found.retain { n => reported[n.to_u64()] }
+}
+
+/// The node on the way down to an `in` whose parentheses must stay, or 0; `path` runs upwards.
+priv fn paren_to_keep(c: Cx, path: [u32], reported: [bool]) -> u32 {
+    let keep: u32 = 0
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        let n = path[i]
+        if i > 0 && hides_in(c, n, path[i - 1]) { return 0 }
+        let d = paren_depth(c, n)
+        if d == 0 { continue }
+        if !reported[n.to_u64()] || d == 2 { return 0 }
+        if keep == 0 { keep = n }
+    }
+    keep
+}
+
+pub fn no_extra_parens(c: Cx, o: Opts, mut out: Out) {
+    let s = ExtraParens { all: o.mode(0, "all") != "functions" }
+    if s.all {
+        s.keep_cond_assign = !o.flag("conditionalAssign", true)
+        s.keep_ternary_binary = !o.flag("ternaryOperandBinaryExpressions", true)
+        s.keep_nested_binary = !o.flag("nestedBinaryExpressions", true)
+        s.keep_return_assign = !o.flag("returnAssign", true)
+        s.keep_arrow_ternary = !o.flag("enforceForArrowConditionals", true)
+        s.keep_sequences = !o.flag("enforceForSequenceExpressions", true)
+        s.keep_new_member = !o.flag("enforceForNewInMemberExpressions", true)
+        s.keep_prototype_calls = !o.flag("enforceForFunctionPrototypeMethods", true)
+        s.keep_jsx = o.text("ignoreJSX", "none")
+        let pattern = o.text("allowParensAfterCommentPattern", "")
+        if pattern.len() > 0 { s.after_comment = option_regex(pattern, "u", mut out) }
+    }
+    for n in c.all(.ExpressionStatement) { if peek(c.t.src, c.n(n).start.to_u64()) == '(' { s.statement_start(c, c.first(n)) } }
+    for n in c.all(.ExportDefaultDeclaration) { s.statement_start(c, c.first(n) + 2) }
+    for n in c.all(.ForInStatement) { s.loop_start(c, c.n(n).a, false) }
+    for n in c.all(.ForOfStatement) { s.loop_start(c, c.n(n).a, true) }
+    for n in c.all(.ForStatement) { s.loop_start(c, c.n(n).a, false) }
+    for n in c.all(.ArrowFunctionExpression) {
+        if s.skips_arrow(c, n) { continue }
+        let body = c.n(n).c
+        let i = c.first(body)
+        while c.tok(i).kind == .LParen { i += 1 }
+        if c.tok(i).kind == .LBrace && i > 0 && c.tok(i - 1).kind == .LParen { s.needed.push(c.tok(i).start) }
+    }
+    s.needed.sort_unstable()
+    for n in c.all(.ArrowFunctionExpression) { if !s.skips_arrow(c, n) { s.bound(c, c.n(n).c, 1) } }
+    for n in c.all(.ExpressionStatement) { if peek(c.t.src, c.n(n).start.to_u64()) == '(' { s.free(c, c.n(n).a) } }
+    for n in c.all(.ExportDefaultDeclaration) { s.bound(c, c.n(n).a, 1) }
+    for n in c.all(.ArrayExpression) { for e in c.list(c.n(n).a) { if e != 0 { s.bound(c, e, 1) } } }
+    for n in c.all(.ArrayPattern) { for e in c.list(c.n(n).a) { if paren_target(c, e) { s.free(c, e) } } }
+    for n in c.all(.AssignmentExpression) { s.assignment(c, n) }
+    for k in [K.BinaryExpression, K.LogicalExpression] { for n in c.all(k) { s.operands(c, n) } }
+    for k in [K.CallExpression, K.NewExpression] { for n in c.all(k) { s.call(c, n) } }
+    for n in c.all(.ConditionalExpression) { s.ternary(c, n) }
+    for k in [K.IfStatement, K.WhileStatement] { for n in c.all(k) { s.condition(c, c.n(n).a) } }
+    for n in c.all(.DoWhileStatement) { s.condition(c, c.n(n).b) }
+    for n in c.all(.ForInStatement) {
+        s.free(c, c.n(n).a)
+        s.free(c, c.n(n).b)
+    }
+    for n in c.all(.ForOfStatement) {
+        s.free(c, c.n(n).a)
+        s.bound(c, c.n(n).b, 1)
+    }
+    for n in c.all(.ForStatement) {
+        s.free(c, c.n(n).a)
+        s.condition(c, c.n(n).b)
+        s.free(c, c.n(n).c)
+    }
+    for n in c.all(.ImportExpression) { s.bound(c, c.n(n).a, 1) }
+    for n in c.all(.MemberExpression) { s.member(c, n) }
+    for k in [K.MethodDefinition, K.PropertyDefinition, K.Property] {
+        for n in c.all(k) {
+            let x = c.n(n)
+            if k != .Property && x.flags & ABSTRACT != 0 { continue }
+            if x.flags & COMPUTED != 0 { s.bound(c, x.a, 1) }
+            if k == .PropertyDefinition { s.bound(c, x.b, 1) }
+        }
+    }
+    for n in c.all(.ObjectExpression) { for p in c.list(c.n(n).a) { if c.kind(p) == .Property { s.bound(c, c.n(p).b, 1) } } }
+    for n in c.all(.ObjectPattern) {
+        for p in c.list(c.n(n).a) { if c.kind(p) == .Property && paren_target(c, c.n(p).b) { s.free(c, c.n(p).b) } }
+    }
+    for n in c.all(.RestElement) { if paren_target(c, c.n(n).a) { s.free(c, c.n(n).a) } }
+    for n in c.all(.SpreadElement) { s.bound(c, c.n(n).a, 1) }
+    for n in c.all(.ReturnStatement) {
+        let x = c.n(n)
+        if c.kind(x.a) != .RegExpLit && paren_depth(c, x.a) > 0 && !s.returns_assign(c, n) { s.after_word(c, x.start, x.a) }
+    }
+    for n in c.all(.ThrowStatement) { s.after_word(c, c.n(n).start, c.n(n).a) }
+    for n in c.all(.SequenceExpression) { for e in c.list(c.n(n).a) { s.bound(c, e, if is_ts_wrapper(c.kind(e)) { 1 } else { 0 }) } }
+    for k in [K.SwitchCase, K.SwitchStatement, K.WithStatement] { for n in c.all(k) { s.free(c, c.n(n).a) } }
+    for k in [K.UnaryExpression, K.AwaitExpression] { for n in c.all(k) { s.bound(c, c.n(n).a, 16) } }
+    for n in c.all(.UpdateExpression) {
+        let x = c.n(n)
+        let d = s.around(c, x.a)
+        let near = x.flags & PREFIX != 0 || c.same_line(c.n(x.a).end, c.tok(c.last(n)).start)
+        if d == 2 || d == 1 && near && c.precedence(x.a) >= 17 { s.add(c, x.a) }
+    }
+    for n in c.all(.VariableDeclarator) { if c.kind(c.n(n).b) != .RegExpLit { s.bound(c, c.n(n).b, 1) } }
+    for n in c.all(.YieldExpression) {
+        let x = c.n(n)
+        let d = s.around(c, x.a)
+        if d == 2 || d == 1 && c.precedence(x.a) >= 1 && c.same_line(x.start, c.n(x.a).start) { s.add(c, x.a) }
+    }
+    for k in [K.ClassDeclaration, K.ClassExpression] { for n in c.all(k) { s.bound(c, c.n(n).b, 18) } }
+    for n in c.all(.TemplateLiteral) { for e in c.list(c.n(n).b) { s.free(c, e) } }
+    for n in c.all(.AssignmentPattern) {
+        let x = c.n(n)
+        if paren_target(c, x.a) { s.free(c, x.a) }
+        s.bound(c, x.b, 1)
+    }
+    s.keep_in(c)
+    for n in s.found { report_parens(c, n, mut out) }
+}

@@ -1,0 +1,1019 @@
+/// ESTree selectors such as `CallExpression[callee.name="eval"] > Literal.arguments`: the language of the `esquery` package.
+///
+/// `EsSelector.parse` reads one, `EsSelector.find` lists the nodes of a file it matches. `Cx.es_field` answers what an ESTree
+/// property of a node holds, so that selectors may ask about any of them.
+namespace bloodlint
+
+pub struct BadSelector { pub at: u64, pub why: str }
+
+@derive(Copy, Eq)
+priv enum EsOp {
+    Any, Type, Field, Attr, Class,
+    /// The node `:has` looks from.
+    Origin,
+    /// `:is`, a list of alternatives; every one of a compound; `:not`; `:has`.
+    Or, All, Not, Has,
+    Child, Descendant, Sibling, Adjacent,
+    Nth, NthLast,
+}
+
+@derive(Copy, Eq)
+priv enum EsTest { Exists, Is, IsNot, Lt, Le, Gt, Ge }
+
+priv enum EsWant { Nothing, Text(Vec<u8>), Num(f64), Regex(JsRegex), Type(Vec<u8>) }
+
+priv struct EsNode {
+    op: EsOp
+    /// A combinator's sides.
+    a: u32 = 0
+    b: u32 = 0
+    /// The parts of `Or`, `All`, `Not` and `Has`.
+    kids: Vec<u32> = []
+    /// The property path of `Field` and `Attr`; the lower-case name of a `Type` or `Class`.
+    path: Vec<Vec<u8>> = []
+    how: EsTest = .Exists
+    want: EsWant = .Nothing
+    /// The kinds a `Type` names, one bit each.
+    kinds: [u64; 3] = [0, 0, 0]
+    /// A `!` marks this part as the one the selector is about.
+    subject: bool = false
+    nth: u64 = 0
+}
+
+pub struct EsSelector {
+    priv nodes: Vec<EsNode>
+    priv root: u32
+}
+
+// Parsing
+
+priv struct EsParser {
+    s: Vec<u8>
+    at: u64 = 0
+    nodes: Vec<EsNode> = []
+}
+
+/// Reads a selector; ESLint's `:exit` suffix, which only changes when a rule runs, is ignored.
+pub fn EsSelector.parse(source: [u8]) -> EsSelector fails { BadSelector } {
+    let s = source
+    if source.len() >= 5 && same(source[source.len() - 5..], ":exit") { s = source[..source.len() - 5] }
+    let p = EsParser { s: to_vec(s) }
+    let root = p.either(false)?
+    p.spaces()
+    if p.at < p.s.len() { fail p.bad("unexpected '${show(p.s.view_of()[p.at..p.at + 1])}'") }
+    EsSelector { nodes: move p.nodes, root }
+}
+
+priv fn EsParser.bad(p: EsParser, why: str) -> BadSelector { BadSelector { at: p.at, why: why.clone() } }
+
+priv fn EsParser.peek(p: EsParser) -> u8 { if p.at < p.s.len() { p.s[p.at] } else { 0 } }
+
+priv fn EsParser.spaces(mut p: EsParser) { while p.peek() == ' ' { p.at += 1 } }
+
+priv fn EsParser.eat(mut p: EsParser, word: str) -> bool {
+    let yes = p.s.view_of()[p.at..].starts_with(word)
+    if yes { p.at += word.len() }
+    yes
+}
+
+priv fn EsParser.expect(mut p: EsParser, word: str) fails { BadSelector } {
+    p.spaces()
+    if !p.eat(word) { fail p.bad("expected '$word'") }
+}
+
+priv fn EsParser.add(mut p: EsParser, move n: EsNode) -> u32 {
+    p.nodes.push(move n)
+    p.nodes.len().to_u32() - 1
+}
+
+/// `a, b`; inside `:has`, each may start with a combinator.
+priv fn EsParser.list(mut p: EsParser, relative: bool) -> Vec<u32> fails { BadSelector } {
+    let out: Vec<u32> = []
+    loop {
+        p.spaces()
+        out.push(p.complex(relative)?)
+        let back = p.at
+        p.spaces()
+        if !p.eat(",") {
+            p.at = back
+            break
+        }
+    }
+    out
+}
+
+priv fn EsParser.either(mut p: EsParser, relative: bool) -> u32 fails { BadSelector } {
+    let kids = p.list(relative)?
+    if kids.len() == 1 { return kids[0] }
+    p.add(EsNode { op: .Or, kids: move kids })
+}
+
+/// Reads the combinator here, if any.
+priv fn EsParser.combinator(mut p: EsParser) -> Option<EsOp> {
+    let from = p.at
+    p.spaces()
+    let op: Option<EsOp> = match p.peek() { '>' => .Some(.Child), '~' => .Some(.Sibling), '+' => .Some(.Adjacent), _ => .None }
+    if op is .Some(_) { p.at += 1 } else if p.at > from { op = .Some(.Descendant) }
+    p.spaces()
+    op
+}
+
+priv fn EsParser.complex(mut p: EsParser, relative: bool) -> u32 fails { BadSelector } {
+    let lead: Option<EsOp> = if relative { p.combinator() } else { .None }
+    let left = p.compound()? ?? fail p.bad("expected a selector")
+    loop {
+        let back = p.at
+        let .Some(op) = p.combinator() else { break }
+        let .Some(right) = p.compound()? else {
+            // Spaces may also end a selector.
+            if op != .Descendant { fail p.bad("expected a selector") }
+            p.at = back
+            break
+        }
+        left = p.add(EsNode { op, a: left, b: right })
+    }
+    if lead is .Some(op) {
+        let origin = p.add(EsNode { op: .Origin })
+        left = p.add(EsNode { op, a: origin, b: left })
+    }
+    left
+}
+
+/// Everything about one node: `Type.field[attr]:class`.
+priv fn EsParser.compound(mut p: EsParser) -> Option<u32> fails { BadSelector } {
+    let subject = p.eat("!")
+    let kids: Vec<u32> = []
+    while p.atom()? is .Some(x) { kids.push(x) }
+    if kids.len() == 0 {
+        if subject { fail p.bad("expected a selector") }
+        return .None
+    }
+    let n = if kids.len() == 1 { kids[0] } else { p.add(EsNode { op: .All, kids: move kids }) }
+    if subject { p.nodes[n.to_u64()].subject = true }
+    .Some(n)
+}
+
+priv fn es_name_char(b: u8) -> bool { !has_byte(" [],():#!=><~+.", b) }
+
+priv fn EsParser.name(mut p: EsParser) -> Vec<u8> fails { BadSelector } {
+    let from = p.at
+    while p.at < p.s.len() && es_name_char(p.s[p.at]) { p.at += 1 }
+    if p.at == from { fail p.bad("expected a name") }
+    to_vec(p.s.view_of()[from..p.at])
+}
+
+/// `a.b.c`
+priv fn EsParser.dotted(mut p: EsParser) -> Vec<Vec<u8>> fails { BadSelector } {
+    let out: Vec<Vec<u8>> = [p.name()?]
+    while p.eat(".") { out.push(p.name()?) }
+    out
+}
+
+priv fn EsParser.group(mut p: EsParser, op: EsOp) -> Option<u32> fails { BadSelector } {
+    let kids = p.list(op == .Has)?
+    p.expect(")")?
+    .Some(p.add(EsNode { op, kids: move kids }))
+}
+
+priv fn EsParser.nth(mut p: EsParser, op: EsOp) -> Option<u32> fails { BadSelector } {
+    p.spaces()
+    let nth: u64 = 0
+    let from = p.at
+    while is_digit(p.peek()) {
+        if nth < 1000000000 { nth = nth * 10 + (p.peek() - '0').to_u64() }
+        p.at += 1
+    }
+    if p.at == from { fail p.bad("expected a number") }
+    p.expect(")")?
+    .Some(p.add(EsNode { op, nth }))
+}
+
+priv fn EsParser.atom(mut p: EsParser) -> Option<u32> fails { BadSelector } {
+    match p.peek() {
+        '*' => {
+            p.at += 1
+            .Some(p.add(EsNode { op: .Any }))
+        },
+        '.' => {
+            p.at += 1
+            let path = p.dotted()?
+            .Some(p.add(EsNode { op: .Field, path: move path }))
+        },
+        '[' => .Some(p.attribute()?),
+        ':' => {
+            if p.eat(":not(") { return p.group(.Not)? }
+            if p.eat(":matches(") || p.eat(":is(") { return p.group(.Or)? }
+            if p.eat(":has(") { return p.group(.Has)? }
+            if p.eat(":first-child") { return .Some(p.add(EsNode { op: .Nth, nth: 1 })) }
+            if p.eat(":last-child") { return .Some(p.add(EsNode { op: .NthLast, nth: 1 })) }
+            if p.eat(":nth-child(") { return p.nth(.Nth)? }
+            if p.eat(":nth-last-child(") { return p.nth(.NthLast)? }
+            p.at += 1
+            let name = es_lower(p.name()?)
+            if !one_of(name, ["statement", "declaration", "pattern", "expression", "function"]) { fail p.bad("unknown class name: ${show(name)}") }
+            .Some(p.add(EsNode { op: .Class, path: [move name] }))
+        },
+        b => {
+            if b == '#' { p.at += 1 } else if p.at >= p.s.len() || !es_name_char(b) { return .None }
+            let name = es_lower(p.name()?)
+            let kinds: [u64; 3] = [0, 0, 0]
+            for i in 0..=K.TSParameterProperty.index() {
+                let k: K = std.arena.Ordinal.of(i)
+                if es_may_be(k, name) { kinds[i / 64] |= 1 << (i % 64) }
+            }
+            .Some(p.add(EsNode { op: .Type, path: [move name], kinds }))
+        },
+    }
+}
+
+priv fn es_lower(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in b { out.push(if x >= 'A' && x <= 'Z' { x + 32 } else { x }) }
+    out
+}
+
+priv fn EsParser.attribute(mut p: EsParser) -> u32 fails { BadSelector } {
+    p.at += 1
+    p.spaces()
+    let path = p.dotted()?
+    p.spaces()
+    let how: EsTest = if p.eat("!=") { .IsNot } else if p.eat(">=") { .Ge } else if p.eat("<=") { .Le } else if p.eat("=") { .Is }
+        else if p.eat(">") { .Gt } else if p.eat("<") { .Lt } else { .Exists }
+    let want: EsWant = .Nothing
+    if how != .Exists {
+        p.spaces()
+        want = p.value(how is .Is | .IsNot)?
+    }
+    p.expect("]")?
+    p.add(EsNode { op: .Attr, path: move path, how, want: move want })
+}
+
+/// What an attribute is compared with; `loose` operators also take `type(..)` and a regular expression.
+priv fn EsParser.value(mut p: EsParser, loose: bool) -> EsWant fails { BadSelector } {
+    let b = p.peek()
+    if loose && p.eat("type(") {
+        p.spaces()
+        let from = p.at
+        while p.at < p.s.len() && p.peek() != ' ' && p.peek() != ')' { p.at += 1 }
+        if p.at == from { fail p.bad("expected a type") }
+        let name = to_vec(p.s.view_of()[from..p.at])
+        p.expect(")")?
+        return .Type(move name)
+    }
+    if loose && b == '/' { return p.regex()? }
+    if b == '"' || b == '\'' {
+        p.at += 1
+        let out: Vec<u8> = []
+        while p.peek() != b {
+            if p.at >= p.s.len() { fail p.bad("unterminated string") }
+            let x = p.s[p.at]
+            p.at += 1
+            if x == '\\' && p.at < p.s.len() {
+                x = p.s[p.at]
+                p.at += 1
+                x = match x { 'b' => 8, 'f' => 12, 'n' => 10, 'r' => 13, 't' => 9, 'v' => 11, _ => x }
+            }
+            out.push(x)
+        }
+        p.at += 1
+        return .Text(move out)
+    }
+    if is_digit(b) || b == '.' {
+        let from = p.at
+        while is_digit(p.peek()) { p.at += 1 }
+        if p.eat(".") {
+            if !is_digit(p.peek()) { fail p.bad("expected a digit") }
+            while is_digit(p.peek()) { p.at += 1 }
+        }
+        return .Num(es_number(p.s.view_of()[from..p.at]))
+    }
+    .Text(p.name()?)
+}
+
+priv fn EsParser.regex(mut p: EsParser) -> EsWant fails { BadSelector } {
+    p.at += 1
+    let from = p.at
+    let in_class = false
+    while p.peek() != '/' || in_class {
+        if p.at >= p.s.len() { fail p.bad("unterminated regular expression") }
+        let x = p.s[p.at]
+        if x == '\\' { p.at += 1 } else if x == '[' { in_class = true } else if x == ']' { in_class = false }
+        p.at += 1
+    }
+    let to = p.at
+    p.at += 1
+    let flags = p.at
+    while has_byte("imsu", p.peek()) { p.at += 1 }
+    if to == from { fail p.bad("empty regular expression") }
+    try { .Regex(js_regex(p.s.view_of()[from..to], p.s.view_of()[flags..p.at])?) } catch {
+        BadRegex { why } => fail BadSelector { at: from, why: why.clone() },
+    }
+}
+
+/// A decimal number as `Number(text)` reads it, or NaN.
+priv fn es_number(text: [u8]) -> f64 {
+    let t = trim(text)
+    if t.len() == 0 { return 0.0 }
+    let minus = t[0] == '-'
+    if minus || t[0] == '+' { t = t[1..] }
+    if t.eq("Infinity") { return if minus { -1.0 / 0.0 } else { 1.0 / 0.0 } }
+    let ok = t.len() > 0
+    for b in t { if !(is_hex(b) || b == '.' || b == 'x' || b == 'o' || b == '-' || b == '+') { ok = false } }
+    if !ok || !is_digit(t[0]) && t[0] != '.' { return nan() }
+    if t.len() > 1 && t[0] == '0' && !is_digit(t[1]) && t[1] != '.' && t[1] | 32 != 'e' { return number(t) }
+    // Leading zeros don't make a number octal here.
+    while t.len() > 1 && t[0] == '0' && is_digit(t[1]) { t = t[1..] }
+    let plain = to_vec(t)
+    if t[0] == '.' { plain = to_vec("0${show(t)}") }
+    let v = std.num.parse_f64_bytes(plain) ?? nan()
+    if minus { -v } else { v }
+}
+
+// Matching
+
+/// Every node the selector matches.
+pub fn EsSelector.find(q: EsSelector, c: Cx) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let some = q.kinds(q.root)
+    for i in 0..=K.TSParameterProperty.index() {
+        if some is .Some(k) { if k[i / 64] >> (i % 64) & 1 == 0 { continue } }
+        let kind: K = std.arena.Ordinal.of(i)
+        for n in c.all(kind) { if q.at(c, q.root, n, c.t.root) { out.push(n) } }
+    }
+    out
+}
+
+/// The only kinds a part can match, when it says.
+priv fn EsSelector.kinds(q: EsSelector, i: u32) -> Option<[u64; 3]> {
+    let x = q.nodes[i.to_u64()]
+    match x.op {
+        .Type => .Some(x.kinds),
+        .Class => {
+            if !same(x.path[0], "function") { return .None }
+            let all: [u64; 3] = [0, 0, 0]
+            for k in [K.FunctionDeclaration, K.FunctionExpression, K.ArrowFunctionExpression] { all[k.index() / 64] |= 1 << (k.index() % 64) }
+            .Some(all)
+        },
+        .Child | .Descendant | .Sibling | .Adjacent => q.kinds(x.b),
+        .Or => {
+            let all: [u64; 3] = [0, 0, 0]
+            for k in x.kids {
+                let .Some(more) = q.kinds(k) else { return .None }
+                for j in 0..3u64 { all[j] |= more[j] }
+            }
+            .Some(all)
+        },
+        .All => {
+            let all: Option<[u64; 3]> = .None
+            for k in x.kids {
+                if q.kinds(k) is .Some(some) {
+                    let more = some
+                    if all is .Some(had) { for j in 0..3u64 { more[j] &= had[j] } }
+                    all = .Some(more)
+                }
+            }
+            all
+        },
+        _ => .None,
+    }
+}
+
+/// Whether part `i` matches node `n`, seeing nothing above `top`.
+priv fn EsSelector.at(q: EsSelector, c: Cx, i: u32, n: u32, top: u32) -> bool {
+    let x = q.nodes[i.to_u64()]
+    match x.op {
+        .Any => true,
+        .Type => {
+            let k = c.kind(n)
+            let bit = k.index()
+            x.kinds[bit / 64] >> (bit % 64) & 1 != 0 && (!es_varies(k) || es_lower(c.es_type(n)).eq(x.path[0]))
+        },
+        .Origin => n == top,
+        .Field => {
+            let from = n
+            for j in 0..x.path.len() {
+                if from == top { return false }
+                from = c.up(from)
+            }
+            q.in_path(c, x, 0, .Node(from), n)
+        },
+        .Attr => q.attribute(c, x, n),
+        .Class => es_class(c, x.path[0], n, top),
+        .Or => {
+            for k in x.kids { if q.at(c, k, n, top) { return true } }
+            false
+        },
+        .All => {
+            for k in x.kids { if !q.at(c, k, n, top) { return false } }
+            true
+        },
+        .Not => {
+            for k in x.kids { if q.at(c, k, n, top) { return false } }
+            true
+        },
+        .Has => {
+            let stack: Vec<u32> = [n]
+            while (try stack.pop()).ok() is .Some(m) {
+                for k in x.kids { if q.at(c, k, m, n) { return true } }
+                c.t.children(m, mut stack)
+            }
+            false
+        },
+        .Child => n != top && q.at(c, x.b, n, top) && q.at(c, x.a, c.up(n), top),
+        .Descendant => {
+            if n == top || !q.at(c, x.b, n, top) { return false }
+            let up = n
+            while up != top {
+                up = c.up(up)
+                if q.at(c, x.a, up, top) { return true }
+            }
+            false
+        },
+        .Sibling | .Adjacent => {
+            if n == top { return false }
+            let near = x.op == .Adjacent
+            if q.at(c, x.b, n, top) && q.beside(c, x.a, n, top, true, near) { return true }
+            let subject = q.nodes[(if near { x.b } else { x.a }).to_u64()].subject
+            subject && q.at(c, x.a, n, top) && q.beside(c, x.b, n, top, false, near)
+        },
+        .Nth | .NthLast => {
+            if n == top || x.nth == 0 { return false }
+            let (list, lo, hi) = es_list_of(c, n)
+            if x.nth > (hi - lo).to_u64() { return false }
+            let at = if x.op == .Nth { lo + x.nth.to_u32() - 1 } else { hi - x.nth.to_u32() }
+            c.item(list, at) == n
+        },
+    }
+}
+
+/// Whether a node before or after `n` in its list matches; `near` looks at the closest one only.
+priv fn EsSelector.beside(q: EsSelector, c: Cx, i: u32, n: u32, top: u32, before: bool, near: bool) -> bool {
+    let (list, lo, hi) = es_list_of(c, n)
+    if lo == hi { return false }
+    let at = es_index(c, list, lo, hi, n)
+    let (from, to) = if before { (if near && at > lo { at - 1 } else { lo }, at) }
+        else { (at + 1, if near { std.num.min<u32>(at + 2, hi) } else { hi }) }
+    for j in from..to {
+        let m = c.item(list, j)
+        if m != 0 && q.at(c, i, m, top) { return true }
+    }
+    false
+}
+
+/// The list a node sits in, as the ESTree has it: `(list, from, to)`, empty when its parent holds it directly.
+priv fn es_list_of(c: Cx, n: u32) -> (u32, u32, u32) {
+    let up = c.up(n)
+    let x = c.n(up)
+    let lists = list_slots(x.kind)
+    let slots: [u32; 4] = [x.a, x.b, x.c, x.d]
+    let start = c.n(n).start
+    for i in 0..4u32 {
+        let v = slots[i.to_u64()]
+        if v == 0 || lists >> i & 1 == 0 { continue }
+        let (lo, hi) = es_real_items(c, up, i, 0)
+        if es_index(c, v, lo, hi, n) < hi { return (v, lo, hi) }
+        if i == 3 {
+            let (lo, hi) = es_real_items(c, up, i, 1)
+            if es_index(c, v, lo, hi, n) < hi { return (v, lo, hi) }
+        }
+    }
+    (0, 0, 0)
+}
+
+/// The items of a list slot that are a list in the ESTree too. A class keeps its type parameters, `implements` and
+/// decorators in one slot; `part` 1 is the decorators.
+priv fn es_real_items(c: Cx, n: u32, slot: u32, part: u32) -> (u32, u32) {
+    let x = c.n(n)
+    let list = [x.a, x.b, x.c, x.d][slot.to_u64()]
+    let len = c.len(list)
+    if slot != 3 { return (0, len) }
+    match x.kind {
+        .ClassDeclaration | .ClassExpression => {
+            if len < 2 { return (0, 0) }
+            let mid: u32 = 2
+            while mid < len && c.kind(c.item(list, mid)) == .TSClassImplements { mid += 1 }
+            if part == 0 { (2, mid) } else { (mid, len) }
+        },
+        .MethodDefinition | .PropertyDefinition | .AccessorProperty | .Identifier | .RestElement | .AssignmentPattern
+        | .TSParameterProperty | .TSInterfaceDeclaration | .ArrayPattern | .ObjectPattern => (0, len),
+        _ => if x.kind == .ExportNamedDeclaration { (0, len) } else { (0, 0) },
+    }
+}
+
+/// Where a node is in part of a list, whose items are in source order around holes; `hi` when it isn't there.
+priv fn es_index(c: Cx, list: u32, from: u32, to: u32, n: u32) -> u32 {
+    let start = c.n(n).start
+    let (lo, hi) = (from, to)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let k = mid
+        while k < hi && c.item(list, k) == 0 { k += 1 }
+        if k == hi {
+            hi = mid
+            continue
+        }
+        let m = c.item(list, k)
+        if m == n { return k }
+        if c.n(m).start < start { lo = k + 1 } else { hi = mid }
+    }
+    to
+}
+
+/// Whether the names of `import { a }` are asked about: one node that is both, unless TypeScript's parser made it.
+priv fn es_twin(c: Cx, a: u32, b: u32) -> bool {
+    let up = c.up(a)
+    !c.opts.ts && up == c.up(b) && c.kind(up) is .ImportSpecifier | .ExportSpecifier && c.n(a).start == c.n(b).start
+}
+
+priv fn EsSelector.in_path(q: EsSelector, c: Cx, x: EsNode, i: u64, at: Ev, n: u32) -> bool {
+    if i == x.path.len() { return if at is .Node(m) { m == n || es_twin(c, m, n) } else { false } }
+    let next = c.es_get(at, x.path[i])
+    if next is .List { list, lo, hi } {
+        // The usual case, `.arguments` or `.body`, needs no walk.
+        if i + 1 == x.path.len() { return es_index(c, list, lo, hi, n) < hi }
+        for j in lo..hi { if q.in_path(c, x, i + 1, .Node(c.item(list, j)), n) { return true } }
+        return false
+    }
+    q.in_path(c, x, i + 1, next, n)
+}
+
+priv fn EsSelector.attribute(q: EsSelector, c: Cx, x: EsNode, n: u32) -> bool {
+    let v: Ev = .Node(n)
+    for key in x.path {
+        if v is .Undefined | .Null { break }
+        v = c.es_get(v, key)
+    }
+    match x.how {
+        .Exists => !(v is .Undefined | .Null),
+        .Is | .IsNot => {
+            let yes = match x.want {
+                .Text(t) => same(t, c.es_text(v)),
+                .Num(t) => same(js_number(t), c.es_text(v)),
+                .Type(t) => same(t, es_typeof(v)),
+                .Regex(re) => (x.how == .IsNot || v is .Text(_)) && re.test(c.es_text(v)),
+                .Nothing => false,
+            }
+            yes == (x.how == .Is)
+        },
+        _ => {
+            if x.want is .Text(b) {
+                if !(v is .Undefined | .Null | .Num(_) | .Bool(_) | .BigInt(_)) {
+                    let a = c.es_text(v)
+                    let o = a.cmp(b)
+                    return match x.how { .Lt => o == .Less, .Le => o != .Greater, .Gt => o == .Greater, _ => o != .Less }
+                }
+            }
+            let a = match v {
+                .Undefined => nan(),
+                .Null => 0.0,
+                .Num(f) => f,
+                .Bool(b) => if b { 1.0 } else { 0.0 },
+                _ => es_number(c.es_text(v)),
+            }
+            let b = match x.want { .Text(t) => es_number(t), .Num(f) => f, _ => nan() }
+            match x.how { .Lt => a < b, .Le => a <= b, .Gt => a > b, _ => a >= b }
+        },
+    }
+}
+
+priv fn es_class(c: Cx, name: [u8], n: u32, top: u32) -> bool {
+    if name.eq("function") { return is_function(c.kind(n)) }
+    let k = c.es_type(n)
+    let t: [u8] = k
+    if name.eq("statement") || name.eq("declaration") { return t.ends_with("Declaration") || name.eq("statement") && t.ends_with("Statement") }
+    if name.eq("pattern") && t.ends_with("Pattern") { return true }
+    t.ends_with("Expression") || t.ends_with("Literal") || t.eq("MetaProperty") || t.eq("Identifier") && (n == top || c.kind(c.up(n)) != .MetaProperty)
+}
+
+// The ESTree view of a node
+
+/// Whether nodes of one kind have several ESTree types.
+priv fn es_varies(k: K) -> bool { k is .TSKeywordType | .MethodDefinition | .PropertyDefinition | .AccessorProperty }
+
+/// Whether a kind can have an ESTree type, given in lower case.
+priv fn es_may_be(k: K, name: [u8]) -> bool {
+    if is_literal(k) { return name.eq("literal") }
+    if k == .None { return false }
+    if k == .TSKeywordType { return name.starts_with("ts") && name.ends_with("keyword") }
+    let own = es_lower(es_kind_name(k))
+    same(own, name) || es_varies(k) && name.starts_with("tsabstract") && same(name[10..], own)
+}
+
+priv fn es_kind_name(k: K) -> str { "$k".replace("K.", "") }
+
+/// A node's ESTree type.
+pub fn Cx.es_type(c: Cx, n: u32) -> str {
+    let k = c.kind(n)
+    if is_literal(k) { return "Literal" }
+    if k == .TSKeywordType {
+        let t = c.text(n)
+        if t.len() == 0 { return "TSAnyKeyword" }
+        if t.eq("bigint") { return "TSBigIntKeyword" }
+        let first: u8 = if t[0] >= 'a' && t[0] <= 'z' { t[0] - 32 } else { t[0] }
+        return "TS${show([first])}${show(t[1..])}Keyword"
+    }
+    if es_varies(k) && c.n(n).flags & ABSTRACT != 0 { return "TSAbstract${es_kind_name(k)}" }
+    es_kind_name(k)
+}
+
+/// A value a property path leads to.
+pub enum Ev {
+    Undefined, Null,
+    Bool(bool),
+    Num(f64),
+    Text(Vec<u8>),
+    BigInt(Vec<u8>),
+    Node(u32),
+    /// Items `lo..hi` of a list, 0 being a hole.
+    List { list: u32, lo: u32, hi: u32 }
+    /// A literal's `/a/g`, and its `{ pattern, flags }`.
+    Regex(u32), RegexParts(u32),
+    /// A template chunk's `{ raw, cooked }`.
+    Chunk(u32),
+    Range(u32),
+    /// A node's `loc`, and one end of it.
+    Loc(u32), Position(u32),
+}
+
+priv fn es_typeof(v: Ev) -> str {
+    match v {
+        .Undefined => "undefined", .Bool(_) => "boolean", .Num(_) => "number", .Text(_) => "string", .BigInt(_) => "bigint",
+        _ => "object",
+    }
+}
+
+/// `String(value)`
+priv fn Cx.es_text(c: Cx, v: Ev) -> Vec<u8> {
+    match v {
+        .Undefined => to_vec("undefined"),
+        .Null => to_vec("null"),
+        .Bool(b) => to_vec(if b { "true" } else { "false" }),
+        .Num(x) => to_vec(js_number(x)),
+        .Text(t) | .BigInt(t) => t.clone(),
+        .Regex(n) => to_vec(c.text(n)),
+        .Range(n) => to_vec("${c.utf16_at(c.es_span(n).0)},${c.utf16_at(c.es_span(n).1)}"),
+        .List { list, lo, hi } => {
+            let out = std.bytes.Bytes.with_capacity(32)
+            for i in lo..hi {
+                if i > lo { out.push_byte(',') }
+                if c.item(list, i) != 0 { out.push_str("[object Object]") }
+            }
+            out.into_vec()
+        },
+        _ => to_vec("[object Object]"),
+    }
+}
+
+/// Where a node starts and ends; a program is its whole file.
+pub fn Cx.es_span(c: Cx, n: u32) -> (u32, u32) { if n == c.t.root { (0, c.t.src.len().to_u32()) } else { (c.n(n).start, c.n(n).end) } }
+
+/// An offset in UTF-16 units, as ESTree ranges count.
+priv fn Cx.utf16_at(c: Cx, at: u32) -> u32 { utf16_len(c.src(0, at)) }
+
+priv fn es_digits(key: [u8]) -> Option<u32> {
+    if key.len() == 0 || key.len() > 8 || key.len() > 1 && key[0] == '0' { return .None }
+    let v: u32 = 0
+    for b in key {
+        if !is_digit(b) { return .None }
+        v = v * 10 + (b - '0').to_u32()
+    }
+    .Some(v)
+}
+
+/// `value[key]`
+pub fn Cx.es_get(c: Cx, v: Ev, key: [u8]) -> Ev {
+    match v {
+        .Node(n) => if n == 0 { .Undefined } else { c.es_field(n, key) },
+        .Text(t) => {
+            if key.eq("length") { return .Num(utf16_len(t).to_f64()) }
+            if es_digits(key) is .Some(i) {
+                if i.to_u64() < t.len() && t[i.to_u64()] < 128 { return .Text([t[i.to_u64()]]) }
+            }
+            .Undefined
+        },
+        .List { list, lo, hi } => {
+            if key.eq("length") { return .Num((hi - lo).to_f64()) }
+            if es_digits(key) is .Some(i) {
+                if i < hi - lo { return es_opt(c.item(list, lo + i), .Null) }
+            }
+            .Undefined
+        },
+        .Regex(n) | .RegexParts(n) => {
+            let t = c.text(n)
+            let end = t.len()
+            while end > 1 && t[end - 1] != '/' { end -= 1 }
+            if key.eq("flags") { .Text(to_vec(t[end..])) }
+            else if key.eq(if v is .Regex(_) { "source" } else { "pattern" }) { .Text(to_vec(t[1..end - 1])) }
+            else { .Undefined }
+        },
+        .Chunk(n) => {
+            if key.eq("raw") { .Text(to_vec(c.chunk(n))) }
+            else if key.eq("cooked") { if c.cooked(n) is .Some(t) { .Text(move t) } else { .Null } }
+            else { .Undefined }
+        },
+        .Range(n) => {
+            if key.eq("0") { .Num(c.utf16_at(c.es_span(n).0).to_f64()) }
+            else if key.eq("1") { .Num(c.utf16_at(c.es_span(n).1).to_f64()) }
+            else if key.eq("length") { .Num(2.0) } else { .Undefined }
+        },
+        .Loc(n) => if key.eq("start") { .Position(c.es_span(n).0) } else if key.eq("end") { .Position(c.es_span(n).1) } else { .Undefined },
+        .Position(at) => {
+            let (line, col) = c.place(at)
+            if key.eq("line") { .Num(line.to_f64()) } else if key.eq("column") { .Num((col - 1).to_f64()) } else { .Undefined }
+        },
+        _ => .Undefined,
+    }
+}
+
+priv fn es_opt(n: u32, move none: Ev) -> Ev { if n == 0 { none } else { .Node(n) } }
+
+/// The ESTree names of a kind's four slots; `-` for one that needs a closer look.
+priv fn es_slots(k: K) -> [str; 4] {
+    match k {
+        .Program | .BlockStatement | .StaticBlock | .ClassBody | .TSInterfaceBody | .TSModuleBlock => ["body", "-", "-", "-"],
+        .ExpressionStatement | .ChainExpression | .JSXExpressionContainer | .JSXSpreadChild | .Decorator | .TSNonNullExpression
+        | .TSExternalModuleReference | .TSExportAssignment => ["expression", "-", "-", "-"],
+        .WithStatement => ["object", "body", "-", "-"],
+        .ReturnStatement | .ThrowStatement | .UnaryExpression | .UpdateExpression | .SpreadElement | .YieldExpression | .AwaitExpression
+        | .JSXSpreadAttribute => ["argument", "-", "-", "-"],
+        .LabeledStatement => ["label", "body", "-", "-"],
+        .BreakStatement | .ContinueStatement => ["label", "-", "-", "-"],
+        .IfStatement | .ConditionalExpression => ["test", "consequent", "alternate", "-"],
+        .SwitchStatement => ["discriminant", "cases", "-", "-"],
+        .SwitchCase => ["test", "consequent", "-", "-"],
+        .TryStatement => ["block", "handler", "finalizer", "-"],
+        .CatchClause => ["param", "body", "-", "-"],
+        .WhileStatement => ["test", "body", "-", "-"],
+        .DoWhileStatement => ["body", "test", "-", "-"],
+        .ForStatement => ["init", "test", "update", "body"],
+        .ForInStatement | .ForOfStatement => ["left", "right", "body", "-"],
+        .FunctionDeclaration | .FunctionExpression | .ArrowFunctionExpression | .TSDeclareFunction | .TSEmptyBodyFunctionExpression => ["id", "params", "body", "-"],
+        .VariableDeclaration => ["declarations", "-", "-", "-"],
+        .VariableDeclarator => ["id", "init", "-", "-"],
+        .ClassDeclaration | .ClassExpression => ["id", "superClass", "body", "-"],
+        .MethodDefinition | .PropertyDefinition | .AccessorProperty => ["key", "value", "-", "-"],
+        .TemplateLiteral => ["quasis", "expressions", "-", "-"],
+        .TaggedTemplateExpression => ["tag", "quasi", "typeArguments", "-"],
+        .ArrayExpression | .ArrayPattern => ["elements", "-", "-", "-"],
+        .ObjectExpression | .ObjectPattern => ["properties", "-", "-", "-"],
+        .Property | .ImportAttribute => ["key", "value", "-", "-"],
+        .BinaryExpression | .LogicalExpression | .AssignmentExpression | .AssignmentPattern | .TSQualifiedName => ["left", "right", "-", "-"],
+        .CallExpression | .NewExpression => ["callee", "arguments", "typeArguments", "-"],
+        .MemberExpression | .JSXMemberExpression => ["object", "property", "-", "-"],
+        .SequenceExpression => ["expressions", "-", "-", "-"],
+        .ImportExpression => ["source", "options", "-", "-"],
+        .MetaProperty => ["meta", "property", "-", "-"],
+        .RestElement => ["argument", "-", "-", "-"],
+        .ImportDeclaration => ["specifiers", "source", "attributes", "-"],
+        .ImportSpecifier => ["imported", "local", "-", "-"],
+        .ImportDefaultSpecifier | .ImportNamespaceSpecifier => ["local", "-", "-", "-"],
+        .ExportNamedDeclaration => ["declaration", "specifiers", "source", "attributes"],
+        .ExportSpecifier => ["local", "exported", "-", "-"],
+        .ExportDefaultDeclaration => ["declaration", "-", "-", "-"],
+        .ExportAllDeclaration => ["exported", "source", "attributes", "-"],
+        .JSXElement => ["openingElement", "children", "closingElement", "-"],
+        .JSXFragment => ["openingFragment", "children", "closingFragment", "-"],
+        .JSXOpeningElement => ["name", "attributes", "typeArguments", "-"],
+        .JSXClosingElement => ["name", "-", "-", "-"],
+        .JSXAttribute => ["name", "value", "-", "-"],
+        .JSXNamespacedName => ["namespace", "name", "-", "-"],
+        .TSTypeAnnotation | .TSOptionalType | .TSRestType | .TSTypeOperator => ["typeAnnotation", "-", "-", "-"],
+        .TSTypeReference => ["typeName", "typeArguments", "-", "-"],
+        .TSClassImplements | .TSInterfaceHeritage | .TSInstantiationExpression => ["expression", "typeArguments", "-", "-"],
+        .TSTypeQuery => ["exprName", "typeArguments", "-", "-"],
+        .TSTypeParameterInstantiation | .TSTypeParameterDeclaration => ["params", "-", "-", "-"],
+        .TSTypeParameter => ["name", "constraint", "default", "-"],
+        .TSUnionType | .TSIntersectionType => ["types", "-", "-", "-"],
+        .TSTupleType => ["elementTypes", "-", "-", "-"],
+        .TSTypeLiteral | .TSEnumBody => ["members", "-", "-", "-"],
+        .TSArrayType => ["elementType", "-", "-", "-"],
+        .TSInferType => ["typeParameter", "-", "-", "-"],
+        .TSLiteralType => ["literal", "-", "-", "-"],
+        .TSNamedTupleMember => ["label", "elementType", "-", "-"],
+        .TSFunctionType | .TSConstructorType | .TSCallSignatureDeclaration | .TSConstructSignatureDeclaration => ["-", "params", "returnType", "-"],
+        .TSMethodSignature => ["key", "params", "returnType", "-"],
+        .TSPropertySignature => ["key", "typeAnnotation", "-", "-"],
+        .TSIndexSignature => ["-", "parameters", "typeAnnotation", "-"],
+        .TSIndexedAccessType => ["objectType", "indexType", "-", "-"],
+        .TSConditionalType => ["checkType", "extendsType", "trueType", "falseType"],
+        .TSMappedType => ["key", "constraint", "nameType", "-"],
+        .TSTemplateLiteralType => ["quasis", "types", "-", "-"],
+        .TSTypePredicate => ["parameterName", "typeAnnotation", "-", "-"],
+        .TSImportType => ["source", "qualifier", "typeArguments", "-"],
+        .TSAsExpression | .TSSatisfiesExpression => ["expression", "typeAnnotation", "-", "-"],
+        .TSTypeAssertion => ["typeAnnotation", "expression", "-", "-"],
+        .TSInterfaceDeclaration => ["id", "body", "typeParameters", "extends"],
+        .TSTypeAliasDeclaration => ["id", "typeParameters", "typeAnnotation", "-"],
+        .TSEnumDeclaration | .TSModuleDeclaration => ["id", "body", "-", "-"],
+        .TSEnumMember => ["id", "initializer", "-", "-"],
+        .TSImportEqualsDeclaration => ["id", "moduleReference", "-", "-"],
+        .TSNamespaceExportDeclaration => ["id", "-", "-", "-"],
+        .TSParameterProperty => ["parameter", "-", "-", "-"],
+        _ => ["-", "-", "-", "-"],
+    }
+}
+
+/// Absent children that are `undefined` instead of `null`.
+priv fn es_undefined(name: [u8]) -> bool {
+    one_of(name, ["typeAnnotation", "typeParameters", "typeArguments", "returnType", "superTypeArguments", "constraint", "default", "initializer"])
+}
+
+/// An ESTree property of a node.
+pub fn Cx.es_field(c: Cx, n: u32, key: [u8]) -> Ev {
+    let x = c.n(n)
+    let ts = c.opts.ts
+    if key.eq("type") { return .Text(to_vec(c.es_type(n))) }
+    if key.eq("parent") { return es_opt(x.parent, .Null) }
+    if key.eq("range") { return .Range(n) }
+    if key.eq("loc") { return .Loc(n) }
+    if !ts {
+        if key.eq("start") { return .Num(c.utf16_at(c.es_span(n).0).to_f64()) }
+        if key.eq("end") { return .Num(c.utf16_at(c.es_span(n).1).to_f64()) }
+    }
+    let names = es_slots(x.kind)
+    let slots: [u32; 4] = [x.a, x.b, x.c, x.d]
+    for i in 0..4u64 {
+        if !key.eq(names[i]) { continue }
+        let v = slots[i]
+        if list_slots(x.kind) >> i.to_u32() & 1 != 0 { return .List { list: v, lo: 0, hi: if v == 0 { 0 } else { c.len(v) } } }
+        if v == 0 && !ts && es_undefined(key) { return .Undefined }
+        return es_opt(v, if es_undefined(key) && !(x.kind is .TSTypeParameter | .TSTypePredicate | .TSImportType) { .Undefined } else { .Null })
+    }
+    c.es_extra(n, x, key)
+}
+
+priv fn es_bool(x: Node, flag: u32) -> Ev { .Bool(x.flags & flag != 0) }
+
+priv fn es_str(s: str) -> Ev { .Text(to_vec(s)) }
+
+/// What a node says besides its children: names, operators, flags, and the children our tree keeps elsewhere.
+priv fn Cx.es_extra(c: Cx, n: u32, x: Node, key: [u8]) -> Ev {
+    let k = x.kind
+    let ts = c.opts.ts
+    let is_member = k is .MethodDefinition | .PropertyDefinition | .AccessorProperty
+    let is_class = k is .ClassDeclaration | .ClassExpression
+    let is_fn = is_function(k) || k is .TSDeclareFunction | .TSEmptyBodyFunctionExpression
+    if ts {
+        if key.eq("typeAnnotation") {
+            if k is .Identifier | .TSMappedType {
+                let v = if k == .Identifier { x.a } else if x.d == 0 { 0 } else { c.item(x.d, 0) }
+                return es_opt(v, .Undefined)
+            }
+            if k is .ArrayPattern | .ObjectPattern | .RestElement { return es_opt(x.b, .Undefined) }
+            if k is .PropertyDefinition | .AccessorProperty { return es_opt(x.c, .Undefined) }
+        }
+        if key.eq("decorators") {
+            if is_class && x.d != 0 {
+                let (lo, hi) = es_real_items(c, n, 3, 1)
+                return .List { list: x.d, lo, hi }
+            }
+            if is_member || is_class || k is .Identifier | .ArrayPattern | .ObjectPattern | .RestElement | .AssignmentPattern | .TSParameterProperty {
+                let list = if is_class { 0 } else { x.d }
+                return .List { list, lo: 0, hi: if list == 0 { 0 } else { c.len(list) } }
+            }
+        }
+        if key.eq("implements") && is_class {
+            if x.d == 0 { return .List { list: 0, lo: 0, hi: 0 } }
+            let (lo, hi) = es_real_items(c, n, 3, 0)
+            return .List { list: x.d, lo, hi }
+        }
+        let has_types = is_fn || is_class || k is .TSFunctionType | .TSConstructorType | .TSCallSignatureDeclaration
+            | .TSConstructSignatureDeclaration | .TSMethodSignature
+        if has_types {
+            if key.eq("typeParameters") { return es_opt(if x.d == 0 { 0 } else { c.item(x.d, 0) }, .Undefined) }
+            if key.eq(if is_class { "superTypeArguments" } else { "returnType" }) { return es_opt(if x.d == 0 { 0 } else { c.item(x.d, 1) }, .Undefined) }
+        }
+        if key.eq("options") && k == .TSImportType { return es_opt(if x.d == 0 { 0 } else { c.item(x.d, 0) }, .Null) }
+        if key.eq("declare") && (is_fn || is_class || k is .PropertyDefinition | .AccessorProperty | .VariableDeclaration | .TSInterfaceDeclaration
+            | .TSTypeAliasDeclaration | .TSEnumDeclaration | .TSModuleDeclaration) { return es_bool(x, DECLARE) }
+        if key.eq("abstract") && (is_class || k == .TSConstructorType) { return es_bool(x, ABSTRACT) }
+        if key.eq("accessibility") && (is_member || k is .TSParameterProperty | .TSIndexSignature | .TSPropertySignature | .TSMethodSignature) {
+            return if x.flags & PUBLIC != 0 { es_str("public") } else if x.flags & PRIVATE != 0 { es_str("private") }
+                else if x.flags & PROTECTED != 0 { es_str("protected") } else { .Undefined }
+        }
+        if key.eq("override") && (is_member || k == .TSParameterProperty) { return es_bool(x, OVERRIDE) }
+        if key.eq("readonly") && k is .PropertyDefinition | .AccessorProperty | .TSParameterProperty | .TSIndexSignature | .TSPropertySignature | .TSMethodSignature {
+            return es_bool(x, READONLY)
+        }
+        if key.eq("static") && k is .TSParameterProperty | .TSIndexSignature | .TSPropertySignature | .TSMethodSignature { return es_bool(x, STATIC) }
+        if key.eq("definite") && k is .PropertyDefinition | .AccessorProperty | .VariableDeclarator { return es_bool(x, DEFINITE) }
+        if key.eq("optional") && (is_member || k is .Identifier | .Property | .ArrayPattern | .ObjectPattern | .RestElement | .AssignmentPattern
+            | .TSPropertySignature | .TSMethodSignature | .TSNamedTupleMember) { return es_bool(x, OPTIONAL) }
+        if key.eq("computed") && k is .TSPropertySignature | .TSMethodSignature | .TSEnumMember { return es_bool(x, COMPUTED) }
+        if key.eq("importKind") && k is .ImportDeclaration | .ImportSpecifier | .TSImportEqualsDeclaration
+            || key.eq("exportKind") && k is .ExportNamedDeclaration | .ExportAllDeclaration | .ExportSpecifier | .ExportDefaultDeclaration {
+            return es_str(if c.es_type_only(n) { "type" } else { "value" })
+        }
+        if key.eq("phase") && k is .ImportDeclaration | .ImportExpression {
+            let at = c.first(n) + 1
+            let late = if k == .ImportDeclaration { c.tok_eq(at, "defer") && c.tok_is(at + 1, .Star) } else { c.tok_eq(at + 1, "defer") && c.tok_is(at, .Dot) }
+            return if late { es_str("defer") } else { .Null }
+        }
+        if key.eq("operator") && k == .TSTypeOperator { return es_str(op_text(x.op)) }
+        if key.eq("asserts") && k == .TSTypePredicate { return es_bool(x, ASSERTS) }
+        if k == .TSTypeParameter {
+            if key.eq("const") { return es_bool(x, CONST) }
+            if key.eq("in") { return es_bool(x, GET) }
+            if key.eq("out") { return es_bool(x, SET) }
+        }
+        if key.eq("const") && k == .TSEnumDeclaration { return es_bool(x, CONST) }
+        if k == .TSModuleDeclaration {
+            if key.eq("global") { return es_bool(x, GLOBAL) }
+            if key.eq("kind") {
+                if x.flags & GLOBAL != 0 { return es_str("global") }
+                let at = c.before(x.a)
+                return es_str(if at != NO && c.tok_eq(at, "module") { "module" } else { "namespace" })
+            }
+        }
+        if key.eq("kind") && k == .TSMethodSignature { return es_str(if x.flags & GET != 0 { "get" } else if x.flags & SET != 0 { "set" } else { "method" }) }
+        if k == .TSMappedType && (key.eq("readonly") || key.eq("optional")) { return c.es_modifier(n, x, key.eq("optional")) }
+    }
+    match k {
+        .Identifier | .PrivateIdentifier | .JSXIdentifier => if key.eq("name") { return .Text(c.name(n)) },
+        .NumberLit | .StringLit | .BoolLit | .NullLit | .RegExpLit | .BigIntLit | .JSXText => {
+            if key.eq("raw") { return .Text(to_vec(c.text(n))) }
+            if key.eq("value") {
+                return match k {
+                    .NumberLit => .Num(c.num_value(n)),
+                    .StringLit => .Text(if c.kind(x.parent) == .JSXAttribute { to_vec(c.src(x.start + 1, x.end - 1)) } else { c.str_value(n) }),
+                    .BoolLit => .Bool(x.end - x.start == 4),
+                    .NullLit => .Null,
+                    .RegExpLit => .Regex(n),
+                    .BigIntLit => .BigInt(c.bigint_value(n)),
+                    _ => .Text(to_vec(c.text(n))),
+                }
+            }
+            if key.eq("regex") && k == .RegExpLit { return .RegexParts(n) }
+            if key.eq("bigint") && k == .BigIntLit { return .Text(c.bigint_value(n)) }
+        },
+        .Program => if key.eq("sourceType") { return es_str(if c.opts.module { "module" } else { "script" }) },
+        .ExpressionStatement => if key.eq("directive") && x.flags & DIRECTIVE != 0 {
+            let t = c.text(x.a)
+            return .Text(to_vec(t[1..t.len() - 1]))
+        },
+        .VariableDeclaration => if key.eq("kind") {
+            return es_str(if x.flags & CONST != 0 { "const" } else if x.flags & LET != 0 { "let" } else if x.flags & USING == 0 { "var" }
+                else if x.flags & ASYNC != 0 { "await using" } else { "using" })
+        },
+        .Property => {
+            if key.eq("computed") { return es_bool(x, COMPUTED) }
+            if key.eq("shorthand") { return es_bool(x, SHORTHAND) }
+            if key.eq("method") { return es_bool(x, METHOD) }
+            if key.eq("kind") { return es_str(if x.flags & GET != 0 { "get" } else if x.flags & SET != 0 { "set" } else { "init" }) }
+        },
+        .MethodDefinition | .PropertyDefinition | .AccessorProperty => {
+            if key.eq("computed") { return es_bool(x, COMPUTED) }
+            if key.eq("static") { return es_bool(x, STATIC) }
+            if key.eq("kind") && k == .MethodDefinition {
+                return es_str(if x.flags & CTOR != 0 { "constructor" } else if x.flags & GET != 0 { "get" } else if x.flags & SET != 0 { "set" } else { "method" })
+            }
+        },
+        .UnaryExpression | .UpdateExpression => {
+            if key.eq("operator") { return es_str(op_text(x.op)) }
+            if key.eq("prefix") { return .Bool(k == .UnaryExpression || x.flags & PREFIX != 0) }
+        },
+        .BinaryExpression | .LogicalExpression | .AssignmentExpression => if key.eq("operator") { return es_str(op_text(x.op)) },
+        .MemberExpression => {
+            if key.eq("computed") { return es_bool(x, COMPUTED) }
+            if key.eq("optional") { return es_bool(x, OPTIONAL) }
+        },
+        .CallExpression => if key.eq("optional") { return es_bool(x, OPTIONAL) },
+        .TemplateElement => {
+            if key.eq("tail") { return es_bool(x, TAIL) }
+            if key.eq("value") { return .Chunk(n) }
+        },
+        .YieldExpression => if key.eq("delegate") { return es_bool(x, GENERATOR) },
+        .ForOfStatement => if key.eq("await") { return es_bool(x, ASYNC) },
+        .JSXOpeningFragment => if !ts {
+            if key.eq("attributes") { return .List { list: 0, lo: 0, hi: 0 } }
+            if key.eq("selfClosing") { return .Bool(false) }
+        },
+        .JSXOpeningElement => if key.eq("selfClosing") { return es_bool(x, SELF_CLOSING) },
+        _ => {},
+    }
+    if is_fn {
+        if key.eq("async") { return es_bool(x, ASYNC) }
+        if key.eq("generator") { return es_bool(x, GENERATOR) }
+        if key.eq("expression") { return es_bool(x, EXPR_BODY) }
+    }
+    .Undefined
+}
+
+/// Whether an import or export carries types only; exporting a type or a `declare`d name counts.
+priv fn Cx.es_type_only(c: Cx, n: u32) -> bool {
+    let x = c.n(n)
+    if x.flags & TYPE_ONLY != 0 { return true }
+    if x.kind != .ExportNamedDeclaration || x.a == 0 { return false }
+    c.kind(x.a) is .TSInterfaceDeclaration | .TSTypeAliasDeclaration || c.n(x.a).flags & DECLARE != 0
+}
+
+/// A mapped type's `readonly` or `?`: absent, `true`, or its sign.
+priv fn Cx.es_modifier(c: Cx, n: u32, x: Node, optional: bool) -> Ev {
+    let at = if optional { c.find(c.after(if x.c != 0 { x.c } else { x.b }), .RBrack) + 1 } else { c.first(n) + 1 }
+    let t = c.tok(at)
+    let signed = t.kind is .Plus | .Minus
+    let word = if signed { at + 1 } else { at }
+    let there = if optional { c.tok(word).kind == .Question } else { c.tok_eq(word, "readonly") }
+    if !there { return if optional { .Bool(false) } else { .Undefined } }
+    if signed { .Text(to_vec(c.tok_text(at))) } else { .Bool(true) }
+}

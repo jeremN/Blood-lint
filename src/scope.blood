@@ -86,6 +86,7 @@ priv struct Binder {
     s: Scopes
     cur: u32
     ts: bool
+    es5: bool
     /// The defaults around the pattern being walked, outermost first; each one writes to its names.
     defaults: Vec<u32>
     pragma_done: bool
@@ -174,6 +175,7 @@ priv fn intern(mut syms: Map<Vec<u8>, u32>, mut names: Vec<Vec<u8>>, text: [u8])
 
 priv fn Binder.open(mut b: Binder, kind: SK, node: u32) -> u32 {
     let up = b.cur
+    if b.es5 && kind is .Block | .For | .Switch { return up }
     let strict = b.s.scopes[up.to_u64()].strict || kind == .Class || kind == .Module
     b.s.scopes.push(Scope { kind, node, up, strict })
     b.body_at.push(0)
@@ -764,11 +766,11 @@ pub fn bind(move t: Ast, opts: Options) -> (Ast, Scopes) {
             scopes: [], vars: [], defs: [], refs: [], defs_by_var: [], refs_by_var: [], names: [[]], syms: [],
             sym_of: Vec.filled<u32>(n, 0), index: [],
         },
-        cur: 0, ts: opts.ts, defaults: [], pragma_done: false, body_at: [0],
+        cur: 0, ts: opts.ts, es5: opts.es5, defaults: [], pragma_done: false, body_at: [0],
     }
     let root = b.t.root
     let body = b.node(root).a
-    b.s.scopes.push(Scope { kind: .Global, node: root, up: 0, strict: b.has_use_strict(body) && !opts.commonjs })
+    b.s.scopes.push(Scope { kind: .Global, node: root, up: 0, strict: opts.implied_strict || b.has_use_strict(body) && !opts.commonjs })
     if opts.commonjs {
         let _ = b.open(.Function, root)
         let a = intern(mut b.s.syms, mut b.s.names, b"arguments")

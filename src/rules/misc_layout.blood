@@ -1,0 +1,738 @@
+/// ESLint's layout rules for semicolons, commas, arrows and long lines.
+namespace bloodlint
+
+/// The statements a semicolon can end.
+const SEMI_KINDS: [K; 13] = [K.VariableDeclaration, K.ExpressionStatement, K.ReturnStatement, K.ThrowStatement, K.DoWhileStatement,
+    K.DebuggerStatement, K.BreakStatement, K.ContinueStatement, K.ImportDeclaration, K.ExportAllDeclaration, K.ExportNamedDeclaration,
+    K.ExportDefaultDeclaration, K.PropertyDefinition]
+
+/// Whether a node's last token is a semicolon.
+@inline
+priv fn Cx.ends_in_semi(c: Cx, x: Node) -> bool { x.end > x.start && c.t.src[x.end.to_u64() - 1] == ';' }
+
+/// Whether the token before a node's final semicolon touches it.
+@inline
+priv fn Cx.semi_is_tight(c: Cx, x: Node) -> bool {
+    let b = if x.end >= 2 { c.t.src[x.end.to_u64() - 2] } else { ' ' }
+    // A `/` can end a comment, and a byte past ASCII can belong to a space.
+    b < 128 && b != '/' && !is_blank(b)
+}
+
+/// Whether token `i` starts on the line where the token before it ends.
+@inline
+priv fn Cx.joins(c: Cx, i: u32) -> bool { !c.tok(i).nl }
+
+@inline
+priv fn Cx.is_eof(c: Cx, i: u32) -> bool { i.to_u64() >= c.t.toks.len() || c.tok(i).kind == .Eof }
+
+/// Whether white space, rather than only comments, separates token `i` from the one before it.
+priv fn Cx.spaced(c: Cx, i: u32) -> bool {
+    let at = c.tok(i - 1).end
+    let to = c.tok(i).start
+    if at == to { return false }
+    let (a, b) = c.comments(at, to)
+    for j in a..b {
+        if c.comment(j).start != at { return true }
+        at = c.comment(j).end
+    }
+    at != to
+}
+
+/// The offset one character on, or the start of the next line; `NO` at the end of the file. ESLint's `getNextLocation`.
+priv fn Cx.next_spot(c: Cx, at: u32) -> u32 {
+    let i = at.to_u64()
+    if i >= c.t.src.len() { return NO }
+    if line_end(c.t.src, i) != i { return at + 1 }
+    let line = c.line_of(at).to_u64() + 1
+    if line < c.lines.len() { c.lines[line] } else { NO }
+}
+
+/// Fixes the latest report by removing a token; the edit covers its neighbours so that no other fix touches them.
+priv fn drop_token(c: Cx, i: u32, mut out: Out) {
+    let k = c.tok(i)
+    let start = if i > 0 { c.tok(i - 1).start } else { k.start }
+    let end = if c.is_eof(i + 1) { k.end } else { c.tok(i + 1).end }
+    out.fix(start, end, "${show(c.src(start, k.start))}${show(c.src(k.end, end))}")
+}
+
+priv struct SemiOpts {
+    never: bool
+    /// What `never` does before a line that could continue the statement: `any`, `always` or `never`.
+    before: str
+    block: bool
+    class: bool
+    /// Where the bodies of arrow functions end, in order.
+    arrows: Vec<u32>
+}
+
+pub fn semi(c: Cx, o: Opts, mut out: Out) {
+    let s = SemiOpts {
+        never: o.mode(0, "always") == "never", before: o.text("beforeStatementContinuationChars", "any"),
+        block: o.flag("omitLastInOneLineBlock", false), class: o.flag("omitLastInOneLineClassBody", false), arrows: [],
+    }
+    if s.never && s.before == "never" {
+        for i in c.all(.ArrowFunctionExpression) { if c.kind(c.n(i).c) == .BlockStatement { s.arrows.push(c.n(c.n(i).c).end) } }
+        s.arrows.sort()
+    }
+    for k in SEMI_KINDS {
+        for i in c.all(k) {
+            let x = c.n(i)
+            if k == .VariableDeclaration {
+                let up = c.n(x.parent)
+                if up.kind is .ForStatement | .ForInStatement | .ForOfStatement && up.a == i { continue }
+            }
+            if k == .ExportNamedDeclaration && x.a != 0 || k == .PropertyDefinition && x.flags & ABSTRACT != 0 { continue }
+            if k == .ExportDefaultDeclaration && c.kind(x.a) is .ClassDeclaration | .FunctionDeclaration { continue }
+            let ends = c.ends_in_semi(x)
+            let (missing, extra) = if s.never {
+                let need = !ends && s.before == "always" && k != .PropertyDefinition && continues(c, c.after(i))
+                (need, ends && can_drop_semi(c, i, x, s))
+            } else {
+                let omit = (s.block || s.class) && semi_omitted(c, i, x, s)
+                (!ends && !omit, ends && omit)
+            }
+            if missing {
+                out.span(x.end, c.next_spot(x.end), "Missing semicolon.")
+                out.fix(x.end, x.end, ";")
+            } else if extra {
+                let last = c.last(i)
+                out.tok(c.tok(last), "Extra semicolon.")
+                drop_token(c, last, mut out)
+            }
+        }
+    }
+}
+
+/// Whether a token could carry on the statement before it.
+priv fn continues(c: Cx, i: u32) -> bool {
+    if c.is_eof(i) { return false }
+    let k = c.tok(i)
+    has_byte("-[(/+`", c.t.src[k.start.to_u64()]) && !(k.kind is .PlusPlus | .MinusMinus)
+}
+
+priv fn can_drop_semi(c: Cx, n: u32, x: Node, s: SemiOpts) -> bool {
+    let last = c.last(n)
+    let next = last + 1
+    if c.is_eof(next) || c.tok(next).kind is .RBrace | .Semi { return true }
+    if x.kind == .PropertyDefinition && field_hazard(c, x, next) { return false }
+    if last > 0 && c.same_line(c.tok(last - 1).end, c.tok(next).start) { return false }
+    if x.kind != .PropertyDefinition && s.before == "never" && !hazard_after(c, x, last, s) { return true }
+    !continues(c, next)
+}
+
+/// Whether a class field would take in the next member without its semicolon.
+priv fn field_hazard(c: Cx, x: Node, next: u32) -> bool {
+    if x.flags & COMPUTED == 0 && x.b == 0 && c.kind(x.a) == .Identifier {
+        if c.is_id(x.a, "get") || c.is_id(x.a, "set") || c.is_id(x.a, "static") && x.flags & STATIC == 0 { return true }
+    }
+    c.tok(next).kind == .Star || c.tok_eq(next, "in") || c.tok_eq(next, "instanceof")
+}
+
+priv fn hazard_after(c: Cx, x: Node, last: u32, s: SemiOpts) -> bool {
+    match x.kind {
+        .DoWhileStatement | .BreakStatement | .ContinueStatement | .DebuggerStatement | .ImportDeclaration | .ExportAllDeclaration => false,
+        .ReturnStatement | .ExportNamedDeclaration => x.a != 0,
+        _ => !(last > 0 && c.tok(last - 1).kind == .RBrace && (try s.arrows.binary_search(c.tok(last - 1).end)).ok() is .Some(_)),
+    }
+}
+
+/// Whether the options leave the semicolon off, because the node ends a block or class body on one line.
+priv fn semi_omitted(c: Cx, n: u32, x: Node, s: SemiOpts) -> bool {
+    let up = c.n(x.parent)
+    if !(s.block && up.kind is .BlockStatement | .StaticBlock || s.class && up.kind == .ClassBody) || c.tok(c.after(n)).kind != .RBrace { return false }
+    let from = if up.kind == .StaticBlock { c.tok(c.first(x.parent) + 1).start } else { up.start }
+    c.same_line(from, up.end)
+}
+
+pub fn semi_spacing(c: Cx, o: Opts, mut out: Out) {
+    let before = o.flag("before", false)
+    let after = o.flag("after", true)
+    let usual = !before && after
+    for k in SEMI_KINDS {
+        for i in c.all(k) {
+            let x = c.n(i)
+            if !c.ends_in_semi(x) || k == .PropertyDefinition && x.flags & ABSTRACT != 0 { continue }
+            // The usual case, `x;` at the end of its line, needs no look at the tokens.
+            if usual && c.semi_is_tight(x) && is_blank(peek(c.t.src, x.end.to_u64())) { continue }
+            space_semi(c, c.last(i), before, after, mut out)
+        }
+    }
+    for i in c.all(.ForStatement) {
+        let x = c.n(i)
+        for part in [x.a, x.b] {
+            if part != 0 && c.tok(c.after(part)).kind == .Semi { space_semi(c, c.after(part), before, after, mut out) }
+        }
+    }
+}
+
+priv fn space_semi(c: Cx, i: u32, before: bool, after: bool, mut out: Out) {
+    let k = c.tok(i)
+    let leading = i > 0 && c.joins(i) && c.spaced(i)
+    if leading && !before {
+        let from = c.tok(i - 1).end
+        out.span(from, k.start, "Unexpected whitespace before semicolon.")
+        out.fix(from, k.start, "")
+    } else if !leading && before {
+        out.tok(k, "Missing whitespace before semicolon.")
+        out.fix(k.start, k.start, " ")
+    }
+    if i == 0 || c.is_eof(i + 1) || !c.joins(i + 1) || c.tok(i + 1).kind is .RBrace | .RParen { return }
+    let trailing = c.spaced(i + 1)
+    // ESLint compares with the line where the token before starts, so nothing after a template of several lines counts.
+    if trailing == after || !c.same_line(c.tok(i - 1).start, k.end) { return }
+    if trailing {
+        let to = c.tok(i + 1).start
+        out.span(k.end, to, "Unexpected whitespace after semicolon.")
+        out.fix(k.end, to, "")
+    } else {
+        out.tok(k, "Missing whitespace after semicolon.")
+        out.fix(k.end, k.end, " ")
+    }
+}
+
+pub fn semi_style(c: Cx, o: Opts, mut out: Out) {
+    let first = o.mode(0, "last") == "first"
+    for k in SEMI_KINDS {
+        for i in c.all(k) {
+            let x = c.n(i)
+            if !c.ends_in_semi(x) || k == .PropertyDefinition && x.flags & ABSTRACT != 0 || first && is_last_child(c, i) { continue }
+            if first || !c.semi_is_tight(x) { place_semi(c, c.last(i), first, mut out) }
+        }
+    }
+    for i in c.all(.ForStatement) {
+        let x = c.n(i)
+        for part in [x.a, x.b] { if part != 0 { place_semi(c, c.find(c.after(part), .Semi), false, mut out) } }
+    }
+}
+
+priv fn is_last_child(c: Cx, n: u32) -> bool {
+    let up = c.n(c.up(n))
+    let list = match up.kind {
+        .IfStatement => return up.b == n && up.c != 0,
+        .DoWhileStatement => return true,
+        .BlockStatement | .StaticBlock | .Program | .ClassBody => up.a,
+        .SwitchCase => up.b,
+        _ => return false,
+    }
+    c.len(list) > 0 && c.item(list, c.len(list) - 1) == n
+}
+
+priv fn place_semi(c: Cx, i: u32, first: bool, mut out: Out) {
+    let has_prev = i > 0
+    let has_next = !c.is_eof(i + 1)
+    let ok = if first { !has_next || c.joins(i + 1) } else { !has_prev || c.joins(i) }
+    if ok { return }
+    let k = c.tok(i)
+    out.tok(k, "Expected this semicolon to be at ${if first { "the beginning of the next line" } else { "the end of the previous line" }}.")
+    let start = if has_prev { c.tok(i - 1).end } else { k.start }
+    let end = if has_next { c.tok(i + 1).start } else { k.end }
+    if !(has_prev && has_next && c.has_comment(start, end)) { out.fix(start, end, if first { "\n;" } else { ";\n" }) }
+}
+
+pub fn no_extra_semi(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.EmptyStatement) {
+        let up = c.kind(c.up(i))
+        if !(is_loop(up) || up is .IfStatement | .LabeledStatement | .WithStatement) { extra_semi(c, c.first(i), mut out) }
+    }
+    for i in c.all(.ClassBody) { extra_class_semis(c, c.first(i) + 1, mut out) }
+    for k in [K.MethodDefinition, K.PropertyDefinition, K.StaticBlock] {
+        for i in c.all(k) { if c.n(i).flags & ABSTRACT == 0 { extra_class_semis(c, c.after(i), mut out) } }
+    }
+}
+
+priv fn extra_class_semis(c: Cx, from: u32, mut out: Out) {
+    let i = from
+    while !(c.tok(i).kind is .Eof | .RBrace | .Name | .Private | .Num | .BigInt | .Str | .Template | .Regex | .JsxText) {
+        if c.tok(i).kind == .Semi { extra_semi(c, i, mut out) }
+        i += 1
+    }
+}
+
+priv fn extra_semi(c: Cx, i: u32, mut out: Out) {
+    out.tok(c.tok(i), "Unnecessary semicolon.")
+    // Without the semicolon, a string after it could become a directive.
+    if c.tok(i + 1).kind == .Str && c.is_top_statement(c.up(c.node_at(c.tok(i + 1).start))) { return }
+    drop_token(c, i, mut out)
+}
+
+@derive(Copy, Eq)
+priv enum Dangle { Ignore, Never, Always, Multiline, OnlyMultiline }
+
+priv fn dangle_mode(s: str) -> Dangle {
+    match s {
+        "ignore" => .Ignore,
+        "always" => .Always,
+        "always-multiline" => .Multiline,
+        "only-multiline" => .OnlyMultiline,
+        _ => .Never,
+    }
+}
+
+pub fn comma_dangle(c: Cx, o: Opts, mut out: Out) {
+    let all = o.mode(0, "")
+    for k in [K.ObjectExpression, K.ObjectPattern, K.ArrayExpression, K.ArrayPattern, K.ImportDeclaration, K.ExportNamedDeclaration,
+        K.FunctionDeclaration, K.FunctionExpression, K.ArrowFunctionExpression, K.CallExpression, K.NewExpression] {
+        let key = match k {
+            .ObjectExpression | .ObjectPattern => "objects",
+            .ArrayExpression | .ArrayPattern => "arrays",
+            .ImportDeclaration => "imports",
+            .ExportNamedDeclaration => "exports",
+            _ => "functions",
+        }
+        let mode = if all == "" { dangle_mode(o.text(key, "never")) } else if key == "functions" && c.ecma < 2017 { Dangle.Ignore } else { dangle_mode(all) }
+        if mode == .Ignore { continue }
+        for i in c.all(k) { comma_dangling(c, i, mode, mut out) }
+    }
+}
+
+priv fn comma_dangling(c: Cx, n: u32, mode: Dangle, mut out: Out) {
+    let x = c.n(n)
+    let list = match x.kind {
+        .ObjectExpression | .ObjectPattern | .ArrayExpression | .ArrayPattern | .ImportDeclaration => x.a,
+        _ => x.b,
+    }
+    let count = c.len(list)
+    if count == 0 { return }
+    let item = c.item(list, count - 1)
+    if item == 0 || x.kind == .ImportDeclaration && c.kind(item) != .ImportSpecifier { return }
+    let whole = x.kind is .ObjectExpression | .ArrayExpression | .CallExpression | .NewExpression
+    let end = c.n(item).end
+    // Nothing separates the item from the bracket after it, so there's no comma to remove and no line break to ask for one.
+    if mode != .Always && (whole && end + 1 == x.end || !whole && c.t.src[end.to_u64()] is ')' | '}' | ']') { return }
+    // The token to look at: the comma, or the last token of the last item.
+    let at = if whole { c.last(n) - 1 } else {
+        let next = c.after(item)
+        if c.tok(next).kind == .Comma { next } else { next - 1 }
+    }
+    let k = c.tok(at)
+    let comma = k.kind == .Comma
+    let want = match mode {
+        .Always => true,
+        .Never => false,
+        _ => !c.same_line(k.end, c.tok(at + 1).end),
+    }
+    if mode == .OnlyMultiline && want { return }
+    if want && c.kind(item) != .RestElement {
+        if comma { return }
+        out.span(k.end, c.next_spot(k.end), "Missing trailing comma.")
+        let end = if c.is_eof(at + 1) { k.end } else { c.tok(at + 1).end }
+        out.fix(k.start, end, "${show(c.src(k.start, k.end))},${show(c.src(k.end, end))}")
+    } else if comma {
+        out.tok(k, "Unexpected trailing comma.")
+        drop_token(c, at, mut out)
+    }
+}
+
+/// Whether the source between two offsets, which holds no comment, has a line break.
+priv fn Cx.breaks(c: Cx, from: u32, to: u32) -> bool { line_end(c.t.src[..to.to_u64()], from.to_u64()) < to.to_u64() }
+
+pub fn comma_spacing(c: Cx, o: Opts, mut out: Out) {
+    let before = o.flag("before", false)
+    let after = o.flag("after", true)
+    let skipped = hole_commas(c)
+    let skip: u64 = 0
+    // The first comment after the token at hand.
+    let next: u64 = 0
+    let toks = c.t.toks
+    let notes = c.t.comments
+    for i in 0..toks.len() {
+        let k = toks[i]
+        if k.kind != .Comma { continue }
+        while next < notes.len() && notes[next].start < k.start { next += 1 }
+        while skip < skipped.len() && skipped[skip].to_u64() < i { skip += 1 }
+        let left = if i > 0 { toks[i - 1].end } else { 0 }
+        let comment_left = next > 0 && notes[next - 1].end > left
+        if comment_left { left = notes[next - 1].end }
+        let ignored = skip < skipped.len() && skipped[skip].to_u64() == i || i == 0 || !comment_left && toks[i - 1].kind == .Comma
+        if !ignored && before != (left != k.start) && !c.breaks(left, k.start) {
+            out.tok(k, if before { "A space is required before ','." } else { "There should be no space before ','." })
+            if before { out.fix(k.start, k.start, " ") } else { out.fix(left, k.start, "") }
+        }
+        let has_right = i + 1 < toks.len() && toks[i + 1].kind != .Eof
+        let right = if has_right { toks[i + 1].start } else { c.t.src.len().to_u32() }
+        if next < notes.len() && notes[next].start < right {
+            if !after && !notes[next].block { continue }
+            right = notes[next].start
+        } else if !has_right || toks[i + 1].kind is .Comma | .RParen | .RBrack | .RBrace { continue }
+        if after != (right != k.end) && !c.breaks(k.end, right) {
+            out.tok(k, if after { "A space is required after ','." } else { "There should be no space after ','." })
+            if after { out.fix(k.end, k.end, " ") } else { out.fix(k.end, right, "") }
+        }
+    }
+}
+
+/// The commas that stand for array holes, as sorted token indices.
+priv fn hole_commas(c: Cx) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for k in [K.ArrayExpression, K.ArrayPattern] {
+        for i in c.all(k) {
+            let items = c.list(c.n(i).a)
+            let holes = false
+            for e in items { if e == 0 { holes = true } }
+            if !holes { continue }
+            let at = c.first(i)
+            for e in items {
+                if e == 0 {
+                    at += 1
+                    if c.tok(at).kind == .Comma { out.push(at) }
+                } else {
+                    at = c.after(e)
+                }
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+pub fn comma_style(c: Cx, o: Opts, mut out: Out) {
+    let first = o.mode(0, "last") == "first"
+    for k in [K.VariableDeclaration, K.ObjectExpression, K.ObjectPattern, K.ArrayExpression, K.ArrayPattern, K.FunctionDeclaration,
+        K.FunctionExpression, K.ArrowFunctionExpression, K.CallExpression, K.ImportDeclaration, K.NewExpression] {
+        let skip = !(k is .VariableDeclaration | .ObjectExpression | .ArrayExpression)
+        if o.v.len() == 2 && o.get("exceptions") is .Some(x) {
+            if x.get_view("$k".replace("K.", "")) is .Some(v) { skip = v.as_bool() ?? skip }
+        }
+        if skip { continue }
+        for i in c.all(k) { style_commas(c, i, first, mut out) }
+    }
+}
+
+priv fn style_commas(c: Cx, n: u32, first: bool, mut out: Out) {
+    let x = c.n(n)
+    let array = x.kind is .ArrayExpression | .ArrayPattern
+    let items = c.list(if x.kind is .VariableDeclaration | .ObjectExpression | .ObjectPattern | .ImportDeclaration || array { x.a } else { x.b })
+    if items.len() < 2 && !array || c.same_line(x.start, x.end) { return }
+    // The last token of the item before, or the opening bracket.
+    let prev = c.first(n)
+    for item in items {
+        if item == 0 {
+            if c.tok(prev).kind == .Comma { style_comma(c, prev, prev, prev + 1, first, mut out) }
+            prev += 1
+            continue
+        }
+        let at = c.first(item)
+        if at > 0 && c.tok(at - 1).kind == .Comma { style_comma(c, prev, at - 1, at, first, mut out) }
+        prev = c.after(item)
+        while c.tok(prev).kind == .RParen { prev += 1 }
+        prev -= 1
+    }
+    let last = c.last(n)
+    if array && last > 1 && c.tok(last - 1).kind == .Comma { style_comma(c, last - 2, last - 1, last, first, mut out) }
+}
+
+/// Checks the comma at token `i` against the ends of the items around it, `prev` and `next`.
+priv fn style_comma(c: Cx, prev: u32, i: u32, next: u32, first: bool, mut out: Out) {
+    let k = c.tok(i)
+    let from = c.tok(prev).end
+    let to = c.tok(next).start
+    let left = c.same_line(from, k.start)
+    let right = c.same_line(k.end, to)
+    if left && right || left != right && right == first { return }
+    let before = if from <= k.start { show(c.src(from, k.start)) } else { "" }
+    let after = show(c.src(k.end, to))
+    let msg = "Bad line breaking before and after ','."
+    let text = "$before$after"
+    let between = false
+    if left != right {
+        msg = if first { "',' should be placed first." } else { "',' should be placed last." }
+    } else {
+        let (a, b) = c.comments(k.end, c.tok(i + 1).start)
+        between = a == b || !c.comment(a).block || !c.same_line(k.end, c.comment(a).start)
+    }
+    out.tok(k, msg)
+    out.fix(from, to, if between { ",${without_break(text)}" } else if first { "$text," } else { ",$text" })
+}
+
+/// Text without its first line break.
+priv fn without_break(text: str) -> str {
+    let b = std.bytes.of_str(text)
+    let at = line_end(b, 0)
+    if at >= b.len() { return text.clone() }
+    let to = at + if b[at] == 0xE2 { 3 } else if b[at] == '\r' && peek(b, at + 1) == '\n' { 2 } else { 1 }
+    "${show(b[..at])}${show(b[to..])}"
+}
+
+pub fn max_len(c: Cx, o: Opts, mut out: Out) {
+    let w = LenOpts.read(o)
+    let pattern = last_text(o, "ignorePattern")
+    let ignored = if pattern == "" { Option<JsRegex>.None } else { option_regex(pattern, "u", mut out) }
+    let least = if w.comments > 0 && w.comments < w.code { w.comments } else { w.code }
+    let widest = if w.tab > 1 { w.tab } else { 1 }
+    let notes: Vec<(u32, u32)> = if w.skip_comments || w.skip_trailing || w.comments > 0 { comment_spans(c) } else { [] }
+    let note: u64 = 0
+    let src = c.t.src
+    for i in 0..c.lines.len() {
+        let from = c.lines[i]
+        if i == 0 && std.bytes.starts_with(src, b"\xEF\xBB\xBF") { from = 3 }
+        let to = if i + 1 < c.lines.len() { before_break(src, c.lines[i + 1]) } else { src.len().to_u32() }
+        // Even if every byte were a tab, a short line fits.
+        if (to - from).to_u64() * widest <= least { continue }
+        while note + 1 < notes.len() && notes[note + 1].0 <= to { note += 1 }
+        let end = to
+        let full = false
+        if note < notes.len() {
+            let (a, b) = notes[note]
+            if a <= to && b >= to && (a < from || trim_js_end(src, from, a) == from) {
+                full = true
+            } else if w.skip_trailing {
+                let j = note + 1
+                while j > 0 && notes[j - 1].0 >= from && notes[j - 1].0 <= to && (notes[j - 1].1 == end || notes[j - 1].1 > to) {
+                    end = trim_js_end(src, from, notes[j - 1].0)
+                    j -= 1
+                }
+            }
+        }
+        if full && w.skip_comments { continue }
+        let text = src[from.to_u64()..end.to_u64()]
+        let most = if full && w.comments > 0 { w.comments } else { w.code }
+        if text.len() * widest <= most { continue }
+        let len = line_width(text, w.tab)
+        if len <= most.to_i64() || w.skip_urls && has_url(text) { continue }
+        if ignored is .Some(m) { if m.test(text) { continue } }
+        if (w.skip_strings || w.skip_templates || w.skip_regexes) && has_literal(c, from, to, w) { continue }
+        out.span(from, end, if full && w.comments > 0 {
+            "This line has a comment length of $len. Maximum allowed is $most."
+        } else {
+            "This line has a length of $len. Maximum allowed is $most."
+        })
+    }
+}
+
+priv struct LenOpts {
+    code: u64
+    tab: u64
+    /// The limit for lines that only hold a comment; 0 when they have none of their own.
+    comments: u64
+    skip_comments: bool
+    skip_trailing: bool
+    skip_urls: bool
+    skip_strings: bool
+    skip_templates: bool
+    skip_regexes: bool
+}
+
+/// The value of a key in the last option, which is the only object ESLint reads here.
+priv fn last_option(o: Opts, key: str) -> Option<view std.json.Value> {
+    if o.v.len() == 0 { return .None }
+    if o.v.at_view(o.v.len() - 1) is .Some(x) { if x.is_object() { return x.get_view(key) } }
+    .None
+}
+
+priv fn last_flag(o: Opts, key: str) -> bool { if last_option(o, key) is .Some(x) { x.as_bool() ?? false } else { false } }
+
+priv fn last_num(o: Opts, key: str, at: u64, default: u64) -> u64 {
+    if o.v.at_view(at) is .Some(x) { if x.as_u64() is .Some(n) { return n } }
+    if last_option(o, key) is .Some(x) { x.as_u64() ?? default } else { default }
+}
+
+priv fn last_text(o: Opts, key: str) -> str { if last_option(o, key) is .Some(x) { x.as_str() ?? "" } else { "" } }
+
+priv fn LenOpts.read(o: Opts) -> LenOpts {
+    let skip_comments = last_flag(o, "ignoreComments")
+    LenOpts {
+        code: last_num(o, "code", 0, 80), tab: std.num.min<u64>(last_num(o, "tabWidth", 1, 4), 1 << 24),
+        comments: if last_option(o, "comments") is .Some(x) { x.as_u64() ?? 0 } else { 0 },
+        skip_comments, skip_trailing: skip_comments || last_flag(o, "ignoreTrailingComments"), skip_urls: last_flag(o, "ignoreUrls"),
+        skip_strings: last_flag(o, "ignoreStrings"), skip_templates: last_flag(o, "ignoreTemplateLiterals"),
+        skip_regexes: last_flag(o, "ignoreRegExpLiterals"),
+    }
+}
+
+/// Where the line before the one starting at `next` ends, its line break left out.
+priv fn before_break(src: [u8], next: u32) -> u32 {
+    let i = next.to_u64()
+    if src[i - 1] == '\n' { if i >= 2 && src[i - 2] == '\r' { next - 2 } else { next - 1 } } else if src[i - 1] == '\r' { next - 1 } else { next - 3 }
+}
+
+/// Where the text from `from` to `to` ends without its trailing blanks.
+priv fn trim_js_end(src: [u8], from: u32, to: u32) -> u32 {
+    let text = src[from.to_u64()..to.to_u64()]
+    let all = js_trim(text)
+    if all.len() == 0 { return from }
+    // `js_trim` also drops leading blanks, so count those back in.
+    let lead: u64 = 0
+    while lead < text.len() {
+        let w = if is_blank(text[lead]) { 1 } else { wide_space(text, lead).0 }
+        if w == 0 { break }
+        lead += w
+    }
+    from + (lead + all.len()).to_u32()
+}
+
+/// A line's length in characters, with tabs running to the next tab stop.
+priv fn line_width(text: [u8], tab: u64) -> i64 {
+    let chars: i64 = 0
+    // Tab stops count UTF-16 units, where a character past U+FFFF takes two.
+    let wide: i64 = 0
+    let extra: i64 = 0
+    let width = tab.to_i64()
+    for b in text {
+        if b & 0xC0 == 0x80 { continue }
+        if b == '\t' {
+            let past = if width > 0 { (chars + wide + extra) % width } else { 0 }
+            extra += width - past - 1
+        }
+        if b >= 0xF0 { wide += 1 }
+        chars += 1
+    }
+    chars + extra
+}
+
+/// ESLint's `/[^:/?#]:\/\/[^?#]/u`.
+priv fn has_url(b: [u8]) -> bool {
+    let i: u64 = 1
+    while i + 3 < b.len() {
+        if b[i] == ':' && b[i + 1] == '/' && b[i + 2] == '/' && !has_byte(":/?#", b[i - 1]) && b[i + 3] != '?' && b[i + 3] != '#' { return true }
+        i += 1
+    }
+    false
+}
+
+/// Whether a literal the options exempt touches the line between two offsets.
+priv fn has_literal(c: Cx, from: u32, to: u32, w: LenOpts) -> bool {
+    let i = c.tok_from(from)
+    if i > 0 && c.tok(i - 1).end > from { i -= 1 }
+    while !c.is_eof(i) && c.tok(i).start <= to {
+        match c.tok(i).kind {
+            .Str => { if w.skip_strings { return true } },
+            .Template => { if w.skip_templates { return true } },
+            .Regex => { if w.skip_regexes { return true } },
+            _ => {},
+        }
+        i += 1
+    }
+    false
+}
+
+/// Every comment's span; one alone in a one-line JSX `{}` spans the braces too.
+priv fn comment_spans(c: Cx) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = Vec.with_capacity(c.t.comments.len())
+    let boxes: Vec<(u32, u32)> = []
+    for i in c.all(.JSXEmptyExpression) {
+        let up = c.n(c.up(i))
+        if up.kind == .JSXExpressionContainer && c.same_line(up.start, up.end) { boxes.push((up.start, up.end)) }
+    }
+    boxes.sort_by { a, b => a.0.cmp(b.0) }
+    let at: u64 = 0
+    for x in c.t.comments {
+        while at < boxes.len() && boxes[at].1 <= x.start { at += 1 }
+        if at < boxes.len() && boxes[at].0 <= x.start {
+            if out.len() == 0 || out[out.len() - 1].0 != boxes[at].0 { out.push(boxes[at]) }
+        } else {
+            out.push((x.start, x.end))
+        }
+    }
+    out
+}
+
+pub fn max_statements_per_line(c: Cx, o: Opts, mut out: Out) {
+    let max = o.num("max", 1)
+    // Statements in the order a walk enters them: by start, and an outer node, which is made later, first.
+    let order: Vec<u64> = []
+    for k in [K.BreakStatement, K.ClassDeclaration, K.ContinueStatement, K.DebuggerStatement, K.DoWhileStatement, K.ExpressionStatement,
+        K.ForInStatement, K.ForOfStatement, K.ForStatement, K.FunctionDeclaration, K.IfStatement, K.ImportDeclaration, K.LabeledStatement,
+        K.ReturnStatement, K.SwitchStatement, K.ThrowStatement, K.TryStatement, K.VariableDeclaration, K.WhileStatement, K.WithStatement,
+        K.ExportNamedDeclaration, K.ExportDefaultDeclaration, K.ExportAllDeclaration] {
+        for i in c.all(k) { order.push(c.n(i).start.to_u64() << 32 | (0xFFFFFFFF - i).to_u64()) }
+    }
+    order.sort()
+    let s = LineCount {}
+    let open: Vec<u32> = []
+    for key in order {
+        let i = 0xFFFFFFFF - (key & 0xFFFFFFFF).to_u32()
+        let x = c.n(i)
+        while open.len() > 0 && c.n(open[open.len() - 1]).end <= x.start {
+            leave_statement(c, open[open.len() - 1], max, mut s, mut out)
+            open.truncate(open.len() - 1)
+        }
+        open.push(i)
+        let up = c.n(x.parent)
+        if (is_loop(up.kind) || up.kind is .IfStatement | .LabeledStatement | .ExportDefaultDeclaration | .ExportNamedDeclaration)
+            && !(up.kind == .IfStatement && up.c == i) { continue }
+        let line = c.line_of(x.start)
+        if line == s.line { s.count += 1 } else { s.move_to(c, line, max, mut out) }
+        if s.count > max && s.extra == 0 { s.extra = i }
+    }
+    while open.len() > 0 {
+        leave_statement(c, open[open.len() - 1], max, mut s, mut out)
+        open.truncate(open.len() - 1)
+    }
+    s.move_to(c, NO, max, mut out)
+}
+
+priv struct LineCount {
+    /// The line being counted, its statements so far, and the first one over the limit.
+    line: u32 = NO
+    count: u64 = 0
+    extra: u32 = 0
+}
+
+/// Reports a line that went over the limit, then starts counting another.
+priv fn LineCount.move_to(mut s: LineCount, c: Cx, line: u32, max: u64, mut out: Out) {
+    if s.extra != 0 {
+        out.node(c.n(s.extra), "This line has ${s.count} ${if s.count == 1 { "statement" } else { "statements" }}. Maximum allowed is $max.")
+    }
+    s.extra = 0
+    s.count = 1
+    s.line = line
+}
+
+priv fn leave_statement(c: Cx, n: u32, max: u64, mut s: LineCount, mut out: Out) {
+    let x = c.n(n)
+    let end = x.end
+    if c.ends_in_semi(x) {
+        let i = c.last(n)
+        while i > 0 && c.tok(i).kind == .Semi { i -= 1 }
+        end = c.tok(i).end
+    }
+    let line = c.line_of(end)
+    if line != s.line { s.move_to(c, line, max, mut out) }
+}
+
+pub fn arrow_parens(c: Cx, o: Opts, mut out: Out) {
+    let as_needed = o.mode(0, "always") == "as-needed"
+    let block = as_needed && o.flag("requireForBlockBody", false)
+    for i in c.all(.ArrowFunctionExpression) {
+        let x = c.n(i)
+        if c.len(x.b) != 1 { continue }
+        let want = !as_needed || block && c.kind(x.c) == .BlockStatement
+        let param = c.item(x.b, 0)
+        let p = c.n(param)
+        let open = c.params_paren(i)
+        let has = c.tok(open).kind == .LParen && c.tok(open).end <= p.start
+        if want && !has {
+            out.node(p, if block { "Expected parentheses around arrow function argument having a body with curly braces." } else { "Expected parentheses around arrow function argument." })
+            out.fix(p.start, p.end, "(${c.show(param)})")
+        }
+        if want || !has || p.kind != .Identifier || p.a != 0 || c.has_return_type(x) { continue }
+        let close = c.find(c.after(param), .RParen)
+        if c.has_comment(c.tok(open).end, c.tok(close).start) || open != c.first(i) + if x.flags & ASYNC != 0 { 1 } else { 0 } { continue }
+        out.node(p, if block { "Unexpected parentheses around single function argument having a body with no curly braces." } else { "Unexpected parentheses around single function argument." })
+        let from = c.tok(open).start
+        let touching = open > 0 && c.tok(open - 1).end == from && !can_touch(c.tok_text(open - 1), c.tok_text(open + 1))
+        out.fix(from, c.tok(close).end, "${if touching { " " } else { "" }}${c.show(param)}")
+    }
+}
+
+priv fn Cx.has_return_type(c: Cx, x: Node) -> bool { c.len(x.d) > 1 && c.item(x.d, 1) != 0 }
+
+pub fn arrow_spacing(c: Cx, o: Opts, mut out: Out) {
+    let before = o.flag("before", true)
+    let after = o.flag("after", true)
+    for i in c.all(.ArrowFunctionExpression) {
+        let at = c.find_back(c.before(c.n(i).c), .Arrow)
+        if at == 0 || at == NO { continue }
+        let left = c.tok(at - 1)
+        let arrow = c.tok(at)
+        let right = c.tok(at + 1)
+        if before != (arrow.start > left.end) {
+            out.tok(left, if before { "Missing space before =>." } else { "Unexpected space before =>." })
+            if before { out.fix(arrow.start, arrow.start, " ") } else { out.fix(left.end, arrow.start, "") }
+        }
+        if after != (right.start > arrow.end) {
+            out.tok(right, if after { "Missing space after =>." } else { "Unexpected space after =>." })
+            if after { out.fix(arrow.end, arrow.end, " ") } else { out.fix(arrow.end, right.start, "") }
+        }
+    }
+}

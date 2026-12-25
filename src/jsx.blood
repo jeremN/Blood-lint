@@ -122,7 +122,7 @@ priv fn Parser.jsx_ident(mut p: Parser) -> u32 fails { SyntaxError } {
     if !p.at(.Name) { fail p.fault("Unexpected token") }
     let s = p.tok.start
     let e = p.tok.end.to_u64()
-    while is_id_part(peek(p.src, e)) || peek(p.src, e) == '-' { e += 1 }
+    while (is_id_part(peek(p.src, e)) || peek(p.src, e) == '-') && wide_space(p.src, e).0 == 0 { e += 1 }
     p.rescan(.Name, e, false)
     p.advance()?
     p.leaf(.JSXIdentifier, s)
@@ -158,19 +158,20 @@ priv fn Parser.jsx_attribute(mut p: Parser) -> u32 fails { SyntaxError } {
     if !p.at(.Eq) { return p.add(.JSXAttribute, s, a: n) }
     p.take()
     // Attribute strings have no escapes and may span lines, so find their end by hand.
+    let nl = p.lx.trivia(p.src)?
     let i = p.lx.at
-    while peek(p.src, i) is ' ' | '\t' | '\n' | '\r' { i += 1 }
     let q = peek(p.src, i)
     let v: u32 = 0
     if q == '"' || q == '\'' {
         let close = p.src.view_of().find_byte(i + 1, p.src.len(), q)
         if close >= p.src.len() { fail SyntaxError { at: i.to_u32(), msg: "Unterminated string constant" } }
-        p.tok = Tok { kind: .Str, start: i.to_u32(), end: (close + 1).to_u32() }
+        p.tok = Tok { kind: .Str, start: i.to_u32(), end: (close + 1).to_u32(), nl }
         p.lx.at = close + 1
         p.advance()?
         v = p.leaf(.StringLit, i.to_u32())
     } else {
         p.load()?
+        if nl { p.tok.nl = true }
         v = if p.at(.LBrace) { p.jsx_container(false)? } else if p.at(.Lt) { p.jsx(true)? } else { fail p.fault("Unexpected token") }
     }
     p.add(.JSXAttribute, s, a: n, b: v)

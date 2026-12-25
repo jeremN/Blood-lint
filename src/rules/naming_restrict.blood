@@ -1,0 +1,457 @@
+/// ESLint's `no-restricted-*` rules, which forbid what a configuration lists.
+namespace bloodlint
+
+pub fn no_restricted_syntax(c: Cx, o: Opts, mut out: Out) {
+    for i in 0..o.v.len() {
+        let .Some(x) = o.v.at_view(i) else { continue }
+        let .Some(source) = syntax_selector(x) else { continue }
+        // The last of several equal selectors decides.
+        let again = false
+        for j in i + 1..o.v.len() {
+            if o.v.at_view(j) is .Some(y) { if syntax_selector(y) is .Some(s) { if s == source { again = true } } }
+        }
+        if again { continue }
+        let msg = "Using '$source' is not allowed."
+        if x.get_view("message") is .Some(m) { if m.as_str() is .Some(s) { if s != "" { msg = s } } }
+        try {
+            let q = EsSelector.parse(source)?
+            for n in q.find(c) {
+                let (start, end) = c.es_span(n)
+                out.span(start, end, msg)
+            }
+        } catch {
+            BadSelector { at, why } => out.span(0, 0, "Syntax error in selector \"$source\" at position $at: $why"),
+        }
+    }
+}
+
+priv fn syntax_selector(x: std.json.Value) -> Option<str> {
+    if x.as_str() is .Some(s) { return .Some(s) }
+    if x.get_view("selector") is .Some(s) { return s.as_str() }
+    .None
+}
+
+/// Names a configuration forbids, each with its own message or "".
+priv fn restricted_names(list: std.json.Value) -> Map<Vec<u8>, str> {
+    let out: Map<Vec<u8>, str> = Map.new()
+    for i in 0..list.len() {
+        let .Some(x) = list.at_view(i) else { continue }
+        if x.as_str() is .Some(s) {
+            out.insert(to_vec(s), "")
+        } else if x.get_view("name") is .Some(n) {
+            let msg = if x.get_view("message") is .Some(m) { m.as_str() ?? "" } else { "" }
+            out.insert(to_vec(n.as_str() ?? ""), msg)
+        }
+    }
+    out
+}
+
+/// ` ` and a custom message, or nothing.
+priv fn restricted_suffix(msg: str) -> str { if msg == "" { "" } else { " $msg" } }
+
+pub fn no_restricted_globals(c: Cx, o: Opts, mut out: Out) {
+    let names: Map<Vec<u8>, str> = Map.new()
+    let in_object = false
+    if o.v.at_view(0) is .Some(first) {
+        if first.is_object() && first.get_view("globals") is .Some(g) {
+            in_object = true
+            names = restricted_names(g)
+        } else {
+            names = restricted_names(o.v)
+        }
+    }
+    if names.len() == 0 { return }
+    let objects: Vec<str> = []
+    if in_object && o.flag("checkGlobalObject", false) {
+        objects = ["globalThis", "self", "window"]
+        for s in o.names("globalObjects") { if !one_of(s, objects) { objects.push(s.clone()) } }
+    }
+    for r in c.s.refs {
+        let name = c.name(r.ident)
+        if r.var == NO {
+            let up = c.kind(c.up(r.ident))
+            if !(up is .TSTypeReference | .TSInterfaceHeritage | .TSClassImplements | .TSTypeQuery | .TSQualifiedName) {
+                if names.lookup(name.clone()) is .Some(msg) { out.node(c.n(r.ident), "Unexpected use of '${show(name)}'.${restricted_suffix(msg)}") }
+            }
+        }
+        if objects.len() == 0 || !one_of(name, objects) { continue }
+        if if r.var == NO { c.global(name) == 0 } else { c.var(r.var).scope != 0 } { continue }
+        let at = c.up(r.ident)
+        while c.kind(c.skip_chain(at)) == .MemberExpression && c.name_is(at, name) { at = c.up(at) }
+        if c.kind(at) != .MemberExpression { continue }
+        if c.static_name(at) is .Some(p) {
+            if names.lookup(p.clone()) is .Some(msg) { out.node(c.n(c.n(at).b), "Unexpected use of '${show(p)}'.${restricted_suffix(msg)}") }
+        }
+    }
+}
+
+priv struct RestrictedProperty {
+    object: Option<str>
+    property: Option<str>
+    msg: str
+    /// The properties or objects that stay allowed, when listed.
+    allowed: Option<Vec<str>>
+}
+
+pub fn no_restricted_properties(c: Cx, o: Opts, mut out: Out) {
+    if o.v.len() == 0 { return }
+    let list: Vec<RestrictedProperty> = []
+    for i in 0..o.v.len() {
+        let .Some(x) = o.v.at_view(i) else { continue }
+        let object: Option<str> = if x.get_view("object") is .Some(s) { s.as_str() } else { .None }
+        let property: Option<str> = if x.get_view("property") is .Some(s) { s.as_str() } else { .None }
+        let msg = if x.get_view("message") is .Some(s) { s.as_str() ?? "" } else { "" }
+        let allowed: Option<Vec<str>> = .None
+        if object is .None { if x.get_view("allowObjects") is .Some(s) { allowed = .Some(strings(s)) } }
+        else if property is .None { if x.get_view("allowProperties") is .Some(s) { allowed = .Some(strings(s)) } }
+        list.push(RestrictedProperty { object: move object, property: move property, msg: move msg, allowed: move allowed })
+    }
+    for i in c.all(.MemberExpression) {
+        let x = c.n(i)
+        if c.static_name(i) is .Some(p) { restricted_access(c, list, i, if c.kind(x.a) == .Identifier { .Some(c.name(x.a)) } else { .None }, p, mut out) }
+    }
+    for i in c.all(.ObjectPattern) {
+        let up = c.n(c.up(i))
+        let from: u32 = if up.kind is .VariableDeclarator | .AssignmentExpression | .AssignmentPattern { up.b } else { 0 }
+        let object: Option<Vec<u8>> = if from != 0 && c.kind(from) == .Identifier { .Some(c.name(from)) } else { .None }
+        for m in c.list(c.n(i).a) {
+            if c.static_name(m) is .Some(p) { restricted_access(c, list, i, object.clone(), p, mut out) }
+        }
+    }
+}
+
+priv fn restricted_access(c: Cx, list: Vec<RestrictedProperty>, n: u32, object: Option<Vec<u8>>, property: [u8], mut out: Out) {
+    // An object with restricted properties of its own hides a ban on all of it.
+    let own = false
+    let by_object: u64 = list.len()
+    let by_property: u64 = list.len()
+    for i in 0..list.len() {
+        let r = list[i]
+        let same_property = if r.property is .Some(p) { same(p, property) } else { false }
+        if r.object is .Some(want) {
+            let .Some(o) = object else { continue }
+            if !same(o, want) { continue }
+            if r.property is .Some(_) {
+                if !own { by_object = list.len() }
+                own = true
+                if same_property { by_object = i }
+            } else if !own {
+                by_object = i
+            }
+        } else if same_property {
+            by_property = i
+        }
+    }
+    let name = show(property)
+    if by_object < list.len() {
+        let r = list[by_object]
+        let more = ""
+        if r.allowed is .Some(a) {
+            if one_of(property, a) { by_object = list.len() }
+            more = " Only these properties are allowed: ${std.text.join(a, ", ")}."
+        }
+        if by_object < list.len() {
+            if object is .Some(o) { out.node(c.n(n), "'${show(o)}.$name' is restricted from being used.$more${restricted_suffix(r.msg)}") }
+            return
+        }
+    }
+    if by_property < list.len() {
+        let r = list[by_property]
+        let more = ""
+        if r.allowed is .Some(a) {
+            if object is .Some(o) { if one_of(o, a) { return } }
+            more = " Property '$name' is only allowed on these objects: ${std.text.join(a, ", ")}."
+        }
+        out.node(c.n(n), "'$name' is restricted from being used.$more${restricted_suffix(r.msg)}")
+    }
+}
+
+pub fn no_restricted_modules(c: Cx, o: Opts, mut out: Out) {
+    let paths: Map<Vec<u8>, str> = Map.new()
+    let patterns = Ignore.new(true)
+    if o.has("paths") || o.has("patterns") {
+        if o.get("paths") is .Some(p) { paths = restricted_names(p) }
+        for p in o.names("patterns") { patterns.add(p) }
+    } else {
+        paths = restricted_names(o.v)
+    }
+    if paths.len() == 0 && patterns.is_empty() { return }
+    for i in c.all(.CallExpression) {
+        let x = c.n(i)
+        if c.len(x.b) == 0 || !c.is_id(x.a, "require") { continue }
+        let arg = c.item(x.b, 0)
+        if c.kind(arg) != .StringLit && !c.is_static_template(arg) { continue }
+        let .Some(raw) = c.static_str(arg) else { continue }
+        let name = to_vec(trim(raw))
+        if name.len() == 0 { continue }
+        if paths.lookup(name.clone()) is .Some(msg) { out.node(x, "'${show(name)}' module is restricted from being used.${restricted_suffix(msg)}") }
+        if patterns.ignores(name) { out.node(x, "'${show(name)}' module is restricted from being used by a pattern.") }
+    }
+}
+
+/// The name an import or export specifier gives, written as an identifier or a string.
+pub fn module_name(c: Cx, n: u32) -> Vec<u8> { if c.kind(n) == .StringLit { c.str_value(n) } else { c.name(n) } }
+
+priv struct RestrictedExports {
+    names: Vec<str>
+    pattern: Option<JsRegex>
+    direct: bool = false
+    named: bool = false
+    default_from: bool = false
+    named_from: bool = false
+    namespace_from: bool = false
+}
+
+pub fn no_restricted_exports(c: Cx, o: Opts, mut out: Out) {
+    if c.all(.ExportNamedDeclaration).len() == 0 && c.all(.ExportAllDeclaration).len() == 0 && c.all(.ExportDefaultDeclaration).len() == 0 { return }
+    let r = RestrictedExports { names: o.names("restrictedNamedExports"), pattern: .None }
+    let pattern = o.text("restrictedNamedExportsPattern", "")
+    if pattern != "" { r.pattern = option_regex(pattern, "u", mut out) }
+    if o.get("restrictDefaultExports") is .Some(d) {
+        r.direct = restricted_flag(d, "direct")
+        r.named = restricted_flag(d, "named")
+        r.default_from = restricted_flag(d, "defaultFrom")
+        r.named_from = restricted_flag(d, "namedFrom")
+        r.namespace_from = restricted_flag(d, "namespaceFrom")
+    }
+    for i in c.all(.ExportAllDeclaration) { if c.n(i).a != 0 { restricted_export(c, r, c.n(i).a, mut out) } }
+    if r.direct { for i in c.all(.ExportDefaultDeclaration) { out.node(c.n(i), "Exporting 'default' is restricted.") } }
+    for i in c.all(.ExportNamedDeclaration) {
+        let x = c.n(i)
+        if x.a == 0 {
+            for s in c.list(x.b) { restricted_export(c, r, c.n(s).b, mut out) }
+        } else if c.kind(x.a) is .FunctionDeclaration | .ClassDeclaration {
+            if c.n(x.a).a != 0 { restricted_export(c, r, c.n(x.a).a, mut out) }
+        } else if c.kind(x.a) == .VariableDeclaration {
+            for v in c.declared(x.a) {
+                for d in c.defs(v) {
+                    if c.up(c.def(d).node) != x.a { continue }
+                    restricted_export(c, r, c.def(d).name, mut out)
+                    break
+                }
+            }
+        }
+    }
+}
+
+priv fn restricted_flag(x: std.json.Value, key: str) -> bool { if x.get_view(key) is .Some(v) { v.as_bool() ?? false } else { false } }
+
+priv fn restricted_export(c: Cx, r: RestrictedExports, n: u32, mut out: Out) {
+    let name = module_name(c, n)
+    let is_default = same(name, "default")
+    let banned = one_of(name, r.names)
+    if !banned && !is_default { if r.pattern is .Some(re) { banned = re.test(name) } }
+    if banned { return out.node(c.n(n), "'${show(name)}' is restricted from being used as an exported name.") }
+    if !is_default { return }
+    let up = c.up(n)
+    let bad = if c.kind(up) == .ExportAllDeclaration { r.namespace_from }
+        else if c.n(c.up(up)).c == 0 { r.named }
+        else if same(module_name(c, c.n(up).a), "default") { r.default_from }
+        else { r.named_from }
+    if bad { out.node(c.n(n), "Exporting 'default' is restricted.") }
+}
+
+// no-restricted-imports
+
+priv enum BanWhat { Path(str), Group(Ignore), Regex(JsRegex) }
+
+/// One entry of the configuration: which modules, and which of their names.
+priv struct ImportBan {
+    what: BanWhat
+    msg: str
+    names: Option<Vec<str>>
+    allowed: Option<Vec<str>>
+    /// `importNamePattern` and `allowImportNamePattern`.
+    pattern: Option<BanPattern> = .None
+    allowed_pattern: Option<BanPattern> = .None
+    types_ok: bool
+}
+
+priv struct BanPattern { re: JsRegex, shown: str }
+
+/// A name an import or export brings from a module.
+priv struct BroughtName { name: Vec<u8>, start: u32, end: u32, is_type: bool }
+
+/// How JavaScript prints a regular expression made from a string.
+priv fn ban_shown(pattern: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(pattern.len() + 4)
+    let bytes: [u8] = pattern
+    let in_class = false
+    out.push_byte('/')
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b == '\\' && i + 1 < bytes.len() {
+            out.push_byte(b)
+            i += 1
+        } else if b == '[' {
+            in_class = true
+        } else if b == ']' {
+            in_class = false
+        } else if b == '/' && !in_class {
+            out.push_byte('\\')
+        }
+        out.push_byte(bytes[i])
+        i += 1
+    }
+    out.push_str("/u")
+    show(out.view_of())
+}
+
+priv fn ban_pattern(x: std.json.Value, key: str, mut out: Out) -> Option<BanPattern> {
+    let .Some(v) = x.get_view(key) else { return .None }
+    let source = v.as_str() ?? ""
+    if source == "" { return .None }
+    let .Some(re) = option_regex(source, "u", mut out) else { return .None }
+    .Some(BanPattern { re: move re, shown: ban_shown(source) })
+}
+
+priv fn ban_text(x: std.json.Value, key: str) -> str { if x.get_view(key) is .Some(v) { v.as_str() ?? "" } else { "" } }
+
+priv fn ban_names(x: std.json.Value, key: str) -> Option<Vec<str>> { if x.get_view(key) is .Some(v) { .Some(strings(v)) } else { .None } }
+
+priv fn ban_from(x: std.json.Value, move what: BanWhat, mut out: Out) -> ImportBan {
+    ImportBan {
+        what: move what, msg: ban_text(x, "message"), names: ban_names(x, "importNames"), allowed: ban_names(x, "allowImportNames"),
+        pattern: ban_pattern(x, "importNamePattern", mut out), allowed_pattern: ban_pattern(x, "allowImportNamePattern", mut out),
+        types_ok: restricted_flag(x, "allowTypeImports"),
+    }
+}
+
+/// Reads the options into one list, paths and patterns alike.
+priv fn ban_list(o: Opts, mut out: Out) -> Vec<ImportBan> {
+    let list: Vec<ImportBan> = []
+    let split = o.has("paths") || o.has("patterns")
+    let paths: Option<view std.json.Value> = if split { o.get("paths") } else { .Some(o.v) }
+    if paths is .Some(ps) {
+        for i in 0..ps.len() {
+            let .Some(x) = ps.at_view(i) else { continue }
+            if x.as_str() is .Some(s) {
+                list.push(ImportBan { what: .Path(move s), msg: "", names: .None, allowed: .None, types_ok: false })
+            } else {
+                list.push(ban_from(x, .Path(ban_text(x, "name")), mut out))
+            }
+        }
+    }
+    if !split { return list }
+    let .Some(ps) = o.get("patterns") else { return list }
+    let plain = strings(ps)
+    if plain.len() > 0 {
+        let g = Ignore.new(true)
+        for p in plain { g.add(p) }
+        list.push(ImportBan { what: .Group(move g), msg: "", names: .None, allowed: .None, types_ok: false })
+        return list
+    }
+    for i in 0..ps.len() {
+        let .Some(x) = ps.at_view(i) else { continue }
+        let exact = restricted_flag(x, "caseSensitive")
+        if x.get_view("regex") is .Some(r) {
+            let .Some(re) = option_regex(r.as_str() ?? "", if exact { "u" } else { "iu" }, mut out) else { continue }
+            list.push(ban_from(x, .Regex(move re), mut out))
+        } else {
+            let g = Ignore.new(!exact)
+            if x.get_view("group") is .Some(names) { for p in strings(names) { g.add(p) } }
+            list.push(ban_from(x, .Group(move g), mut out))
+        }
+    }
+    list
+}
+
+priv fn ImportBan.covers(b: ImportBan, source: [u8]) -> bool {
+    match b.what { .Path(p) => same(p, source), .Group(g) => g.ignores(source), .Regex(re) => re.test(source) }
+}
+
+/// `'a'`, `'a' and 'b'` or `'a', 'b', and 'c'`
+priv fn ban_listed(names: [str]) -> str {
+    let out = ""
+    for i in 0..names.len() {
+        if i > 0 { out.push(if names.len() == 2 { " and " } else if i + 1 == names.len() { ", and " } else { ", " }) }
+        out.push("'${names[i]}'")
+    }
+    out
+}
+
+priv fn ban_verb(names: [str]) -> str { if names.len() == 1 { "is" } else { "are" } }
+
+pub fn no_restricted_imports(c: Cx, o: Opts, mut out: Out) {
+    let any = false
+    for k in [K.ImportDeclaration, K.ExportNamedDeclaration, K.ExportAllDeclaration, K.TSImportEqualsDeclaration] { if c.all(k).len() > 0 { any = true } }
+    if !any { return }
+    let bans = ban_list(o, mut out)
+    if bans.len() == 0 { return }
+    for i in c.all(.ImportDeclaration) {
+        let names: Vec<BroughtName> = []
+        for s in c.list(c.n(i).a) {
+            let x = c.n(s)
+            let name = match x.kind { .ImportDefaultSpecifier => to_vec("default"), .ImportNamespaceSpecifier => to_vec("*"), _ => module_name(c, x.a) }
+            names.push(BroughtName { name: move name, start: x.start, end: x.end, is_type: x.flags & TYPE_ONLY != 0 })
+        }
+        ban_check(c, bans, i, trim(c.str_value(c.n(i).b)), names, mut out)
+    }
+    for i in c.all(.ExportNamedDeclaration) {
+        if c.n(i).c == 0 { continue }
+        let names: Vec<BroughtName> = []
+        for s in c.list(c.n(i).b) {
+            let x = c.n(s)
+            names.push(BroughtName { name: module_name(c, x.a), start: x.start, end: x.end, is_type: x.flags & TYPE_ONLY != 0 })
+        }
+        ban_check(c, bans, i, trim(c.str_value(c.n(i).c)), names, mut out)
+    }
+    for i in c.all(.ExportAllDeclaration) {
+        let star = c.tok(c.first(i) + 1)
+        ban_check(c, bans, i, trim(c.str_value(c.n(i).b)), [BroughtName { name: to_vec("*"), start: star.start, end: star.end, is_type: false }], mut out)
+    }
+    for i in c.all(.TSImportEqualsDeclaration) {
+        let from = c.n(c.n(i).b)
+        if from.kind == .TSExternalModuleReference && c.kind(from.a) == .StringLit { ban_check(c, bans, i, c.str_value(from.a), [], mut out) }
+    }
+}
+
+priv fn ban_check(c: Cx, bans: [ImportBan], n: u32, source: [u8], names: [BroughtName], mut out: Out) {
+    let types_only = c.n(n).flags & TYPE_ONLY != 0
+    if !types_only && names.len() > 0 {
+        types_only = true
+        for x in names { if !x.is_type { types_only = false } }
+    }
+    for b in bans { if !(b.types_ok && types_only) && b.covers(source) { b.report(c, n, show(source), names, mut out) } }
+}
+
+priv fn ImportBan.report(b: ImportBan, c: Cx, n: u32, source: str, names: [BroughtName], mut out: Out) {
+    let by_pattern = !(b.what is .Path(_))
+    let how = if by_pattern { " from being used by a pattern" } else { "" }
+    let more = restricted_suffix(b.msg)
+    if b.names is .None && b.allowed is .None && b.pattern is .None && b.allowed_pattern is .None {
+        return out.node(c.n(n), "'$source' import is restricted from being used${if by_pattern { " by a pattern" } else { "" }}.$more")
+    }
+    let starred = false
+    for x in names {
+        if same(x.name, "*") {
+            if starred { continue }
+            starred = true
+            let why = if b.names is .Some(list) { "${ban_listed(list)} from '$source' ${ban_verb(list)} restricted$how" }
+                else if b.allowed is .Some(list) { "only ${ban_listed(list)} from '$source' ${ban_verb(list)} allowed" }
+                else if b.allowed_pattern is .Some(p) { "only imports that match the pattern '${p.shown}' from '$source' are allowed" }
+                else if b.pattern is .Some(p) { "import name matching '${p.shown}' pattern from '$source' is restricted from being used" }
+                else { "" }
+            out.span(x.start, x.end, "* import is invalid because $why.$more")
+            continue
+        }
+        if b.types_ok && x.is_type { continue }
+        let what = "'${show(x.name)}' import from '$source' is restricted"
+        let bad = false
+        if b.names is .Some(list) { if one_of(x.name, list) { bad = true } }
+        if !bad { if b.pattern is .Some(p) { bad = p.re.test(x.name) } }
+        if bad { out.span(x.start, x.end, "$what$how.$more") }
+        let refused = false
+        if b.allowed is .Some(list) {
+            if !one_of(x.name, list) {
+                refused = true
+                out.span(x.start, x.end, "$what because only ${ban_listed(list)} ${ban_verb(list)} allowed.$more")
+            }
+        }
+        if refused { continue }
+        if b.allowed_pattern is .Some(p) {
+            if !p.re.test(x.name) { out.span(x.start, x.end, "$what because only imports that match the pattern '${p.shown}' are allowed from '$source'.$more") }
+        }
+    }
+}

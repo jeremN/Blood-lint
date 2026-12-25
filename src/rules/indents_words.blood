@@ -1,0 +1,349 @@
+/// `keyword-spacing` and `operator-linebreak`.
+namespace bloodlint
+
+/// Whether each side of a keyword takes a space.
+@derive(Copy)
+priv struct WordSides { before: bool, after: bool }
+
+priv struct WordSpacing {
+    sides: WordSides
+    names: Vec<Vec<u8>>
+    named: Vec<WordSides>
+    /// Where each `>` operator starts, in order.
+    greater: Vec<u32>
+}
+
+/// What may touch a keyword: brackets and the like, or, in imports and exports, only `*` and braces.
+@derive(Copy, Eq)
+priv enum WordNear { Any, Module }
+
+priv fn word_space(b: u8) -> bool { b == ' ' || b >= 9 && b <= 13 }
+
+/// Whether white space parts two tokens, comments aside: `isSpaceBetween`.
+pub fn Cx.space_between(c: Cx, from: u32, to: u32) -> bool {
+    if from >= to { return false }
+    let at = from
+    let (a, b) = c.comments(from, to)
+    for i in a..b {
+        if c.comment(i).start != at { return true }
+        at = c.comment(i).end
+    }
+    at != to
+}
+
+priv fn WordSpacing.of(s: WordSpacing, word: [u8]) -> WordSides {
+    for i in 0..s.names.len() { if word.eq(s.names[i]) { return s.named[i] } }
+    s.sides
+}
+
+priv fn WordSpacing.before(s: WordSpacing, c: Cx, start: u32, end: u32, near: WordNear, mut out: Out) {
+    let word = c.src(start, end)
+    let wants = s.of(word).before
+    // White space right before means there is a space, or a line break.
+    if start == 0 || wants && word_space(c.t.src[(start - 1).to_u64()]) { return }
+    let i = c.tok_from(start)
+    if i == 0 { return }
+    let p = c.tok(i - 1)
+    let touchy = match p.kind {
+        .RParen | .RBrack | .RBrace | .Regex | .Str | .Private => true,
+        .Gt => !((try s.greater.binary_search(p.start)).ok() is .Some(_)),
+        .Template => p.flag,
+        .Star => near == .Module,
+        _ => false,
+    }
+    if !touchy || !c.same_line(p.end, start) || c.space_between(p.end, start) == wants { return }
+    if wants {
+        out.span(start, end, "Expected space(s) before \"${show(word)}\".")
+        out.fix(start, start, " ")
+    } else {
+        out.span(p.end, start, "Unexpected space(s) before \"${show(word)}\".")
+        out.fix(p.end, start, "")
+    }
+}
+
+priv fn WordSpacing.after(s: WordSpacing, c: Cx, start: u32, end: u32, near: WordNear, mut out: Out) {
+    let word = c.src(start, end)
+    let wants = s.of(word).after
+    if wants && word_space(peek(c.t.src, end.to_u64())) { return }
+    let p = c.tok(c.tok_from(end))
+    let touchy = match p.kind {
+        .Regex | .Str | .Private | .LBrace => true,
+        .Template => c.t.src[p.start.to_u64()] != '}',
+        .LParen | .LBrack | .Lt | .Tilde | .Bang | .Plus | .PlusPlus | .Minus | .MinusMinus => near == .Any,
+        .Star => near == .Module,
+        _ => false,
+    }
+    if !touchy || !c.same_line(end, p.start) || c.space_between(end, p.start) == wants { return }
+    if wants {
+        out.span(start, end, "Expected space(s) after \"${show(word)}\".")
+        out.fix(end, end, " ")
+    } else {
+        out.span(end, p.start, "Unexpected space(s) after \"${show(word)}\".")
+        out.fix(end, p.start, "")
+    }
+}
+
+priv fn WordSpacing.around(s: WordSpacing, c: Cx, k: Tok, near: WordNear, mut out: Out) {
+    s.before(c, k.start, k.end, near, mut out)
+    s.after(c, k.start, k.end, near, mut out)
+}
+
+/// The end of a node's first word when it's one of `words`, else 0.
+priv fn word_first(c: Cx, n: u32, words: [str]) -> u32 {
+    let start = c.n(n).start
+    let end = start.to_u64()
+    while peek(c.t.src, end) >= 'a' && peek(c.t.src, end) <= 'z' { end += 1 }
+    if end == start.to_u64() || is_id_part(peek(c.t.src, end)) || !one_of(c.src(start, end.to_u32()), words) { 0 } else { end.to_u32() }
+}
+
+/// Checks both sides of the keyword a node starts with.
+priv fn WordSpacing.first(s: WordSpacing, c: Cx, n: u32, words: [str], mut out: Out) {
+    let end = word_first(c, n, words)
+    if end != 0 { s.around(c, Tok { kind: .Name, start: c.n(n).start, end }, .Any, mut out) }
+}
+
+priv fn WordSpacing.first_before(s: WordSpacing, c: Cx, n: u32, words: [str], mut out: Out) {
+    let end = word_first(c, n, words)
+    if end != 0 { s.before(c, c.n(n).start, end, .Any, mut out) }
+}
+
+/// Checks the last keyword before a node: `else`, `extends`, `finally` or `while`.
+priv fn WordSpacing.preceding(s: WordSpacing, c: Cx, n: u32, mut out: Out) {
+    if n == 0 { return }
+    let i = c.first(n)
+    while i > 0 {
+        i -= 1
+        if c.is_keyword(i) {
+            s.around(c, c.tok(i), .Any, mut out)
+            return
+        }
+    }
+}
+
+/// Checks the `in` or `of` before a loop's right side; `#x in` doesn't need a space.
+priv fn WordSpacing.loop_word(s: WordSpacing, c: Cx, right: u32, mut out: Out) {
+    let i = c.first(right)
+    while i > 0 && c.tok(i - 1).kind == .LParen { i -= 1 }
+    if i < 2 { return }
+    let k = c.tok(i - 1)
+    if c.tok(i - 2).kind != .Private { s.before(c, k.start, k.end, .Any, mut out) }
+    s.after(c, k.start, k.end, .Any, mut out)
+}
+
+priv fn WordSpacing.module(s: WordSpacing, c: Cx, n: u32, exported: u32, source: u32, mut out: Out) {
+    s.around(c, c.tok(c.first(n)), .Module, mut out)
+    if exported != 0 { s.around(c, c.tok(c.first(exported) - 1), .Module, mut out) }
+    if source != 0 { s.around(c, c.tok(c.first(source) - 1), .Module, mut out) }
+}
+
+/// Checks `static`, and the `get`, `set` or `async` before a member's name.
+priv fn WordSpacing.property(s: WordSpacing, c: Cx, n: u32, mut out: Out) {
+    let x = c.n(n)
+    if x.flags & ABSTRACT != 0 { return }
+    if x.flags & STATIC != 0 { s.first(c, n, ["static"], mut out) }
+    let method = x.kind == .MethodDefinition || x.kind == .Property && x.flags & METHOD != 0
+    if x.kind == .PropertyDefinition || x.flags & (GET | SET) == 0 && !(method && c.n(x.b).flags & ASYNC != 0) { return }
+    let i = c.first(x.a)
+    while i > 0 {
+        i -= 1
+        let k = c.tok(i)
+        if k.start < x.start { return }
+        if k.kind == .Name && one_of(c.src(k.start, k.end), ["get", "set", "async"]) {
+            s.around(c, k, .Any, mut out)
+            return
+        }
+    }
+}
+
+priv fn word_sides(v: std.json.Value, base: WordSides) -> WordSides {
+    WordSides {
+        before: if v.get_view("before") is .Some(x) { x.as_bool() ?? base.before } else { base.before },
+        after: if v.get_view("after") is .Some(x) { x.as_bool() ?? base.after } else { base.after },
+    }
+}
+
+pub fn keyword_spacing(c: Cx, o: Opts, mut out: Out) {
+    let s = WordSpacing { sides: WordSides { before: true, after: true }, names: [], named: [], greater: [] }
+    if o.v.at_view(0) is .Some(v) {
+        s.sides = word_sides(v, s.sides)
+        if v.get_view("overrides") is .Some(over) {
+            if over is std.json.Value.Object { keys, values } {
+                for i in 0..keys.len() {
+                    s.names.push(to_vec(keys[i]))
+                    s.named.push(word_sides(values[i], s.sides))
+                }
+            }
+        }
+    }
+    for n in c.all(.BinaryExpression) {
+        let x = c.n(n)
+        if x.op != .Gt { continue }
+        let i = c.after(x.a)
+        while c.tok(i).kind == .RParen { i += 1 }
+        s.greater.push(c.tok(i).start)
+    }
+    s.greater.sort_unstable()
+    for n in c.all(.DebuggerStatement) { s.first(c, n, ["debugger"], mut out) }
+    for n in c.all(.WithStatement) { s.first(c, n, ["with"], mut out) }
+    for n in c.all(.BreakStatement) { s.first(c, n, ["break"], mut out) }
+    for n in c.all(.ContinueStatement) { s.first(c, n, ["continue"], mut out) }
+    for n in c.all(.ReturnStatement) { s.first(c, n, ["return"], mut out) }
+    for n in c.all(.ThrowStatement) { s.first(c, n, ["throw"], mut out) }
+    for n in c.all(.TryStatement) {
+        s.first(c, n, ["try"], mut out)
+        if c.n(n).b != 0 { s.first(c, c.n(n).b, ["catch"], mut out) }
+        s.preceding(c, c.n(n).c, mut out)
+    }
+    for n in c.all(.IfStatement) {
+        s.first(c, n, ["if"], mut out)
+        s.preceding(c, c.n(n).c, mut out)
+    }
+    for n in c.all(.SwitchStatement) { s.first(c, n, ["switch"], mut out) }
+    for n in c.all(.SwitchCase) { s.first(c, n, ["case", "default"], mut out) }
+    for n in c.all(.DoWhileStatement) {
+        s.first(c, n, ["do"], mut out)
+        s.preceding(c, c.n(n).b, mut out)
+    }
+    for n in c.all(.WhileStatement) { s.first(c, n, ["while"], mut out) }
+    for n in c.all(.ForStatement) { s.first(c, n, ["for"], mut out) }
+    for n in c.all(.ForInStatement) {
+        s.first(c, n, ["for"], mut out)
+        s.loop_word(c, c.n(n).b, mut out)
+    }
+    for n in c.all(.ForOfStatement) {
+        let i = c.first(n)
+        if c.tok_eq(i + 1, "await") {
+            s.before(c, c.tok(i).start, c.tok(i).end, .Any, mut out)
+            s.after(c, c.tok(i + 1).start, c.tok(i + 1).end, .Any, mut out)
+        } else {
+            s.around(c, c.tok(i), .Any, mut out)
+        }
+        s.loop_word(c, c.n(n).b, mut out)
+    }
+    for k in [K.ClassDeclaration, K.ClassExpression] {
+        for n in c.all(k) {
+            s.first(c, n, ["class"], mut out)
+            s.preceding(c, c.n(n).b, mut out)
+        }
+    }
+    for n in c.all(.ImportDeclaration) { s.module(c, n, 0, c.n(n).b, mut out) }
+    for n in c.all(.ExportNamedDeclaration) { s.module(c, n, 0, c.n(n).c, mut out) }
+    for n in c.all(.ExportAllDeclaration) { s.module(c, n, c.n(n).a, c.n(n).b, mut out) }
+    for n in c.all(.ExportDefaultDeclaration) {
+        s.module(c, n, 0, 0, mut out)
+        s.around(c, c.tok(c.first(n) + 1), .Any, mut out)
+    }
+    for n in c.all(.VariableDeclaration) { s.first(c, n, ["var", "let", "const"], mut out) }
+    for k in [K.FunctionDeclaration, K.FunctionExpression, K.ArrowFunctionExpression] {
+        for n in c.all(k) { s.first_before(c, n, ["function", "async"], mut out) }
+    }
+    for n in c.all(.AwaitExpression) { s.first_before(c, n, ["await"], mut out) }
+    for n in c.all(.NewExpression) { s.first_before(c, n, ["new"], mut out) }
+    for n in c.all(.Super) { s.first_before(c, n, ["super"], mut out) }
+    for n in c.all(.ThisExpression) { s.first_before(c, n, ["this"], mut out) }
+    for n in c.all(.UnaryExpression) { s.first_before(c, n, ["typeof", "void", "delete"], mut out) }
+    for n in c.all(.YieldExpression) { s.first_before(c, n, ["yield"], mut out) }
+    for n in c.all(.ImportSpecifier) {
+        let x = c.n(n)
+        if x.b == 0 || c.n(x.a).start == c.n(x.b).start { continue }
+        let k = c.tok(c.first(x.b) - 1)
+        s.before(c, k.start, k.end, .Module, mut out)
+    }
+    for n in c.all(.ExportSpecifier) {
+        let x = c.n(n)
+        if x.b != 0 && c.n(x.a).start != c.n(x.b).start { s.around(c, c.tok(c.first(x.b) - 1), .Module, mut out) }
+    }
+    for n in c.all(.ImportNamespaceSpecifier) {
+        let k = c.tok(c.first(n) + 1)
+        s.before(c, k.start, k.end, .Module, mut out)
+    }
+    for k in [K.MethodDefinition, K.PropertyDefinition, K.Property] { for n in c.all(k) { s.property(c, n, mut out) } }
+    for n in c.all(.StaticBlock) { s.first(c, n, ["static"], mut out) }
+}
+
+// operator-linebreak
+
+@derive(Copy, Eq)
+priv enum BreakSide { After, Before, None, Ignore }
+
+priv struct BreakRules { base: BreakSide, names: Vec<str>, sides: Vec<BreakSide> }
+
+priv fn break_side(s: str) -> BreakSide {
+    if s == "before" { .Before } else if s == "none" { .None } else if s == "ignore" { .Ignore } else { .After }
+}
+
+/// The white space of a stretch of source without its line breaks; a comment in it keeps them all.
+priv fn without_breaks(text: [u8]) -> Vec<u8> {
+    if !js_blank(text) { return to_vec(text) }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let (w, brk) = wide_space(text, i)
+        if brk { i += 3 } else {
+            if text[i] != '\n' && text[i] != '\r' { for j in i..i + std.num.max<u64>(w, 1) { out.push(text[j]) } }
+            i += std.num.max<u64>(w, 1)
+        }
+    }
+    out
+}
+
+/// Checks the operator before `right`, the first that isn't a parenthesis.
+priv fn BreakRules.check(r: BreakRules, c: Cx, right: u32, mut out: Out) {
+    let i = c.first(right)
+    let next = i
+    while i > 0 && c.tok(i - 1).kind == .LParen { i -= 1 }
+    if i < 2 { return }
+    i -= 1
+    let op = c.tok(i)
+    let after = c.tok(i + 1)
+    if !op.nl && !after.nl { return }
+    let name = show(c.src(op.start, op.end))
+    let side = r.base
+    for j in 0..r.names.len() { if r.names[j] == name { side = r.sides[j] } }
+    let msg = if op.nl && after.nl && side != .Ignore { "Bad line breaking before and after '$name'." }
+        else if side == .Before && !op.nl { "'$name' should be placed at the beginning of the line." }
+        else if side == .After && !after.nl { "'$name' should be placed at the end of the line." }
+        else if side == .None { "There should be no line break before or after '$name'." }
+        else { return }
+    out.tok(op, msg)
+    let from = c.tok(i - 1).end
+    let lead = c.src(from, op.start)
+    let tail = c.src(op.end, after.start)
+    let new_lead = to_vec(tail)
+    let new_tail = to_vec(lead)
+    if op.nl != after.nl && side != .None {
+        if c.has_comment(from, op.start) && c.has_comment(op.end, after.start) { return }
+    } else {
+        new_lead = if side == .Before { to_vec(lead) } else { without_breaks(lead) }
+        new_tail = if side == .After { to_vec(tail) } else { without_breaks(tail) }
+        if same(new_lead, lead) && same(new_tail, tail) { return }
+    }
+    let text = std.bytes.Bytes.with_capacity(32)
+    text.push_bytes(new_lead)
+    text.push_str(name)
+    text.push_bytes(new_tail)
+    if new_tail.len() == 0 && after.kind == op.kind && op.kind is .Plus | .Minus { text.push_byte(' ') }
+    out.fix(from, after.start, show(text.view_of()))
+}
+
+pub fn operator_linebreak(c: Cx, o: Opts, mut out: Out) {
+    let style = o.mode(0, "")
+    let r = BreakRules { base: break_side(style), names: [], sides: [] }
+    if style == "" { for op in ["?", ":"] { r.names.push(op.clone()); r.sides.push(.Before) } }
+    if o.get("overrides") is .Some(over) {
+        if over is std.json.Value.Object { keys, values } {
+            for i in 0..keys.len() {
+                r.names.push(keys[i].clone())
+                r.sides.push(break_side(values[i].as_str() ?? ""))
+            }
+        }
+    }
+    for k in [K.BinaryExpression, K.LogicalExpression, K.AssignmentExpression, K.VariableDeclarator] {
+        for n in c.all(k) { if c.n(n).b != 0 { r.check(c, c.n(n).b, mut out) } }
+    }
+    for n in c.all(.PropertyDefinition) { if c.n(n).b != 0 && c.n(n).flags & ABSTRACT == 0 { r.check(c, c.n(n).b, mut out) } }
+    for n in c.all(.ConditionalExpression) {
+        r.check(c, c.n(n).b, mut out)
+        r.check(c, c.n(n).c, mut out)
+    }
+}

@@ -90,9 +90,10 @@ priv fn case_lang(v: std.json.Value, lo: std.json.Value) -> Lang {
     if lo.get_view("ecmaVersion") is .Some(x) {
         if x.as_u64() is .Some(n) { ecma = if n >= 6 && n < 1000 { n.to_u32() + 2009 } else { n.to_u32() } }
     }
+    let file = if v.get_view("filename") is .Some(x) { x.as_str() ?? "" } else { "" }
     let lang = Lang {
-        ecma,
-        opts: Options { ts, jsx: truthy(v, "jsx") || feature(lo, "jsx"), module: kind == "module", commonjs: kind == "commonjs" || feature(lo, "globalReturn") },
+        ecma, dts: is_dts(file),
+        opts: Options { ts, jsx: truthy(v, "jsx") || feature(lo, "jsx"), module: kind == "module", commonjs: kind == "commonjs" || feature(lo, "globalReturn"), implied_strict: feature(lo, "impliedStrict"), es5: ecma <= 5 },
     }
     if lo.get_view("globals") is .Some(g) { add_globals(g, mut lang) }
     if kind == "commonjs" {
@@ -101,6 +102,8 @@ priv fn case_lang(v: std.json.Value, lo: std.json.Value) -> Lang {
     }
     lang
 }
+
+pub fn is_dts(file: str) -> bool { file.ends_with(".d.ts") || file.ends_with(".d.mts") || file.ends_with(".d.cts") }
 
 pub fn truthy(v: std.json.Value, key: str) -> bool {
     if v.get_view(key) is .Some(x) { x.as_bool() ?? false } else { false }
@@ -126,14 +129,17 @@ priv fn write_reports(c: Cx, move rep: Out, mut out: std.bytes.Bytes) {
     let list = rep.list
     list.sort_by { a, b => a.start.cmp(b.start) }
     out.push_byte('[')
+    // ESLint's offsets start after a byte order mark.
+    let bom: i64 = if has_bom(c.t.src) { 1 } else { 0 }
     let first = true
+    let units = Units.new(c.t.src)
     for r in list {
         if !first { out.push_byte(',') }
         first = false
-        let (line, col) = position(c.t.src, c.lines, r.start)
+        let (line, col) = c.place(r.start)
         out.push_str("[$line,$col,")
         if r.end == NO { out.push_str("0,0,") } else {
-            let (to_line, to_col) = position(c.t.src, c.lines, r.end)
+            let (to_line, to_col) = c.place(r.end)
             if r.end_past is .Some(col) {
                 to_line += 1
                 to_col = col
@@ -142,10 +148,11 @@ priv fn write_reports(c: Cx, move rep: Out, mut out: std.bytes.Bytes) {
         }
         out.push_str(std.json.encode(r.msg))
         if r.fix is .Some(f) {
-            out.push_str(",${utf16_len(c.src(0, f.start))},${utf16_len(c.src(0, f.end))},")
+            out.push_str(",${units.at(c.t.src, f.start).to_i64() - bom},${units.at(c.t.src, f.end).to_i64() - bom},")
             out.push_str(std.json.encode(f.text))
         }
         out.push_byte(']')
     }
     out.push_byte(']')
 }
+

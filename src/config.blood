@@ -22,6 +22,8 @@ pub struct Entry {
     pub env: u64 = 0
     pub env_off: u64 = 0
     pub ecma: Option<u32> = .None
+    pub implied_strict: Option<bool> = .None
+    pub global_return: Option<bool> = .None
     pub source_type: Option<str> = .None
     pub jsx: Option<bool> = .None
     pub settings: Option<std.json.Value> = .None
@@ -48,6 +50,8 @@ pub struct Ruleset {
     pub globals: Map<Vec<u8>, u8>
     pub envs: u64
     pub ecma: u32
+    pub implied_strict: bool = false
+    pub global_return: bool = false
     pub source_type: Option<str>
     pub jsx: Option<bool>
     pub settings: std.json.Value
@@ -178,7 +182,11 @@ pub fn Config.add(mut cfg: Config, v: std.json.Value, index: Map<str, u32>, base
     let features: std.json.Value = lang.get("parserOptions") ?? lang.clone()
     if lang.get_view("sourceType") is .Some(x) { e.source_type = x.as_str() }
     if lang.get_view("ecmaVersion") is .Some(x) { e.ecma = .Some(edition(x)) }
-    if features.get_view("ecmaFeatures") is .Some(f) { if f.get_view("jsx") is .Some(x) { e.jsx = x.as_bool() } }
+    if features.get_view("ecmaFeatures") is .Some(f) {
+        if f.get_view("jsx") is .Some(x) { e.jsx = x.as_bool() }
+        if f.get_view("impliedStrict") is .Some(x) { e.implied_strict = x.as_bool() }
+        if f.get_view("globalReturn") is .Some(x) { e.global_return = x.as_bool() }
+    }
     for from in [v.clone(), lang.clone()] {
         if from.get_view("globals") is .Some(std.json.Value.Object { keys, values }) {
             for i in 0..keys.len() {
@@ -234,6 +242,8 @@ pub fn Config.resolve(cfg: Config, hit: Vec<bool>, rule_count: u64) -> Ruleset {
         for g in e.globals { out.globals.insert(g.0.clone(), g.1) }
         out.envs = out.envs & ~e.env_off | e.env
         if e.ecma is .Some(x) { out.ecma = x }
+        if e.implied_strict is .Some(x) { out.implied_strict = x }
+        if e.global_return is .Some(x) { out.global_return = x }
         if e.source_type is .Some(x) { out.source_type = .Some(x.clone()) }
         if e.jsx is .Some(x) { out.jsx = .Some(x) }
         if e.settings is .Some(x) { out.settings = x.clone() }

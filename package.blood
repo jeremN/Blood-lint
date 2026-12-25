@@ -4,6 +4,6 @@ Package {
     version: "0.1.0"
     src: "src"
     entry: "bloodlint.main"
-    deps: [Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }]
+    deps: [Dep { name: "regex", source: .Blood }, Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }]
     ffi: Ffi {}
 }

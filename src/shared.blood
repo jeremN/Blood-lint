@@ -91,7 +91,8 @@ pub fn Cx.precedence(c: Cx, n: u32) -> u32 {
         .UpdateExpression => 17,
         .CallExpression | .ChainExpression | .ImportExpression => 18,
         .NewExpression => 19,
-        _ => 20,
+        // ESLint puts TypeScript's nodes below everything, so that rules keep the parentheses around them.
+        k => if k.index() >= K.TSTypeAnnotation.index() { 0 } else { 20 },
     }
 }
 
@@ -146,6 +147,8 @@ pub fn Cx.func_label(c: Cx, n: u32) -> str {
             out.push(" '${show(name)}'")
             return out
         }
+        // ESLint prints the name a computed signature doesn't have.
+        if x.kind == .TSMethodSignature { out.push(" 'null'") }
     }
     if x.a != 0 && x.kind != .TSMethodSignature { out.push(" '${show(c.name(x.a))}'") }
     out
@@ -334,14 +337,14 @@ pub fn Cx.is_constant(c: Cx, n: u32, boolean: bool) -> bool {
     }
 }
 
+/// Whether a name's first character differs from its lower case, which is how ESLint recognises a capital.
 pub fn is_upper_start(name: [u8]) -> bool {
-    // ESLint asks whether the first character differs from its lower case.
-    name.len() > 0 && (name[0] >= 'A' && name[0] <= 'Z' || name[0] >= 0xC3 && name[0] < 0xE0 && upper_two(name))
-}
-
-priv fn upper_two(name: [u8]) -> bool {
-    let v = (name[0] & 0x1F).to_u32() << 6 | (peek(name, 1) & 0x3F).to_u32()
-    v >= 0xC0 && v <= 0xDE && v != 0xD7 || v >= 0x391 && v <= 0x3AB || v >= 0x400 && v <= 0x42F
+    if name.len() == 0 { return false }
+    if name[0] < 128 { return name[0] >= 'A' && name[0] <= 'Z' }
+    let end: u64 = 1
+    while end < name.len() && name[end] & 0xC0 == 0x80 { end += 1 }
+    let first = show(name[..end])
+    std.text.lower(first) != first
 }
 
 /// The comment ending just before a node, when nothing but space separates them; or `NO`.
@@ -470,4 +473,24 @@ pub fn Cx.is_default_this(c: Cx, n: u32, cap_is_constructor: bool) -> bool {
         }
     }
     true
+}
+
+/// Whether ESTree calls a kind a `..Statement`.
+pub fn is_statement(k: K) -> bool {
+    k is .ExpressionStatement | .BlockStatement | .EmptyStatement | .DebuggerStatement | .WithStatement | .ReturnStatement | .ThrowStatement
+        | .LabeledStatement | .BreakStatement | .ContinueStatement | .IfStatement | .SwitchStatement | .TryStatement | .WhileStatement
+        | .DoWhileStatement | .ForStatement | .ForInStatement | .ForOfStatement
+}
+
+/// Whether a number is a decimal integer, which a following dot would become part of.
+pub fn is_decimal_integer(raw: [u8]) -> bool {
+    if raw.len() == 0 || !is_digit(raw[0]) || !is_digit(raw[raw.len() - 1]) { return false }
+    let old = raw[0] == '0' && raw.len() > 1
+    let eights = false
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b == '8' || b == '9' { eights = true }
+        if !is_digit(b) && (b != '_' || old || raw[i - 1] == '_') { return false }
+    }
+    !old || eights
 }

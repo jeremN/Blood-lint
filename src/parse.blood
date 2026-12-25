@@ -11,6 +11,10 @@ pub struct Options {
     pub module: bool = true
     /// `return` at the top level, as in CommonJS.
     pub commonjs: bool = false
+    /// All code is strict without saying so.
+    pub implied_strict: bool = false
+    /// ECMAScript 5 or older, where blocks have no scope of their own.
+    pub es5: bool = false
 }
 
 pub struct Parser {

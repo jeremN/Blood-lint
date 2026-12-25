@@ -337,15 +337,45 @@ pub fn utf16_len(b: [u8]) -> u32 {
     n
 }
 
+pub fn has_bom(src: [u8]) -> bool { src.len() >= 3 && src[0] == 0xEF && src[1] == 0xBB && src[2] == 0xBF }
+
+/// How many UTF-16 units come before every 512th byte, for converting many offsets of one file.
+pub struct Units { sums: Vec<u32> }
+
+pub fn Units.new(src: [u8]) -> Units {
+    let sums: Vec<u32> = Vec.with_capacity(src.len() / 512 + 2)
+    let total: u32 = 0
+    sums.push(0)
+    let i: u64 = 512
+    while i <= src.len() {
+        total += utf16_len(src[i - 512..i])
+        sums.push(total)
+        i += 512
+    }
+    Units { sums: move sums }
+}
+
+/// For converting a few offsets: counts from the start of the line each time.
+pub fn Units.few() -> Units { Units { sums: [] } }
+
+pub fn Units.at(u: Units, src: [u8], at: u32) -> u32 {
+    if u.sums.len() == 0 { return utf16_len(src[0..at.to_u64()]) }
+    let block = at.to_u64() / 512
+    u.sums[block] + utf16_len(src[block * 512..at.to_u64()])
+}
+
 /// The one-based line and column of an offset, in UTF-16 units.
-pub fn position(src: [u8], lines: [u32], at: u32) -> (u32, u32) {
+pub fn position(src: [u8], lines: [u32], units: Units, at: u32) -> (u32, u32) {
     let lo: u64 = 0
     let hi = lines.len()
     while hi - lo > 1 {
         let mid = (lo + hi) / 2
         if lines[mid] <= at { lo = mid } else { hi = mid }
     }
-    (lo.to_u32() + 1, utf16_len(src[lines[lo].to_u64()..at.to_u64()]) + 1)
+    let from = lines[lo]
+    let column = if at - from < 1024 || units.sums.len() == 0 { utf16_len(src[from.to_u64()..at.to_u64()]) } else { units.at(src, at) - units.at(src, from) }
+    // Columns start after a byte order mark.
+    if lo == 0 && has_bom(src) { (1, column) } else { (lo.to_u32() + 1, column + 1) }
 }
 
 test "numbers print as JavaScript prints them" {

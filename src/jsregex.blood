@@ -1,0 +1,521 @@
+/// JavaScript regular expressions from options, run on the backtracking engine of the `regex` package.
+///
+/// A pattern is rewritten so that every construct whose meaning differs between the two dialects is spelled out.
+/// Text is matched by code point, which differs from JavaScript without its `u` flag only for characters past U+FFFF.
+namespace bloodlint
+
+pub struct BadRegex { pub why: str }
+
+pub struct JsRegex {
+    priv m: regex.PcreMatcher
+}
+
+/// Compiles `new RegExp(pattern, flags)`; the flags `i`, `m`, `s` and `u` count.
+pub fn js_regex(pattern: [u8], flags: [u8]) -> JsRegex fails { BadRegex } {
+    let t = JsRe {
+        src: to_vec(pattern), out: std.bytes.Bytes.with_capacity(pattern.len() * 2 + 16), names: [],
+        unicode: has_byte(flags, 'u') || has_byte(flags, 'v'), multi: has_byte(flags, 'm'), all: has_byte(flags, 's'),
+    }
+    t.scan_groups()
+    t.pattern()?
+    let opts = regex.PcreOptions { case_insensitive: has_byte(flags, 'i') }
+    let m = try { regex.compile_pcre_with(show(t.out.view_of()), opts)? } catch {
+        regex.Refused { why, .. } => fail BadRegex { why: why.clone() },
+    }
+    JsRegex { m: move m }
+}
+
+pub fn JsRegex.test(r: JsRegex, text: [u8]) -> bool { r.m.is_match(text) }
+
+/// The first match at or after an offset.
+pub fn JsRegex.find(r: JsRegex, text: [u8], at: u64) -> Option<(u64, u64)> {
+    if r.m.find_at(text, at) is .Some(s) { .Some((s.lo, s.hi)) } else { .None }
+}
+
+/// The spans of the whole match and of each group, `.None` for a group that took no part.
+pub fn JsRegex.exec(r: JsRegex, text: [u8], at: u64) -> Option<Vec<Option<(u64, u64)>>> {
+    let .Some(caps) = r.m.captures_at(text, at) else { return .None }
+    let out: Vec<Option<(u64, u64)>> = []
+    for x in caps { out.push(if x is .Some(s) { .Some((s.lo, s.hi)) } else { .None }) }
+    .Some(out)
+}
+
+/// A pattern from an option; an invalid one becomes a report at the top of the file, where ESLint would refuse to run.
+pub fn option_regex(pattern: [u8], flags: [u8], mut out: Out) -> Option<JsRegex> {
+    try { .Some(js_regex(pattern, flags)?) } catch {
+        BadRegex { why } => {
+            out.span(0, 0, "Invalid regular expression: /${show(pattern)}/${show(flags)}: $why")
+            .None
+        },
+    }
+}
+
+const JS_SPACES: str = r"\x{9}-\x{d}\x{20}\x{a0}\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}\x{feff}"
+const JS_NOT_SPACES: str = r"\x{0}-\x{8}\x{e}-\x{1f}\x{21}-\x{9f}\x{a1}-\x{167f}\x{1681}-\x{1fff}\x{200b}-\x{2027}\x{202a}-\x{202e}\x{2030}-\x{205e}\x{2060}-\x{2fff}\x{3001}-\x{d7ff}\x{e000}-\x{fefe}\x{ff00}-\x{10ffff}"
+const JS_BREAKS: str = r"[\x{a}\x{d}\x{2028}\x{2029}]"
+/// Matches nothing.
+const JS_NEVER: str = r"(?!)"
+/// Stands for a class such as `\d` where a class item could also be one character.
+const JS_SET: u32 = 0xFFFFFFFF
+
+priv struct JsRe {
+    src: Vec<u8>
+    at: u64 = 0
+    out: std.bytes.Bytes
+    /// Every group's name, `` when it has none.
+    names: Vec<Vec<u8>>
+    unicode: bool
+    multi: bool
+    all: bool
+    /// Groups opened so far, and whether each has closed.
+    closed: Vec<bool> = []
+}
+
+priv fn JsRe.peek(t: JsRe, ahead: u64) -> u8 { if t.at + ahead < t.src.len() { t.src[t.at + ahead] } else { 0 } }
+
+priv fn JsRe.starts(t: JsRe, s: str) -> bool { t.src.view_of()[t.at..].starts_with(s) }
+
+/// Finds the groups and their names, which a backreference may use before they appear.
+priv fn JsRe.scan_groups(mut t: JsRe) {
+    let i: u64 = 0
+    let in_class = false
+    let n = t.src.len()
+    while i < n {
+        let b = t.src[i]
+        if b == '\\' { i += 1 }
+        else if b == '[' { in_class = true }
+        else if b == ']' { in_class = false }
+        else if b == '(' && !in_class {
+            if i + 1 >= n || t.src[i + 1] != '?' { t.names.push([]) }
+            else if i + 3 < n && t.src[i + 2] == '<' && t.src[i + 3] != '=' && t.src[i + 3] != '!' {
+                let end = i + 3
+                while end < n && t.src[end] != '>' { end += 1 }
+                let name = to_vec(t.src.view_of()[i + 3..end])
+                t.names.push(move name)
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn JsRe.pattern(mut t: JsRe) fails { BadRegex } {
+    // What to restore when each open group ends: its number (0 for none) and the flags outside it.
+    let open: Vec<(u64, bool, bool)> = []
+    // Whether a quantifier may follow.
+    let atom = false
+    while t.at < t.src.len() {
+        let b = t.src[t.at]
+        match b {
+            '(' => {
+                open.push(t.open_group()?)
+                atom = false
+                continue
+            },
+            ')' => {
+                let .Some((n, multi, all)) = (try open.pop()).ok() else { fail BadRegex { why: "Unmatched ')'" } }
+                if n > 0 { t.closed[n - 1] = true }
+                t.multi = multi
+                t.all = all
+                t.out.push_byte(b)
+                atom = true
+            },
+            '|' => {
+                t.out.push_byte(b)
+                atom = false
+            },
+            '^' => {
+                if t.multi { t.out.push_str("(?:\\A|(?<=$JS_BREAKS))") } else { t.out.push_str("\\A") }
+                atom = false
+            },
+            '$' => {
+                if t.multi { t.out.push_str("(?:\\z|(?=$JS_BREAKS))") } else { t.out.push_str("\\z") }
+                atom = false
+            },
+            '.' => {
+                t.out.push_str(if t.all { "(?s:.)" } else { r"[^\x{a}\x{d}\x{2028}\x{2029}]" })
+                atom = true
+            },
+            '[' => {
+                t.class()?
+                atom = true
+                continue
+            },
+            '\\' => {
+                atom = t.escape()?
+                continue
+            },
+            '*' | '+' | '?' | '{' => {
+                if b == '{' && !t.at_bounds() {
+                    t.literal('{')
+                    atom = true
+                } else {
+                    if !atom { fail BadRegex { why: "Nothing to repeat" } }
+                    t.quantifier()?
+                    atom = false
+                    continue
+                }
+            },
+            _ => {
+                let (cp, len) = scalar_at(t.src, t.at)
+                t.literal(cp)
+                t.at += len
+                atom = true
+                continue
+            },
+        }
+        t.at += 1
+    }
+    if open.len() > 0 { fail BadRegex { why: "Unterminated group" } }
+}
+
+priv fn JsRe.at_bounds(t: JsRe) -> bool {
+    let i: u64 = 1
+    if !is_digit(t.peek(i)) { return false }
+    while is_digit(t.peek(i)) { i += 1 }
+    if t.peek(i) == ',' {
+        i += 1
+        while is_digit(t.peek(i)) { i += 1 }
+    }
+    t.peek(i) == '}'
+}
+
+priv fn JsRe.quantifier(mut t: JsRe) fails { BadRegex } {
+    let end = t.at
+    if t.src[end] == '{' { while t.src[end] != '}' { end += 1 } }
+    end += 1
+    t.out.push_bytes(t.src.view_of()[t.at..end])
+    t.at = end
+    if t.peek(0) == '?' {
+        t.out.push_byte('?')
+        t.at += 1
+    }
+    // A second quantifier is an error in JavaScript but means something else to the engine.
+    if t.peek(0) == '*' || t.peek(0) == '+' || t.peek(0) == '?' || t.peek(0) == '{' && t.at_bounds() { fail BadRegex { why: "Nothing to repeat" } }
+}
+
+priv fn JsRe.open_group(mut t: JsRe) -> (u64, bool, bool) fails { BadRegex } {
+    let (multi, all) = (t.multi, t.all)
+    let named = t.starts("(?<") && t.peek(3) != '=' && t.peek(3) != '!'
+    if t.peek(1) != '?' || named {
+        t.at += 1
+        if named {
+            while t.at < t.src.len() && t.src[t.at] != '>' { t.at += 1 }
+            t.at += 1
+        }
+        t.out.push_byte('(')
+        t.closed.push(false)
+        return (t.closed.len(), multi, all)
+    }
+    for s in ["(?:", "(?=", "(?!", "(?<=", "(?<!"] {
+        if t.starts(s) {
+            t.out.push_str(s)
+            t.at += s.len()
+            return (0, multi, all)
+        }
+    }
+    // `(?i-m:` turns flags on and off inside the group.
+    t.at += 2
+    let on = true
+    let fold: u8 = 0
+    while t.peek(0) != ':' {
+        match t.peek(0) {
+            '-' => { on = false }
+            'i' => { fold = if on { 1 } else { 2 } }
+            'm' => { t.multi = on }
+            's' => { t.all = on }
+            _ => fail BadRegex { why: "Invalid group" },
+        }
+        t.at += 1
+    }
+    t.at += 1
+    t.out.push_str(if fold == 1 { "(?i:" } else if fold == 2 { "(?-i:" } else { "(?:" })
+    (0, multi, all)
+}
+
+/// The code point at an offset and its length in bytes.
+priv fn scalar_at(b: [u8], i: u64) -> (u32, u64) {
+    let x = b[i].to_u32()
+    let len: u64 = if x < 0xC0 { 1 } else if x < 0xE0 { 2 } else if x < 0xF0 { 3 } else { 4 }
+    if len == 1 || i + len > b.len() { return (x, 1) }
+    let v = x & (if len == 2 { 0x1F } else if len == 3 { 0xF } else { 7 })
+    for j in 1..len { v = v << 6 | (b[i + j] & 0x3F).to_u32() }
+    (v, len)
+}
+
+priv fn is_word_byte(b: u8) -> bool { is_digit(b) || (b | 32) >= 'a' && (b | 32) <= 'z' || b == '_' }
+
+/// Writes one character so that it stands for itself, inside a class or out.
+priv fn JsRe.literal(mut t: JsRe, cp: u32) {
+    if cp >= 0xD800 && cp < 0xE000 {
+        // UTF-8 text never holds half a surrogate pair.
+        t.out.push_str(JS_NEVER)
+    } else if cp < 128 && is_word_byte(cp.to_u8()) {
+        t.out.push_byte(cp.to_u8())
+    } else {
+        t.out.push_str("\\x{${hex_of(cp)}}")
+    }
+}
+
+priv fn hex_of(v: u32) -> str {
+    let digits: [u8] = "0123456789abcdef"
+    let out: Vec<u8> = []
+    let shift: u32 = 28
+    loop {
+        let d = (v >> shift) & 15
+        if d != 0 || out.len() > 0 || shift == 0 { out.push(digits[d.to_u64()]) }
+        if shift == 0 { break }
+        shift -= 4
+    }
+    show(out)
+}
+
+/// Reads up to `max` hex digits at an offset; `.None` unless all are there.
+priv fn JsRe.hex(t: JsRe, from: u64, count: u64) -> Option<u32> {
+    let v: u32 = 0
+    for i in from..from + count {
+        if i >= t.src.len() || !is_hex(t.src[i]) { return .None }
+        v = v << 4 | hex(t.src[i])
+    }
+    .Some(v)
+}
+
+/// Reads an escape that stands for one character, past its `\`; `JS_SET` leaves other escapes unread.
+priv fn JsRe.escaped_char(mut t: JsRe) -> u32 fails { BadRegex } {
+    let i = t.at + 1
+    if i >= t.src.len() { fail BadRegex { why: "\\ at end of pattern" } }
+    let b = t.src[i]
+    match b {
+        'd' | 'D' | 'w' | 'W' | 's' | 'S' => return JS_SET,
+        'p' | 'P' => if t.unicode { return JS_SET },
+        't' => { t.at = i + 1; return 9 }
+        'n' => { t.at = i + 1; return 10 }
+        'v' => { t.at = i + 1; return 11 }
+        'f' => { t.at = i + 1; return 12 }
+        'r' => { t.at = i + 1; return 13 }
+        'c' => {
+            let x = if i + 1 < t.src.len() { t.src[i + 1] } else { 0 }
+            if (x | 32) >= 'a' && (x | 32) <= 'z' {
+                t.at = i + 2
+                return (x & 31).to_u32()
+            }
+            // `\c` followed by anything else is a backslash and a `c`.
+            t.at = i
+            return '\\'
+        },
+        'x' => if t.hex(i + 1, 2) is .Some(v) {
+            t.at = i + 3
+            return v
+        },
+        'u' => {
+            if t.unicode && i + 1 < t.src.len() && t.src[i + 1] == '{' {
+                let v: u32 = 0
+                let j = i + 2
+                while j < t.src.len() && is_hex(t.src[j]) && v < 0x110000 {
+                    v = v << 4 | hex(t.src[j])
+                    j += 1
+                }
+                if j == i + 2 || j >= t.src.len() || t.src[j] != '}' || v > 0x10FFFF { fail BadRegex { why: "Invalid Unicode escape" } }
+                t.at = j + 1
+                return v
+            }
+            if t.hex(i + 1, 4) is .Some(v) {
+                t.at = i + 5
+                if v >= 0xD800 && v < 0xDC00 && t.peek(0) == '\\' && t.peek(1) == 'u' {
+                    if t.hex(t.at + 2, 4) is .Some(low) {
+                        if low >= 0xDC00 && low < 0xE000 {
+                            t.at += 6
+                            return 0x10000 + ((v - 0xD800) << 10) + (low - 0xDC00)
+                        }
+                    }
+                }
+                return v
+            }
+        },
+        '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' => {
+            let v: u32 = 0
+            let j = i
+            while j < t.src.len() && j < i + 3 && t.src[j] >= '0' && t.src[j] <= '7' && v * 8 < 256 {
+                v = v * 8 + (t.src[j] - '0').to_u32()
+                j += 1
+            }
+            t.at = j
+            return v
+        },
+        _ => (),
+    }
+    let (cp, len) = scalar_at(t.src, i)
+    t.at = i + len
+    cp
+}
+
+/// Writes the characters of `\d`, `\S`, `\p{..}` and the like as class items, and steps past the escape.
+priv fn JsRe.set_items(mut t: JsRe) fails { BadRegex } {
+    let b = t.src[t.at + 1]
+    t.at += 2
+    match b {
+        'd' => t.out.push_str("0-9"),
+        'D' => t.out.push_str(r"\x{0}-\x{2f}\x{3a}-\x{d7ff}\x{e000}-\x{10ffff}"),
+        'w' => t.out.push_str("0-9A-Za-z_"),
+        'W' => t.out.push_str(r"\x{0}-\x{2f}\x{3a}-\x{40}\x{5b}-\x{5e}\x{60}\x{7b}-\x{d7ff}\x{e000}-\x{10ffff}"),
+        's' => t.out.push_str(JS_SPACES),
+        'S' => t.out.push_str(JS_NOT_SPACES),
+        _ => {
+            let end = t.at
+            while end < t.src.len() && t.src[end] != '}' { end += 1 }
+            if t.peek(0) != '{' || end >= t.src.len() { fail BadRegex { why: "Invalid property name" } }
+            let name = t.src.view_of()[t.at + 1..end]
+            for prefix in ["General_Category=", "gc=", "Script=", "sc=", "Script_Extensions=", "scx="] {
+                if name.starts_with(prefix) { name = name[prefix.len()..] }
+            }
+            let negate = b == 'P'
+            if name.eq("ASCII") { t.out.push_str(if negate { r"\x{80}-\x{d7ff}\x{e000}-\x{10ffff}" } else { r"\x{0}-\x{7f}" }) }
+            else if name.eq("Assigned") { t.out.push_str(if negate { r"\p{Cn}" } else { r"\P{Cn}" }) }
+            else if name.eq("Any") { if !negate { t.out.push_str(r"\x{0}-\x{d7ff}\x{e000}-\x{10ffff}") } }
+            else {
+                t.out.push_str(if negate { r"\P{" } else { r"\p{" })
+                if js_category(name) is .Some(short) { t.out.push_str(short) } else { t.out.push_bytes(name) }
+                t.out.push_byte('}')
+            }
+            t.at = end + 1
+        },
+    }
+}
+
+const JS_CATEGORIES: [str; 80] = ["Cased_Letter", "LC", "Close_Punctuation", "Pe", "Connector_Punctuation", "Pc", "Control", "Cc", "cntrl", "Cc",
+    "Currency_Symbol", "Sc", "Dash_Punctuation", "Pd", "Decimal_Number", "Nd", "digit", "Nd", "Enclosing_Mark", "Me",
+    "Final_Punctuation", "Pf", "Format", "Cf", "Initial_Punctuation", "Pi", "Letter", "L", "Letter_Number", "Nl",
+    "Line_Separator", "Zl", "Lowercase_Letter", "Ll", "Mark", "M", "Combining_Mark", "M", "Math_Symbol", "Sm", "Modifier_Letter", "Lm",
+    "Modifier_Symbol", "Sk", "Nonspacing_Mark", "Mn", "Number", "N", "Open_Punctuation", "Ps", "Other", "C", "Other_Letter", "Lo",
+    "Other_Number", "No", "Other_Punctuation", "Po", "Other_Symbol", "So", "Paragraph_Separator", "Zp", "Private_Use", "Co",
+    "Punctuation", "P", "Separator", "Z", "Space_Separator", "Zs", "Spacing_Mark", "Mc", "Symbol", "S", "Titlecase_Letter", "Lt",
+    "Unassigned", "Cn", "Uppercase_Letter", "Lu"]
+
+/// The short name of a general category spelled out.
+priv fn js_category(name: [u8]) -> Option<str> {
+    let i: u64 = 0
+    while i < JS_CATEGORIES.len() {
+        if name.eq(JS_CATEGORIES[i]) { return .Some(JS_CATEGORIES[i + 1].clone()) }
+        i += 2
+    }
+    .None
+}
+
+/// Rewrites an escape outside a class; says whether a quantifier may follow.
+priv fn JsRe.escape(mut t: JsRe) -> bool fails { BadRegex } {
+    let b = t.peek(1)
+    if b == 'b' || b == 'B' {
+        // Only ASCII letters, digits and `_` are word characters.
+        t.out.push_str(if b == 'b' { r"(?-u:\b)" } else { r"(?-u:\B)" })
+        t.at += 2
+        return false
+    }
+    if b >= '1' && b <= '9' {
+        let end = t.at + 1
+        let n: u64 = 0
+        while end < t.src.len() && is_digit(t.src[end]) && n < 100000 {
+            n = n * 10 + (t.src[end] - '0').to_u64()
+            end += 1
+        }
+        if n <= t.names.len() {
+            t.backref(n)
+            t.at = end
+            return true
+        }
+    }
+    if b == 'k' && t.names.len() > 0 && t.peek(2) == '<' {
+        let end = t.at + 3
+        while end < t.src.len() && t.src[end] != '>' { end += 1 }
+        for i in 0..t.names.len() {
+            if same(t.names[i], t.src.view_of()[t.at + 3..end]) {
+                t.backref(i + 1)
+                t.at = end + 1
+                return true
+            }
+        }
+        if t.unicode { fail BadRegex { why: "Invalid named capture referenced" } }
+    }
+    let cp = t.escaped_char()?
+    if cp == JS_SET {
+        t.out.push_byte('[')
+        t.set_items()?
+        t.out.push_byte(']')
+    } else {
+        t.literal(cp)
+    }
+    true
+}
+
+/// A group that hasn't finished yet matches as empty in JavaScript.
+priv fn JsRe.backref(mut t: JsRe, n: u64) {
+    if n <= t.closed.len() && t.closed[n - 1] { t.out.push_str("(?:\\g{$n})") } else { t.out.push_str("(?:)") }
+}
+
+/// Reads one member of a class: a character, or `JS_SET` for a set left unread.
+priv fn JsRe.class_member(mut t: JsRe) -> u32 fails { BadRegex } {
+    if t.src[t.at] == '\\' {
+        if t.peek(1) == 'b' {
+            t.at += 2
+            return 8
+        }
+        return t.escaped_char()?
+    }
+    let (cp, len) = scalar_at(t.src, t.at)
+    t.at += len
+    cp
+}
+
+priv fn JsRe.class(mut t: JsRe) fails { BadRegex } {
+    t.at += 1
+    let negate = t.peek(0) == '^'
+    if negate { t.at += 1 }
+    if t.peek(0) == ']' {
+        t.at += 1
+        t.out.push_str(if negate { "(?s:.)" } else { JS_NEVER })
+        return
+    }
+    t.out.push_str(if negate { "[^" } else { "[" })
+    let start = t.out.len()
+    loop {
+        if t.at >= t.src.len() { fail BadRegex { why: "Unterminated character class" } }
+        if t.src[t.at] == ']' { break }
+        let from = t.class_member()?
+        if from == JS_SET {
+            t.set_items()?
+            continue
+        }
+        if t.peek(0) == '-' && t.at + 1 < t.src.len() && t.src[t.at + 1] != ']' {
+            t.at += 1
+            let to = t.class_member()?
+            if to == JS_SET {
+                t.class_char(from)
+                t.class_char('-')
+                t.set_items()?
+                continue
+            }
+            if to < from { fail BadRegex { why: "Range out of order in character class" } }
+            t.class_range(from, to)
+        } else {
+            t.class_char(from)
+        }
+    }
+    t.at += 1
+    // Members no text can hold may leave the class empty.
+    if t.out.len() == start { t.out.push_str(r"\x{10ffff}") }
+    t.out.push_byte(']')
+}
+
+priv fn JsRe.class_char(mut t: JsRe, cp: u32) { if cp < 0xD800 || cp >= 0xE000 { t.literal(cp) } }
+
+/// Writes a range without the surrogates, which the engine refuses.
+priv fn JsRe.class_range(mut t: JsRe, from: u32, to: u32) {
+    if from < 0xD800 {
+        t.literal(from)
+        t.out.push_byte('-')
+        t.literal(if to < 0xD800 { to } else { 0xD7FF })
+    }
+    if to >= 0xE000 {
+        t.literal(if from >= 0xE000 { from } else { 0xE000 })
+        t.out.push_byte('-')
+        t.literal(to)
+    }
+}

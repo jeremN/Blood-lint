@@ -1,0 +1,183 @@
+/// ESLint's rules for Node.js code: requires, callbacks and what the platform discourages.
+namespace bloodlint
+
+pub fn no_new_require(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.NewExpression) {
+        if c.is_id(c.n(i).a, "require") { out.node(c.n(i), "Unexpected use of new with require.") }
+    }
+}
+
+pub fn no_path_concat(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.BinaryExpression) {
+        let x = c.n(i)
+        if x.op != .Plus { continue }
+        if node_is_path(c, x.a) || node_is_path(c, x.b) { out.node(x, "Use path.join() or path.resolve() instead of + to create paths.") }
+    }
+}
+
+priv fn node_is_path(c: Cx, n: u32) -> bool { c.is_id(n, "__dirname") || c.is_id(n, "__filename") }
+
+/// Whether a member expression's property is spelled `name`, brackets or not.
+priv fn node_property_named(c: Cx, n: u32, name: [u8]) -> bool {
+    let p = c.n(n).b
+    c.kind(p) is .Identifier | .PrivateIdentifier && same(c.name(p), name)
+}
+
+pub fn no_process_env(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.MemberExpression) {
+        let x = c.n(i)
+        if x.flags & COMPUTED == 0 && c.is_id(x.a, "process") && node_property_named(c, i, "env") { out.node(x, "Unexpected use of process.env.") }
+    }
+}
+
+pub fn no_process_exit(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.CallExpression) {
+        let f = c.n(i).a
+        if c.kind(f) == .MemberExpression && c.is_id(c.n(f).a, "process") && node_property_named(c, f, "exit") {
+            out.node(c.n(i), "Don't use process.exit(); throw an error instead.")
+        }
+    }
+}
+
+pub fn no_sync(c: Cx, o: Opts, mut out: Out) {
+    let root_ok = o.flag("allowAtRootLevel", false)
+    for i in c.all(.MemberExpression) {
+        let p = c.n(i).b
+        if !(c.kind(p) is .Identifier | .PrivateIdentifier) || !c.text(p).ends_with("Sync") { continue }
+        if root_ok && c.fn_around(i) == 0 { continue }
+        out.node(c.n(i), "Unexpected sync method: '${show(c.name(p))}'.")
+    }
+}
+
+pub fn no_buffer_constructor(c: Cx, o: Opts, mut out: Out) {
+    let more = " is deprecated. Use Buffer.from(), Buffer.alloc(), or Buffer.allocUnsafe() instead."
+    for i in c.all(.CallExpression) { if c.is_id(c.n(i).a, "Buffer") { out.node(c.n(i), "Buffer()$more") } }
+    for i in c.all(.NewExpression) { if c.is_id(c.n(i).a, "Buffer") { out.node(c.n(i), "new Buffer()$more") } }
+}
+
+pub fn handle_callback_err(c: Cx, o: Opts, mut out: Out) {
+    let want = o.mode(0, "err")
+    if want == "" { want = "err" }
+    let re: Option<JsRegex> = .None
+    if want.starts_with("^") {
+        re = option_regex(want, "u", mut out)
+        if re is .None { return }
+    }
+    for kind in [K.FunctionDeclaration, K.FunctionExpression, K.ArrowFunctionExpression] {
+        for i in c.all(kind) {
+            if c.len(c.n(i).b) == 0 { continue }
+            for v in c.declared(i) {
+                if c.def(c.defs(v)[0]).kind != .Parameter { continue }
+                let name = c.var_name(v)
+                let is_error = if re is .Some(r) { r.test(name) } else { same(name, want) }
+                if is_error && c.var(v).refs == 0 { out.node(c.n(i), "Expected error to be handled.") }
+                break
+            }
+        }
+    }
+}
+
+pub fn global_require(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.CallExpression) {
+        let f = c.n(i).a
+        if !c.is_id(f, "require") { continue }
+        let v = c.var_of(f)
+        if v != NO && c.var(v).defs > 0 { continue }
+        let up = c.up(i)
+        while c.kind(up) is .AssignmentExpression | .VariableDeclarator | .MemberExpression | .ExpressionStatement | .CallExpression
+            | .ConditionalExpression | .VariableDeclaration | .ChainExpression { up = c.up(up) }
+        if up != c.t.root { out.node(c.n(i), "Unexpected require().") }
+    }
+}
+
+/// `a`, `a.b` or `a.b.c`
+priv fn callback_is_plain(c: Cx, n: u32) -> bool {
+    let at = n
+    while c.kind(at) == .MemberExpression { at = c.n(at).a }
+    c.kind(at) == .Identifier
+}
+
+/// Whether a statement is the call, or ends in it: `err && callback(err)`.
+priv fn callback_statement(c: Cx, call: u32, statement: u32) -> bool {
+    if c.kind(statement) != .ExpressionStatement { return false }
+    let e = c.n(statement).a
+    e == call || c.kind(e) is .BinaryExpression | .LogicalExpression && c.n(e).b == call
+}
+
+pub fn callback_return(c: Cx, o: Opts, mut out: Out) {
+    let names: Vec<str> = if o.v.at_view(0) is .Some(x) { strings(x) } else { ["callback", "cb", "next"] }
+    for i in c.all(.CallExpression) {
+        let f = c.n(i).a
+        if !callback_is_plain(c, f) || !one_of(c.text(f), names) { continue }
+        let block = c.up(i)
+        while block != 0 && !(c.kind(block) is .BlockStatement | .ReturnStatement | .ArrowFunctionExpression) { block = c.up(block) }
+        if block != 0 && c.kind(block) != .BlockStatement { continue }
+        if block != 0 {
+            let body = c.list(c.n(block).a)
+            if body.len() > 0 {
+                let last = body[body.len() - 1]
+                if callback_statement(c, i, last) && is_function(c.kind(c.up(block))) { continue }
+                if c.kind(last) == .ReturnStatement && body.len() > 1 && callback_statement(c, i, body[body.len() - 2]) { continue }
+            }
+        }
+        if c.fn_around(i) != 0 { out.node(c.n(i), "Expected return with your callback function.") }
+    }
+}
+
+const NODE_MODULES: [str; 29] = ["assert", "buffer", "child_process", "cluster", "crypto", "dgram", "dns", "domain", "events", "fs", "http",
+    "https", "net", "os", "path", "punycode", "querystring", "readline", "repl", "smalloc", "stream", "string_decoder", "tls", "tty", "url",
+    "util", "v8", "vm", "zlib"]
+
+/// The `require` call an initializer starts from, or 0.
+priv fn requires_call(c: Cx, init: u32, allow_call: bool) -> u32 {
+    let at = init
+    loop {
+        let x = c.n(at)
+        if x.kind == .MemberExpression {
+            at = x.a
+        } else if x.kind != .CallExpression {
+            return 0
+        } else if c.is_id(x.a, "require") {
+            return at
+        } else if allow_call && c.kind(x.a) == .CallExpression {
+            at = x.a
+        } else {
+            return 0
+        }
+    }
+}
+
+/// What a declarator requires: 0 something computed, 1 a core module, 2 a file, 3 a package.
+priv fn requires_what(c: Cx, init: u32) -> u32 {
+    let at = init
+    while c.kind(at) == .MemberExpression { at = c.n(at).a }
+    let args = c.n(at).b
+    if c.len(args) == 0 || c.kind(c.item(args, 0)) != .StringLit { return 0 }
+    let s = c.str_value(c.item(args, 0))
+    if one_of(s, NODE_MODULES) { 1 } else if s.view_of().starts_with("/") || s.view_of().starts_with("./") || s.view_of().starts_with("../") { 2 } else { 3 }
+}
+
+pub fn no_mixed_requires(c: Cx, o: Opts, mut out: Out) {
+    let grouping = o.flag("grouping", false)
+    let allow_call = o.flag("allowCall", false)
+    if o.v.at_view(0) is .Some(x) { if x.as_bool() is .Some(b) { grouping = b } }
+    for i in c.all(.VariableDeclaration) {
+        let (some, other) = (false, false)
+        let found: u32 = 0
+        for d in c.list(c.n(i).a) {
+            let init = c.n(d).b
+            if init != 0 && requires_call(c, init, allow_call) != 0 {
+                some = true
+                found |= 1 << requires_what(c, init)
+            } else {
+                other = true
+            }
+        }
+        if !some { continue }
+        if other {
+            out.node(c.n(i), "Do not mix 'require' and other declarations.")
+        } else if grouping && found & (found - 1) != 0 {
+            out.node(c.n(i), "Do not mix core, module, file and computed requires.")
+        }
+    }
+}

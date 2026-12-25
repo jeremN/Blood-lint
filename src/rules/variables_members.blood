@@ -1,0 +1,575 @@
+/// ESLint rules about the order and pairing of keys, class members, parameters, imports and directives.
+namespace bloodlint
+
+pub fn default_param_last(c: Cx, o: Opts, mut out: Out) {
+    for k in [K.FunctionDeclaration, K.FunctionExpression, K.ArrowFunctionExpression] {
+        for i in c.all(k) {
+            let params = c.list(c.n(i).b)
+            if params.len() < 2 { continue }
+            let need = false
+            let j = params.len()
+            while j > 0 {
+                j -= 1
+                let p = c.n(params[j])
+                let x = if p.kind == .TSParameterProperty { c.n(p.a) } else { p }
+                if !(x.kind is .AssignmentPattern | .RestElement) && x.flags & OPTIONAL == 0 { need = true }
+                else if need { out.node(p, "Default parameters should be last.") }
+            }
+        }
+    }
+}
+
+pub fn prefer_spread(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.CallExpression) {
+        let x = c.n(i)
+        if c.len(x.b) != 2 { continue }
+        let callee = c.skip_chain(x.a)
+        if c.kind(callee) != .MemberExpression || !c.name_is(callee, "apply") || c.kind(c.item(x.b, 1)) is .ArrayExpression | .SpreadElement { continue }
+        let applied = c.n(c.skip_chain(c.n(callee).a))
+        let this = c.item(x.b, 0)
+        if if applied.kind == .MemberExpression { c.same_tokens(applied.a, this) } else { c.is_nullish(this) } {
+            out.node(x, "Use the spread operator instead of '.apply()'.")
+        }
+    }
+}
+
+pub fn no_useless_constructor(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.MethodDefinition) {
+        let x = c.n(i)
+        if x.flags & CTOR == 0 || c.kind(x.b) != .FunctionExpression || x.flags & (PROTECTED | PRIVATE) != 0 { continue }
+        let parent = c.n(c.up(x.parent)).b
+        if x.flags & PUBLIC != 0 && parent != 0 { continue }
+        let f = c.n(x.b)
+        let params = c.list(f.b)
+        let plain = true
+        let simple = true
+        for p in params {
+            let y = c.n(p)
+            if y.kind == .TSParameterProperty || c.len(y.d) > 0 { plain = false }
+            if !(y.kind is .Identifier | .RestElement) { simple = false }
+        }
+        let body = c.n(f.c).a
+        if !plain || f.c == 0 || parent == 0 && c.len(body) != 0 || parent != 0 && !(simple && only_passes_on(c, body, params)) { continue }
+        out.span(x.start, c.tok(c.find(c.first(i), .LParen) - 1).end, "Useless constructor.")
+    }
+}
+
+/// Whether a constructor's body is one `super(..)` call with the constructor's own arguments.
+priv fn only_passes_on(c: Cx, body: u32, params: [u32]) -> bool {
+    if c.len(body) != 1 || c.kind(c.item(body, 0)) != .ExpressionStatement { return false }
+    let call = c.n(c.n(c.item(body, 0)).a)
+    if call.kind != .CallExpression || c.kind(call.a) != .Super { return false }
+    let args = c.list(call.b)
+    if args.len() == 1 && c.kind(args[0]) == .SpreadElement && c.is_id(c.n(args[0]).a, "arguments") { return true }
+    if args.len() != params.len() { return false }
+    for i in 0..args.len() {
+        let p = params[i]
+        let a = args[i]
+        if c.kind(p) == .RestElement && c.kind(a) == .SpreadElement {
+            p = c.n(p).a
+            a = c.n(a).a
+        }
+        if c.kind(p) != .Identifier || c.kind(a) != .Identifier || !c.same_name(p, a) { return false }
+    }
+    true
+}
+
+pub fn no_dupe_class_members(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.ClassBody) {
+        let members = c.list(c.n(i).a)
+        if members.len() < 2 { continue }
+        // What each name has so far, instance members in the low bits: 1 a value or method, 2 a getter, 4 a setter.
+        let seen: Map<Vec<u8>, u8> = []
+        for m in members {
+            let x = c.n(m)
+            if !(x.kind is .MethodDefinition | .PropertyDefinition) || x.flags & (ABSTRACT | CTOR) != 0 || c.kind(x.b) == .TSEmptyBodyFunctionExpression { continue }
+            let .Some(name) = c.static_name(m) else { continue }
+            let had = seen.lookup(name) ?? 0
+            let shift: u8 = if x.flags & STATIC != 0 { 3 } else { 0 }
+            let kind: u8 = if x.kind != .MethodDefinition { 1 } else if x.flags & GET != 0 { 2 } else if x.flags & SET != 0 { 4 } else { 1 }
+            let clash: u8 = if kind == 1 { 7 } else { 1 | kind }
+            if (had >> shift) & clash != 0 { out.node(c.n(x.a), "Duplicate name '${show(name)}'.") }
+            seen.insert(move name, had | kind << shift)
+        }
+    }
+}
+
+// Accessors
+
+/// A property's getters and setters, as places in the list they come from.
+priv struct Accessors { key: u32, gets: Vec<u64>, sets: Vec<u64> }
+
+/// Groups the accessors of one kind among some members by name, or by their key's tokens when it's computed.
+priv fn accessor_groups(c: Cx, items: [u32], kind: K, flags: u32) -> Vec<Accessors> {
+    let out: Vec<Accessors> = []
+    let named: Map<Vec<u8>, u64> = []
+    let computed: Map<Vec<u8>, u64> = []
+    for i in 0..items.len() {
+        let x = c.n(items[i])
+        if x.kind != kind || x.flags & (GET | SET) == 0 || x.flags & (STATIC | ABSTRACT) != flags { continue }
+        let at = out.len()
+        if c.static_name(items[i]) is .Some(name) {
+            if named.lookup(name) is .Some(found) { at = found } else { named.insert(move name, at) }
+        } else {
+            let key = tokens_key(c, x.a)
+            if computed.lookup(key) is .Some(found) { at = found } else { computed.insert(move key, at) }
+        }
+        if at == out.len() { out.push(Accessors { key: x.a, gets: [], sets: [] }) }
+        if x.flags & GET != 0 { out[at].gets.push(i) } else { out[at].sets.push(i) }
+    }
+    out
+}
+
+/// A node's tokens as one text, equal only when the tokens are.
+priv fn tokens_key(c: Cx, n: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in c.first(n)..c.after(n) {
+        for b in c.tok_text(i) { out.push(b) }
+        out.push(0)
+    }
+    out
+}
+
+/// The function an accessor holds; a signature in a type is its own.
+priv fn accessor_fn(c: Cx, n: u32) -> u32 { if c.kind(n) == .TSMethodSignature { n } else { c.n(n).b } }
+
+pub fn accessor_pairs(c: Cx, o: Opts, mut out: Out) {
+    let need_set = o.flag("getWithoutSet", false)
+    let need_get = o.flag("setWithoutGet", true)
+    if !need_set && !need_get { return }
+    for i in c.all(.ObjectExpression) {
+        let items = c.list(c.n(i).a)
+        lone_accessors(c, items, .Property, 0, "", need_get, need_set, mut out)
+        let get = false
+        let set = false
+        for p in items {
+            if c.kind(p) != .Property || c.n(p).flags & (GET | SET) != 0 { continue }
+            if c.name_is(p, "get") { get = true } else if c.name_is(p, "set") { set = true }
+        }
+        if get == set || !c.is_descriptor(i) { continue }
+        if set && need_get { out.node(c.n(i), "Getter is not present in property descriptor.") }
+        if get && need_set { out.node(c.n(i), "Setter is not present in property descriptor.") }
+    }
+    if o.flag("enforceForClassMembers", true) {
+        for i in c.all(.ClassBody) {
+            for flags in [STATIC, 0] { lone_accessors(c, c.list(c.n(i).a), .MethodDefinition, flags, "class ", need_get, need_set, mut out) }
+        }
+    }
+    if o.flag("enforceForTSTypes", false) {
+        for k in [K.TSTypeLiteral, K.TSInterfaceBody] {
+            for i in c.all(k) { lone_accessors(c, c.list(c.n(i).a), .TSMethodSignature, 0, "type ", need_get, need_set, mut out) }
+        }
+    }
+}
+
+/// Reports setters without a getter and getters without a setter.
+priv fn lone_accessors(c: Cx, items: [u32], kind: K, flags: u32, what: str, need_get: bool, need_set: bool, mut out: Out) {
+    for g in accessor_groups(c, items, kind, flags) {
+        if g.gets.len() > 0 && g.sets.len() > 0 { continue }
+        if need_get { for i in g.sets { lone_accessor(c, items[i], "Getter", what, mut out) } }
+        if need_set { for i in g.gets { lone_accessor(c, items[i], "Setter", what, mut out) } }
+    }
+}
+
+priv fn lone_accessor(c: Cx, n: u32, missing: str, what: str, mut out: Out) {
+    let f = accessor_fn(c, n)
+    let (start, end) = c.func_head(f)
+    out.span(start, end, "$missing is not present for $what${c.func_label(f)}.")
+}
+
+pub fn grouped_accessor_pairs(c: Cx, o: Opts, mut out: Out) {
+    let order = o.mode(0, "anyOrder")
+    for i in c.all(.ObjectExpression) { accessors_apart(c, c.list(c.n(i).a), .Property, 0, order, mut out) }
+    for i in c.all(.ClassBody) {
+        for flags in [0u32, STATIC] { accessors_apart(c, c.list(c.n(i).a), .MethodDefinition, flags, order, mut out) }
+    }
+    if o.flag("enforceForTSTypes", false) {
+        for k in [K.TSTypeLiteral, K.TSInterfaceBody] {
+            for i in c.all(k) { accessors_apart(c, c.list(c.n(i).a), .TSMethodSignature, 0, order, mut out) }
+        }
+    }
+}
+
+/// Reports a getter and setter of one property that aren't neighbours, or are in the wrong order.
+priv fn accessors_apart(c: Cx, items: [u32], kind: K, flags: u32, order: str, mut out: Out) {
+    for g in accessor_groups(c, items, kind, flags) {
+        if g.gets.len() != 1 || g.sets.len() != 1 { continue }
+        let get = g.gets[0]
+        let set = g.sets[0]
+        let a = std.num.min(get, set)
+        let b = std.num.max(get, set)
+        if b - a == 1 && !(order == "getBeforeSet" && get > set || order == "setBeforeGet" && set > get) { continue }
+        let first = accessor_fn(c, items[a])
+        let second = accessor_fn(c, items[b])
+        let (start, end) = c.func_head(second)
+        out.span(start, end, if b - a > 1 { "Accessor pair ${c.func_label(first)} and ${c.func_label(second)} should be grouped." }
+            else { "Expected ${c.func_label(second)} to be before ${c.func_label(first)}." })
+    }
+}
+
+// sort-keys
+
+priv fn utf16_units(b: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        let x = b[i].to_u32()
+        let n: u64 = if x < 0xC0 { 1 } else if x < 0xE0 { 2 } else if x < 0xF0 { 3 } else { 4 }
+        let v = if n == 1 { x } else if n == 2 { x & 0x1F } else if n == 3 { x & 0x0F } else { x & 7 }
+        for j in 1..n { v = v << 6 | (peek(b, i + j) & 0x3F).to_u32() }
+        if v >= 0x10000 {
+            out.push(0xD800 + ((v - 0x10000) >> 10))
+            out.push(0xDC00 + ((v - 0x10000) & 0x3FF))
+        } else {
+            out.push(v)
+        }
+        i += n
+    }
+    out
+}
+
+/// Where a character sorts in the `natural-compare` package's order; past the end it's 0.
+priv fn natural_code(s: Vec<u32>, at: u64) -> u32 {
+    let x = if at < s.len() { s[at] } else { 0 }
+    if x < 45 || x > 127 { x } else if x < 46 { 65 } else if x < 48 { x - 1 } else if x < 58 { x + 18 } else if x < 65 { x - 11 }
+    else if x < 91 { x + 11 } else if x < 97 { x - 37 } else if x < 123 { x + 5 } else { x - 63 }
+}
+
+priv fn is_natural_digit(code: u32) -> bool { code > 65 && code < 76 }
+
+/// The number whose first digit is at `from`, and where it ends.
+priv fn natural_number(s: Vec<u32>, from: u64) -> (f64, u64) {
+    let digits: Vec<u8> = []
+    let at = from
+    while is_natural_digit(natural_code(s, at)) {
+        if digits.len() > 0 || s[at] != 48 { digits.push((s[at] - 48).to_u8() + '0') }
+        at += 1
+    }
+    (if digits.len() == 0 { 0.0 } else { number(digits) }, at)
+}
+
+/// The `natural-compare` package's comparison, which `sort-keys` uses: `a2` before `a10`.
+priv fn natural_cmp(a: [u8], b: [u8]) -> Ordering {
+    let x = utf16_units(a)
+    let y = utf16_units(b)
+    let i: u64 = 0
+    let j: u64 = 0
+    loop {
+        let p = natural_code(x, i)
+        let q = natural_code(y, j)
+        if is_natural_digit(p) && is_natural_digit(q) {
+            let (n, i2) = natural_number(x, i)
+            let (m, j2) = natural_number(y, j)
+            if n != m { return if n < m { .Less } else { .Greater } }
+            i = i2
+            j = j2
+            // Equal numbers end the comparison when they're zero, the package's sign for the end of the text.
+            if m == 0.0 { return .Equal }
+            continue
+        }
+        if p != q { return p.cmp(q) }
+        if q == 0 { return .Equal }
+        i += 1
+        j += 1
+    }
+}
+
+pub fn sort_keys(c: Cx, o: Opts, mut out: Out) {
+    let order = o.mode(0, "asc")
+    let ignore_case = !o.flag("caseSensitive", true)
+    let natural = o.flag("natural", false)
+    let groups = o.flag("allowLineSeparatedGroups", false)
+    let skip_computed = o.flag("ignoreComputedKeys", false)
+    let least = std.num.max<u64>(o.num("minKeys", 2), 2)
+    for i in c.all(.ObjectExpression) {
+        let props = c.list(c.n(i).a)
+        if props.len() < least { continue }
+        let last: Option<Vec<u8>> = .None
+        let last_node: u32 = 0
+        let blank_before = false
+        for p in props {
+            let x = c.n(p)
+            if x.kind != .Property || skip_computed && x.flags & COMPUTED != 0 {
+                last = .None
+                continue
+            }
+            let name = c.static_name(p)
+            if name is .None && c.kind(x.a) == .Identifier { name = .Some(c.name(x.a)) }
+            let split = groups && (blank_before || last_node != 0 && blank_line_between(c, c.n(last_node).end, x.start))
+            last_node = p
+            if split { blank_before = name is .None }
+            let .Some(key) = name else { continue }
+            if !split && last is .Some(prev) {
+                if !keys_in_order(prev, key, order == "desc", ignore_case, natural) {
+                    out.node(c.n(x.a), "Expected object keys to be in ${if natural { "natural " } else { "" }}${if ignore_case { "insensitive " } else { "" }}${order}ending order. '${show(key)}' should be before '${show(prev)}'.")
+                }
+            }
+            last = .Some(move key)
+        }
+    }
+}
+
+priv fn keys_in_order(prev: [u8], key: [u8], desc: bool, ignore_case: bool, natural: bool) -> bool {
+    if desc { return keys_in_order(key, prev, false, ignore_case, natural) }
+    let order = if ignore_case {
+        let a = js_lower(prev)
+        let b = js_lower(key)
+        if natural { natural_cmp(a, b) } else { js_text_cmp(a, b) }
+    } else if natural { natural_cmp(prev, key) } else { js_text_cmp(prev, key) }
+    order != .Greater
+}
+
+/// Whether a line holding neither code nor comment lies between two offsets.
+priv fn blank_line_between(c: Cx, from: u32, to: u32) -> bool {
+    let at = c.line_of(from)
+    let i = c.tok_from(from)
+    let (k, end) = c.comments(from, to)
+    loop {
+        let t = c.tok(i)
+        let start = std.num.min(t.start, to)
+        let stop = t.end
+        if k < end && c.comment(k).start < start {
+            start = c.comment(k).start
+            stop = c.comment(k).end
+            k += 1
+        } else {
+            i += 1
+        }
+        if c.line_of(start) > at + 1 { break true }
+        if start >= to { break false }
+        at = c.line_of(stop)
+    }
+}
+
+// Imports
+
+pub fn sort_imports(c: Cx, o: Opts, mut out: Out) {
+    let ignore_case = o.flag("ignoreCase", false)
+    let groups = o.flag("allowSeparatedGroups", false)
+    let sort_decls = !o.flag("ignoreDeclarationSort", false)
+    let sort_members = !o.flag("ignoreMemberSort", false)
+    let kinds = o.names("memberSyntaxSortOrder")
+    if kinds.len() == 0 { kinds = ["none", "all", "multiple", "single"] }
+    let prev: u32 = 0
+    for i in c.all(.ImportDeclaration) {
+        let x = c.n(i)
+        if sort_decls {
+            if prev != 0 && groups && c.line_of(x.start) > c.line_of(c.n(prev).end) + 1 { prev = 0 }
+            if prev != 0 {
+                let a = import_rank(c, prev, kinds)
+                let b = import_rank(c, i, kinds)
+                if b < a {
+                    out.node(x, "Expected '${kinds[b]}' syntax before '${kinds[a]}' syntax.")
+                } else if a == b && c.len(x.a) > 0 && c.len(c.n(prev).a) > 0 {
+                    let key = sort_key(c, import_local(c, c.item(x.a, 0)), ignore_case)
+                    if js_text_cmp(key, sort_key(c, import_local(c, c.item(c.n(prev).a, 0)), ignore_case)) == .Less {
+                        out.node(x, "Imports should be sorted alphabetically.")
+                    }
+                }
+            }
+            prev = i
+        }
+        if !sort_members || c.len(x.a) < 2 { continue }
+        let list: Vec<u32> = []
+        let keys: Vec<Vec<u8>> = []
+        for s in c.list(x.a) {
+            if c.kind(s) != .ImportSpecifier { continue }
+            list.push(s)
+            keys.push(sort_key(c, c.n(s).b, ignore_case))
+        }
+        for j in 1..list.len() {
+            if js_text_cmp(keys[j], keys[j - 1]) != .Less { continue }
+            out.node(c.n(list[j]), "Member '${show(c.name(c.n(list[j]).b))}' of the import declaration should be sorted alphabetically.")
+            let commented = false
+            for s in list { if c.has_comment(c.tok(c.first(s) - 1).end, c.n(s).start) || c.has_comment(c.n(s).end, c.tok(c.after(s)).start) { commented = true } }
+            if !commented { out.fix(c.n(list[0]).start, c.n(list[list.len() - 1]).end, sorted_source(c, list, keys)) }
+            break
+        }
+    }
+}
+
+priv fn import_local(c: Cx, s: u32) -> u32 { if c.kind(s) == .ImportSpecifier { c.n(s).b } else { c.n(s).a } }
+
+/// Where an import's sort of syntax comes in the configured order.
+priv fn import_rank(c: Cx, n: u32, kinds: Vec<str>) -> u64 {
+    let list = c.list(c.n(n).a)
+    let kind = if list.len() == 0 { "none" } else if c.kind(list[0]) == .ImportNamespaceSpecifier { "all" } else if list.len() == 1 { "single" } else { "multiple" }
+    for i in 0..kinds.len() { if kinds[i] == kind { return i } }
+    kinds.len()
+}
+
+/// The form an import or export takes, which decides what it can merge with.
+@derive(Copy, Eq)
+priv enum ModuleForm { Nothing, Default, Named, Namespace, All }
+
+/// An import or export from a module seen earlier in the file.
+@derive(Copy, Eq)
+priv struct ModuleUse { export: bool, typed: bool, form: ModuleForm }
+
+priv fn module_form(c: Cx, n: u32) -> ModuleForm {
+    let x = c.n(n)
+    if x.kind == .ExportAllDeclaration { return if x.a != 0 { .Namespace } else { .All } }
+    let specs = c.list(if x.kind == .ImportDeclaration { x.a } else { x.b })
+    if specs.len() == 0 { return .Nothing }
+    for s in specs {
+        if c.kind(s) is .ImportSpecifier | .ExportSpecifier { return .Named }
+        if c.kind(s) == .ImportNamespaceSpecifier { return .Namespace }
+    }
+    .Default
+}
+
+/// `isImportExportCanBeMerged`
+priv fn modules_merge(a: ModuleUse, b: ModuleUse) -> bool {
+    if a.typed && b.typed && (a.form == .Default && b.form == .Named || a.form == .Named && b.form == .Default) { return false }
+    if (a.form == .All) != (b.form == .All) && a.form != .Nothing && b.form != .Nothing { return false }
+    !(a.form == .Namespace && b.form == .Named || a.form == .Named && b.form == .Namespace)
+}
+
+pub fn no_duplicate_imports(c: Cx, o: Opts, mut out: Out) {
+    let exports = o.flag("includeExports", false)
+    let split_types = o.flag("allowSeparateTypeImports", false)
+    let nodes = to_u32s(c.all(.ImportDeclaration))
+    if exports {
+        for k in [K.ExportNamedDeclaration, K.ExportAllDeclaration] { for i in c.all(k) { nodes.push(i) } }
+        nodes.sort_by { a, b => c.n(a).start.cmp(c.n(b).start) }
+    }
+    if nodes.len() < 2 { return }
+    let at: Map<Vec<u8>, u64> = []
+    let uses: Vec<Vec<ModuleUse>> = []
+    for i in nodes {
+        let x = c.n(i)
+        let source = match x.kind { .ExportNamedDeclaration => x.c, _ => x.b }
+        if source == 0 { continue }
+        let module = to_vec(trim(c.str_value(source)))
+        if module.len() == 0 { continue }
+        let this = ModuleUse { export: x.kind != .ImportDeclaration, typed: x.flags & TYPE_ONLY != 0, form: module_form(c, i) }
+        let slot = at.lookup(module) ?? uses.len()
+        if slot == uses.len() {
+            uses.push([this])
+            at.insert(move module, slot)
+            continue
+        }
+        let as_import = false
+        let as_export = false
+        for u in uses[slot] {
+            if split_types && u.typed != this.typed || !modules_merge(this, u) { continue }
+            if u.export { as_export = true } else { as_import = true }
+        }
+        let name = show(module)
+        if this.export {
+            if as_export { out.node(x, "'$name' export is duplicated.") }
+            if as_import { out.node(x, "'$name' export is duplicated as import.") }
+        } else {
+            if as_import { out.node(x, "'$name' import is duplicated.") }
+            if as_export { out.node(x, "'$name' import is duplicated as export.") }
+        }
+        if !uses[slot].contains(this) { uses[slot].push(this) }
+    }
+}
+
+priv fn to_u32s(x: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(x.len())
+    for i in x { out.push(i) }
+    out
+}
+
+// strict
+
+/// The `"use strict"` directives that open a list of statements.
+priv fn strict_directives(c: Cx, list: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for s in c.list(list) {
+        let x = c.n(s)
+        if x.kind != .ExpressionStatement || c.kind(x.a) != .StringLit || !same(c.str_value(x.a), "use strict") { break }
+        out.push(s)
+    }
+    out
+}
+
+priv fn strict_remove(c: Cx, n: u32, msg: str, fix: bool, mut out: Out) {
+    let x = c.n(n)
+    out.node(x, msg)
+    if fix { out.fix(x.start, x.end, "") }
+}
+
+priv fn strict_extra(c: Cx, directives: Vec<u32>, mut out: Out) {
+    for i in 1..directives.len() { strict_remove(c, directives[i], "Multiple 'use strict' directives.", true, mut out) }
+}
+
+/// What the scopes around a function say about its strictness.
+@derive(Copy)
+priv struct StrictAt { in_fn: bool = false, strict: bool = false, in_class: bool = false }
+
+pub fn strict(c: Cx, o: Opts, mut out: Out) {
+    let mode = o.mode(0, "safe")
+    if c.opts.implied_strict { mode = "implied" } else if mode == "safe" { mode = if c.opts.commonjs { "global" } else { "function" } }
+    if c.opts.module { mode = "module" }
+    let fix = mode == "implied" || mode == "module"
+    let msg = match mode {
+        "implied" => "'use strict' is unnecessary when implied strict mode is enabled.",
+        "module" => "'use strict' is unnecessary inside of modules.",
+        "global" => "Use the global form of 'use strict'.",
+        "never" => "Strict mode is not permitted.",
+        _ => "Use the function form of 'use strict'.",
+    }
+    let body = c.n(c.t.root).a
+    let top = strict_directives(c, body)
+    if mode == "global" {
+        let n = c.len(body)
+        if n > 0 && top.len() == 0 { out.span(c.n(c.item(body, 0)).start, c.n(c.item(body, n - 1)).end, msg) }
+        strict_extra(c, top, mut out)
+    } else {
+        for d in top { strict_remove(c, d, msg, fix, mut out) }
+    }
+    if mode == "function" { return strict_functions(c, mut out) }
+    for k in [K.FunctionDeclaration, K.FunctionExpression, K.ArrowFunctionExpression] {
+        for i in c.all(k) {
+            let x = c.n(i)
+            if c.kind(x.c) != .BlockStatement { continue }
+            let own = strict_directives(c, c.n(x.c).a)
+            if own.len() == 0 { continue }
+            if simple_params(c, x.b) {
+                for d in own { strict_remove(c, d, msg, fix, mut out) }
+            } else {
+                strict_remove(c, own[0], STRICT_PARAMS, false, mut out)
+                strict_extra(c, own, mut out)
+            }
+        }
+    }
+}
+
+const STRICT_PARAMS: str = "'use strict' directive inside a function with non-simple parameter list throws a syntax error since ES2016."
+
+priv fn simple_params(c: Cx, list: u32) -> bool {
+    for p in c.list(list) { if c.kind(p) != .Identifier { return false } }
+    true
+}
+
+/// Checks that each outermost function is strict and that none inside repeats it.
+priv fn strict_functions(c: Cx, mut out: Out) {
+    // Scopes come outermost first, so each finds its parent's answer ready.
+    let at: Vec<StrictAt> = Vec.with_capacity(c.s.scopes.len())
+    for i in 0..c.s.scopes.len() {
+        let s = c.s.scopes[i]
+        let here = if i == 0 { StrictAt {} } else { at[s.up.to_u64()] }
+        let x = c.n(s.node)
+        if i > 0 && c.s.scopes[s.up.to_u64()].kind == .Class && !here.in_class {
+            here.in_class = x.start >= c.n(c.n(c.s.scopes[s.up.to_u64()].node).c).start
+        }
+        if s.kind == .Function && is_function(x.kind) {
+            let own = strict_directives(c, if c.kind(x.c) == .BlockStatement { c.n(x.c).a } else { 0 })
+            let simple = simple_params(c, x.b)
+            if own.len() > 0 {
+                if !simple { strict_remove(c, own[0], STRICT_PARAMS, false, mut out) }
+                else if here.strict { strict_remove(c, own[0], "Unnecessary 'use strict' directive.", true, mut out) }
+                else if here.in_class { strict_remove(c, own[0], "'use strict' is unnecessary inside of classes.", true, mut out) }
+                strict_extra(c, own, mut out)
+            } else if !here.in_fn && !here.in_class {
+                out.node(x, if simple { "Use the function form of 'use strict'." } else { "Wrap ${c.func_label(s.node)} in a function with 'use strict' directive." })
+            }
+            here.in_fn = true
+            here.strict = here.strict || own.len() > 0
+        }
+        at.push(here)
+    }
+}

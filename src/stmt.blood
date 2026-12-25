@@ -394,7 +394,7 @@ priv fn Parser.param(mut p: Parser) -> u32 fails { SyntaxError } {
         }
         if f == 0 { break }
         let (t, _) = p.peek()?
-        if t.kind != .Name && t.kind != .LBrace && t.kind != .LBrack { break }
+        if t.nl || t.kind != .Name && t.kind != .LBrace && t.kind != .LBrack { break }
         p.advance()?
         mods |= f
     }
@@ -560,7 +560,7 @@ priv fn Parser.member(mut p: Parser) -> u32 fails { SyntaxError } {
             p.advance()?
             return p.static_block(s)?
         }
-        if ends_key(t.kind) || (t.nl && (f == ASYNC || f == TAIL || f == DECLARE || f == ABSTRACT)) { break }
+        if ends_key(t.kind) || (t.nl && f & (STATIC | GET | SET) == 0) { break }
         if (f == GET || f == SET) && t.kind == .Star { break }
         p.advance()?
         if f == ASYNC { fn_flags |= ASYNC } else if f == TAIL { accessor = true } else { flags |= f }

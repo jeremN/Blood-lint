@@ -71,6 +71,8 @@ pub struct Lang {
     /// The ECMAScript edition's year; 3 and 5 stay as they are.
     pub ecma: u32 = 2026
     pub opts: Options
+    /// The file is a `.d.ts`, `.d.mts` or `.d.cts`.
+    pub dts: bool = false
     /// Configured globals: 0 off, 1 readonly, 2 writable.
     pub globals: Map<Vec<u8>, u8> = []
     /// Environments whose globals exist, as bits over `ENVS`.
@@ -90,6 +92,7 @@ pub struct Cx {
     pub s: Scopes
     pub ecma: u32
     pub opts: Options
+    pub dts: bool
     pub globals: Map<Vec<u8>, u8>
     /// The names `global` comments declare, and those `exported` comments mark as used.
     pub envs: u64
@@ -100,6 +103,7 @@ pub struct Cx {
     pub exported: Vec<Vec<u8>>
     /// Where each line starts.
     pub lines: Vec<u32>
+    pub units: Units
     /// Every reachable node, grouped by kind and in source order within one; `kind_at[k]` starts kind `k`.
     priv by_kind: Vec<u32>
     priv kind_at: Vec<u32>
@@ -196,16 +200,25 @@ pub fn Cx.new(move t: Ast, move s: Scopes, lang: Lang) -> Cx {
     let inline_globals: Vec<InlineGlobal> = []
     let exported = lang.used.clone()
     read_directives(t, mut inline_globals, mut exported)
+    for g in mut inline_globals {
+        let since = builtin_since(g.name)
+        g.was = globals.lookup(g.name) ?? (if since != 0 && since <= lang.ecma { 1 } else { 0 })
+    }
     for g in inline_globals { globals.insert(g.name.clone(), g.mode) }
     let lines = line_starts(t.src)
+    // Only long lines make counting from their start slow.
+    let units = if t.src.len() > lines.len() * 256 { Units.new(t.src) } else { Units.few() }
     Cx {
-        t: move t, s: move s, ecma: lang.ecma, opts, globals: move globals,
+        t: move t, s: move s, ecma: lang.ecma, opts, dts: lang.dts, globals: move globals,
         envs: lang.envs, svelte: lang.svelte, settings: lang.settings.clone(), path: lang.path.clone(), inline_globals: move inline_globals,
-        exported: move exported, lines: move lines, by_kind: move by_kind,
+        exported: move exported, lines: move lines, units: move units, by_kind: move by_kind,
         kind_at: move kind_at, inner_scope: move inner_scope, ref_head: move ref_head, next_ref: move next_ref,
         def_head: move def_head, next_def: move next_def,
     }
 }
+
+/// The one-based line and column of an offset, as ESLint reports them.
+pub fn Cx.place(c: Cx, at: u32) -> (u32, u32) { position(c.t.src, c.lines, c.units, at) }
 
 /// Every node of a kind, in source order.
 @inline
@@ -490,6 +503,9 @@ pub fn Cx.scope_of(c: Cx, n: u32) -> u32 {
     }
     0
 }
+
+/// Whether code at `n` is in strict mode, which ES3 doesn't have.
+pub fn Cx.is_strict(c: Cx, n: u32) -> bool { c.ecma >= 5 && c.s.scopes[c.scope_of(n).to_u64()].strict }
 
 /// The scope a node opens, or `NO`.
 pub fn Cx.scope_opened(c: Cx, n: u32) -> u32 { c.inner_scope[n.to_u64()].wrapping_sub(1) }

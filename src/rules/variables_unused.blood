@@ -1,0 +1,336 @@
+/// Unused variables and private class members.
+namespace bloodlint
+
+/// A pattern's text as `RegExp.prototype.toString` gives it, for messages.
+priv fn js_regex_text(pattern: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(pattern.len() + 4)
+    out.push_byte('/')
+    let raw = std.bytes.of_str(pattern)
+    let class = false
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw[i]
+        if b == '\\' && i + 1 < raw.len() && raw[i + 1] != '\n' && raw[i + 1] != '\r' {
+            out.push_byte(b)
+            i += 1
+            out.push_byte(raw[i])
+        } else if b == '\n' { out.push_str("\\n") } else if b == '\r' { out.push_str("\\r") } else {
+            if b == '[' { class = true } else if b == ']' { class = false }
+            if b == '/' && !class { out.push_byte('\\') }
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out.push_str("/u")
+    show(out.view_of())
+}
+
+/// Which of the four kinds of names a definition is, each with its own ignore pattern.
+@derive(Copy, Eq)
+priv enum UnusedKind { Element, Caught, Param, Other }
+
+priv struct UnusedOpts {
+    globals: bool
+    args: str
+    caught: bool
+    rest: bool
+    static_block: bool
+    using_decls: bool
+    report_ignored: bool
+    /// The ignore patterns, indexed by `UnusedKind`, compiled and as text.
+    tests: Vec<Option<JsRegex>>
+    texts: Vec<str>
+}
+
+priv fn unused_slot(k: UnusedKind) -> u64 { match k { .Element => 0, .Caught => 1, .Param => 2, .Other => 3 } }
+
+pub fn no_unused_vars(c: Cx, o: Opts, mut out: Out) {
+    let w = UnusedOpts {
+        globals: o.mode(0, o.text("vars", "all")) != "local", args: o.text("args", "after-used"), caught: o.text("caughtErrors", "all") != "none",
+        rest: o.flag("ignoreRestSiblings", false), static_block: o.flag("ignoreClassWithStaticInitBlock", false),
+        using_decls: o.flag("ignoreUsingDeclarations", false), report_ignored: o.flag("reportUsedIgnorePattern", false), tests: [], texts: [],
+    }
+    for key in ["destructuredArrayIgnorePattern", "caughtErrorsIgnorePattern", "argsIgnorePattern", "varsIgnorePattern"] {
+        let p = o.text(key, "")
+        w.tests.push(if p == "" { .None } else { option_regex(p, "u", mut out) })
+        w.texts.push(if p == "" { p } else { js_regex_text(p) })
+    }
+    for v in 0..c.s.vars.len().to_u32() { unused_check(c, v, w, mut out) }
+    if w.globals { unused_inline_globals(c, mut out) }
+}
+
+/// Reports a variable when it's unused, or when its name says it should be and it isn't.
+priv fn unused_check(c: Cx, v: u32, w: UnusedOpts, mut out: Out) {
+    let x = c.var(v)
+    let s = c.s.scopes[x.scope.to_u64()]
+    if x.defs == 0 || x.scope == 0 && !w.globals || s.kind == .FunctionName { return }
+    let d = c.def(c.defs(v)[0])
+    if s.kind == .Class && c.n(s.node).a == d.name { return }
+    if !w.report_ignored && vars_exported(c, v) { return }
+    let kind = match d.kind { .CatchClause => UnusedKind.Caught, .Parameter => UnusedKind.Param, _ => UnusedKind.Other }
+    let name = c.var_name(v)
+    if w.tests[0] is .Some(m) {
+        let element = c.kind(c.up(d.name)) == .ArrayPattern
+        for r in c.refs(v) { if !element && c.kind(c.up(c.ref_at(r).ident)) == .ArrayPattern { element = true } }
+        if element && m.test(name) { return unused_ignored(c, v, d, .Element, w, mut out) }
+    }
+    if d.kind == .ClassName && w.static_block {
+        for m in c.list(c.n(c.n(d.node).c).a) { if c.kind(m) == .StaticBlock { return } }
+    }
+    if kind == .Caught && !w.caught { return }
+    if kind == .Param {
+        let up = c.n(c.up(d.node))
+        if up.kind is .Property | .MethodDefinition && up.flags & SET != 0 || w.args == "none" { return }
+    }
+    if w.tests[unused_slot(kind)] is .Some(m) {
+        if m.test(name) { return unused_ignored(c, v, d, kind, w, mut out) }
+    }
+    if vars_exported(c, v) || unused_is_read(c, v, x.scope, c.refs(v)) { return }
+    if kind == .Param && w.args == "after-used" && is_function(c.kind(c.up(d.name))) && !unused_is_last(c, v, d.node) { return }
+    if unused_is_export(c, d) { return }
+    if w.using_decls && d.kind == .Variable && c.n(c.up(d.node)).flags & USING != 0 { return }
+    if w.rest && unused_has_rest(c, v) { return }
+
+    let at = d.name
+    let written = false
+    let home = vars_scope(c, x.scope)
+    for i in c.refs(v) {
+        let r = c.ref_at(i)
+        if r.flags & WRITE == 0 { continue }
+        written = true
+        if vars_scope(c, r.scope) == home { at = r.ident }
+    }
+    let shown = if w.tests[0] is .Some(_) && c.kind(c.up(d.name)) == .ArrayPattern { UnusedKind.Element } else { kind }
+    let action = if written { "assigned a value" } else { "defined" }
+    out.node(c.n(at), "'${show(name)}' is $action but never used${unused_hint(shown, w, "Allowed unused", "must")}.")
+}
+
+/// Reports a variable that's used although an ignore pattern matches its name, when that's asked for.
+priv fn unused_ignored(c: Cx, v: u32, d: Def, kind: UnusedKind, w: UnusedOpts, mut out: Out) {
+    if !w.report_ignored || !vars_exported(c, v) && !unused_is_read(c, v, c.var(v).scope, c.refs(v)) { return }
+    out.node(c.n(d.name), "'${show(c.var_name(v))}' is marked as ignored but is used${unused_hint(kind, w, "Used", "must not")}.")
+}
+
+priv fn unused_hint(kind: UnusedKind, w: UnusedOpts, lead: str, must: str) -> str {
+    let text = w.texts[unused_slot(kind)].clone()
+    if text == "" { return "" }
+    let what = match kind { .Element => "elements of array destructuring", .Caught => "caught errors", .Param => "args", .Other => "vars" }
+    ". $lead $what $must match $text"
+}
+
+/// Whether no parameter after `v` is used.
+priv fn unused_is_last(c: Cx, v: u32, f: u32) -> bool {
+    let past = false
+    for p in c.declared(f) {
+        if past && c.var(p).refs > 0 { return false }
+        if p == v { past = true }
+    }
+    true
+}
+
+priv fn unused_is_export(c: Cx, d: Def) -> bool {
+    if d.kind == .Parameter && c.kind(d.node) != .VariableDeclarator { return false }
+    is_export(c.kind(c.up(if c.kind(d.node) == .VariableDeclarator { c.up(d.node) } else { d.node })))
+}
+
+/// Whether a name is taken out of an object next to a `...rest`, which is a way to leave a property out.
+priv fn unused_has_rest(c: Cx, v: u32) -> bool {
+    for d in c.defs(v) { if unused_rest_sibling(c, c.def(d).name) { return true } }
+    for r in c.refs(v) { if unused_rest_sibling(c, c.ref_at(r).ident) { return true } }
+    false
+}
+
+priv fn unused_rest_sibling(c: Cx, id: u32) -> bool {
+    let up = c.n(c.up(id))
+    if up.kind != .Property || c.kind(up.parent) != .ObjectPattern { return false }
+    let props = c.n(up.parent).a
+    c.kind(c.item(props, c.len(props) - 1)) == .RestElement
+}
+
+/// Whether any reference uses the variable's value for something other than itself: `isUsedVariable`.
+priv fn unused_is_read(c: Cx, v: u32, scope: u32, refs: [u32]) -> bool {
+    if refs.len() == 0 { return false }
+    // The functions this name stands for; calling one from its own body isn't a use.
+    let bodies: Vec<u32> = []
+    if v != NO {
+        for i in c.defs(v) {
+            let d = c.def(i)
+            if d.kind == .FunctionName { bodies.push(d.node) }
+            if d.kind == .Variable && c.kind(c.n(d.node).b) is .FunctionExpression | .ArrowFunctionExpression { bodies.push(c.n(d.node).b) }
+        }
+    }
+    let home = vars_scope(c, scope)
+    // The right side of the last plain assignment, inside which a read only feeds the variable itself.
+    let value: u32 = 0
+    for i in refs {
+        let r = c.ref_at(i)
+        if unused_in_returning_loop(c, r.ident) { return true }
+        let own = r.flags & READ != 0 && unused_reads_itself(c, r.ident, value)
+        value = unused_value_of(c, r, home, value)
+        if r.flags & READ != 0 && !own && !(bodies.len() > 0 && unused_in_bodies(c, r.scope, bodies)) { return true }
+    }
+    false
+}
+
+priv fn unused_in_bodies(c: Cx, s: u32, bodies: Vec<u32>) -> bool {
+    let at = s
+    loop {
+        let n = vars_scope_node(c, at)
+        for b in bodies { if b == n { return true } }
+        if at == 0 { break false }
+        at = c.s.scopes[at.to_u64()].up
+    }
+}
+
+/// Whether a name is the variable of a `for (x in y) return`, which tests whether there's anything to visit.
+priv fn unused_in_returning_loop(c: Cx, id: u32) -> bool {
+    let at = c.up(id)
+    if c.kind(at) == .VariableDeclarator { at = c.up(c.up(at)) }
+    let x = c.n(at)
+    if !(x.kind is .ForInStatement | .ForOfStatement) { return false }
+    let body = c.n(x.c)
+    if body.kind != .BlockStatement { return body.kind == .ReturnStatement }
+    c.len(body.a) > 0 && c.kind(c.item(body.a, 0)) == .ReturnStatement
+}
+
+/// Whether nothing uses an expression's value.
+priv fn unused_result(c: Cx, n: u32) -> bool {
+    let at = n
+    loop {
+        let up = c.n(c.up(at))
+        if up.kind == .ExpressionStatement { break true }
+        if up.kind != .SequenceExpression { break false }
+        if c.item(up.a, c.len(up.a) - 1) != at { break true }
+        at = c.up(at)
+    }
+}
+
+priv fn unused_value_of(c: Cx, r: Ref, home: u32, before: u32) -> u32 {
+    if before != 0 && c.inside(r.ident, before) { return before }
+    let up = c.n(c.up(r.ident))
+    if up.kind == .AssignmentExpression && up.a == r.ident && unused_result(c, c.up(r.ident)) && vars_scope(c, r.scope) == home && !c.in_loop(r.ident) { up.b } else { 0 }
+}
+
+priv fn unused_reads_itself(c: Cx, id: u32, value: u32) -> bool {
+    let up = c.n(c.up(id))
+    if up.kind == .AssignmentExpression && up.a == id && !(up.op is .AndAndEq | .OrOrEq | .QQEq) && unused_result(c, c.up(id)) { return true }
+    if up.kind == .UpdateExpression && unused_result(c, c.up(id)) { return true }
+    if value == 0 || !c.inside(id, value) { return false }
+    let f = c.fn_around(id)
+    !(f != 0 && c.inside(f, value) && unused_can_keep(c, f, value))
+}
+
+/// Whether a function inside an assigned value may be kept and called later: `isStorableFunction`.
+priv fn unused_can_keep(c: Cx, f: u32, value: u32) -> bool {
+    let at = f
+    loop {
+        let up = c.up(at)
+        let x = c.n(up)
+        if up == 0 || !c.inside(up, value) { break false }
+        match x.kind {
+            .SequenceExpression => { if c.item(x.a, c.len(x.a) - 1) != at { break false } },
+            .CallExpression | .NewExpression => break x.a != at,
+            .AssignmentExpression | .TaggedTemplateExpression | .YieldExpression => break true,
+            _ => { if is_statement_or_declaration(x.kind) { break true } },
+        }
+        at = up
+    }
+}
+
+/// Reports the names in `global` comments that the file neither defines nor uses.
+priv fn unused_inline_globals(c: Cx, mut out: Out) {
+    let names = vars_inline_globals(c)
+    if names.len() == 0 { return }
+    // Each name's place in `names`, plus one, by symbol.
+    let slot: Vec<u32> = Vec.filled<u32>(c.s.names.len(), 0)
+    let uses: Vec<Vec<u32>> = []
+    for i in 0..names.len() {
+        uses.push([])
+        let sym = c.sym(names[i].name)
+        if sym != 0 { slot[sym.to_u64()] = i.to_u32() + 1 }
+    }
+    for i in 0..c.s.refs.len().to_u32() {
+        let r = c.ref_at(i)
+        let at = slot[c.s.sym_of[r.ident.to_u64()].to_u64()]
+        if at != 0 && r.var == NO { uses[(at - 1).to_u64()].push(i) }
+    }
+    for i in 0..names.len() {
+        let name = names[i].name
+        if c.var_in(0, c.sym(name)) != NO || names_global(c, name) || unused_is_read(c, NO, 0, uses[i]) { continue }
+        let (start, end) = vars_in_comment(c, names[i].comments[0], name)
+        out.span(start, end, "'${show(name)}' is defined but never used.")
+    }
+}
+
+// Private class members
+
+/// A private member of one class, and whether anything reads it.
+priv struct PrivateMember {
+    class: u32
+    node: u32
+    accessor: bool
+    used: bool = false
+    /// The next member of the same name, in another class.
+    next: u32
+}
+
+pub fn no_unused_private_class_members(c: Cx, o: Opts, mut out: Out) {
+    if c.all(.PrivateIdentifier).len() == 0 { return }
+    let list: Vec<PrivateMember> = []
+    let heads: Map<Vec<u8>, u32> = []
+    for i in c.all(.ClassBody) {
+        for m in c.list(c.n(i).a) {
+            let x = c.n(m)
+            if !(x.kind is .PropertyDefinition | .MethodDefinition) || x.flags & ABSTRACT != 0 || c.kind(x.a) != .PrivateIdentifier { continue }
+            let name = c.name(x.a)
+            let accessor = x.kind == .MethodDefinition && x.flags & (GET | SET) != 0
+            let head = heads.lookup(name) ?? NO
+            if head != NO && list[head.to_u64()].class == i {
+                list[head.to_u64()].node = m
+                list[head.to_u64()].accessor = accessor
+                continue
+            }
+            heads.insert(move name, list.len().to_u32())
+            list.push(PrivateMember { class: i, node: m, accessor, next: head })
+        }
+    }
+    for id in c.all(.PrivateIdentifier) {
+        if c.kind(c.up(id)) is .PropertyDefinition | .MethodDefinition { continue }
+        let head = heads.lookup(c.name(id)) ?? NO
+        if head == NO { continue }
+        let at = c.up(id)
+        let found = NO
+        while at != 0 && found == NO {
+            if c.kind(at) == .ClassBody {
+                let k = head
+                while k != NO && found == NO {
+                    if list[k.to_u64()].class == at { found = k }
+                    k = list[k.to_u64()].next
+                }
+            }
+            at = c.up(at)
+        }
+        if found != NO && (list[found.to_u64()].accessor || !private_only_written(c, id)) { list[found.to_u64()].used = true }
+    }
+    for m in list {
+        if !m.used {
+            let key = c.n(m.node).a
+            out.node(c.n(key), "'#${show(c.name(key))}' is defined but never used.")
+        }
+    }
+}
+
+/// Whether `o.#id` is only a place to put a value, as in `o.#id = 1` or `o.#id++`.
+priv fn private_only_written(c: Cx, id: u32) -> bool {
+    let member = c.up(id)
+    let up = c.n(c.up(member))
+    let above = c.n(up.parent)
+    match up.kind {
+        .AssignmentExpression if up.a == member => up.op == .Eq || above.kind == .ExpressionStatement && !(up.op is .AndAndEq | .OrOrEq | .QQEq),
+        .ForInStatement | .ForOfStatement | .AssignmentPattern => up.a == member,
+        .UpdateExpression => above.kind == .ExpressionStatement,
+        .Property => above.kind == .ObjectPattern && up.b == member,
+        .RestElement | .ArrayPattern => true,
+        _ => false,
+    }
+}

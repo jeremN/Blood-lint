@@ -2,7 +2,13 @@
 namespace bloodlint
 
 /// A name a `global` comment declares.
-pub struct InlineGlobal { pub name: Vec<u8>, pub mode: u8, pub comment: u32 }
+pub struct InlineGlobal {
+    pub name: Vec<u8>
+    pub mode: u8
+    pub comment: u32
+    /// What the configuration alone says about the name, as a `global_mode`.
+    pub was: u8 = 0
+}
 
 pub fn is_blank(b: u8) -> bool { b == ' ' || b >= 9 && b <= 13 }
 

@@ -1,0 +1,390 @@
+/// `indent-legacy`: the `indent` rule of ESLint 3, which compares each construct with the line its parent starts on.
+namespace bloodlint
+
+/// An unset option, and one that says "first".
+priv const LEGACY_NONE: i64 = -1
+priv const LEGACY_FIRST: i64 = -2
+
+priv struct LegacyIndent {
+    size: i64 = 4
+    tabs: bool = false
+    switch_case: i64 = 0
+    var_: i64 = 1
+    let_: i64 = 1
+    const_: i64 = 1
+    iife: i64 = LEGACY_NONE
+    member: i64 = LEGACY_NONE
+    decl_params: i64 = LEGACY_NONE
+    decl_body: i64 = 1
+    expr_params: i64 = LEGACY_NONE
+    expr_body: i64 = 1
+    args: i64 = LEGACY_NONE
+    array: i64 = 1
+    object: i64 = 1
+}
+
+/// The spaces and tabs a line starts with.
+@derive(Copy)
+priv struct LegacyGap { spaces: i64, tabs: i64 }
+
+priv fn legacy_amount(x: std.json.Value, default: i64) -> i64 {
+    if x.as_u64() is .Some(n) { return if n > 1000 { 1000 } else { n.to_i64() } }
+    if x.as_str() is .Some(s) { if s == "first" { LEGACY_FIRST } else { default } } else { default }
+}
+
+priv fn legacy_option(o: Opts, key: str, default: i64) -> i64 { if o.get(key) is .Some(x) { legacy_amount(x, default) } else { default } }
+
+priv fn legacy_option_in(o: Opts, key: str, inner: str, default: i64) -> i64 {
+    if o.get(key) is .Some(x) {
+        if x.get_view(inner) is .Some(y) { return legacy_amount(y, default) }
+    }
+    default
+}
+
+priv fn legacy_options(o: Opts) -> LegacyIndent {
+    let r = LegacyIndent {}
+    if o.v.at_view(0) is .Some(x) {
+        if x.as_str() is .Some(_) {
+            r.tabs = true
+            r.size = 1
+        } else if x.as_u64() is .Some(_) {
+            r.size = legacy_amount(x, 4)
+        }
+    }
+    r.switch_case = legacy_option(o, "SwitchCase", 0)
+    let all = legacy_option(o, "VariableDeclarator", 1)
+    r.var_ = legacy_option_in(o, "VariableDeclarator", "var", all)
+    r.let_ = legacy_option_in(o, "VariableDeclarator", "let", all)
+    r.const_ = legacy_option_in(o, "VariableDeclarator", "const", all)
+    r.iife = legacy_option(o, "outerIIFEBody", LEGACY_NONE)
+    r.member = legacy_option(o, "MemberExpression", LEGACY_NONE)
+    r.decl_params = legacy_option_in(o, "FunctionDeclaration", "parameters", LEGACY_NONE)
+    r.decl_body = legacy_option_in(o, "FunctionDeclaration", "body", 1)
+    r.expr_params = legacy_option_in(o, "FunctionExpression", "parameters", LEGACY_NONE)
+    r.expr_body = legacy_option_in(o, "FunctionExpression", "body", 1)
+    r.args = legacy_option_in(o, "CallExpression", "arguments", LEGACY_NONE)
+    r.array = legacy_option(o, "ArrayExpression", 1)
+    r.object = legacy_option(o, "ObjectExpression", 1)
+    r
+}
+
+priv fn LegacyIndent.declared(s: LegacyIndent, c: Cx, declaration: u32) -> i64 {
+    let f = c.n(declaration).flags
+    s.size * if f & LET != 0 { s.let_ } else if f & CONST != 0 { s.const_ } else if f & USING != 0 { 1 } else { s.var_ }
+}
+
+priv fn legacy_line_start(c: Cx, at: u32) -> u32 { line_text_start(c, c.line_of(at)) }
+
+/// The white space opening the line around an offset.
+priv fn legacy_gap(c: Cx, at: u32) -> LegacyGap {
+    let g = LegacyGap { spaces: 0, tabs: 0 }
+    for b in c.src(legacy_line_start(c, at), at) { if b == ' ' { g.spaces += 1 } else if b == '\t' { g.tabs += 1 } else { break } }
+    g
+}
+
+/// How far the line around an offset is indented, in the unit the rule wants.
+priv fn LegacyIndent.at(s: LegacyIndent, c: Cx, at: u32) -> i64 {
+    let g = legacy_gap(c, at)
+    if s.tabs { g.tabs } else { g.spaces }
+}
+
+priv fn LegacyIndent.of(s: LegacyIndent, c: Cx, n: u32) -> i64 { s.at(c, c.n(n).start) }
+
+priv fn legacy_column(c: Cx, n: u32) -> i64 {
+    let at = c.n(n).start
+    utf16_len(c.src(legacy_line_start(c, at), at)).to_i64()
+}
+
+priv fn legacy_one_line(c: Cx, n: u32) -> bool { c.same_line(c.n(n).start, c.n(n).end) }
+
+/// Whether nothing precedes, on its line, what starts at an offset.
+priv fn legacy_starts_line(c: Cx, at: u32) -> bool {
+    let t = c.tok_from(at)
+    t == 0 || !c.same_line(c.tok(t - 1).end, at)
+}
+
+/// Whether a node's last token starts its line.
+priv fn legacy_ends_alone(c: Cx, n: u32) -> bool {
+    let last = c.last(n)
+    last <= c.first(n) || !c.same_line(c.tok(last - 1).end, c.n(n).end)
+}
+
+/// Reports the line around `line_at` for being indented by `g`.
+priv fn LegacyIndent.report(s: LegacyIndent, c: Cx, start: u32, end: u32, line_at: u32, want: i64, g: LegacyGap, mut out: Out) {
+    if g.spaces > 0 && g.tabs > 0 { return }
+    let found = if g.spaces > 0 { if s.tabs { "${g.spaces} space${if g.spaces == 1 { "" } else { "s" }}" } else { "${g.spaces}" } }
+        else if g.tabs > 0 { if s.tabs { "${g.tabs}" } else { "${g.tabs} tab${if g.tabs == 1 { "" } else { "s" }}" } } else { "0" }
+    let n: u64 = if want < 0 { 0 } else { want.to_u64() }
+    out.span(start, end, indent_message(n, s.tabs, found))
+    let from = legacy_line_start(c, line_at)
+    let text = ""
+    for _ in 0..n { text.push(if s.tabs { "\t" } else { " " }) }
+    out.fix(from, from + (g.spaces + g.tabs).to_u32(), text)
+}
+
+priv fn LegacyIndent.off(s: LegacyIndent, g: LegacyGap, want: i64) -> bool {
+    if s.tabs { g.tabs != want || g.spaces != 0 } else { g.spaces != want || g.tabs != 0 }
+}
+
+priv fn LegacyIndent.check(s: LegacyIndent, c: Cx, start: u32, end: u32, want: i64, mut out: Out) {
+    let g = legacy_gap(c, start)
+    if s.off(g, want) && legacy_starts_line(c, start) { s.report(c, start, end, start, want, g, mut out) }
+}
+
+priv fn LegacyIndent.check_tok(s: LegacyIndent, c: Cx, t: u32, want: i64, mut out: Out) { s.check(c, c.tok(t).start, c.tok(t).end, want, mut out) }
+
+/// Checks where a node starts, and the keywords that continue it: `else`, `catch`, `finally` and a trailing `while`.
+priv fn LegacyIndent.check_node(s: LegacyIndent, c: Cx, node: u32, want: i64, mut out: Out) {
+    let n = node
+    loop {
+        let x = c.n(n)
+        if !(x.kind is .ArrayExpression | .ObjectExpression) { s.check(c, x.start, x.end, want, mut out) }
+        match x.kind {
+            .IfStatement => {
+                if x.c == 0 { return }
+                s.check_tok(c, c.before(x.c), want, mut out)
+                if legacy_starts_line(c, c.n(x.c).start) { return }
+                n = x.c
+                continue
+            },
+            .TryStatement => {
+                if x.b != 0 { s.check_tok(c, c.first(x.b), want, mut out) }
+                if x.c != 0 { s.check_tok(c, c.before(x.c), want, mut out) }
+            },
+            .DoWhileStatement => s.check_tok(c, c.after(x.a), want, mut out),
+            _ => {},
+        }
+        return
+    }
+}
+
+priv fn LegacyIndent.check_nodes(s: LegacyIndent, c: Cx, nodes: [u32], want: i64, mut out: Out) {
+    for n in nodes { if n != 0 { s.check_node(c, n, want, mut out) } }
+}
+
+/// Checks the line a node's last token starts.
+priv fn LegacyIndent.check_last(s: LegacyIndent, c: Cx, n: u32, want: i64, mut out: Out) {
+    let at = c.tok(c.last(n)).start
+    let g = legacy_gap(c, at)
+    if s.off(g, want) && legacy_ends_alone(c, n) { s.report(c, at, NO, c.n(n).end, want, g, mut out) }
+}
+
+/// The nearest declarator around a node, or 0.
+priv fn legacy_declarator(c: Cx, n: u32) -> u32 {
+    let at = c.up(n)
+    while at != 0 && c.kind(at) != .VariableDeclarator { at = c.up(at) }
+    at
+}
+
+/// What a declaration of several variables adds to the nodes that start on its first line.
+priv fn LegacyIndent.on_top(s: LegacyIndent, c: Cx, n: u32, declarator: u32) -> i64 {
+    if declarator == 0 { return 0 }
+    let up = c.up(declarator)
+    if c.len(c.n(up).a) > 1 && c.same_line(c.n(up).start, c.n(n).start) { s.declared(c, up) } else { 0 }
+}
+
+priv fn LegacyIndent.function_body(s: LegacyIndent, c: Cx, n: u32, mut out: Out) {
+    let f = c.up(n)
+    let x = c.n(f)
+    let up = c.n(x.parent)
+    let indent = s.of(c, f)
+    if up.kind == .CallExpression && c.len(up.b) >= 2 && c.item(up.b, 1) == f {
+        let first = c.item(up.b, 0)
+        if !legacy_one_line(c, first) && legacy_one_line(c, up.a) && !legacy_starts_line(c, x.start) { indent = s.at(c, up.start) }
+    }
+    let offset = s.size
+    if s.iife != LEGACY_NONE && is_outer_iife(c, f) {
+        offset = s.iife * s.size
+    } else if x.kind == .FunctionExpression {
+        offset = s.expr_body * s.size
+    } else if x.kind == .FunctionDeclaration {
+        offset = s.decl_body * s.size
+    }
+    let extra = s.on_top(c, n, legacy_declarator(c, n))
+    s.check_nodes(c, c.list(c.n(n).a), indent + offset + extra, mut out)
+    s.check_last(c, n, indent + extra, mut out)
+}
+
+/// Checks a block, a class body, or a statement whose body has no braces.
+priv fn LegacyIndent.block(s: LegacyIndent, c: Cx, n: u32, mut out: Out) {
+    let x = c.n(n)
+    if legacy_one_line(c, n) { return }
+    let up = c.n(x.parent)
+    if is_function(up.kind) {
+        s.function_body(c, n, mut out)
+        return
+    }
+    let braces = x.kind is .BlockStatement | .ClassBody
+    let from = if braces && (is_loop(up.kind) || up.kind is .IfStatement | .ClassDeclaration | .TryStatement) { x.parent }
+        else if up.kind == .CatchClause { up.parent } else { n }
+    let indent = s.of(c, from)
+    if braces { s.check_nodes(c, c.list(x.a), indent + s.size, mut out) } else {
+        let body = match x.kind {
+            .IfStatement | .WhileStatement => x.b,
+            .DoWhileStatement => x.a,
+            .ForStatement => x.d,
+            _ => x.c,
+        }
+        s.check_node(c, body, indent + s.size, mut out)
+    }
+    if x.kind == .BlockStatement { s.check_last(c, n, indent, mut out) }
+}
+
+/// Checks a list of arguments or parameters.
+priv fn LegacyIndent.arguments(s: LegacyIndent, c: Cx, n: u32, items: [u32], option: i64, mut out: Out) {
+    if items.len() == 0 || legacy_one_line(c, n) { return }
+    if option == LEGACY_FIRST { s.check_nodes(c, items[1..], legacy_column(c, items[0]), mut out) }
+    else { s.check_nodes(c, items, s.of(c, n) + s.size * option, mut out) }
+}
+
+/// How far an array or object that starts its line should be indented.
+priv fn LegacyIndent.nested(s: LegacyIndent, c: Cx, n: u32, declarator: u32) -> i64 {
+    let up = c.up(n)
+    let p = c.n(up)
+    let indent = s.of(c, up)
+    if declarator != 0 && c.same_line(c.n(declarator).start, c.n(n).start) { return indent }
+    match p.kind {
+        .VariableDeclarator => if c.item(c.n(p.parent).a, 0) == up { indent + s.declared(c, p.parent) } else { indent },
+        .ObjectExpression | .ArrayExpression => {
+            let first = c.item(p.a, 0)
+            if first != 0 && c.same_line(p.start, c.n(first).start) && !c.same_line(p.start, c.n(first).end) { return indent }
+            let option = if p.kind == .ObjectExpression { s.object } else { s.array }
+            if option == LEGACY_FIRST { if first != 0 { legacy_column(c, first) } else { 0 } } else { indent + option * s.size }
+        },
+        .CallExpression | .NewExpression => {
+            if s.args == LEGACY_NONE { return indent + s.size }
+            if s.args != LEGACY_FIRST { return indent + s.args * s.size }
+            for a in c.list(p.b) { if a == n { return legacy_column(c, c.item(p.b, 0)) } }
+            indent
+        },
+        .LogicalExpression | .ArrowFunctionExpression => indent + s.size,
+        _ => indent,
+    }
+}
+
+priv fn LegacyIndent.collection(s: LegacyIndent, c: Cx, n: u32, mut out: Out) {
+    if legacy_one_line(c, n) { return }
+    let x = c.n(n)
+    let declarator = legacy_declarator(c, n)
+    let indent = s.of(c, n)
+    if legacy_starts_line(c, x.start) {
+        indent = s.nested(c, n, declarator)
+        let g = legacy_gap(c, x.start)
+        if s.off(g, indent) { s.report(c, x.start, NO, x.start, indent, g, mut out) }
+    }
+    let items = c.list(x.a)
+    let option = if x.kind == .ArrayExpression { s.array } else { s.object }
+    let first: u32 = 0
+    let last: u32 = 0
+    for i in items {
+        if i == 0 { continue }
+        if first == 0 { first = i }
+        last = i
+    }
+    let extra = s.on_top(c, n, declarator)
+    let inner = if option == LEGACY_FIRST { if first != 0 { legacy_column(c, first) } else { 0 } } else { indent + s.size * option }
+    s.check_nodes(c, items, inner + extra, mut out)
+    if last != 0 && c.same_line(c.n(last).end, x.end) { return }
+    s.check_last(c, n, indent + extra, mut out)
+}
+
+priv fn LegacyIndent.declaration(s: LegacyIndent, c: Cx, n: u32, mut out: Out) {
+    let x = c.n(n)
+    let list = c.list(x.a)
+    if list.len() == 0 || c.same_line(c.n(list[0]).start, c.n(list[list.len() - 1]).start) { return }
+    let want = s.of(c, n) + s.declared(c, n)
+    let last: u32 = 0
+    for d in list {
+        if c.same_line(if last == 0 { x.start } else { c.n(last).start }, c.n(d).start) { continue }
+        s.check_node(c, d, want, mut out)
+        last = d
+    }
+    if last == 0 || c.same_line(c.n(last).end, x.end) { return }
+    let comma = c.before(last)
+    s.check_last(c, n, if c.tok_is(comma, .Comma) { s.at(c, c.tok(comma).start) } else { want - s.size }, mut out)
+}
+
+/// Whether removing a returned value's text leaves `return ( )`, as ESLint tests for parentheses around it.
+priv fn legacy_return_parens(c: Cx, n: u32) -> bool {
+    let x = c.n(n)
+    if x.a == 0 { return false }
+    let text = c.text(n)
+    let value = c.text(x.a)
+    let at: u64 = 0
+    while !text[at..].starts_with(value) { at += 1 }
+    let rest = std.bytes.Bytes.with_capacity(text.len())
+    rest.push_bytes(text[..at])
+    rest.push_bytes(text[at + value.len()..])
+    let r = rest.view_of()
+    if !r.starts_with("return") { return false }
+    let i = 6 + js_space_len(r[6..])
+    if peek(r, i) != '(' { return false }
+    i += 1
+    i += js_space_len(r[i..])
+    peek(r, i) == ')'
+}
+
+priv fn LegacyIndent.returned(s: LegacyIndent, c: Cx, n: u32, mut out: Out) {
+    if legacy_one_line(c, n) { return }
+    let x = c.n(n)
+    let want = s.of(c, n)
+    if !legacy_return_parens(c, n) {
+        s.check_node(c, n, want, mut out)
+        return
+    }
+    let close = c.find_back(c.last(n), .RParen)
+    if close == NO { return }
+    let at = c.tok(close).start
+    if !js_blank(c.src(legacy_line_start(c, at), at)) { return }
+    let g = legacy_gap(c, at)
+    if s.at(c, at) != want { s.report(c, at, NO, x.end, want, g, mut out) }
+}
+
+priv fn LegacyIndent.member(s: LegacyIndent, c: Cx, n: u32, mut out: Out) {
+    if legacy_one_line(c, n) { return }
+    // A chain that initializes a variable or is assigned may line up with it.
+    let at = c.up(n)
+    let in_arrow = false
+    while at != 0 && c.kind(at) != .FunctionExpression {
+        let k = c.kind(at)
+        if k == .AssignmentExpression || k == .VariableDeclarator && !in_arrow { return }
+        if k == .ArrowFunctionExpression { in_arrow = true }
+        at = c.up(at)
+    }
+    let want = s.of(c, n) + s.size * s.member
+    let key = c.n(n).b
+    s.check_node(c, key, want, mut out)
+    let dot = c.before(key)
+    if c.tok_is(dot, .Dot) { s.check_tok(c, dot, want, mut out) }
+}
+
+pub fn indent_legacy(c: Cx, o: Opts, mut out: Out) {
+    let root = c.n(c.t.root)
+    if c.len(root.a) == 0 { return }
+    let s = legacy_options(o)
+    s.check_nodes(c, c.list(root.a), s.at(c, c.tok(0).start), mut out)
+    for k in [K.ClassBody, K.BlockStatement] { for n in c.all(k) { s.block(c, n, mut out) } }
+    for n in c.all(.WhileStatement) { if c.kind(c.n(n).b) != .BlockStatement { s.block(c, n, mut out) } }
+    for n in c.all(.DoWhileStatement) { if c.kind(c.n(n).a) != .BlockStatement { s.block(c, n, mut out) } }
+    for n in c.all(.ForStatement) { if c.kind(c.n(n).d) != .BlockStatement { s.block(c, n, mut out) } }
+    for k in [K.ForInStatement, K.ForOfStatement] { for n in c.all(k) { if c.kind(c.n(n).c) != .BlockStatement { s.block(c, n, mut out) } } }
+    for n in c.all(.IfStatement) {
+        let x = c.n(n)
+        if c.kind(x.b) != .BlockStatement && !c.same_line(x.start, c.n(x.b).start) { s.block(c, n, mut out) }
+    }
+    for n in c.all(.VariableDeclaration) { s.declaration(c, n, mut out) }
+    for k in [K.ObjectExpression, K.ArrayExpression] { for n in c.all(k) { s.collection(c, n, mut out) } }
+    if s.member != LEGACY_NONE { for n in c.all(.MemberExpression) { s.member(c, n, mut out) } }
+    for n in c.all(.SwitchStatement) {
+        let x = c.n(n)
+        let indent = s.of(c, n)
+        let inner = indent + s.size * s.switch_case
+        s.check_nodes(c, c.list(x.b), inner, mut out)
+        s.check_last(c, n, indent, mut out)
+        for k in c.list(x.b) { if !legacy_one_line(c, k) { s.check_nodes(c, c.list(c.n(k).b), inner + s.size, mut out) } }
+    }
+    if s.decl_params != LEGACY_NONE { for n in c.all(.FunctionDeclaration) { s.arguments(c, n, c.list(c.n(n).b), s.decl_params, mut out) } }
+    if s.expr_params != LEGACY_NONE { for n in c.all(.FunctionExpression) { s.arguments(c, n, c.list(c.n(n).b), s.expr_params, mut out) } }
+    for n in c.all(.ReturnStatement) { s.returned(c, n, mut out) }
+    if s.args != LEGACY_NONE { for n in c.all(.CallExpression) { s.arguments(c, n, c.list(c.n(n).b), s.args, mut out) } }
+}

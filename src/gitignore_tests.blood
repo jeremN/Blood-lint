@@ -1,0 +1,25 @@
+namespace bloodlint
+
+priv fn ignored(lines: str, path: str) -> bool {
+    let ig = Ignore.new(true)
+    ig.add_lines(lines)
+    ig.ignores(path)
+}
+
+test "patterns match at any depth unless they have a slash" {
+    assert ignored("dist", "dist/a.js") && ignored("dist", "a/dist/b.js")
+    assert ignored("/dist", "dist/a.js") && !ignored("/dist", "a/dist/b.js")
+    assert ignored("a/b", "a/b/c") && !ignored("a/b", "x/a/b")
+}
+
+test "stars and classes" {
+    assert ignored("*.js", "a/b.js") && !ignored("a/*.js", "a/b/c.js")
+    assert ignored("a/**/c", "a/c") && ignored("a/**/c", "a/x/y/c")
+    assert ignored("[ab].js", "b.js") && !ignored("[ab].js", "c.js")
+}
+
+test "a later pattern takes back an earlier one, but not from an ignored directory" {
+    assert !ignored("*.js\n!keep.js", "keep.js")
+    assert ignored("dir\n!dir/keep.js", "dir/keep.js")
+    assert !ignored("dir/", "dir") && ignored("# note\ndir/", "dir/a")
+}
