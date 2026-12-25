@@ -79,6 +79,20 @@ pub fn Val.number(v: Val) -> Option<f64> {
 
 pub fn nan() -> f64 { 0.0 / 0.0 }
 
+/// `a % b`. The operator would call the C library's `fmod`, whose current version ties the program to glibc 2.38.
+priv fn remainder(a: f64, b: f64) -> f64 {
+    let left = if a < 0.0 { -a } else { a }
+    let by = if b < 0.0 { -b } else { b }
+    if !(left - left == 0.0) || b != b || by == 0.0 { return nan() }
+    // Each step takes off the largest doubling of `by` that fits, which floating point does exactly.
+    while left >= by {
+        let part = by
+        while part <= left - part { part += part }
+        left -= part
+    }
+    if a < 0.0 || a == 0.0 && 1.0 / a < 0.0 { -left } else { left }
+}
+
 /// What `Number` makes of a string.
 pub fn string_number(raw: [u8]) -> f64 {
     let s = trim(raw)
@@ -357,7 +371,7 @@ priv fn Cx.eval_binary(c: Cx, x: Node, d: u32) -> Option<Val> {
         .Minus => .Some(.Num(a - b)),
         .Star => .Some(.Num(a * b)),
         .Slash => .Some(.Num(a / b)),
-        .Percent => .Some(.Num(a % b)),
+        .Percent => .Some(.Num(remainder(a, b))),
         .StarStar => .Some(.Num(a.pow(b))),
         .Amp => .Some(.Num((to_int32(a) & to_int32(b)).to_f64())),
         .Pipe => .Some(.Num((to_int32(a) | to_int32(b)).to_f64())),
