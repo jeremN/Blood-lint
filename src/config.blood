@@ -42,6 +42,8 @@ pub struct Config {
     pub unknown: Vec<str> = []
     /// Rules the configuration names with another plugin prefix than bloodlint does.
     pub shown: Map<u32, str> = []
+    /// The files it was read from, as they were, for the launcher.
+    pub docs: Vec<std.json.Value> = []
 }
 
 /// A rule that's on for a file.

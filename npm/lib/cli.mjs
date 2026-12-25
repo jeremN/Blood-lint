@@ -29,27 +29,13 @@ export async function lint(args, { cwd = process.cwd(), input, inherit = false }
 	const { value: config, rest } = take(args, ['-c', '--config']);
 	if (rest.some((a) => ['-h', '--help', '-V', '--version', '--rules', '--no-config'].includes(a))) return go(args);
 	const found = config ? { path: resolve(cwd, config), flat: isFlat(config) } : findConfig(cwd);
-	if (found && !found.flat) return go(args);
+	const json = found && !found.flat;
+	if (json && (rest.includes('--list-files') || !(await import('./oxlintrc.mjs')).needsNode(found.path, args))) return go(args);
 
 	const dir = mkdtempSync(join(tmpdir(), 'bloodlint-'));
 	try {
-		const flat = join(dir, 'config.json');
-		const { loadFlat, readsNested, split } = await import('./config.mjs');
-		const { stdout } = await capture(['--rules']);
-		const names = stdout.split('\n').filter((l) => l.includes('\t')).map((l) => l.split('\t')[0]);
-		const load = async (path) => split(await loadFlat(path), names, dirname(path));
-		const parts = [found ? await load(found.path) : split([], names, cwd)];
-		const save = () => writeFileSync(flat, JSON.stringify(parts.map((p) => p.native)));
-		save();
-		const native = ['--flat-config', flat, ...rest];
-		if (!config && !rest.includes('--disable-nested-config') && readsNested(parts[0].native.base)) {
-			const nested = await capture(['--find-configs', ...native], { cwd, input: '' });
-			if (nested.code) return passOn(nested, inherit);
-			const paths = nested.stdout.split('\n').filter(Boolean);
-			if (!found && !paths.length) return await go(args);
-			for (const path of paths) parts.push(await load(path));
-			save();
-		}
+		const { parts, native } = json ? await jsonParts(args, cwd) : await flatParts({ dir, found, config, rest, cwd });
+		if (!parts) return await go(args);
 		if (!parts.some((p) => p.node) || rest.includes('--list-files')) return await go(native);
 
 		const { openEslint } = await import('./handoff.mjs');
@@ -80,6 +66,38 @@ export async function lint(args, { cwd = process.cwd(), input, inherit = false }
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
+}
+
+/** For a JSON configuration, which the native program reads itself: what ESLint has to add. */
+async function jsonParts(args, cwd) {
+	const { nodeSide } = await import('./oxlintrc.mjs');
+	const { code, stdout, stderr } = await capture(['--print-configs', ...args], { cwd, input: '' });
+	if (code) throw new Error(stderr.trim().replace(/^bloodlint: /, ''));
+	const parts = [];
+	for (const x of JSON.parse(stdout)) parts.push(await nodeSide(x, args));
+	return { parts, native: args };
+}
+
+/** Reads the `eslint.config.*` files and hands the native program its share; no `parts` when there are none. */
+async function flatParts({ dir, found, config, rest, cwd }) {
+	const flat = join(dir, 'config.json');
+	const { loadFlat, readsNested, split } = await import('./config.mjs');
+	const { stdout } = await capture(['--rules']);
+	const names = stdout.split('\n').filter((l) => l.includes('\t')).map((l) => l.split('\t')[0]);
+	const load = async (path) => split(await loadFlat(path), names, dirname(path));
+	const parts = [found ? await load(found.path) : split([], names, cwd)];
+	const save = () => writeFileSync(flat, JSON.stringify(parts.map((p) => p.native)));
+	save();
+	const native = ['--flat-config', flat, ...rest];
+	if (!config && !rest.includes('--disable-nested-config') && readsNested(parts[0].native.base)) {
+		const nested = await capture(['--find-configs', ...native], { cwd, input: '' });
+		if (nested.code) throw new Error(nested.stderr.trim().replace(/^bloodlint: /, ''));
+		const paths = nested.stdout.split('\n').filter(Boolean);
+		if (!found && !paths.length) return {};
+		for (const path of paths) parts.push(await load(path));
+		save();
+	}
+	return { parts, native };
 }
 
 /** Ends the run with what the native program said. */

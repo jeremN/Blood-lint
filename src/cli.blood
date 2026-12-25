@@ -20,6 +20,9 @@ Configuration
   -D, --deny NAME        report a rule or category as errors
                          categories: correctness suspicious pedantic perf style restriction nursery all
 
+Rules that run in Node (through `npx bloodlint`, with ESLint installed)
+      --type-aware       also run the rules that need types, with typescript-eslint
+
 Fixing
       --fix              fix what can be fixed, in place
       --fix-dry-run      as --fix, but don't write the files
@@ -36,6 +39,7 @@ Output
       --stdin-filename F lint standard input as if it were this file
       --list-files       print the files that would be linted
       --find-configs     print the eslint.config files that apply below this directory's own
+      --print-configs    print the JSON configurations that apply, with what they extend: [{base, docs}]
       --merge FILE       add problems from a JSON file: [{path, messages: [ESLint messages]}]
   -h, --help
   -V, --version
@@ -69,6 +73,8 @@ struct Args {
     files_only: bool = false
     /// Print the `eslint.config.*` files that are the nearest to some file, and stop.
     find: bool = false
+    /// Print the configurations in use as JSON, and stop.
+    configs: bool = false
     nested: bool = true
     /// A JSON file of problems found elsewhere, to report with ours.
     merge: str = ""
@@ -146,6 +152,9 @@ priv fn parse_args(words: Vec<str>) -> Args fails { Stop } {
             "--no-color" => { a.color = "never" },
             "--rules" => { a.list = true },
             "--stdin-filename" => { a.stdin = value },
+            "--print-configs" => { a.configs = true },
+            // The launcher takes care of this one.
+            "--type-aware" => {},
             "--find-configs" => { a.find = true },
             "--disable-nested-config" => { a.nested = false },
             "--list-files" => { a.files_only = true },
@@ -220,6 +229,7 @@ priv fn load(mut cfg: Config, path: str, l: Linter, depth: u64) needs { std.sys.
         }
     }
     cfg.add_rc(v, l.index, eslintrc)
+    cfg.docs.push(move v)
 }
 
 /// Reads the launcher's `{"base": DIR, "entries": [..], "known": [..]}`.
@@ -417,7 +427,23 @@ priv fn run_cli(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sy
         for u in used { std.sys.Stdio.write_out("$u\n")? }
         return 0
     }
-    if unknown.len() > 0 && !a.files_only {
+    if a.configs {
+        let out = std.bytes.Bytes.new()
+        for i in 0..sources.len() {
+            out.push_str(if i == 0 { "[{\"base\":" } else { ",{\"base\":" })
+            out.push_str(std.json.encode(sources[i].dir))
+            for j in 0..sources[i].cfg.docs.len() {
+                out.push_str(if j == 0 { ",\"docs\":[" } else { "," })
+                out.push_str(std.json.encode(sources[i].cfg.docs[j]))
+            }
+            out.push_str(if sources[i].cfg.docs.len() == 0 { ",\"docs\":[]}" } else { "]}" })
+        }
+        out.push_str("]\n")
+        std.sys.Stdio.write_out(out.view_of())?
+        return 0
+    }
+    // The launcher runs these; it asks for the files with the first option and reports with the second.
+    if unknown.len() > 0 && !a.files_only && a.merge == "" {
         std.sys.Stdio.write_err_bytes("bloodlint: not checked, no such rule here: ${std.text.join(unknown, ", ")}\n")?
     }
     if a.stdin != "" {

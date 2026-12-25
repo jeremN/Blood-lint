@@ -60,7 +60,7 @@ export function canonical(name) {
 	return name;
 }
 
-const isOff = (x) => [0, 'off'].includes(Array.isArray(x) ? x[0] : x);
+export const isOff = (x) => [0, 'off'].includes(Array.isArray(x) ? x[0] : x);
 
 /** Whether a value survives being written as JSON. */
 const isPlain = (x) =>

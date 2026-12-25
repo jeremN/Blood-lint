@@ -25,3 +25,4 @@ ${list('CATEGORIES','str',cats.map(n=>JSON.stringify(n)))}
 ${list('RULE_NAMES','str',byName.map(r=>JSON.stringify(r[0])))}
 ${list('RULE_CATEGORIES','u8',byName.map(r=>String(r[1])))}`);
 console.log(names.length,'environments,',order.length,'globals,',byName.length,'rules');
+fs.writeFileSync('npm/lib/type-aware.json',JSON.stringify(Object.fromEntries(rules.filter(r=>r.type_aware).map(r=>[r.scope+'/'+r.value,r.category])),null,'\t')+'\n');

@@ -129,6 +129,38 @@ test('each file uses the configuration nearest to it', withEslint, async () => {
 	assert.deepEqual(await all(bare, 'p/a.js'), { 'p/a.js': 'no-debugger' });
 });
 
+test('jsPlugins of an .oxlintrc.json run in ESLint', withEslint, async () => {
+	const dir = project({
+		'.oxlintrc.json': `{ // comment
+			"jsPlugins": ["./plugin.mjs", { "name": "other", "specifier": "eslint-plugin-thing" }], "categories": { "correctness": "off" },
+			"rules": { "mine/no-foo": "deny", "no-var": "error" }, "overrides": [{ "files": ["*.test.js"], "rules": { "mine/no-foo": "allow", "other/no-foo": ["warn"] } }] }`,
+		'plugin.mjs': `${local}export default { meta: { name: 'eslint-plugin-mine' }, ...local };`,
+		'node_modules/eslint-plugin-thing/package.json': { name: 'eslint-plugin-thing', main: 'i.js' },
+		'node_modules/eslint-plugin-thing/i.js': `${local}module.exports = local;`,
+		'a.js': 'var foo;\n', 'a.test.js': 'var foo;\n',
+	});
+	const r = await lintFiles(['a.js', 'a.test.js'], { cwd: dir });
+	assert.deepEqual(r.map(messages), [['1:1 no-var', '1:5 mine/no-foo'], ['1:1 no-var', '1:5 other/no-foo']]);
+	assert.deepEqual(r.map((x) => [x.errorCount, x.warningCount]), [[2, 0], [1, 1]]);
+	assert.equal(cli(dir, ['a.js']).err, '');
+});
+
+let typescript = false;
+try {
+	createRequire(import.meta.url).resolve('typescript-eslint');
+	typescript = true;
+} catch {}
+
+test('--type-aware runs the rules that need types', { skip: !typescript && 'typescript-eslint is not installed' }, async () => {
+	const dir = project({
+		'.oxlintrc.json': { categories: { correctness: 'off' }, rules: { 'typescript/no-floating-promises': 'error', 'no-debugger': 'error' } },
+		'tsconfig.json': { compilerOptions: { strict: true, types: [] }, include: ['*.ts'] },
+		'a.ts': 'const f = async () => 1;\nf();\ndebugger;\n',
+	});
+	assert.deepEqual(messages((await lintFiles('a.ts', { cwd: dir, args: ['--type-aware'] }))[0]), ['2:1 @typescript-eslint/no-floating-promises', '3:1 no-debugger']);
+	assert.deepEqual(messages((await lintFiles('a.ts', { cwd: dir }))[0]), ['3:1 no-debugger']);
+});
+
 test('a mistake in the setup ends with exit code 2 and says why', () => {
 	const dir = project({ 'eslint.config.mjs': 'export default [{ files: [() => true] }];', 'a.js': '' });
 	const r = cli(dir, ['a.js']);
