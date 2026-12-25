@@ -4,11 +4,17 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { canonical, isOff } from './config.mjs';
 
-const TYPE_AWARE = JSON.parse(readFileSync(new URL('type-aware.json', import.meta.url), 'utf8'));
+const { types: TYPES, compiler: COMPILER } = JSON.parse(readFileSync(new URL('node-rules.json', import.meta.url), 'utf8'));
+const JSX = { ecmaFeatures: { jsx: true } };
 const SCRIPTS = ['**/*.{js,mjs,cjs,jsx,ts,mts,cts,tsx}'];
 
 /** Whether a JSON configuration asks for something that only Node can run. */
-export const needsNode = (path, args) => args.includes('--type-aware') || /"?(jsPlugins|typeAware)"?\s*:/.test(readFileSync(path, 'utf8'));
+export function needsNode(path, args) {
+	if (args.includes('--type-aware') || args.includes('--react-compiler')) return true;
+	const text = readFileSync(path, 'utf8');
+	if (/"?(jsPlugins|typeAware)"?\s*:/.test(text)) return true;
+	return [...text.matchAll(/["'](react(?:-hooks)?\/[a-z-]+)["']\s*:/g)].some(([, name]) => COMPILER[canonical(name)]);
+}
 
 /** The prefix oxlint gives a plugin's rules: `eslint-plugin-foo` is `foo`, `@a/eslint-plugin` is `@a`. */
 function prefixOf(name) {
@@ -54,6 +60,15 @@ export async function nodeSide({ base, docs }, args) {
 	const ts = await loadTypescript(base);
 	if (typed && !ts) throw new Error('--type-aware needs typescript-eslint, which isn\'t installed');
 	if (typed) plugins['@typescript-eslint'] ??= ts.plugin;
+	const names = docs.flatMap((d) => [d, ...(d.overrides ?? [])]).flatMap((o) => Object.keys(o.rules ?? {}));
+	const compiled = args.includes('--react-compiler');
+	if (compiled || names.some((n) => COMPILER[canonical(n)])) {
+		try {
+			plugins['react-hooks'] ??= await load(base, 'eslint-plugin-react-hooks');
+		} catch {
+			throw new Error('the rules of the React Compiler need eslint-plugin-react-hooks, which isn\'t installed');
+		}
+	}
 
 	const used = new Set();
 	const rulesOf = (o) => {
@@ -62,23 +77,26 @@ export async function nodeSide({ base, docs }, args) {
 			const at = name.lastIndexOf('/');
 			let to = name;
 			if (!(at > 0 && plugins[name.slice(0, at)]?.rules?.[name.slice(at + 1)])) {
-				if (!typed || !TYPE_AWARE[canonical(name)]) continue;
-				to = canonical(name).replace('typescript/', '@typescript-eslint/');
+				if (typed && TYPES[canonical(name)]) to = canonical(name).replace('typescript/', '@typescript-eslint/');
+				else if (COMPILER[canonical(name)]) to = canonical(name).replace('react/', 'react-hooks/');
+				else continue;
 			}
 			rules[to] = [{ allow: 'off', deny: 'error' }[level(x)] ?? level(x), ...(Array.isArray(x) ? x.slice(1) : [])];
 			if (!isOff(rules[to])) used.add(to);
 		}
 		return rules;
 	};
-	const entries = [{ files: SCRIPTS, plugins, linterOptions: { reportUnusedDisableDirectives: 'off' } }];
+	const entries = [{ files: SCRIPTS, plugins, linterOptions: { reportUnusedDisableDirectives: 'off' }, languageOptions: { parserOptions: JSX } }];
 	if (ts) {
-		const parserOptions = typed ? { projectService: true, tsconfigRootDir: base } : {};
+		const parserOptions = { ...JSX, ...(typed && { projectService: true, tsconfigRootDir: base }) };
 		entries.push({ files: SCRIPTS, languageOptions: { parser: ts.parser, parserOptions } });
 	}
 	for (const d of docs) {
-		if (typed && (d.plugins ?? ['typescript']).some((p) => canonical(`${p}/`) === 'typescript/')) {
-			const levels = d.categories ?? { correctness: 'warn' };
-			entries.push({ files: SCRIPTS, rules: rulesOf({ rules: Object.fromEntries(Object.entries(TYPE_AWARE).filter(([, c]) => levels[c]).map(([name, c]) => [name, levels[c]])) }) });
+		const levels = { correctness: 'warn', ...d.categories };
+		const on = (plugin) => (d.plugins ?? ['typescript']).some((p) => canonical(`${p}/`) === plugin);
+		for (const list of [typed && on('typescript/') && TYPES, compiled && on('react/') && COMPILER]) {
+			const rules = Object.entries(list || {}).filter(([, category]) => levels[category]);
+			entries.push({ files: SCRIPTS, rules: rulesOf({ rules: Object.fromEntries(rules.map(([name, category]) => [name, levels[category]])) }) });
 		}
 		const common = (o) => ({ rules: rulesOf(o), settings: o.settings ?? {}, languageOptions: { globals: globalsOf(o) } });
 		entries.push({ files: SCRIPTS, ...common(d) });

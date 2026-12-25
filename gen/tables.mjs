@@ -25,4 +25,7 @@ ${list('CATEGORIES','str',cats.map(n=>JSON.stringify(n)))}
 ${list('RULE_NAMES','str',byName.map(r=>JSON.stringify(r[0])))}
 ${list('RULE_CATEGORIES','u8',byName.map(r=>String(r[1])))}`);
 console.log(names.length,'environments,',order.length,'globals,',byName.length,'rules');
-fs.writeFileSync('npm/lib/type-aware.json',JSON.stringify(Object.fromEntries(rules.filter(r=>r.type_aware).map(r=>[r.scope+'/'+r.value,r.category])),null,'\t')+'\n');
+// The rules that need TypeScript's types or the React Compiler run in Node.
+const compiler=["capitalized-calls", "error-boundaries", "exhaustive-effect-dependencies", "globals", "hooks", "immutability", "incompatible-library", "invariant", "memo-dependencies", "no-deriving-state-in-effects", "preserve-manual-memoization", "purity", "refs", "rule-suppression", "set-state-in-effect", "set-state-in-render", "static-components", "syntax", "todo", "unsupported-syntax", "use-memo", "void-use-memo"];
+const listed=(keep)=>Object.fromEntries(rules.filter(keep).map(r=>[r.scope+'/'+r.value,r.category]));
+fs.writeFileSync('npm/lib/node-rules.json',JSON.stringify({types:listed(r=>r.type_aware),compiler:listed(r=>r.scope==='react'&&compiler.includes(r.value))},null,'\t')+'\n');

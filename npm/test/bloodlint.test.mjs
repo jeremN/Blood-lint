@@ -161,6 +161,22 @@ test('--type-aware runs the rules that need types', { skip: !typescript && 'type
 	assert.deepEqual(messages((await lintFiles('a.ts', { cwd: dir }))[0]), ['3:1 no-debugger']);
 });
 
+let compiler = false;
+try {
+	createRequire(import.meta.url).resolve('eslint-plugin-react-hooks');
+	compiler = true;
+} catch {}
+
+test('the React Compiler\'s rules run in ESLint', { skip: !compiler && 'eslint-plugin-react-hooks is not installed' }, async () => {
+	const code = 'import { useState } from "react";\nexport function C() {\n\tconst [n, set] = useState(0);\n\tset(1);\n\treturn <p>{n}</p>;\n}\n';
+	const off = { correctness: 'off' };
+	const named = project({ '.oxlintrc.json': { plugins: ['react'], categories: off, rules: { 'react/set-state-in-render': 'error' } }, 'a.jsx': code });
+	assert.deepEqual(messages((await lintFiles('a.jsx', { cwd: named }))[0]), ['4:2 react-hooks/set-state-in-render']);
+	const all = project({ '.oxlintrc.json': { plugins: ['react'] }, 'a.jsx': code });
+	assert.deepEqual(messages((await lintFiles('a.jsx', { cwd: all, args: ['--react-compiler'] }))[0]), ['4:2 react-hooks/set-state-in-render']);
+	assert.deepEqual(messages((await lintFiles('a.jsx', { cwd: all }))[0]), []);
+});
+
 test('a component\'s markup and its other script use what a script declares', async () => {
 	const dir = project({
 		'.oxlintrc.json': { categories: { correctness: 'off' }, rules: { 'no-unused-vars': 'error', 'no-undef': 'error', 'prefer-const': 'error' } },

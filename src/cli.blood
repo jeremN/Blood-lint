@@ -22,6 +22,8 @@ Configuration
 
 Rules that run in Node (through `npx bloodlint`, with ESLint installed)
       --type-aware       also run the rules that need types, with typescript-eslint
+      --react-compiler   also run the React Compiler's rules by category, with eslint-plugin-react-hooks;
+                         without this, only those a configuration names
 
 Fixing
       --fix              fix what can be fixed, in place
@@ -153,8 +155,8 @@ priv fn parse_args(words: Vec<str>) -> Args fails { Stop } {
             "--rules" => { a.list = true },
             "--stdin-filename" => { a.stdin = value },
             "--print-configs" => { a.configs = true },
-            // The launcher takes care of this one.
-            "--type-aware" => {},
+            // The launcher takes care of these.
+            "--type-aware" | "--react-compiler" => {},
             "--find-configs" => { a.find = true },
             "--disable-nested-config" => { a.nested = false },
             "--list-files" => { a.files_only = true },
