@@ -207,3 +207,13 @@ test('a mistake in the setup ends with exit code 2 and says why', () => {
 	assert.equal(r.code, 2);
 	assert.match(r.err, /^bloodlint: .*function/);
 });
+
+test('runes are defined where Svelte\'s parser reads the file', async () => {
+	const dir = project({
+		'eslint.config.mjs': `export default [{ rules: { 'no-undef': 'error' } },
+			{ files: ['**/*.svelte.js'], languageOptions: { parser: { meta: { name: 'svelte-eslint-parser' } } } }];\n`,
+		'a.svelte.js': '$state(0);\nother();\n', 'b.js': '$state(0);\n',
+	});
+	const found = (await lintFiles(['a.svelte.js', 'b.js'], { cwd: dir })).map((r) => messages(r).join());
+	assert.deepEqual(found, ['2:1 no-undef', '1:1 no-undef']);
+});

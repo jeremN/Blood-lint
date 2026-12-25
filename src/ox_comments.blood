@@ -78,6 +78,8 @@ priv fn Linter.quiet_rule(l: Linter, name: [u8]) -> u32 { if name.len() == 0 { N
 /// Whether a range hides a report. Names count without their plugin, so `no-shadow` is also `typescript/no-shadow`.
 pub fn Quiet.hides(q: Quiet, r: Report) -> bool {
     if q.rule != NO && q.rule != r.rule && !after_slash(RULES[r.rule.to_u64()].name).eq(after_slash(q.name)) { return false }
+    // What's said of the whole file has an empty span, which no range overlaps.
+    if r.start == 0 && r.end == 0 { return false }
     if q.line { return r.start >= q.from && r.start < q.to }
     r.start < q.to && (r.end == NO || r.end > q.from || r.start >= q.from)
 }

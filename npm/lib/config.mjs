@@ -3,6 +3,9 @@ import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
+/** What Svelte's parser defines in the files it reads. */
+const RUNES = Object.fromEntries(['$state', '$derived', '$effect', '$props', '$bindable', '$inspect', '$host'].map((n) => [n, 'readonly']));
+
 const NATIVE = ['.bloodlintrc.json', '.oxlintrc.json', '.oxlintrc.jsonc', '.eslintrc.json'];
 const FLAT = ['js', 'mjs', 'cjs', 'ts', 'mts', 'cts'].map((x) => `eslint.config.${x}`);
 
@@ -103,6 +106,7 @@ export function split(entries, nativeRules, baseDir) {
 			settings: isPlain(e.settings) ? e.settings : undefined,
 			rules: e.rules && mine, plugins: e.plugins && {},
 		};
+		if (lang.parser?.meta?.name === 'svelte-eslint-parser') plain.languageOptions.globals = { ...RUNES, ...lang.globals };
 		if (plain.languageOptions?.ecmaVersion === 'latest') delete plain.languageOptions.ecmaVersion;
 		native.push(plain);
 		const other = { ...e };

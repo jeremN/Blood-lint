@@ -589,7 +589,7 @@ pub fn import_prefer_default_export(c: Cx, o: Opts, mut out: Out) {
 }
 
 pub fn import_unambiguous(c: Cx, _o: Opts, mut out: Out) {
-    if module_record(c.t).syntax { return }
+    if module_record(c.t).syntax || by_await(ext_of(c.path)) && c.t.awaits_at_top() { return }
     out.span(0, 0, "This module could be mistakenly parsed as script instead of module")
     out.help("Add at least one import or export statement to unambiguously mark this file as a module")
 }

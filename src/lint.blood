@@ -187,10 +187,11 @@ pub fn records_of(src: Vec<u8>, path: str, jsx: bool, keep: bool) -> (Vec<Record
         let s = scripts[i]
         let last = i + 1 == scripts.len()
         let whole = s.start == 0 && s.end.to_u64() == src.len()
-        let opts = Options { ts: s.ts, jsx: s.jsx || jsx && !(ext == "ts" || ext == "mts" || ext == "cts"), module: s.module, commonjs: !s.module, phases: true }
+        let opts = Options { ts: s.ts, jsx: s.jsx || jsx && !(ext == "ts" || ext == "mts" || ext == "cts"), module: s.module, commonjs: !s.module, oxlint: true }
         try {
             let t = parse(if whole { src.clone() } else { to_vec(src[s.start.to_u64()..s.end.to_u64()]) }, opts)?
             let r = module_record(t)
+            if whole && !r.syntax { r.syntax = by_await(ext) && t.awaits_at_top() }
             if keep && whole { kept = .Some(Parsed { opts, tree: move t }) }
             // Only TypeScript lets a name be exported twice.
             if !r.repeated || s.ts { out.push(move r) } else if last { return ([], move kept) }
@@ -373,6 +374,7 @@ priv fn Linter.names(l: Linter, x: Comment, rest: [u8], known: Option<Map<str, b
 }
 
 /// What Svelte defines in its own modules; its components take any name with a `$`.
+/// In ESLint's configurations it's Svelte's parser that defines them, which npm/lib/config.mjs sees to.
 const RUNES: [str; 7] = ["$$state", "$$derived", "$$effect", "$$props", "$$bindable", "$$inspect", "$$host"]
 
 /// Parses code as a module, or as a script when it isn't one, as oxlint does.
@@ -408,7 +410,7 @@ pub fn Linter.lint_parsed(l: Linter, src: Vec<u8>, path: str, set: Ruleset, move
         let s = scripts[at]
         let kind = if set.source_type is .Some(k) { if part { "module" } else { k.clone() } } else if s.module { "module" } else { "commonjs" }
         let lang = Lang {
-            ecma: set.ecma, opts: Options { ts: s.ts, jsx: s.jsx || (set.jsx ?? false) && !(ext == "ts" || ext == "mts" || ext == "cts"), module: kind == "module", commonjs: kind == "commonjs" || set.global_return, implied_strict: set.implied_strict, phases: set.oxlint, es5: set.ecma <= 5, es2015: set.ecma <= 2015, global_return: set.global_return },
+            ecma: set.ecma, opts: Options { ts: s.ts, jsx: s.jsx || (set.jsx ?? false) && !(ext == "ts" || ext == "mts" || ext == "cts"), module: kind == "module", commonjs: kind == "commonjs" || set.global_return, implied_strict: set.implied_strict, oxlint: set.oxlint, es5: set.ecma <= 5, es2015: set.ecma <= 2015, global_return: set.global_return },
             dts: is_dts(path),
             globals: set.globals.clone(), envs: set.envs, used: if part { words_outside(src, s, ext == "svelte") } else { [] }, svelte: ext == "svelte", oxlint: set.oxlint, settings: set.settings.clone(), path: path.clone(), first: at == 0,
             setup: s.setup,
@@ -419,7 +421,7 @@ pub fn Linter.lint_parsed(l: Linter, src: Vec<u8>, path: str, set: Ruleset, move
             for n in shared[other].names { lang.globals.insert(n.clone(), 2) }
             for n in shared[other].options { lang.default_options.push(n.clone()) }
         }
-        if path.ends_with(".svelte.js") || path.ends_with(".svelte.ts") { for n in RUNES { lang.globals.insert(to_vec(n), 1) } }
+        if set.oxlint && (path.ends_with(".svelte.js") || path.ends_with(".svelte.ts")) { for n in RUNES { lang.globals.insert(to_vec(n), 1) } }
         if kind == "commonjs" {
             for n in ["global", "module", "require"] { lang.globals.insert(to_vec(n), 1) }
             lang.globals.insert(to_vec("exports"), 2)

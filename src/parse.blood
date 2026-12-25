@@ -19,8 +19,9 @@ pub struct Options {
     pub es5: bool = false
     /// An edition before 2016, when a function with defaults could still have a `use strict`.
     pub es2015: bool = false
-    /// Takes `import source x from` and `import defer * as x from`, which oxlint does and ESLint's parser doesn't.
-    pub phases: bool = false
+    /// Takes what oxlint does and ESLint's parser doesn't: `import source x from`, `import defer * as x from` and
+    /// `return` outside of a function.
+    pub oxlint: bool = false
 }
 
 pub struct Parser {

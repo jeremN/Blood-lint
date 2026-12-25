@@ -96,23 +96,6 @@ pub fn jest_no_done_callback(c: Cx, _o: Opts, mut out: Out) {
     }
 }
 
-/// The names an export statement gives the module: the node that spells each.
-priv fn Cx.exported_names(c: Cx, n: u32) -> Vec<u32> {
-    let x = c.n(n)
-    let out: Vec<u32> = []
-    if x.kind == .ExportAllDeclaration {
-        if x.a != 0 { out.push(x.a) }
-        return out
-    }
-    if c.kind(x.a) is .VariableDeclaration | .FunctionDeclaration | .ClassDeclaration | .TSDeclareFunction {
-        for v in c.declared(x.a) {
-            for d in c.defs(v) { if c.inside(c.def(d).name, x.a) { out.push(c.def(d).name) } }
-        }
-    }
-    for s in c.list(x.b) { out.push(c.n(s).b) }
-    out
-}
-
 /// Whether the file is one of the tests Jest runs by default.
 priv fn Cx.is_jest_path(c: Cx) -> bool {
     if in_tests_dir(c.path) { return true }
@@ -127,17 +110,10 @@ pub fn jest_no_export(c: Cx, _o: Opts, mut out: Out) {
     let tests = false
     for j in c.jest.calls { if j.form == .General && j.kind == .Test { tests = true } }
     if !tests { return }
-    let nodes: Vec<u32> = []
-    for n in c.all(.ExportNamedDeclaration) { for x in c.exported_names(n) { nodes.push(x) } }
-    for n in c.all(.ExportAllDeclaration) { for x in c.exported_names(n) { nodes.push(x) } }
+    let r = module_record(c.t)
     let spans: Vec<(u32, u32)> = []
-    for i in 0..nodes.len() { spans.push((c.n(nodes[i]).start, c.n(nodes[i]).end)) }
-    for n in c.all(.ExportDefaultDeclaration) {
-        if c.kind(c.n(n).a) == .TSInterfaceDeclaration { continue }
-        let word = c.tok(c.first(n) + 1)
-        spans.push((word.start, word.end))
-        break
-    }
+    for span in r.bindings.values() { spans.push(span) }
+    if r.default is .Some(span) { spans.push(span) }
     for s in spans {
         out.span(s.0, s.1, "Do not export from a test file.")
         out.help("If you want to share code between tests, move it into a separate file and import it from there.")

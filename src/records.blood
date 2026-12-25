@@ -82,8 +82,8 @@ pub struct Record {
     pub local: Vec<Export> = []
     pub indirect: Vec<Export> = []
     pub star: Vec<Export> = []
-    /// The names exported by name.
-    pub bindings: Map<Vec<u8>, bool> = []
+    /// The names exported by name, and where; the last of several counts.
+    pub bindings: Map<Vec<u8>, (u32, u32)> = []
     pub default: Option<(u32, u32)> = .None
     /// A name is exported twice, which only TypeScript allows.
     pub repeated: bool = false
@@ -172,6 +172,37 @@ pub fn module_record(t: Ast) -> Record {
     r
 }
 
+/// Whether a kind of file is only taken for a module once something in it says so, as oxlint does.
+pub fn by_await(ext: str) -> bool { ext is "js" | "jsx" | "ts" | "tsx" }
+
+/// Whether code outside of any function awaits something, in a way that a script couldn't be read:
+/// there, `await (x)` is a call and `await [x]` an index.
+pub fn Ast.awaits_at_top(t: Ast) -> bool {
+    let at: Vec<u32> = []
+    for x in t.nodes {
+        if x.kind == .AwaitExpression {
+            let next = t.toks[t.tok_index(x.start) + 1]
+            if t.src[next.start.to_u64()] is '(' | '[' | '/' | '+' | '-' | '`' { continue }
+        } else if !(x.kind is .ForOfStatement | .VariableDeclaration && x.flags & ASYNC != 0) { continue }
+        at.push(x.start)
+    }
+    if at.is_empty() { return false }
+    let functions: Vec<(u32, u32)> = []
+    for x in t.nodes { if is_function(x.kind) { functions.push((x.start, x.end)) } }
+    at.sort()
+    functions.sort()
+    let next: u64 = 0
+    let end: u32 = 0
+    for a in at {
+        while next < functions.len() && functions[next].0 < a {
+            end = std.num.max(end, functions[next].1)
+            next += 1
+        }
+        if a >= end { return true }
+    }
+    false
+}
+
 priv fn Record.add_imports(mut r: Record, t: Ast, n: u32) {
     let x = t.nodes[n.to_u64()]
     r.syntax = true
@@ -217,7 +248,8 @@ priv fn Export.set_source(mut e: Export, t: Ast, source: u32) {
 priv fn Record.set_name(mut r: Record, t: Ast, n: u32, mut e: Export) {
     let x = t.nodes[n.to_u64()]
     let name = t.word(n)
-    if r.bindings.index_of_slice_opt(name) is .Some(_) { r.repeated = true } else { r.bindings.insert(name.clone(), true) }
+    if r.bindings.index_of_slice_opt(name) is .Some(_) { r.repeated = true }
+    r.bindings.insert(name.clone(), (x.start, x.end))
     e.named = .Name
     e.name = move name
     e.name_at = x.start

@@ -347,7 +347,7 @@ pub fn Parser.can_use_using(p: Parser) -> bool { p.early.scopes[p.early.scopes.l
 /// Sets up the top level: `return` and `new.target` work in CommonJS, `await` in modules.
 pub fn Parser.start_early(mut p: Parser) {
     let (module, cjs) = (p.opts.module, p.opts.commonjs)
-    p.cx = Ctx { can_await: module, can_return: cjs, new_target: cjs && !module }
+    p.cx = Ctx { can_await: module, can_return: cjs || p.opts.oxlint, new_target: cjs && !module }
     if p.opts.ts { return }
     p.open_scope(if module { VAR_SCOPE } else if cjs { FUNCTION_SCOPE } else { FUNCTION_SCOPE | SCRIPT_SCOPE })
 }

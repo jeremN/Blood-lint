@@ -903,7 +903,7 @@ pub fn Parser.js_module_name(mut p: Parser) -> u32 fails { SyntaxError } {
 
 /// Skips the `source` or `defer` of an import that has one.
 pub fn Parser.skip_phase(mut p: Parser) fails { SyntaxError } {
-    if !p.opts.phases || !(p.w == .Source || p.w == .Defer) { return }
+    if !p.opts.oxlint || !(p.w == .Source || p.w == .Defer) { return }
     let m = p.mark()
     let source = p.w == .Source
     p.advance()?
