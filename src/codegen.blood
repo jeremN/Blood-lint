@@ -1,6 +1,6 @@
 /// Prints an expression the way oxc's code generator does, for the fixes oxlint builds from the tree instead of the source.
 ///
-/// Functions with a block body, classes, JSX and types keep their source text.
+/// Functions with statements in them, classes, JSX and types keep their source text.
 namespace bloodlint
 
 /// An expression printed afresh: single quotes, no redundant parentheses, objects and long arrays over several lines.
@@ -10,9 +10,31 @@ pub fn Cx.codegen(c: Cx, n: u32) -> str {
     show(g.out.view_of())
 }
 
+/// An object printed from a list of properties, which may come from several objects, in the parentheses oxc puts around one that starts
+/// an expression.
+pub fn Cx.codegen_object(c: Cx, props: [u32]) -> str {
+    let g = Printer { out: std.bytes.Bytes.with_capacity(64) }
+    let lines = props.len() > 1
+    g.out.push_str("({")
+    if lines { g.indent = 1 }
+    for i in 0..props.len() {
+        if i > 0 { g.out.push_byte(',') }
+        if lines { g.line() } else { g.out.push_byte(' ') }
+        c.print(props[i], -1, mut g)
+    }
+    g.indent = 0
+    if lines { g.line() } else if props.len() > 0 { g.out.push_byte(' ') }
+    g.out.push_str("})")
+    show(g.out.view_of())
+}
+
 priv struct Printer {
     out: std.bytes.Bytes
     indent: u32 = 0
+    /// A call that needs parentheses, for `new` would take its arguments.
+    wrapped: u32 = 0
+    /// Where an arrow function's body starts: an object there needs parentheses.
+    body_at: u64 = 0xFFFFFFFF
 }
 
 priv fn Printer.line(mut g: Printer) {
@@ -31,7 +53,8 @@ priv fn Cx.print(c: Cx, n: u32, least: i32, mut g: Printer) {
         .SpreadElement => 20,
         _ => c.precedence(n),
     }
-    let wrap = own < least
+    // Functions in parentheses keep them, for engines compile those at once.
+    let wrap = own < least || n == g.wrapped || is_function(x.kind) && c.parens(n) > 0 || x.kind == .ObjectExpression && g.out.len() == g.body_at
     if wrap { g.out.push_byte('(') }
     c.print_bare(n, x, own, mut g)
     if wrap { g.out.push_byte(')') }
@@ -39,12 +62,17 @@ priv fn Cx.print(c: Cx, n: u32, least: i32, mut g: Printer) {
 
 priv fn Cx.print_bare(c: Cx, n: u32, x: Node, own: i32, mut g: Printer) {
     match x.kind {
-        .StringLit => print_quoted(c.str_value(n), mut g),
+        .StringLit => print_quoted(c.str_value(n), '\'', mut g),
+        .NumberLit => g.out.push_str(short_number(c.num_value(n))),
+        .BigIntLit => {
+            g.out.push_bytes(c.bigint_value(n))
+            g.out.push_byte('n')
+        },
         .ChainExpression => c.print(x.a, 0, mut g),
         .TemplateLiteral => {
             g.out.push_byte('`')
             for i in 0..c.len(x.a) {
-                g.out.push_bytes(c.chunk(c.item(x.a, i)))
+                push_script_safe(c.chunk(c.item(x.a, i)), mut g)
                 if i < c.len(x.b) {
                     g.out.push_byte('$')
                     g.out.push_byte('{')
@@ -61,7 +89,9 @@ priv fn Cx.print_bare(c: Cx, n: u32, x: Node, own: i32, mut g: Printer) {
                 g.out.push_bytes(c.text(n))
                 return
             }
-            if x.flags & SHORTHAND == 0 {
+            let value = if c.kind(x.b) == .AssignmentPattern { c.n(x.b).a } else { x.b }
+            let short = x.flags & COMPUTED == 0 && c.kind(x.a) == .Identifier && c.kind(value) == .Identifier && same(c.text(x.a), c.text(value))
+            if !short {
                 if x.flags & COMPUTED != 0 { g.out.push_byte('[') }
                 c.print(x.a, 1, mut g)
                 if x.flags & COMPUTED != 0 { g.out.push_byte(']') }
@@ -82,6 +112,43 @@ priv fn Cx.print_bare(c: Cx, n: u32, x: Node, own: i32, mut g: Printer) {
             c.print(x.a, 17, mut g)
             if x.flags & PREFIX == 0 { g.out.push_str(op_text(x.op)) }
         },
+        .ObjectPattern | .ArrayPattern => {
+            c.print_items(x.a, false, if x.kind == .ObjectPattern { '{' } else { '[' }, if x.kind == .ObjectPattern { '}' } else { ']' }, mut g)
+            if x.b != 0 {
+                if c.text(x.b)[0] != ':' { g.out.push_str(": ") }
+                g.out.push_bytes(c.text(x.b))
+            }
+        },
+        .RestElement => {
+            g.out.push_str("...")
+            c.print(x.a, 0, mut g)
+        },
+        .AssignmentPattern => {
+            c.print(x.a, 0, mut g)
+            g.out.push_str(" = ")
+            c.print(x.b, 1, mut g)
+        },
+        .ImportExpression => {
+            g.out.push_str("import(")
+            c.print(x.a, 1, mut g)
+            if x.b != 0 {
+                g.out.push_str(", ")
+                c.print(x.b, 1, mut g)
+            }
+            g.out.push_byte(')')
+        },
+        .FunctionExpression => {
+            if x.d != 0 && c.len(x.d) > 0 || c.len(c.n(x.c).a) > 0 {
+                g.out.push_bytes(c.text(n))
+                return
+            }
+            if x.flags & ASYNC != 0 { g.out.push_str("async ") }
+            g.out.push_str("function")
+            if x.flags & GENERATOR != 0 { g.out.push_str("* ") } else if x.a != 0 { g.out.push_byte(' ') }
+            if x.a != 0 { g.out.push_bytes(c.text(x.a)) }
+            c.print_items(x.b, false, '(', ')', mut g)
+            g.out.push_str(" {}")
+        },
         .BinaryExpression | .LogicalExpression => {
             let power = x.op == .StarStar
             // `??` can't stand next to `||` or `&&` without parentheses.
@@ -89,7 +156,7 @@ priv fn Cx.print_bare(c: Cx, n: u32, x: Node, own: i32, mut g: Printer) {
             g.out.push_byte(' ')
             g.out.push_str(op_text(x.op))
             g.out.push_byte(' ')
-            c.print(x.b, if c.is_mixed(x, x.b) { 20 } else if power { own } else { own + 1 }, mut g)
+            c.print(x.b, if c.is_mixed(x, x.b) { 20 } else if power || x.kind == .LogicalExpression { own } else { own + 1 }, mut g)
         },
         .AssignmentExpression => {
             c.print(x.a, 1, mut g)
@@ -107,13 +174,23 @@ priv fn Cx.print_bare(c: Cx, n: u32, x: Node, own: i32, mut g: Printer) {
         },
         .CallExpression | .NewExpression => {
             if x.kind == .NewExpression { g.out.push_str("new ") }
-            c.print(x.a, if c.kind(x.a) == .ChainExpression || x.kind == .NewExpression && c.has_call(x.a) { 20 } else { 18 }, mut g)
+            let outer = g.wrapped
+            if x.kind == .NewExpression { g.wrapped = c.first_call(x.a) }
+            c.print(x.a, if c.kind(x.a) == .ChainExpression { 20 } else { 18 }, mut g)
+            g.wrapped = outer
             if x.flags & OPTIONAL != 0 { g.out.push_str("?.") }
             if x.c != 0 { g.out.push_bytes(c.text(x.c)) }
             c.print_items(x.b, false, '(', ')', mut g)
         },
         .MemberExpression => {
+            let from = g.out.len()
             c.print(x.a, if c.kind(x.a) == .ChainExpression { 20 } else { 18 }, mut g)
+            if c.kind(x.a) == .NumberLit && x.flags & (OPTIONAL | COMPUTED) == 0 {
+                // A dot right after whole digits would be the number's own.
+                let whole = true
+                for i in from..g.out.len() { if !is_digit(g.out.view_of()[i]) { whole = false } }
+                if whole { g.out.push_byte(' ') }
+            }
             if x.flags & OPTIONAL != 0 { g.out.push_str("?.") } else if x.flags & COMPUTED == 0 { g.out.push_byte('.') }
             if x.flags & COMPUTED == 0 {
                 g.out.push_bytes(c.text(x.b))
@@ -131,7 +208,7 @@ priv fn Cx.print_bare(c: Cx, n: u32, x: Node, own: i32, mut g: Printer) {
         .SequenceExpression => {
             for i in 0..c.len(x.a) {
                 if i > 0 { g.out.push_str(", ") }
-                c.print(c.item(x.a, i), 1, mut g)
+                c.print(c.item(x.a, i), 0, mut g)
             }
         },
         .SpreadElement => {
@@ -143,18 +220,19 @@ priv fn Cx.print_bare(c: Cx, n: u32, x: Node, own: i32, mut g: Printer) {
             c.print(x.a, 16, mut g)
         },
         .ArrowFunctionExpression => {
-            if x.flags & EXPR_BODY == 0 || x.d != 0 && c.len(x.d) > 0 {
+            if x.flags & EXPR_BODY == 0 && c.len(c.n(x.c).a) > 0 || x.d != 0 && c.len(x.d) > 0 {
                 g.out.push_bytes(c.text(n))
                 return
             }
             if x.flags & ASYNC != 0 { g.out.push_str("async ") }
-            g.out.push_byte('(')
-            for i in 0..c.len(x.b) {
-                if i > 0 { g.out.push_str(", ") }
-                g.out.push_bytes(c.text(c.item(x.b, i)))
+            c.print_items(x.b, false, '(', ')', mut g)
+            g.out.push_str(" => ")
+            if x.flags & EXPR_BODY == 0 {
+                g.out.push_str("{}")
+                return
             }
-            g.out.push_str(") => ")
-            c.print(x.c, if c.kind(x.c) == .ObjectExpression { 21 } else { 1 }, mut g)
+            g.body_at = g.out.len()
+            c.print(x.c, 1, mut g)
         },
         .TSAsExpression | .TSSatisfiesExpression => {
             c.print(x.a, 11, mut g)
@@ -162,7 +240,7 @@ priv fn Cx.print_bare(c: Cx, n: u32, x: Node, own: i32, mut g: Printer) {
             g.out.push_bytes(c.text(x.b))
         },
         .TSNonNullExpression => {
-            c.print(x.a, 17, mut g)
+            c.print(x.a, if c.kind(x.a) == .ChainExpression { 20 } else { 17 }, mut g)
             g.out.push_byte('!')
         },
         _ => g.out.push_bytes(c.text(n)),
@@ -179,6 +257,8 @@ priv fn Cx.print_items(c: Cx, list: u32, lines: bool, open: u8, close: u8, mut g
         if lines { g.line() } else if i > 0 || pad { g.out.push_byte(' ') }
         c.print(c.item(list, i), if pad { -1 } else { 1 }, mut g)
     }
+    // The comma after a last hole says that it is there.
+    if open == '[' && c.len(list) > 0 && c.item(list, c.len(list) - 1) == 0 { g.out.push_byte(',') }
     if lines {
         g.indent -= 1
         g.line()
@@ -190,23 +270,100 @@ priv fn Cx.is_mixed(c: Cx, x: Node, n: u32) -> bool {
     c.kind(n) == .LogicalExpression && x.kind == .LogicalExpression && (x.op == .QQ) != (c.n(n).op == .QQ)
 }
 
-/// Whether a chain has a call in it, which `new` would take for its own arguments.
-priv fn Cx.has_call(c: Cx, n: u32) -> bool {
+/// The outermost call on the way down a chain of members, or 0.
+priv fn Cx.first_call(c: Cx, n: u32) -> u32 {
     let at = n
     loop {
         match c.kind(at) {
-            .CallExpression => return true,
+            .CallExpression | .ImportExpression => return at,
             .MemberExpression | .TaggedTemplateExpression | .TSNonNullExpression => { at = c.n(at).a },
-            _ => return false,
+            _ => return 0,
         }
     }
 }
 
-priv fn print_quoted(s: [u8], mut g: Printer) {
-    g.out.push_byte('\'')
-    for b in s {
+/// The shortest spelling of a number: `1e3`, `.5`, `0xffffffffff`.
+pub fn short_number(x: f64) -> str {
+    let plain = js_number(x)
+    if plain == "Infinity" { return "1e400" }
+    if x < 1000.0 && x.floor() == x { return plain }
+    let b: [u8] = plain
+    if b[0] == '0' { b = b[1..] }
+    let digits = std.bytes.Bytes.with_capacity(24)
+    let exp: i64 = 0
+    let fraction: i64 = 0
+    let point = false
+    for i in 0..b.len() {
+        if b[i] == 'e' {
+            let from = if b[i + 1] == '+' || b[i + 1] == '-' { i + 2 } else { i + 1 }
+            for d in b[from..] { exp = exp * 10 + (d - '0').to_i64() }
+            if b[i + 1] == '-' { exp = -exp }
+            break
+        }
+        if b[i] == '.' { point = true } else if digits.len() > 0 || b[i] != '0' { digits.push_byte(b[i]) }
+        if point && b[i] != '.' { fraction += 1 }
+    }
+    exp -= fraction
+    let d = digits.view_of()
+    while d.len() > 1 && d[d.len() - 1] == '0' {
+        d = d[..d.len() - 1]
+        exp += 1
+    }
+    let best = show(b).replace("+", "")
+    let power = "${show(d)}e$exp"
+    if exp != 0 && power.len() < best.len() { best = power }
+    // From 2^68 on, hexadecimal is never shortest.
+    if x.floor() == x && x < 295147905179352825856.0 {
+        let low = (x % 256.0).to_i64().to_u64()
+        let high = (x / 256.0).floor().to_i64().to_u64()
+        let hex_text: Vec<u8> = []
+        hex_text.push("0123456789abcdef".byte(low % 16))
+        hex_text.push("0123456789abcdef".byte(low / 16))
+        while high > 0 {
+            hex_text.push("0123456789abcdef".byte(high % 16))
+            high = high / 16
+        }
+        if hex_text.len() + 2 <= best.len() {
+            let new = std.bytes.Bytes.with_capacity(24)
+            new.push_str("0x")
+            for i in 0..hex_text.len() { new.push_byte(hex_text[hex_text.len() - 1 - i]) }
+            best = show(new.view_of())
+        }
+    }
+    best
+}
+
+/// Text with a backslash in each `</script`, which would end the script it may stand in.
+priv fn push_script_safe(s: [u8], mut g: Printer) {
+    for i in 0..s.len() {
+        if s[i] == '/' && i > 0 && s[i - 1] == '<' && ends_script(s[i + 1..]) { g.out.push_byte('\\') }
+        g.out.push_byte(s[i])
+    }
+}
+
+priv fn ends_script(s: [u8]) -> bool {
+    let word: [u8] = "script"
+    if s.len() < word.len() { return false }
+    for i in 0..word.len() { if s[i] | 32 != word[i] { return false } }
+    true
+}
+
+/// Text as a string literal between the given quotes.
+pub fn quoted_string(s: [u8], quote: u8) -> str {
+    let g = Printer { out: std.bytes.Bytes.with_capacity(s.len() + 2) }
+    print_quoted(s, quote, mut g)
+    show(g.out.view_of())
+}
+
+priv fn print_quoted(s: [u8], quote: u8, mut g: Printer) {
+    g.out.push_byte(quote)
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s[i]
+        let next = peek(s, i + 1)
+        let last = peek(s, i + 2)
+        i += 1
         match b {
-            '\'' => g.out.push_str("\\'"),
             '\\' => g.out.push_str("\\\\"),
             '\n' => g.out.push_str("\\n"),
             '\r' => g.out.push_str("\\r"),
@@ -215,9 +372,30 @@ priv fn print_quoted(s: [u8], mut g: Printer) {
             11 => g.out.push_str("\\v"),
             12 => g.out.push_str("\\f"),
             27 => g.out.push_str("\\x1B"),
-            0 => g.out.push_str("\\0"),
-            _ => g.out.push_byte(b),
+            0 => g.out.push_str(if is_digit(next) { "\\x00" } else { "\\0" }),
+            0xC2 if next == 0xA0 => {
+                g.out.push_str("\\xA0")
+                i += 1
+            },
+            0xE2 if next == 0x80 && last | 1 == 0xA9 => {
+                g.out.push_str(if last == 0xA8 { "\\u2028" } else { "\\u2029" })
+                i += 2
+            },
+            // Half of a surrogate pair.
+            0xED if next >= 0xA0 && last >= 0x80 => {
+                g.out.push_str("\\ud")
+                for d in [next >> 2 & 15, (next & 3) << 2 | last >> 4 & 3, last & 15] { g.out.push_byte("0123456789abcdef".byte(d.to_u64())) }
+                i += 2
+            },
+            '<' if next == '/' && ends_script(s[i + 1..]) => {
+                g.out.push_str("<\\/")
+                i += 1
+            },
+            _ => {
+                if b == quote { g.out.push_byte('\\') }
+                g.out.push_byte(b)
+            },
         }
     }
-    g.out.push_byte('\'')
+    g.out.push_byte(quote)
 }

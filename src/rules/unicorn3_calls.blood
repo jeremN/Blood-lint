@@ -1,0 +1,596 @@
+/// Rules from eslint-plugin-unicorn as oxlint has them, the last third of the alphabet: better methods to call.
+namespace bloodlint
+
+pub fn unicorn_prefer_negative_index(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.CallExpression) {
+        let x = c.n(n)
+        if c.len(x.b) == 0 || !c.is_plain_member(x.a) { continue }
+        let object = c.n(x.a).a
+        let m = x.a
+        let borrowed = c.is_plain_member(object) && c.prop_in(x.a, ["call", "apply"])
+        let spread = false
+        if borrowed {
+            m = object
+            object = c.item(x.b, 0)
+            if c.kind(object) == .SpreadElement { continue }
+        }
+        if !c.prop_in(m, ["slice", "at", "splice", "subarray", "toSpliced"]) || borrowed && !u3_is_index_method(c, m) { continue }
+        let count: u32 = if c.prop_in(m, ["slice", "subarray"]) { 2 } else { 1 }
+        let from: u32 = if borrowed { 1 } else { 0 }
+        let to = from + (if borrowed && c.prop_is(x.a, "apply") { 1 } else { count })
+        let edits: Vec<Fix> = []
+        for i in from..std.num.min(to, c.len(x.b)) {
+            let arg = c.item(x.b, i)
+            if c.is_bare(arg, .ArrayExpression) {
+                let list = c.n(arg).a
+                for j in 0..std.num.min(count, c.len(list)) { u3_length_edit(c, c.item(list, j), object, mut edits) }
+            } else { u3_length_edit(c, arg, object, mut edits) }
+        }
+        if edits.len() == 0 { continue }
+        out.node(x, "Prefer negative index over `.length - index` when possible.")
+        out.help("Replace length expression with negative index")
+        out.fixes(c, move edits)
+    }
+}
+
+/// Whether a borrowed method such as `Array.prototype.at` takes negative indices.
+priv fn u3_is_index_method(c: Cx, m: u32) -> bool {
+    let owner = c.n(m).a
+    if !c.bare(owner) { return false }
+    let kind = c.kind(owner)
+    let class = if kind == .MemberExpression && c.is_dot(owner) && c.is_id(c.n(owner).b, "prototype") { c.inner(c.n(owner).a) } else { 0 }
+    if c.prop_in(m, ["slice", "at"]) { return kind is .ArrayExpression | .StringLit || c.id_in(class, ["String", "Array"]) || c.id_in(class, U3_TYPED_ARRAYS) }
+    if c.prop_is(m, "subarray") { return c.id_in(class, U3_TYPED_ARRAYS) }
+    kind == .ArrayExpression || c.is_id(class, "Array")
+}
+
+const U3_TYPED_ARRAYS: [str; 12] = [
+    "Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array", "Int32Array", "Uint32Array", "Float32Array",
+    "Float64Array", "BigInt64Array", "BigUint64Array", "ArrayBuffer",
+]
+
+/// Takes out the `foo.length` that numbers are subtracted from in an index, when it's the object's own.
+priv fn u3_length_edit(c: Cx, n: u32, object: u32, mut edits: Vec<Fix>) {
+    if !c.is_bare(n, .BinaryExpression) { return }
+    let at = n
+    while c.kind(at) == .BinaryExpression {
+        let x = c.n(at)
+        if at != n && c.parens(at) > 1 || x.op != .Minus || !(c.kind(x.b) is .NumberLit | .BigIntLit) || !c.bare(x.b) { return }
+        if c.kind(x.b) == .NumberLit && c.num_value(x.b) == 0.0 { return }
+        at = x.a
+    }
+    if !c.is_plain_member(at) || !c.is_dot(at) || !c.is_id(c.n(at).b, "length") || !u3_same_object(c, object, c.n(at).a) { return }
+    let x = c.n(at)
+    edits.push(Fix { start: x.start, end: if peek(c.t.src, x.end.to_u64()) == ' ' { x.end + 1 } else { x.end }, text: "" })
+}
+
+/// Whether two expressions are the same; of `a[x]` and `b[y]` only the keys count, which may be written as text or number.
+priv fn u3_same_object(c: Cx, a: u32, b: u32) -> bool {
+    let l = a
+    let r = b
+    loop {
+        if c.same_expr(l, r) { return true }
+        if !c.bare(l) || !c.bare(r) { return false }
+        let x = c.n(l)
+        let y = c.n(r)
+        if x.kind != .MemberExpression || y.kind != .MemberExpression || x.flags & y.flags & COMPUTED == 0 {
+            if !(x.kind == .StringLit && y.kind == .NumberLit || x.kind == .NumberLit && y.kind == .StringLit) { return false }
+            return c.static_str(l) is .Some(p) && c.static_str(r) is .Some(q) && p.eq(q)
+        }
+        l = x.b
+        r = y.b
+    }
+}
+
+pub fn unicorn_prefer_number_properties(c: Cx, o: Opts, mut out: Out) {
+    let nan = o.flag("checkNaN", true)
+    let infinity = o.flag("checkInfinity", false)
+    let methods: [str; 4] = ["isNaN", "isFinite", "parseFloat", "parseInt"]
+    let known = nan && c.sym("NaN") != 0 || infinity && c.sym("Infinity") != 0
+    for m in methods { if c.sym(m) != 0 { known = true } }
+    if !known {
+        for name in GLOBAL_OBJECTS { if c.sym(name) != 0 { known = true } }
+        if !known { return }
+    }
+    for n in c.all(.MemberExpression) {
+        let x = c.n(n)
+        if !c.id_in(x.a, GLOBAL_OBJECTS) || !c.bare(x.a) { continue }
+        if !(nan && c.prop_is(n, "NaN") || infinity && c.prop_is(n, "Infinity")) { continue }
+        u3_number_report(x.start, x.end, if c.prop_is(n, "NaN") { "NaN" } else { "Infinity" }, mut out)
+        out.fix(c.n(x.a).start, c.n(x.a).end, "Number")
+    }
+    for n in c.all(.CallExpression) {
+        let x = c.n(n)
+        let plain = c.kind(x.a) == .Identifier
+        if plain { if !c.id_in(x.a, methods) || !c.bare(x.a) || !c.u3_global(x.a) { continue } } else {
+            if !c.is_plain_member(x.a) || !c.id_in(c.n(x.a).a, GLOBAL_OBJECTS) || !c.bare(c.n(x.a).a) || !c.prop_in(x.a, methods) { continue }
+        }
+        let name = if plain { show(c.name(x.a)) } else { show(c.prop_name(x.a) ?? []) }
+        let end = c.n(x.a).end
+        u3_number_report(c.n(x.a).start, end, name, mut out)
+        if name.starts_with("parse") { out.fix(x.start, x.end, "Number.$name${show(c.src(end, x.end))}") }
+    }
+    for n in c.all(.Identifier) {
+        if !c.id_in(n, ["NaN", "Infinity", "isNaN", "isFinite", "parseFloat", "parseInt"]) || !c.u3_global(n) { continue }
+        u3_number_name(c, n, nan, infinity, mut out)
+    }
+    for n in c.all(.JSXIdentifier) { if one_of(c.text(n), ["NaN", "Infinity"]) && c.u3_unbound(n) { u3_number_name(c, n, nan, infinity, mut out) } }
+}
+
+priv fn u3_number_report(start: u32, end: u32, name: str, mut out: Out) {
+    out.span(start, end, "Use `Number.$name` instead of the global `$name`")
+    out.help("Replace it with `Number.$name`")
+}
+
+/// Reports a name that isn't called.
+priv fn u3_number_name(c: Cx, n: u32, nan: bool, infinity: bool, mut out: Out) {
+    let x = c.n(n)
+    let name = show(c.name(n))
+    let method = !(name == "NaN" || name == "Infinity")
+    let p = c.n(x.parent)
+    let property = p.kind == .Property && c.kind(p.parent) == .ObjectExpression && c.bare(n)
+    if if method { !property } else if name == "NaN" { !nan } else { !infinity } { return }
+    u3_number_report(x.start, x.end, name, mut out)
+    if name == "isNaN" || name == "isFinite" { return }
+    let short = property && p.flags & SHORTHAND != 0
+    if name != "Infinity" { return out.fix(x.start, x.start, if short { "$name: Number." } else { "Number." }) }
+    let at = c.climb(n)
+    while at != 0 && c.kind(at) != .UnaryExpression { at = c.climb(at) }
+    let negative = at != 0 && c.n(at).op == .Minus
+    let text = if negative { "Number.NEGATIVE_INFINITY" } else { "Number.POSITIVE_INFINITY" }
+    if short { out.fix(x.end, x.end, ": $text") } else if negative { out.fix(c.n(at).start, c.n(at).end, text) } else { out.fix(x.start, x.end, text) }
+}
+
+pub fn unicorn_prefer_object_from_entries(c: Cx, o: Opts, mut out: Out) {
+    let paths: Vec<Vec<str>> = []
+    let functions: Vec<str> = ["_.fromPairs", "lodash.fromPairs"]
+    if o.has("functions") { functions = o.names("functions") }
+    for f in functions { paths.push(u3_split(f)) }
+    for n in c.all(.CallExpression) {
+        let x = c.n(n)
+        if x.flags & OPTIONAL != 0 { continue }
+        if c.len(x.b) == 1 {
+            if c.kind(c.item(x.b, 0)) == .SpreadElement || c.is_plain_member(x.a) && c.n(x.a).flags & OPTIONAL != 0 { continue }
+            for p in paths {
+                if !c.is_path(x.a, p) { continue }
+                u3_entries_report(c.n(x.a), mut out)
+                break
+            }
+            continue
+        }
+        let m = c.method_call(n, [], ["reduce"], 2, 2)
+        if m == 0 || c.n(m).flags & OPTIONAL != 0 || !u3_is_new_object(c, c.inner(c.item(x.b, 1))) { continue }
+        let f = c.inner(c.item(x.b, 0))
+        let y = c.n(f)
+        if y.kind != .ArrowFunctionExpression || y.flags & EXPR_BODY == 0 || y.flags & ASYNC != 0 { continue }
+        let param = c.first_param(f)
+        if param == 0 || u3_param_uses(c, f, param) != 1 { continue }
+        let body = c.inner(y.c)
+        let made = c.n(body)
+        let own: u32 = 0
+        let target: u32 = 0
+        if made.kind == .CallExpression {
+            if c.method_call(body, ["Object"], ["assign"], 2, 2) == 0 { continue }
+            target = c.inner(c.item(made.b, 0))
+            let source = c.n(c.inner(c.item(made.b, 1)))
+            if source.kind != .ObjectExpression || c.len(source.a) != 1 { continue }
+            own = c.item(source.a, 0)
+        } else if made.kind == .ObjectExpression && c.len(made.a) == 2 && c.kind(c.item(made.a, 0)) == .SpreadElement {
+            target = c.inner(c.n(c.item(made.a, 0)).a)
+            own = c.item(made.a, 1)
+        } else { continue }
+        if c.kind(own) != .Property || c.n(own).flags & (METHOD | GET | SET) != 0 || !u3_is_param(c, target, param) { continue }
+        let call = if made.kind == .CallExpression { body } else { n }
+        let callee = c.n(call).a
+        let named = c.is_plain_member(callee) && !(c.kind(c.n(callee).b) is .RegExpLit)
+        u3_entries_report(if named { c.prop_node(callee) } else { c.n(call) }, mut out)
+    }
+}
+
+priv fn u3_entries_report(x: Node, mut out: Out) {
+    out.node(x, "Prefer `Object.fromEntries` over manual object construction from entries.")
+    out.help("Use `Object.fromEntries(pairs)` instead of manually building objects with `reduce` or `forEach`.")
+}
+
+/// Whether an expression is `{}` or `Object.create(null)`.
+priv fn u3_is_new_object(c: Cx, n: u32) -> bool {
+    let x = c.n(n)
+    x.kind == .ObjectExpression && c.len(x.a) == 0
+        || x.kind == .CallExpression && c.method_call(n, ["Object"], ["create"], 1, 1) != 0 && c.kind(c.inner(c.item(x.b, 0))) == .NullLit
+}
+
+/// Whether an expression is a use of a function's parameter.
+pub fn u3_is_param(c: Cx, n: u32, param: u32) -> bool {
+    let v = if c.kind(n) == .Identifier { c.var_of(n) } else { NO }
+    v != NO && c.var(v).defs != 0 && c.def(c.defs(v)[0]).name == param
+}
+
+/// How often a function uses one of its parameters, its default aside.
+pub fn u3_param_uses(c: Cx, f: u32, param: u32) -> u32 {
+    let uses: u32 = 0
+    for v in c.declared(f) {
+        if c.def(c.defs(v)[0]).name != param { continue }
+        for r in c.refs(v) { if c.ref_at(r).flags & INIT == 0 { uses += 1 } }
+    }
+    uses
+}
+
+/// The parts of a dotted name.
+pub fn u3_split(name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = name
+    let from: u64 = 0
+    for i in 0..b.len() {
+        if b[i] == '.' {
+            out.push(show(b[from..i]))
+            from = i + 1
+        }
+    }
+    out.push(show(b[from..]))
+    out
+}
+
+pub fn unicorn_prefer_structured_clone(c: Cx, o: Opts, mut out: Out) {
+    let functions: Vec<str> = ["cloneDeep", "utils.clone"]
+    if o.has("functions") { functions = o.names("functions") }
+    for n in c.all(.CallExpression) {
+        let x = c.n(n)
+        if c.len(x.b) != 1 || x.flags & OPTIONAL != 0 || c.kind(c.item(x.b, 0)) == .SpreadElement { continue }
+        if c.method_call(n, ["JSON"], ["parse"], 1, 1) != 0 {
+            let call = c.item(x.b, 0)
+            if c.kind(call) != .CallExpression || c.n(call).flags & OPTIONAL != 0 || c.spreads(c.n(call).b, 1)
+                || c.method_call(call, ["JSON"], ["stringify"], 1, 1) == 0 { continue }
+            u3_clone_report(x, mut out)
+            continue
+        }
+        for f in functions {
+            let b: [u8] = f
+            let dot: u64 = 0
+            while dot < b.len() && b[dot] != '.' { dot += 1 }
+            let hit = if dot < b.len() { c.method_call(n, [show(b[..dot])], [show(b[dot + 1..])], 1, 1) != 0 }
+                else { c.method_call(n, [], [f.clone()], 1, 1) != 0 || c.method_call(n, [f.clone()], [], 1, 1) != 0 || c.is_name(x.a, f) }
+            if hit { u3_clone_report(x, mut out) }
+        }
+    }
+}
+
+priv fn u3_clone_report(x: Node, mut out: Out) {
+    out.node(x, "Use `structuredClone(…)` to create a deep clone.")
+    out.help("Switch to `structuredClone(…)`.")
+}
+
+pub fn unicorn_prefer_prototype_methods(c: Cx, _o: Opts, mut out: Out) {
+    // Whether the file assigns to each of the global object's names: 0 not looked at yet, 1 no, 2 yes.
+    let written: Vec<u8> = [0, 0, 0, 0]
+    for n in c.all(.CallExpression) {
+        let x = c.n(n)
+        if x.flags & OPTIONAL != 0 || !c.is_dot(x.a) || c.n(x.a).flags & OPTIONAL != 0 || !c.prop_in(x.a, ["apply", "bind", "call"]) { continue }
+        let m = c.n(x.a).a
+        if c.is_id(m, "Reflect") && c.len(x.b) > 0 && c.prop_is(x.a, "apply") { m = c.item(x.b, 0) }
+        if c.kind(m) != .MemberExpression { continue }
+        let y = c.n(m)
+        let object = c.n(y.a)
+        let (from, to) = (object.start, object.end)
+        let class = "Object"
+        let text = "Object.prototype"
+        let name = if c.prop_name(m) is .Some(p) { show_js(p) } else { "" }
+        if object.kind == .Identifier {
+            let .Some(key) = u3_member_text(c, y) else { continue }
+            if !one_of(key, ["hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable", "toLocaleString", "toString", "valueOf"])
+                || !u3_is_global_object(c, y.a, mut written) { continue }
+            name = show(key)
+            text = "Object.prototype.$name"
+            from = y.start
+            to = y.end
+        } else {
+            if y.flags & OPTIONAL != 0 || !(object.kind is .ArrayExpression | .ObjectExpression) || c.len(object.a) != 0 { continue }
+            if object.kind == .ArrayExpression {
+                class = "Array"
+                text = "Array.prototype"
+            }
+        }
+        out.node(y, if name == "" { "Prefer using method from `$class.prototype`." } else { "Prefer using `$class.prototype.$name`." })
+        if !c.has_comment(from, to) { out.replace(c, from, to, c.pad(from, to, text)) }
+    }
+}
+
+/// The property a member expression reads, worked out from literals, templates and `+` when it's in brackets.
+priv fn u3_member_text(c: Cx, m: Node) -> Option<Vec<u8>> {
+    if m.flags & COMPUTED == 0 { return if c.kind(m.b) == .Identifier { .Some(c.name(m.b)) } else { .None } }
+    let out: Vec<u8> = []
+    if u3_static_text(c, m.b, mut out) { .Some(move out) } else { .None }
+}
+
+/// Adds the text an expression surely gives: strings, templates and `+` of them.
+pub fn u3_static_text(c: Cx, n: u32, mut out: Vec<u8>) -> bool {
+    let at = c.inner(n)
+    // Long sums lean to the left, so walk down that side and come back up.
+    let top = at
+    while c.kind(at) == .BinaryExpression && c.n(at).op == .Plus { at = c.inner(c.n(at).a) }
+    loop {
+        let x = c.n(at)
+        if x.kind == .StringLit { u3_append(c.str_value(at), mut out) } else if x.kind == .TemplateLiteral {
+            for i in 0..c.len(x.a) {
+                let .Some(s) = c.cooked(c.item(x.a, i)) else { return false }
+                u3_append(s, mut out)
+                if i < c.len(x.b) && !u3_static_text(c, c.item(x.b, i), mut out) { return false }
+            }
+        } else { return false }
+        loop {
+            if at == top { return true }
+            at = c.outer(at)
+            if !u3_static_text(c, c.n(at).b, mut out) { return false }
+        }
+    }
+}
+
+/// Adds text to other text; two halves of a character that meet become one.
+priv fn u3_append(s: [u8], mut out: Vec<u8>) {
+    let from: u64 = 0
+    let n = out.len()
+    if n >= 3 && s.len() >= 3 && out[n - 3] == 0xED && out[n - 2] >= 0xA0 && out[n - 2] < 0xB0 && s[0] == 0xED && s[1] >= 0xB0 {
+        let high = (out[n - 2] & 0x0F).to_u32() << 6 | (out[n - 1] & 0x3F).to_u32()
+        let low = (s[1] & 0x0F).to_u32() << 6 | (s[2] & 0x3F).to_u32()
+        out.truncate(n - 3)
+        let _ = out.push_scalar(0x10000 + (high << 10 | low))
+        from = 3
+    }
+    for b in s[from..] { out.push(b) }
+}
+
+/// Whether a name is the global object's, perhaps through variables that never change.
+priv fn u3_is_global_object(c: Cx, ident: u32, mut written: Vec<u8>) -> bool {
+    let at = ident
+    for _ in 0..9 {
+        if c.u3_global(at) {
+            for i in 0..4 {
+                if !c.is_id(at, GLOBAL_OBJECTS[i]) { continue }
+                if written[i] == 0 {
+                    written[i] = 1
+                    let sym = c.s.sym_of[at.to_u64()]
+                    for r in c.s.refs { if r.var == NO && r.flags & WRITE != 0 && c.s.sym_of[r.ident.to_u64()] == sym { written[i] = 2 } }
+                }
+                return written[i] == 1
+            }
+        }
+        let init = u3_fixed_init(c, at)
+        if c.kind(init) != .Identifier { return false }
+        at = init
+    }
+    false
+}
+
+/// What a variable that isn't a `var` and never changes was set to, or 0.
+priv fn u3_fixed_init(c: Cx, ident: u32) -> u32 {
+    let v = c.var_of(ident)
+    if v == NO || c.var(v).defs != 1 { return 0 }
+    let d = c.n(c.def(c.defs(v)[0]).node)
+    if d.kind != .VariableDeclarator || c.kind(d.a) != .Identifier || c.n(d.parent).flags & (LET | CONST | USING) == 0 { return 0 }
+    if c.modifying(v).len() != 0 { 0 } else { d.b }
+}
+
+pub fn unicorn_prefer_query_selector(c: Cx, o: Opts, mut out: Out) {
+    let variables = o.flag("allowWithVariables", false)
+    for n in c.all(.CallExpression) {
+        let x = c.n(n)
+        if c.len(x.b) != 1 || x.flags & OPTIONAL != 0 || !c.is_plain_member(x.a) || !c.is_dot(x.a) || c.n(x.a).flags & OPTIONAL != 0 { continue }
+        if !c.prop_in(x.a, ["getElementById", "getElementsByClassName", "getElementsByTagName", "getElementsByName"]) { continue }
+        let arg = c.item(x.b, 0)
+        if c.is_not_dom_node(c.n(x.a).a) || c.kind(arg) == .SpreadElement { continue }
+        let p = c.prop_node(x.a)
+        let name = show(c.name(c.n(x.a).b))
+        let by_class = name == "getElementsByClassName"
+        let by_id = name == "getElementById"
+        if variables && (by_id || by_class) && u3_is_variable(c, arg) { continue }
+        let good = if by_id { "querySelector" } else { "querySelectorAll" }
+        out.node(p, "Prefer `.$good()` over `.$name()`.")
+        out.help("It's better to use the same method to query DOM elements. This helps keep consistency and it lends itself to future improvements (e.g. more specific selectors).")
+        if !c.bare(arg) { continue }
+        let y = c.n(arg)
+        if y.kind == .NullLit { out.fix(p.start, p.end, good) }
+        if y.kind == .Identifier && by_id { out.fix(p.start, y.end, "$good(`#$${${c.show(arg)}}`") }
+        if !(y.kind == .StringLit || c.is_static_template(arg)) { continue }
+        let .Some(value) = c.static_str(arg) else { continue }
+        if u3_has_lone_half(value) { continue }
+        let text = trim_wide(value)
+        if text.len() == 0 {
+            out.fix(p.start, p.end, good)
+            continue
+        }
+        let quote = show(c.src(y.start, y.start + 1))
+        let inner = if quote == "'" { "\"" } else { "'" }
+        let selector = if by_id { "#${show(text)}" } else if by_class { u3_class_selector(text) }
+            else if name == "getElementsByName" { "[name=$inner${show(text)}$inner]" } else { show(text) }
+        out.fix(p.start, y.end, "$good($quote$selector$quote")
+    }
+}
+
+/// Whether text holds half of a surrogate pair, which Rust's strings can't.
+pub fn u3_has_lone_half(b: [u8]) -> bool {
+    for i in 0..b.len() { if b[i] == 0xED && peek(b, i + 1) >= 0xA0 { return true } }
+    false
+}
+
+/// `.a.b` for the class names `a b`.
+priv fn u3_class_selector(names: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(names.len() + 1)
+    let gap = true
+    let i: u64 = 0
+    while i < names.len() {
+        let space = space_at(names, i)
+        if space > 0 {
+            gap = true
+            i += space
+            continue
+        }
+        if gap { out.push_byte('.') }
+        gap = false
+        out.push_byte(names[i])
+        i += 1
+    }
+    show(out.view_of())
+}
+
+/// Whether an argument isn't written out as text.
+priv fn u3_is_variable(c: Cx, n: u32) -> bool {
+    let i = c.inner(n)
+    let x = c.n(i)
+    if x.kind is .NullLit | .StringLit | .BinaryExpression { return false }
+    if x.kind != .TemplateLiteral { return true }
+    if c.len(x.b) == 0 { return false }
+    for q in c.list(x.a) { if c.cooked(q) is .Some(s) && trim_wide(s).len() != 0 { return false } }
+    true
+}
+
+pub fn unicorn_prefer_regexp_test(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.CallExpression) {
+        let x = c.n(n)
+        if c.len(x.b) != 1 || x.flags & OPTIONAL != 0 { continue }
+        let m = c.member(x.a)
+        if !c.is_dot(m) || !c.prop_in(m, ["match", "exec"]) { continue }
+        let arg = c.item(x.b, 0)
+        if c.kind(arg) == .SpreadElement { continue }
+        let at = n
+        let up = c.up(n)
+        while c.is_and_or(up) {
+            at = up
+            up = c.up(up)
+        }
+        let p = c.n(up)
+        let wanted = match p.kind {
+            .ForStatement => c.inner(p.b) == at,
+            .ConditionalExpression => c.inner(p.a) == at,
+            .CallExpression => p.flags & OPTIONAL == 0 && c.len(p.b) == 1 && c.is_id(p.a, "Boolean") && c.bare(p.a) && c.u3_global(p.a),
+            .UnaryExpression => p.op == .Bang,
+            .WhileStatement | .DoWhileStatement | .IfStatement => true,
+            _ => false,
+        }
+        if !wanted { continue }
+        let object = c.n(m).a
+        let matches = c.is_id(c.n(m).b, "match")
+        if u3_is_other_literal(c, object) || matches && u3_is_other_literal(c, arg) { continue }
+        let name = c.prop_node(m)
+        out.node(name, "Prefer `RegExp#test()` over `String#match()` and `RegExp#exec()`.")
+        out.help("`RegExp#test()` exclusively returns a boolean and therefore is more efficient.")
+        if !matches { out.fix(name.start, name.end, "test") } else if u3_is_stateless(c, arg) {
+            let (a, b) = c.with_parens(arg)
+            let (from, to) = c.with_parens(object)
+            out.fixes(c, [
+                Fix { start: name.start, end: name.end, text: "test" }, Fix { start: a, end: b, text: show(c.src(from, to)) },
+                Fix { start: from, end: to, text: show(c.src(a, b)) },
+            ])
+        }
+    }
+}
+
+/// Whether an expression is a literal besides a regex.
+priv fn u3_is_other_literal(c: Cx, n: u32) -> bool { is_literal(c.kind(n)) && c.kind(n) != .RegExpLit && c.bare(n) }
+
+/// Whether an expression is surely a regex without the `g` and `y` flags, which make it remember where it was.
+priv fn u3_is_stateless(c: Cx, n: u32) -> bool {
+    let i = c.inner(n)
+    if c.kind(i) == .Identifier {
+        i = u3_fixed_init(c, i)
+        if i == 0 { return false }
+        i = c.inner(i)
+    }
+    let x = c.n(i)
+    if x.kind == .RegExpLit { return u3_has_no_state(c.text(i)) }
+    if !(x.kind is .NewExpression | .CallExpression) || x.kind == .CallExpression && x.flags & OPTIONAL != 0 || !c.is_regexp_class(x.a) { return false }
+    let args = c.len(x.b)
+    if args == 0 { return true }
+    let pattern = c.inner(c.item(x.b, 0))
+    if c.kind(pattern) == .SpreadElement { return false }
+    if args == 1 { return c.kind(pattern) is .StringLit | .TemplateLiteral || c.kind(pattern) == .RegExpLit && u3_has_no_state(c.text(pattern)) }
+    let flags = c.inner(c.item(x.b, 1))
+    if !(c.kind(flags) == .StringLit || c.is_static_template(flags)) { return false }
+    c.static_str(flags) is .Some(f) && !has_byte(f, 'g') && !has_byte(f, 'y')
+}
+
+/// Whether a regex literal has neither of the flags `g` and `y`.
+priv fn u3_has_no_state(regex: [u8]) -> bool {
+    let i = regex.len()
+    while i > 0 && regex[i - 1] != '/' {
+        if regex[i - 1] is 'g' | 'y' { return false }
+        i -= 1
+    }
+    true
+}
+
+pub fn unicorn_prefer_set_has(c: Cx, _o: Opts, mut out: Out) {
+    let exported: Map<Vec<u8>, bool> = []
+    let looked = false
+    for n in c.all(.VariableDeclarator) {
+        let x = c.n(n)
+        if x.b == 0 || c.kind(x.a) != .Identifier || c.n(x.parent).flags & (LET | CONST | USING) == 0 || !u3_makes_array(c, x.b) { continue }
+        let vars = c.declared(n)
+        if vars.len() != 1 { continue }
+        let uses: Vec<u32> = []
+        let plain = true
+        for r in c.refs(vars[0]) {
+            let ref = c.ref_at(r)
+            if ref.flags & INIT != 0 { continue }
+            let m = c.up(ref.ident)
+            let call = c.n(c.up(m))
+            if !c.is_dot(m) || c.n(m).a != ref.ident || !c.bare(ref.ident) || c.n(m).flags & OPTIONAL != 0 || !c.is_id(c.n(m).b, "includes")
+                || call.kind != .CallExpression || call.a != m || !c.bare(m) || call.flags & OPTIONAL != 0 || c.len(call.b) != 1
+                || c.spreads(call.b, 1) {
+                plain = false
+                break
+            }
+            uses.push(c.n(m).b)
+        }
+        if !plain || uses.len() == 0 || uses.len() == 1 && !u3_runs_often(c, uses[0], c.s.scopes[c.scope_of(n).to_u64()].node) { continue }
+        if !looked {
+            looked = true
+            u3_exports(c, mut exported)
+        }
+        if exported.lookup(c.name(x.a)) is .Some(_) { continue }
+        out.node(x, "should be a `Set`, and use `.has()` to check existence or non-existence.")
+        out.help("Switch to `Set`")
+        let init = c.n(x.b)
+        let edits: Vec<Fix> = [Fix { start: init.start, end: init.start, text: "new Set(" }, Fix { start: init.end, end: init.end, text: ")" }]
+        for p in uses { edits.push(Fix { start: c.n(p).start, end: c.n(p).end, text: "has" }) }
+        out.fixes(c, move edits)
+    }
+}
+
+/// Whether an expression surely gives a new array.
+priv fn u3_makes_array(c: Cx, n: u32) -> bool {
+    let x = c.n(n)
+    if !(x.kind is .ArrayExpression | .NewExpression | .CallExpression) || !c.bare(n) { return false }
+    if x.kind == .ArrayExpression { return true }
+    if x.kind == .NewExpression { return c.is_name(x.a, "Array") }
+    let m = c.member(x.a)
+    if m == 0 { return c.is_id(x.a, "Array") && c.bare(x.a) }
+    if !c.is_dot(m) || c.n(m).flags & OPTIONAL != 0 { return false }
+    c.prop_in(m, ["of", "from"]) && c.is_name(c.n(m).a, "Array")
+        || c.prop_in(m, ["concat", "copyWithin", "fill", "filter", "flat", "flatMap", "map", "reverse", "slice", "sort", "splice", "toReversed", "toSorted", "toSpliced", "with"])
+}
+
+/// Whether a loop or function stands between a node and one around it.
+priv fn u3_runs_often(c: Cx, n: u32, outer: u32) -> bool {
+    let at = c.climb(n)
+    while at != 0 && at != outer {
+        if is_loop(c.kind(at)) || is_function(c.kind(at)) { return true }
+        at = c.climb(at)
+    }
+    false
+}
+
+/// Collects the names a file exports.
+priv fn u3_exports(c: Cx, mut names: Map<Vec<u8>, bool>) {
+    for n in c.all(.ExportNamedDeclaration) {
+        let x = c.n(n)
+        for s in c.list(x.b) {
+            let name = c.n(s).b
+            names.insert(if c.kind(name) == .StringLit { c.str_value(name) } else { c.name(name) }, true)
+        }
+        if x.a == 0 { continue }
+        for v in c.declared(x.a) { names.insert(to_vec(c.var_name(v)), true) }
+    }
+    for n in c.all(.ExportAllDeclaration) {
+        let name = c.n(n).a
+        if name != 0 { names.insert(if c.kind(name) == .StringLit { c.str_value(name) } else { c.name(name) }, true) }
+    }
+}

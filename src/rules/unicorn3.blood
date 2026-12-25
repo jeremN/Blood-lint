@@ -1,0 +1,430 @@
+/// Rules from eslint-plugin-unicorn as oxlint has them, the last third of the alphabet: small rules about calls,
+/// modules and `switch`.
+namespace bloodlint
+
+/// Where some text first occurs between two offsets outside comments, or `NO`.
+pub fn Cx.u3_find(c: Cx, start: u32, end: u32, text: str) -> u32 {
+    let src = c.src(start, end)
+    let want: [u8] = text
+    let (next, last) = c.comments(start, end)
+    let i: u64 = 0
+    while i + want.len() <= src.len() {
+        let at = start + i.to_u32()
+        while next < last && c.comment(next).end <= at { next += 1 }
+        if next < last && c.comment(next).start <= at {
+            i = (c.comment(next).end - start).to_u64()
+            continue
+        }
+        if src[i] == want[0] && src[i..].starts_with(want) { return at }
+        i += 1
+    }
+    NO
+}
+
+/// The source of an expression with the parentheses around it.
+pub fn Cx.u3_full(c: Cx, n: u32) -> str {
+    let (from, to) = c.with_parens(n)
+    show(c.src(from, to))
+}
+
+/// Whether an expression is a name nobody declares, which the configuration doesn't turn off.
+pub fn Cx.u3_global(c: Cx, n: u32) -> bool {
+    c.is_free(n) && (c.globals.len() == 0 || (c.globals.lookup(c.name(n)) ?? 1) != 0)
+}
+
+pub fn unicorn_prefer_string_trim_start_end(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.CallExpression) {
+        let x = c.n(n)
+        if c.len(x.b) != 0 || x.flags & OPTIONAL != 0 { continue }
+        let m = c.member(x.a)
+        if !c.is_dot(m) || !c.prop_in(m, ["trimLeft", "trimRight"]) { continue }
+        let (good, bad) = if c.prop_is(m, "trimLeft") { ("trimStart", "trimLeft") } else { ("trimEnd", "trimRight") }
+        let p = c.prop_node(m)
+        out.node(p, "Prefer `$good` over `$bad`")
+        out.help("Replace with `$good`")
+        out.fix(p.start, p.end, good)
+    }
+}
+
+pub fn unicorn_prefer_string_slice(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.CallExpression) {
+        let x = c.n(n)
+        let m = c.member(x.a)
+        if !c.is_dot(m) || !c.prop_in(m, ["substr", "substring"]) { continue }
+        let substr = c.prop_is(m, "substr")
+        let args = c.len(x.b)
+        let safe = if substr { args == 0 || args == 1 && !c.spreads(x.b, 1) } else {
+            let first = if args > 0 { u3_whole(c, c.item(x.b, 0)) } else { 0.0 }
+            args == 0 || args == 1 && first >= 0.0 || args == 2 && first >= 0.0 && first <= u3_whole(c, c.item(x.b, 1))
+        }
+        let p = c.prop_node(m)
+        out.node(p, "Prefer String#slice() over String#${if substr { "substr" } else { "substring" }}()")
+        if safe { out.replace(c, p.start, p.end, "slice") }
+    }
+}
+
+/// The value of a whole number written as such, or -1.
+priv fn u3_whole(c: Cx, n: u32) -> f64 {
+    let i = c.inner(n)
+    if c.kind(i) != .NumberLit { return -1.0 }
+    let v = c.num_value(i)
+    if v >= 0.0 && v.trunc() == v { v } else { -1.0 }
+}
+
+pub fn unicorn_prefer_number_coercion(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.CallExpression) {
+        let x = c.n(n)
+        let args = c.len(x.b)
+        if args == 0 || args > 2 || x.flags & OPTIONAL != 0 { continue }
+        let name = x.a
+        if c.kind(name) == .MemberExpression {
+            let y = c.n(name)
+            if !c.is_id(y.a, "Number") || !c.bare(y.a) || !c.u3_global(y.a) || !c.prop_in(name, ["parseFloat", "parseInt"]) { continue }
+        } else if !c.id_in(name, ["parseFloat", "parseInt"]) || !c.u3_global(name) { continue }
+        let whole = if c.kind(name) == .MemberExpression { c.prop_is(name, "parseInt") } else { c.is_id(name, "parseInt") }
+        let first = c.item(x.b, 0)
+        if c.kind(first) == .SpreadElement || whole != (args == 2) || whole && !c.is_number(c.item(x.b, 1), 10.0) { continue }
+        let text = if whole { "Math.trunc(Number(${c.u3_full(first)}))" } else { "Number(${c.u3_full(first)})" }
+        out.node(x, "Prefer `$text`.")
+        out.help("Replace this call with `$text`.")
+    }
+}
+
+pub fn unicorn_prefer_type_error(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.ThrowStatement) {
+        let x = c.n(n)
+        if c.kind(x.a) != .NewExpression || !c.is_name(c.n(x.a).a, "Error") { continue }
+        let branch = if c.kind(x.parent) == .BlockStatement && c.len(c.n(x.parent).a) == 1 { x.parent } else { n }
+        let y = c.n(c.up(branch))
+        if y.kind != .IfStatement || y.b != branch || !u3_checks_type(c, y.a) { continue }
+        let (from, to) = c.with_parens(c.n(x.a).a)
+        out.span(from, to, "Prefer throwing a `TypeError` over a generic `Error` after a type checking if-statement")
+        out.help("Change to `throw new TypeError(...)`")
+        out.fix(from, to, "TypeError")
+    }
+}
+
+/// Whether a condition looks at what type a value has.
+priv fn u3_checks_type(c: Cx, n: u32) -> bool {
+    let at = n
+    while c.kind(at) is .BinaryExpression | .LogicalExpression && c.n(at).op != .Instanceof { at = c.n(at).a }
+    let x = c.n(at)
+    let yes = match x.kind {
+        .MemberExpression => c.prop_name(at) is .Some(p) && in_sorted(U3_TYPE_CHECKS, p),
+        .CallExpression => c.len(x.b) != 0 && (c.id_in(x.a, ["isFinite", "isNaN"])
+            || c.kind(x.a) == .MemberExpression && c.prop_name(x.a) is .Some(p) && in_sorted(U3_TYPE_CHECKS, p)),
+        .UnaryExpression => x.op == .Typeof || x.op == .Bang && u3_checks_type(c, x.a),
+        .BinaryExpression => true,
+        _ => false,
+    }
+    while at != n {
+        at = c.up(at)
+        yes = if c.kind(at) == .BinaryExpression { yes || u3_checks_type(c, c.n(at).b) } else { yes && u3_checks_type(c, c.n(at).b) }
+    }
+    yes
+}
+
+const U3_TYPE_CHECKS: [str; 36] = [
+    "isArray", "isArrayBuffer", "isArrayLike", "isArrayLikeObject", "isBigInt", "isBoolean", "isBuffer", "isDate",
+    "isElement", "isError", "isFinite", "isFunction", "isInteger", "isLength", "isMap", "isNaN", "isNative", "isNil",
+    "isNull", "isNumber", "isObject", "isObjectLike", "isPlainObject", "isPrototypeOf", "isRegExp", "isSafeInteger",
+    "isSet", "isString", "isSymbol", "isTypedArray", "isUndefined", "isView", "isWeakMap", "isWeakSet", "isWindow",
+    "isXMLDoc",
+]
+
+pub fn unicorn_switch_case_braces(c: Cx, o: Opts, mut out: Out) {
+    let avoid = o.mode(0, "always") == "avoid"
+    for n in c.all(.SwitchCase) {
+        let x = c.n(n)
+        if c.len(x.b) == 0 { continue }
+        let first = c.n(c.item(x.b, 0))
+        if first.kind == .BlockStatement && c.len(x.b) == 1 {
+            if c.len(first.a) == 0 {
+                out.node(first, "Unexpected braces in empty case clause.")
+                out.help("Remove braces in empty case clause.")
+                out.fix(first.start, first.end, "")
+            } else if avoid {
+                let declares = false
+                for s in c.list(first.a) { if c.kind(s) is .VariableDeclaration | .FunctionDeclaration | .TSDeclareFunction { declares = true } }
+                if declares { continue }
+                out.node(first, "Unnecessary braces in case clause.")
+                out.help("Remove Braces for case clause.")
+                out.fix(first.start, first.end, show(c.src(first.start + 1, first.end - 1)))
+            }
+            continue
+        }
+        if avoid { continue }
+        let colon = c.u3_find(if x.a == 0 { x.start } else { c.with_parens(x.a).1 }, x.end, ":")
+        if colon == NO { continue }
+        out.span(x.start, colon + 1, "Missing braces in case clause.")
+        out.help("Add Braces for case clause.")
+        let close = if u3_indent(c, x.start) is .Some(i) { "\n$i}" } else { "}" }
+        out.fixes(c, [Fix { start: colon + 1, end: colon + 1, text: " {" }, Fix { start: x.end, end: x.end, text: close }])
+    }
+}
+
+/// The white space before an offset when nothing else stands on its line. At a line's start it's the line before that counts.
+priv fn u3_indent(c: Cx, at: u32) -> Option<str> {
+    let end = at.to_u64()
+    if end > 0 && c.t.src[end - 1] == '\n' {
+        end -= 1
+        if end > 0 && c.t.src[end - 1] == '\r' { end -= 1 }
+    }
+    let from = end
+    while from > 0 && c.t.src[from - 1] != '\n' { from -= 1 }
+    let line = c.t.src[from..end]
+    if at == 0 || trim_wide(line).len() != 0 { .None } else { .Some(show(line)) }
+}
+
+pub fn unicorn_switch_case_break_position(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.SwitchCase) {
+        let x = c.n(n)
+        if c.len(x.b) != 2 { continue }
+        let block = c.n(c.item(x.b, 0))
+        if block.kind != .BlockStatement || c.len(block.a) == 0 { continue }
+        let last = c.n(c.item(x.b, 1))
+        let word = match last.kind {
+            .BreakStatement => "break",
+            .ReturnStatement => "return",
+            .ContinueStatement => "continue",
+            .ThrowStatement => "throw",
+            _ => continue,
+        }
+        out.node(last, "Move `$word` inside the block statement.")
+    }
+}
+
+pub fn unicorn_text_encoding_identifier_case(c: Cx, o: Opts, mut out: Out) {
+    let dash = o.flag("withDash", false)
+    for n in c.all(.StringLit) { u3_encoding(c, n, dash, mut out) }
+    for n in c.all(.JSXText) { u3_encoding(c, n, dash, mut out) }
+}
+
+priv fn u3_encoding(c: Cx, n: u32, dash: bool, mut out: Out) {
+    let x = c.n(n)
+    let raw = c.text(n)
+    if x.kind == .StringLit {
+        if raw.len() < 6 { return }
+        raw = raw[1..raw.len() - 1]
+    }
+    let inner = x.kind == .JSXText || c.kind(x.parent) == .JSXAttribute
+    let escaped = !inner && has_byte(raw, '\\')
+    if !escaped && raw.len() != 4 && raw.len() != 5 { return }
+    let text = if escaped { c.str_value(n) } else { to_vec(raw) }
+    let ascii = same_ignoring_case(text, "ascii")
+    if !ascii && !same_ignoring_case(text, "utf8") && !same_ignoring_case(text, "utf-8") { return }
+    let good = if ascii { "ascii" } else if dash || u3_wants_dash(c, n) { "utf-8" } else { "utf8" }
+    if same(text, good) { return }
+    out.node(x, "Prefer `$good` over `${show(text)}`.")
+    out.replace(c, x.start + 1, x.end - 1, good)
+}
+
+/// Whether an encoding stands where only `utf-8` will do.
+priv fn u3_wants_dash(c: Cx, n: u32) -> bool {
+    let p = c.n(c.up(n))
+    if p.kind == .NewExpression { return c.len(p.b) > 0 && c.item(p.b, 0) == n && c.bare(n) && c.is_name(p.a, "TextDecoder") }
+    if p.kind != .JSXAttribute || c.kind(p.a) != .JSXIdentifier { return false }
+    let open = c.n(p.parent)
+    if open.kind != .JSXOpeningElement || c.kind(open.a) != .JSXIdentifier { return false }
+    let name = c.text(p.a)
+    let tag = c.text(open.a)
+    same_ignoring_case(name, "charset") && same_ignoring_case(tag, "meta")
+        || (same_ignoring_case(name, "acceptcharset") || same_ignoring_case(name, "accept-charset")) && same_ignoring_case(tag, "form")
+}
+
+pub fn unicorn_require_array_join_separator(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.CallExpression) {
+        let x = c.n(n)
+        let args = c.len(x.b)
+        if args > 1 || x.flags & OPTIONAL != 0 { continue }
+        let m = c.member(x.a)
+        if m == 0 { continue }
+        let y = c.n(m)
+        if args == 0 {
+            if !c.is_dot(m) || !c.is_id(y.b, "join") { continue }
+            out.span(y.end, x.end, "Enforce using the separator argument with Array#join()")
+            out.help("Missing the separator argument.")
+            let open = c.u3_find(y.end, x.end, "(")
+            if open != NO { out.fix(open + 1, open + 1, "\",\"") }
+            continue
+        }
+        if y.flags & OPTIONAL != 0 || !c.prop_is(m, "call") || c.spreads(x.b, 1) || !c.is_plain_member(y.a) { continue }
+        if !c.is_prototype_method(y.a, "join", "Array") { continue }
+        out.span(y.end, x.end, "Enforce using the separator argument with Array#join()")
+        out.help("Missing the separator argument.")
+        let end = c.with_parens(c.item(x.b, 0)).1
+        out.fix(end, end, ", \",\"")
+    }
+}
+
+pub fn unicorn_require_module_attributes(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.ImportExpression) {
+        let options = c.n(n).b
+        if options == 0 { continue }
+        let object = c.n(c.inner(options))
+        if object.kind != .ObjectExpression { continue }
+        if c.len(object.a) == 0 { u3_empty_attributes(object.start, object.end, "import expression", mut out) }
+        for p in c.list(object.a) {
+            let y = c.n(p)
+            if y.kind != .Property || y.flags & (SHORTHAND | METHOD | GET | SET) != 0 || !c.name_is(p, "with") { continue }
+            if y.flags & COMPUTED != 0 && (c.kind(y.a) != .StringLit || !c.bare(y.a)) { continue }
+            let value = c.inner(y.b)
+            if c.kind(value) != .ObjectExpression || c.len(c.n(value).a) != 0 { continue }
+            let (from, to) = c.with_parens(y.b)
+            u3_empty_attributes(from, to, "import expression", mut out)
+            break
+        }
+    }
+    for n in c.all(.ImportDeclaration) { u3_statement_attributes(c, n, c.n(n).b, c.n(n).c, "import statement", mut out) }
+    for n in c.all(.ExportNamedDeclaration) { u3_statement_attributes(c, n, c.n(n).c, c.n(n).d, "export statement", mut out) }
+    for n in c.all(.ExportAllDeclaration) { u3_statement_attributes(c, n, c.n(n).b, c.n(n).c, "export statement", mut out) }
+}
+
+/// Reports a statement whose attributes are written as `with {}`.
+priv fn u3_statement_attributes(c: Cx, n: u32, source: u32, list: u32, what: str, mut out: Out) {
+    if source == 0 || c.len(list) != 0 { return }
+    let i = c.after(source)
+    if !c.tok_is(i + 1, .LBrace) || !c.tok_is(i + 2, .RBrace) || c.tok(i + 2).end > c.n(n).end { return }
+    u3_empty_attributes(c.tok(i + 1).start, c.tok(i + 2).end, what, mut out)
+}
+
+priv fn u3_empty_attributes(start: u32, end: u32, what: str, mut out: Out) {
+    out.span(start, end, "$what with empty attribute list is not allowed.")
+    out.help("Remove the unused import attribute.")
+}
+
+pub fn unicorn_require_module_specifiers(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.ImportDeclaration) {
+        let x = c.n(n)
+        let count = c.len(x.a)
+        if count > 1 || count == 1 && c.kind(c.item(x.a, 0)) != .ImportDefaultSpecifier || c.first(x.b) == c.first(n) + 1 { continue }
+        let (from, to) = u3_empty_braces(c, x)
+        if from == to { continue }
+        out.span(from, to, "Empty import specifier is not allowed")
+        out.help("Remove empty braces")
+        let comma = c.u3_find(x.start, x.end, ",")
+        if comma == NO { continue }
+        let word = c.u3_find(comma, x.end, "from")
+        if word == NO { continue }
+        out.fix(x.start, x.end, "${show(c.src(x.start, comma))} ${show(c.src(word, x.end))}")
+    }
+    for n in c.all(.ExportNamedDeclaration) {
+        let x = c.n(n)
+        if x.a != 0 || c.len(x.b) != 0 { continue }
+        let (from, to) = u3_empty_braces(c, x)
+        out.span(if from == to { x.start } else { from }, if from == to { x.end } else { to }, "Empty export specifier is not allowed")
+        out.help("Remove empty braces")
+        if x.c == 0 { out.fix(x.start, x.end, "") }
+    }
+}
+
+/// The first `{}` in a statement with nothing but white space inside; an empty range when there's none.
+priv fn u3_empty_braces(c: Cx, x: Node) -> (u32, u32) {
+    let open = c.u3_find(x.start, x.end, "{")
+    if open == NO { return (0, 0) }
+    let close = c.u3_find(open + 1, x.end, "}")
+    if close == NO || trim_wide(c.src(open + 1, close)).len() != 0 { return (0, 0) }
+    (open, close + 1)
+}
+
+pub fn unicorn_require_number_to_fixed_digits_argument(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.CallExpression) {
+        let x = c.n(n)
+        if c.len(x.b) != 0 || x.flags & OPTIONAL != 0 { continue }
+        let m = c.member(x.a)
+        if !c.is_dot(m) || !c.is_id(c.n(m).b, "toFixed") || c.is_bare(c.n(m).a, .NewExpression) { continue }
+        let from = c.n(m).end
+        out.span(from, x.end, "Number method .toFixed() should have an argument")
+        out.help("It's better to make it clear what the value of the digits argument is when calling Number#toFixed(), instead of relying on the default value of 0.")
+        out.fix(from, x.end, "${show(c.src(from, x.end - 1))}0)")
+    }
+}
+
+pub fn unicorn_require_post_message_target_origin(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.CallExpression) {
+        let x = c.n(n)
+        if c.len(x.b) != 1 || x.flags & OPTIONAL != 0 || c.kind(c.item(x.b, 0)) == .SpreadElement { continue }
+        let m = c.member(x.a)
+        if !c.is_dot(m) || !c.is_id(c.n(m).b, "postMessage") { continue }
+        let object = c.n(m).a
+        if c.n(m).flags & OPTIONAL != 0 && c.kind(object) != .Identifier || u3_message_port(c, object) { continue }
+        let end = c.with_parens(c.item(x.b, 0)).1
+        out.span(end, end, "Missing the `targetOrigin` argument.")
+        let window = if c.is_bare(object, .Identifier) { show(c.name(object)) } else { "self" }
+        out.help("Insert `, $window.location.origin`")
+    }
+}
+
+/// Whether an expression is by its names a `MessagePort`, whose `postMessage` takes no origin.
+priv fn u3_message_port(c: Cx, n: u32) -> bool {
+    let at = n
+    loop {
+        if c.id_in(at, ["port", "port1", "port2", "messagePort"]) { return true }
+        let m = c.member(at)
+        if m == 0 { return false }
+        let x = c.n(m)
+        if c.prop_in(m, ["port1", "port2"]) || x.flags & COMPUTED != 0 && c.prop_is(c.member(x.a), "ports") { return true }
+        at = x.a
+    }
+}
+
+pub fn unicorn_prefer_math_min_max(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.ConditionalExpression) {
+        let x = c.n(n)
+        let y = c.n(x.a)
+        if !c.is_bare(x.a, .BinaryExpression) || !(y.op is .Lt | .Le | .Gt | .Ge) { continue }
+        let left = c.kind(c.inner(y.a))
+        let right = c.kind(c.inner(y.b))
+        if !(left is .NumberLit | .UnaryExpression && right == .Identifier || left == .Identifier && right is .NumberLit | .UnaryExpression) { continue }
+        let less = y.op is .Lt | .Le
+        if !(c.same_expr(y.a, x.b) && c.same_expr(y.b, x.c)) {
+            if !(c.same_expr(y.a, x.c) && c.same_expr(y.b, x.b)) { continue }
+            less = !less
+        }
+        out.node(x, "Prefer `Math.min()` and `Math.max()` over ternaries for simple comparisons.")
+        out.replace_help(c, x.start, x.end, "Math.${if less { "min" } else { "max" }}(${c.u3_full(x.b)}, ${c.u3_full(x.c)})")
+    }
+}
+
+pub fn unicorn_prefer_optional_catch_binding(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.CatchClause) {
+        let x = c.n(n)
+        if x.a == 0 || u3_binding_used(c, n) { continue }
+        let p = c.n(x.a)
+        let end = if p.kind == .Identifier { c.name_end(x.a) } else if p.b != 0 { c.tok(c.before(p.b)).end } else { p.end }
+        out.span(p.start, end, "Prefer omitting the catch binding parameter if it is unused")
+        out.help("Delete this code.")
+        let from = x.start + 5
+        while from < p.start && c.t.src[from.to_u64()] is ' ' | '\t' | '\n' | '\r' | 12 { from += 1 }
+        out.fix(from, c.n(x.b).start, "")
+    }
+}
+
+/// Whether a `catch` clause's parameter is used, or destructured with a default.
+priv fn u3_binding_used(c: Cx, clause: u32) -> bool {
+    if u3_has_default(c, c.n(clause).a) { return true }
+    for v in c.declared(clause) {
+        if c.refs(v).len() != 0 { return true }
+        // `var e` in the clause declares another variable, but `var e = 1` writes to this one.
+        let s = c.var(v).scope
+        while s != 0 && !(c.s.scopes[s.to_u64()].kind is .Function | .Module | .TsModule | .ClassStaticBlock | .ClassField) { s = c.s.scopes[s.to_u64()].up }
+        let other = c.var_in(s, c.var(v).sym)
+        if other == NO { continue }
+        for d in c.defs(other) { if c.inside(c.def(d).node, clause) { return true } }
+    }
+    false
+}
+
+priv fn u3_has_default(c: Cx, pattern: u32) -> bool {
+    let x = c.n(pattern)
+    match x.kind {
+        .AssignmentPattern => true,
+        .RestElement => u3_has_default(c, x.a),
+        .Property => u3_has_default(c, x.b),
+        .ArrayPattern | .ObjectPattern => {
+            for p in c.list(x.a) { if u3_has_default(c, p) { return true } }
+            false
+        },
+        _ => false,
+    }
+}

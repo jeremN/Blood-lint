@@ -1,0 +1,169 @@
+/// Whether evaluating an expression can do anything else than give a value, by oxc's reckoning: reading a property may
+/// run a getter and turning an unknown value into a primitive may call its methods, but a missing global is fine.
+namespace bloodlint
+
+/// What kind of value an expression gives, as far as that's plain to see.
+@derive(Copy, Eq)
+priv enum U3Value { Unknown, Number, BigInt, Str, Bool, Null, Undefined, Object, Function }
+
+/// Whether assigning to a target can do anything else besides the assignment.
+pub fn Cx.u3_target_effects(c: Cx, n: u32) -> bool {
+    let x = c.n(n)
+    match x.kind {
+        .Identifier => false,
+        .MemberExpression => u3_effects(c, x.a, 0) || x.flags & COMPUTED != 0 && u3_effects(c, x.b, 0),
+        _ => true,
+    }
+}
+
+priv fn u3_effects(c: Cx, n: u32, depth: u32) -> bool {
+    if n == 0 { return false }
+    if depth > 200 { return true }
+    let x = c.n(n)
+    let d = depth + 1
+    match x.kind {
+        .Identifier | .Super | .MetaProperty | .FunctionExpression | .ArrowFunctionExpression => false,
+        .TemplateLiteral => {
+            for e in c.list(x.b) { if u3_effects(c, e, d) || u3_value(c, e, d) is .Unknown | .Function { return true } }
+            false
+        },
+        .UnaryExpression => {
+            let v = u3_value(c, x.a, d)
+            match x.op {
+                .Delete => true,
+                .Typeof | .Void | .Bang => u3_effects(c, x.a, d),
+                .Plus => v is .Unknown | .Function | .BigInt || u3_effects(c, x.a, d),
+                _ => v is .Unknown | .Function || u3_effects(c, x.a, d),
+            }
+        },
+        .LogicalExpression => u3_effects(c, x.a, d) || u3_effects(c, x.b, d),
+        .ConditionalExpression => u3_effects(c, x.a, d) || u3_effects(c, x.b, d) || u3_effects(c, x.c, d),
+        .SequenceExpression => u3_any_effects(c, x.a, d),
+        .BinaryExpression => u3_effects(c, x.a, d) || u3_effects(c, x.b, d) || u3_operator_effects(c, x, d),
+        .ObjectExpression => {
+            for p in c.list(x.a) {
+                let y = c.n(p)
+                if y.kind == .SpreadElement {
+                    if !(c.kind(c.inner(y.a)) is .ArrayExpression | .ObjectExpression | .StringLit | .TemplateLiteral) || u3_effects(c, y.a, d) { return true }
+                } else if y.flags & COMPUTED != 0 && u3_effects(c, y.a, d) || u3_effects(c, y.b, d) { return true }
+            }
+            false
+        },
+        .ArrayExpression => {
+            for e in c.list(x.a) {
+                let y = c.n(e)
+                if y.kind == .SpreadElement {
+                    if !(c.kind(c.inner(y.a)) is .ArrayExpression | .StringLit | .TemplateLiteral) || u3_effects(c, y.a, d) { return true }
+                } else if u3_effects(c, e, d) { return true }
+            }
+            false
+        },
+        .ClassExpression => {
+            for m in c.list(c.n(x.c).a) {
+                let y = c.n(m)
+                if y.kind == .StaticBlock && c.len(y.a) != 0 || y.flags & COMPUTED != 0 && u3_effects(c, y.a, d) { return true }
+                if y.kind is .PropertyDefinition | .AccessorProperty && y.flags & STATIC != 0 && u3_effects(c, y.b, d) { return true }
+            }
+            u3_effects(c, x.b, d)
+        },
+        .MemberExpression => u3_read_effects(c, x, d),
+        .CallExpression | .NewExpression => u3_call_effects(c, x, d),
+        _ => if c.inner(n) != n { u3_effects(c, c.inner(n), d) } else { !is_literal(x.kind) },
+    }
+}
+
+priv fn u3_any_effects(c: Cx, list: u32, d: u32) -> bool {
+    for e in c.list(list) { if u3_effects(c, e, d) { return true } }
+    false
+}
+
+/// Whether an operator can throw or call a method on its operands' way to primitives.
+priv fn u3_operator_effects(c: Cx, x: Node, d: u32) -> bool {
+    if x.op is .EqEq | .EqEqEq | .NotEq | .NotEqEq | .Lt | .Le | .Gt | .Ge { return false }
+    if x.op == .In { return true }
+    let l = u3_value(c, x.a, d)
+    let r = u3_value(c, x.b, d)
+    if x.op == .Instanceof { return l == .Unknown || !(c.is_free(x.b) && builtin_since(c.name(x.b)) != 0) }
+    if l is .Unknown | .Function || r is .Unknown | .Function { return true }
+    if x.op == .UShr { return l == .BigInt || r == .BigInt }
+    if x.op == .Plus && (l is .Str | .Object || r is .Str | .Object) { return false }
+    (l == .BigInt) != (r == .BigInt)
+}
+
+/// Whether reading a property can run code: only the length and items of a literal, and constants of globals, surely don't.
+priv fn u3_read_effects(c: Cx, x: Node, d: u32) -> bool {
+    if x.flags & COMPUTED == 0 && c.is_free(x.a) {
+        if c.is_id(x.a, "Math") { return !c.id_in(x.b, ["E", "LN10", "LN2", "LOG10E", "LOG2E", "PI", "SQRT1_2", "SQRT2"]) }
+        return !(c.is_id(x.a, "Symbol") && c.id_in(x.b, ["asyncIterator", "hasInstance", "iterator", "match", "replace", "search", "split", "toPrimitive", "toStringTag"]))
+    }
+    let object = c.n(x.a)
+    if object.kind == .ArrayExpression {
+        for e in c.list(object.a) { if c.kind(e) == .SpreadElement { return true } }
+    } else if object.kind != .StringLit { return true }
+    if x.flags & COMPUTED == 0 { return !c.is_id(x.b, "length") || u3_effects(c, x.a, d) }
+    if c.kind(x.b) != .NumberLit { return true }
+    let len = if object.kind == .StringLit { utf16_len(c.str_value(x.a)) } else { c.len(object.a) }
+    let i = c.num_value(x.b)
+    !(i.trunc() == i && i < len.to_f64()) || u3_effects(c, x.a, d)
+}
+
+/// Whether a call or `new` can do something; a few of JavaScript's own functions surely don't.
+priv fn u3_call_effects(c: Cx, x: Node, d: u32) -> bool {
+    if x.flags & OPTIONAL != 0 || u3_any_effects(c, x.b, d) { return true }
+    let args = c.len(x.b)
+    let first = if args == 0 { U3Value.Undefined } else { u3_value(c, c.item(x.b, 0), d) }
+    let f = c.n(x.a)
+    if f.kind == .MemberExpression {
+        if x.kind == .NewExpression || f.flags & (COMPUTED | OPTIONAL) != 0 || !c.is_free(f.a) { return true }
+        if c.is_id(f.a, "Math") { return false }
+        if c.is_id(f.a, "Number") { return !c.id_in(f.b, ["isFinite", "isInteger", "isNaN", "isSafeInteger", "parseFloat", "parseInt"]) }
+        if c.is_id(f.a, "Array") { return !c.id_in(f.b, ["isArray", "of"]) }
+        if c.is_id(f.a, "String") { return !c.id_in(f.b, ["fromCharCode"]) }
+        return !(c.is_id(f.a, "Date") && c.is_id(f.b, "now") || c.is_id(f.a, "Object") && c.is_id(f.b, "is"))
+    }
+    if !c.is_free(x.a) { return true }
+    if x.kind == .CallExpression && c.id_in(x.a, ["parseInt", "parseFloat", "isNaN", "isFinite", "encodeURIComponent", "Date"]) { return false }
+    if c.id_in(x.a, ["Boolean", "Object", "String"]) { return false }
+    if c.id_in(x.a, ["Number", "Date"]) || x.kind == .CallExpression && c.is_id(x.a, "Symbol") { return first is .Unknown | .Function }
+    if x.kind == .NewExpression && c.id_in(x.a, ["Map", "Set", "WeakMap", "WeakSet"]) {
+        return !(first is .Null | .Undefined || c.kind(c.item(x.b, 0)) == .ArrayExpression)
+    }
+    !(one_of(c.name(x.a), BUILT_IN_ERRORS) && !(first is .Unknown | .Function))
+}
+
+priv fn u3_value(c: Cx, n: u32, depth: u32) -> U3Value {
+    if depth > 200 { return .Unknown }
+    let x = c.n(n)
+    let d = depth + 1
+    match x.kind {
+        .NumberLit => .Number,
+        .BigIntLit => .BigInt,
+        .StringLit | .TemplateLiteral => .Str,
+        .BoolLit => .Bool,
+        .NullLit => .Null,
+        .RegExpLit | .ArrayExpression | .ObjectExpression => .Object,
+        .FunctionExpression | .ArrowFunctionExpression | .ClassExpression => .Function,
+        .Identifier => if !c.is_free(n) { .Unknown } else if c.is_id(n, "undefined") { .Undefined } else if c.id_in(n, ["NaN", "Infinity"]) { .Number } else { .Unknown },
+        .SequenceExpression => u3_value(c, c.item(x.a, c.len(x.a) - 1), d),
+        .ConditionalExpression => {
+            let v = u3_value(c, x.b, d)
+            if v == u3_value(c, x.c, d) { v } else { .Unknown }
+        },
+        .UnaryExpression => match x.op {
+            .Typeof => .Str,
+            .Void => .Undefined,
+            .Bang | .Delete => .Bool,
+            .Plus => .Number,
+            _ => match u3_value(c, x.a, d) { .Unknown | .Function => .Unknown, .BigInt => .BigInt, _ => .Number },
+        },
+        .BinaryExpression => {
+            if x.op is .EqEq | .EqEqEq | .NotEq | .NotEqEq | .Lt | .Le | .Gt | .Ge | .In | .Instanceof { return .Bool }
+            let l = u3_value(c, x.a, d)
+            let r = u3_value(c, x.b, d)
+            if x.op == .Plus && (l == .Str || r == .Str) { return .Str }
+            if l is .Unknown | .Function || r is .Unknown | .Function { return .Unknown }
+            if x.op == .Plus && (l == .Object || r == .Object) { .Str } else if l == .BigInt && r == .BigInt { .BigInt } else { .Number }
+        },
+        _ => if c.inner(n) != n { u3_value(c, c.inner(n), d) } else { .Unknown },
+    }
+}
