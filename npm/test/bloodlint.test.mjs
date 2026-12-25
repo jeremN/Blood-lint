@@ -161,6 +161,30 @@ test('--type-aware runs the rules that need types', { skip: !typescript && 'type
 	assert.deepEqual(messages((await lintFiles('a.ts', { cwd: dir }))[0]), ['3:1 no-debugger']);
 });
 
+test('a component\'s markup and its other script use what a script declares', async () => {
+	const dir = project({
+		'.oxlintrc.json': { categories: { correctness: 'off' }, rules: { 'no-unused-vars': 'error', 'no-undef': 'error', 'prefer-const': 'error' } },
+		'A.svelte': `<script module lang="ts">
+export type Kind = 'a' | 'b';
+const shared = 1;
+</script>
+<script lang="ts">
+import Icon from './Icon.svelte';
+import { page } from './stores';
+let { kind }: { kind: Kind } = $props();
+let unused = shared;
+let title = $page.title;
+missing();
+</script>
+<Icon {kind} bind:title />
+`,
+		'B.vue': '<script setup>\nimport Foo from "./Foo.vue";\nconst bar = 1, baz = 2;\n</script>\n<template><Foo :a="bar" /></template>\n',
+		'c.svelte.ts': 'export const n = $state(0);\n$other();\n',
+	});
+	const found = Object.fromEntries((await lintFiles('.', { cwd: dir })).map((r) => [r.filePath.slice(dir.length + 1), messages(r).join()]));
+	assert.deepEqual(found, { 'A.svelte': '9:5 no-unused-vars,11:1 no-undef', 'B.vue': '3:16 no-unused-vars', 'c.svelte.ts': '2:1 no-undef' });
+});
+
 test('a mistake in the setup ends with exit code 2 and says why', () => {
 	const dir = project({ 'eslint.config.mjs': 'export default [{ files: [() => true] }];', 'a.js': '' });
 	const r = cli(dir, ['a.js']);

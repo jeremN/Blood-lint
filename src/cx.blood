@@ -81,7 +81,7 @@ pub struct Lang {
     /// Environments whose globals exist, as bits over `ENVS`.
     pub envs: u64 = 0
     /// Names something outside the script uses, such as a component's template.
-    pub used: Vec<Vec<u8>> = []
+    pub used: Map<Vec<u8>, bool> = []
     /// A Svelte component: `$name` reads a store or is a rune.
     pub svelte: bool = false
     /// Plugin settings from the configuration.
@@ -106,6 +106,8 @@ pub struct Cx {
     /// Inline globals with a setting that isn't one: the comment and the setting.
     pub bad_globals: Vec<(u32, str)>
     pub exported: Vec<Vec<u8>>
+    /// The names a component uses outside this script.
+    pub used: Map<Vec<u8>, bool>
     /// Where each line starts.
     pub lines: Vec<u32>
     pub units: Units
@@ -203,7 +205,7 @@ pub fn Cx.new(move t: Ast, move s: Scopes, lang: Lang) -> Cx {
     let opts = lang.opts
     let globals = lang.globals.clone()
     let inline_globals: Vec<InlineGlobal> = []
-    let exported = lang.used.clone()
+    let exported: Vec<Vec<u8>> = []
     let bad_globals: Vec<(u32, str)> = []
     read_directives(t, mut inline_globals, mut exported, mut bad_globals)
     for g in mut inline_globals {
@@ -217,7 +219,7 @@ pub fn Cx.new(move t: Ast, move s: Scopes, lang: Lang) -> Cx {
     Cx {
         t: move t, s: move s, ecma: lang.ecma, opts, dts: lang.dts, globals: move globals,
         envs: lang.envs, svelte: lang.svelte, settings: lang.settings.clone(), path: lang.path.clone(), inline_globals: move inline_globals, bad_globals: move bad_globals,
-        exported: move exported, lines: move lines, units: move units, by_kind: move by_kind,
+        exported: move exported, used: lang.used.clone(), lines: move lines, units: move units, by_kind: move by_kind,
         kind_at: move kind_at, inner_scope: move inner_scope, ref_head: move ref_head, next_ref: move next_ref,
         def_head: move def_head, next_def: move next_def,
     }

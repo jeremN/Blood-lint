@@ -95,17 +95,11 @@ pub fn has_text(b: [u8], text: [u8]) -> bool {
     false
 }
 
-/// The words a component's markup mentions, which count as uses of the script's variables.
-priv fn template_words(src: [u8], scripts: Vec<Script>, svelte: bool) -> Vec<Vec<u8>> {
+/// The words a component mentions outside one of its scripts, which count as uses of the script's variables.
+priv fn words_outside(src: [u8], own: Script, svelte: bool) -> Map<Vec<u8>, bool> {
     let seen: Map<Vec<u8>, bool> = []
     let i: u64 = 0
-    let next: u64 = 0
     while i < src.len() {
-        let in_script = next < scripts.len() && i >= scripts[next].start
-        if next < scripts.len() && i >= scripts[next].end {
-            next += 1
-            continue
-        }
         if !is_id_start(src[i]) {
             i += 1
             continue
@@ -113,11 +107,26 @@ priv fn template_words(src: [u8], scripts: Vec<Script>, svelte: bool) -> Vec<Vec
         let from = i
         while i < src.len() && is_id_part(src[i]) { i += 1 }
         let word = src[from..i]
-        // Inside a script only `$store` says something about another name.
+        // The script itself only says something about another name with `$store`.
         if word[0] == '$' && word.len() > 1 && svelte { seen.insert(to_vec(word[1..]), true) }
-        if !in_script { seen.insert(to_vec(word), true) }
+        if from < own.start.to_u64() || from >= own.end.to_u64() { seen.insert(to_vec(word), true) }
     }
-    seen.keys()
+    seen
+}
+
+/// The names each script of a component declares at its top, which the others can use.
+priv fn names_of_scripts(src: [u8], scripts: Vec<Script>, ecma: u32) -> Vec<Vec<Vec<u8>>> {
+    let out: Vec<Vec<Vec<u8>>> = []
+    for s in scripts {
+        let names: Vec<Vec<u8>> = []
+        let opts = Options { ts: s.ts, jsx: s.jsx, module: true, commonjs: false, implied_strict: false, es5: ecma <= 5 }
+        try {
+            let (_, scopes) = bind(parse(to_vec(src[s.start.to_u64()..s.end.to_u64()]), opts)?, opts)
+            for v in scopes.vars { if scopes.scopes[v.scope.to_u64()].kind is .Global | .Module { names.push(scopes.names[v.sym.to_u64()].clone()) } }
+        } catch { SyntaxError { .. } => {} }
+        out.push(move names)
+    }
+    out
 }
 
 priv struct Toggle {
@@ -200,22 +209,28 @@ priv fn Linter.names(l: Linter, x: Comment, rest: [u8], known: Option<Map<str, b
     out
 }
 
+/// What Svelte defines in its own modules; its components take any name with a `$`.
+const RUNES: [str; 7] = ["$$state", "$$derived", "$$effect", "$$props", "$$bindable", "$$inspect", "$$host"]
+
 /// Runs a ruleset over a file's text.
 pub fn Linter.lint(l: Linter, src: Vec<u8>, path: str, set: Ruleset) -> Vec<Message> {
     let ext = ext_of(path)
     let scripts = scripts_of(src, ext, set)
     let part = ext == "svelte" || ext == "vue" || ext == "astro"
-    let used = if part { template_words(src, scripts, ext == "svelte") } else { [] }
+    let shared = if scripts.len() > 1 && ext != "astro" { names_of_scripts(src, scripts, set.ecma) } else { [] }
     let out: Vec<Message> = []
     let lines: Vec<u32> = if part || scripts.len() == 1 && scripts[0].start > 0 { line_starts(src) } else { [] }
     let units = if lines.len() > 0 { Units.new(src) } else { Units.few() }
-    for s in scripts {
+    for at in 0..scripts.len() {
+        let s = scripts[at]
         let kind = if set.source_type is .Some(k) { if part { "module" } else { k.clone() } } else if s.module { "module" } else { "commonjs" }
         let lang = Lang {
             ecma: set.ecma, opts: Options { ts: s.ts, jsx: s.jsx || (set.jsx ?? false) && !(ext == "ts" || ext == "mts" || ext == "cts"), module: kind == "module", commonjs: kind == "commonjs" || set.global_return, implied_strict: set.implied_strict, es5: set.ecma <= 5 },
             dts: is_dts(path),
-            globals: set.globals.clone(), envs: set.envs, used: used.clone(), svelte: ext == "svelte", settings: set.settings.clone(), path: path.clone(),
+            globals: set.globals.clone(), envs: set.envs, used: if part { words_outside(src, s, ext == "svelte") } else { [] }, svelte: ext == "svelte", settings: set.settings.clone(), path: path.clone(),
         }
+        for other in 0..shared.len() { if other != at { for n in shared[other] { lang.globals.insert(n.clone(), 2) } } }
+        if path.ends_with(".svelte.js") || path.ends_with(".svelte.ts") { for n in RUNES { lang.globals.insert(to_vec(n), 1) } }
         if kind == "commonjs" {
             for n in ["global", "module", "require"] { lang.globals.insert(to_vec(n), 1) }
             lang.globals.insert(to_vec("exports"), 2)
@@ -227,7 +242,7 @@ pub fn Linter.lint(l: Linter, src: Vec<u8>, path: str, set: Ruleset) -> Vec<Mess
             let (t2, scopes) = bind(move t, lang.opts)
             let c = Cx.new(move t2, move scopes, lang)
             let from = out.len()
-            l.run(c, set, part, mut out)
+            l.run(c, set, part && ext != "astro", mut out)
             if whole { continue }
             let seen: u64 = 0
             for m in mut out {

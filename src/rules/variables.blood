@@ -459,8 +459,12 @@ priv fn names_global(c: Cx, name: [u8]) -> bool {
     false
 }
 
-/// Whether an `exported` comment marks a variable as used elsewhere; only globals can be.
-priv fn vars_exported(c: Cx, v: u32) -> bool { c.exported.len() > 0 && c.var(v).scope == 0 && names_global(c, c.var_name(v)) }
+/// Whether a global that an `exported` comment names, or a script's variable that its component's markup uses.
+priv fn vars_exported(c: Cx, v: u32) -> bool {
+    let scope = c.var(v).scope
+    c.exported.len() > 0 && scope == 0 && names_global(c, c.var_name(v))
+        || c.used.len() > 0 && (scope == 0 || c.s.scopes[scope.to_u64()].kind == .Module) && (try c.used.index_of_slice(c.var_name(v))).ok() is .Some(_)
+}
 
 pub fn block_scoped_var(c: Cx, o: Opts, mut out: Out) {
     for i in c.all(.VariableDeclaration) {
