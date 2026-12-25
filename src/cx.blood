@@ -468,7 +468,10 @@ pub fn Cx.func_head(c: Cx, n: u32) -> (u32, u32) {
     let x = c.n(n)
     let up = c.up(n)
     if c.kind(up) is .Property | .MethodDefinition | .PropertyDefinition | .AccessorProperty | .TSPropertySignature | .TSMethodSignature {
-        return (c.n(up).start, c.tok(c.params_paren(n)).start)
+        let open = c.params_paren(n)
+        // For the bare parameter of `(x => y)`, ESLint takes the parenthesis around the function.
+        if x.kind == .ArrowFunctionExpression && open > 0 && c.len(x.b) == 1 && c.tok(open).kind != .LParen && c.tok(open - 1).kind == .LParen { open -= 1 }
+        return (c.n(up).start, c.tok(open).start)
     }
     if x.kind is .ArrowFunctionExpression | .TSFunctionType {
         let k = c.tok(c.find_back(c.before(if x.kind == .TSFunctionType { c.n(x.c).a } else { x.c }), .Arrow))
@@ -485,7 +488,8 @@ pub fn Cx.params_paren(c: Cx, n: u32) -> u32 {
         if first == 0 || c.tok(first - 1).kind != .LParen || c.tok(first - 1).start < x.start { return first }
         return first - 1
     }
-    let from = if x.a != 0 { c.after(x.a) } else { c.first(n) }
+    let types = if x.kind is .FunctionDeclaration | .FunctionExpression | .ArrowFunctionExpression | .TSDeclareFunction && x.d != 0 { c.item(x.d, 0) } else { 0 }
+    let from = if types != 0 { c.after(types) } else if x.a != 0 { c.after(x.a) } else { c.first(n) }
     c.find(from, .LParen)
 }
 

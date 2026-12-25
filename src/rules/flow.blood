@@ -1,0 +1,609 @@
+/// ESLint rules: flow. Those about where a function's code ends, built on `Flow`.
+namespace bloodlint
+
+/// Whether a function's body plainly ends by leaving, so that its end can't be reached.
+priv fn Cx.ends_leaving(c: Cx, f: u32) -> bool {
+    let body = c.n(c.n(f).c)
+    if body.kind != .BlockStatement || c.len(body.a) == 0 { return false }
+    c.kind(c.item(body.a, c.len(body.a) - 1)) is .ReturnStatement | .ThrowStatement
+}
+
+/// A label for the start of a sentence.
+pub fn flow_capital(label: str) -> str {
+    if label.len() == 0 { return "" }
+    let b = to_vec(label)
+    if b[0] >= 'a' && b[0] <= 'z' { b[0] -= 32 }
+    show(b)
+}
+
+/// The function or program a `return` leaves.
+priv fn Cx.returns_from(c: Cx, n: u32) -> u32 {
+    let f = c.fn_around(n)
+    if f == 0 { c.t.root } else { f }
+}
+
+pub fn consistent_return(c: Cx, o: Opts, mut out: Out) {
+    let returns = c.all(.ReturnStatement)
+    if returns.len() == 0 { return }
+    let undefined_is_none = o.flag("treatUndefinedAsUnspecified", false)
+    // Whether each function's first `return` gives a value.
+    let first: Map<u32, bool> = []
+    let valued: Vec<u32> = []
+    for i in returns {
+        let x = c.n(i)
+        let value = x.a != 0
+        if value && undefined_is_none { value = !(c.is_id(x.a, "undefined") || c.kind(x.a) == .UnaryExpression && c.n(x.a).op == .Void) }
+        let f = c.returns_from(i)
+        if first.lookup(f) is .Some(want) {
+            if want == value { continue }
+            let name = if f == c.t.root { "Program" } else { flow_capital(c.func_label(f)) }
+            out.node(x, if want { "$name expected a return value." } else { "$name expected no return value." })
+        } else {
+            first.insert(f, value)
+            if value { valued.push(f) }
+        }
+    }
+    let flow = Flow {}
+    for f in valued {
+        let x = c.n(f)
+        let up = c.n(x.parent)
+        if f != c.t.root {
+            if c.ends_leaving(f) || x.kind != .ArrowFunctionExpression && x.a != 0 && is_upper_start(c.name(x.a)) { continue }
+            if x.kind == .FunctionExpression && up.kind == .MethodDefinition && up.flags & CTOR != 0 { continue }
+        }
+        flow.reach(c, f)
+        if !flow.end_reached(f) { continue }
+        if f == c.t.root {
+            out.span(0, NO, "Expected to return a value at the end of program.")
+            continue
+        }
+        let msg = "Expected to return a value at the end of ${c.func_label(f)}."
+        if x.kind == .ArrowFunctionExpression {
+            out.tok(c.tok(c.find_back(c.before(x.c), .Arrow)), msg)
+        } else if up.kind == .MethodDefinition || up.kind == .Property && up.flags & METHOD != 0 {
+            out.node(c.n(up.a), msg)
+        } else if x.a != 0 {
+            out.node(c.n(x.a), msg)
+        } else {
+            out.tok(c.tok(c.first(f)), msg)
+        }
+    }
+}
+
+pub fn getter_return(c: Cx, o: Opts, mut out: Out) {
+    // Each getter, and whether it has a `return`.
+    let getters: Map<u32, bool> = []
+    let list: Vec<u32> = []
+    for k in [K.MethodDefinition, K.Property] {
+        for i in c.all(k) {
+            let x = c.n(i)
+            let get = x.flags & GET != 0
+            if !get {
+                if k != .Property || !(c.kind(x.b) is .FunctionExpression | .ArrowFunctionExpression) || !c.name_is(i, "get")
+                    || c.kind(x.parent) != .ObjectExpression || !c.is_descriptor(x.parent) { continue }
+            }
+            for f in [x.a, x.b] {
+                if !(c.kind(f) is .FunctionExpression | .ArrowFunctionExpression) || c.kind(c.n(f).c) != .BlockStatement { continue }
+                getters.insert(f, false)
+                list.push(f)
+            }
+        }
+    }
+    if list.len() == 0 { return }
+    let implicit = o.flag("allowImplicit", false)
+    for i in c.all(.ReturnStatement) {
+        let f = c.fn_around(i)
+        if !getters.contains(f) { continue }
+        getters.insert(f, true)
+        if !implicit && c.n(i).a == 0 { out.node(c.n(i), "Expected to return a value in ${c.func_label(f)}.") }
+    }
+    let flow = Flow {}
+    for f in list {
+        if c.ends_leaving(f) { continue }
+        flow.reach(c, f)
+        if !flow.end_reached(f) { continue }
+        let (a, b) = c.func_head(f)
+        let name = c.func_label(f)
+        out.span(a, b, if getters.lookup(f) ?? false { "Expected $name to always return a value." } else { "Expected to return a value in $name." })
+    }
+}
+
+/// The array method a function is the callback of, or an empty name.
+priv fn callback_method(c: Cx, f: u32) -> str {
+    let flags = c.n(f).flags
+    if flags & GENERATOR != 0 { return "" }
+    let at = f
+    while at != 0 {
+        let up = c.up(at)
+        let p = c.n(up)
+        match p.kind {
+            .LogicalExpression | .ConditionalExpression | .ChainExpression => { at = up },
+            .ReturnStatement => {
+                let outer = c.fn_around(up)
+                if outer == 0 || !c.is_callee(outer) { return "" }
+                at = c.up(outer)
+            },
+            .CallExpression => {
+                let callee = c.skip_chain(p.a)
+                if c.kind(callee) != .MemberExpression { return "" }
+                let nth: u32 = 0
+                while nth < c.len(p.b) && c.item(p.b, nth) != at { nth += 1 }
+                if nth > 1 || nth >= c.len(p.b) { return "" }
+                let .Some(name) = c.static_name(callee) else { return "" }
+                let object = c.n(callee).a
+                if flags & ASYNC == 0 {
+                    if nth == 1 && same(name, "from") && c.kind(object) == .Identifier && c.name(object).view_of().ends_with("Array") { return "Array.from" }
+                    if nth == 0 && one_of(name, ["every", "filter", "find", "findIndex", "findLast", "findLastIndex", "flatMap", "forEach",
+                        "map", "reduce", "reduceRight", "some", "sort", "toSorted"]) { return "Array.prototype.${show(name)}" }
+                }
+                return if nth == 1 && same(name, "fromAsync") && c.is_id(object, "Array") { "Array.fromAsync" } else { "" }
+            },
+            _ => return "",
+        }
+    }
+    ""
+}
+
+priv fn is_void(c: Cx, n: u32) -> bool { c.kind(n) == .UnaryExpression && c.n(n).op == .Void }
+
+pub fn array_callback_return(c: Cx, o: Opts, mut out: Out) {
+    if c.all(.CallExpression).len() == 0 { return }
+    let implicit = o.flag("allowImplicit", false)
+    let each = o.flag("checkForEach", false)
+    let allow_void = o.flag("allowVoid", false)
+    // Each callback with its method, whether it has a `return`, and where in the list it is.
+    let list: Vec<(u32, str)> = []
+    let returns: Vec<bool> = []
+    let place: Map<u32, u32> = []
+    for k in [K.FunctionExpression, K.ArrowFunctionExpression] {
+        for f in c.all(k) {
+            if !(c.kind(c.up(f)) is .CallExpression | .LogicalExpression | .ConditionalExpression | .ReturnStatement | .ChainExpression) { continue }
+            let method = callback_method(c, f)
+            if method == "" { continue }
+            place.insert(f, list.len().to_u32())
+            list.push((f, move method))
+            returns.push(false)
+        }
+    }
+    if list.len() == 0 { return }
+    for i in c.all(.ReturnStatement) {
+        let f = c.fn_around(i)
+        let .Some(at) = place.lookup(f) else { continue }
+        returns[at.to_u64()] = true
+        let x = c.n(i)
+        let method: str = list[at.to_u64()].1
+        if method == "Array.prototype.forEach" {
+            if each && x.a != 0 && !(allow_void && is_void(c, x.a)) {
+                out.node(x, "$method() expects no useless return value from ${c.func_label(f)}.")
+            }
+        } else if !implicit && x.a == 0 {
+            out.node(x, "$method() expects a return value from ${c.func_label(f)}.")
+        }
+    }
+    let flow = Flow {}
+    for i in 0..list.len() {
+        let f = list[i].0
+        let method: str = list[i].1
+        let x = c.n(f)
+        if method == "Array.prototype.forEach" {
+            if each && x.flags & EXPR_BODY != 0 && !(allow_void && is_void(c, x.c)) {
+                let (a, b) = c.func_head(f)
+                out.span(a, b, "$method() expects no useless return value from ${c.func_label(f)}.")
+            }
+            continue
+        }
+        if c.kind(x.c) != .BlockStatement || c.ends_leaving(f) { continue }
+        flow.reach(c, f)
+        if !flow.end_reached(f) { continue }
+        let (a, b) = c.func_head(f)
+        out.span(a, b, if returns[i] { "$method() expects a value to be returned at the end of ${c.func_label(f)}." }
+            else { "$method() expects a return value from ${c.func_label(f)}." })
+    }
+}
+
+/// Something `no-unreachable` looks at, in the order ESLint comes by it.
+@derive(Copy)
+priv struct Visit {
+    at: u32
+    end: u32
+    node: u32
+    dead: bool
+}
+
+/// The paths where something may keep later code from running.
+priv fn leaving_paths(c: Cx) -> Vec<u32> {
+    let seen: Set<u32> = []
+    let out: Vec<u32> = []
+    for k in [K.ReturnStatement, K.ThrowStatement, K.BreakStatement, K.ContinueStatement, K.WhileStatement, K.DoWhileStatement, K.ForStatement] {
+        for i in c.all(k) {
+            let up = c.up(i)
+            if k is .ReturnStatement | .ThrowStatement | .BreakStatement | .ContinueStatement {
+                // The last statement of a function has nothing after it.
+                let list = c.n(up)
+                if list.kind == .BlockStatement && is_function(c.kind(list.parent)) && c.item(list.a, c.len(list.a) - 1) == i { continue }
+            } else if !is_endless(c, i) { continue }
+            let root = c.path_of(i)
+            if !seen.contains(root) {
+                seen.insert(root)
+                out.push(root)
+            }
+        }
+    }
+    out
+}
+
+/// Whether a loop's test never ends it.
+priv fn is_endless(c: Cx, n: u32) -> bool {
+    let x = c.n(n)
+    if !(x.kind is .WhileStatement | .DoWhileStatement | .ForStatement) { return false }
+    let cond = if x.kind == .WhileStatement { x.a } else { x.b }
+    cond == 0 || is_literal(c.kind(cond)) && c.is_truthy(cond)
+}
+
+pub fn no_unreachable(c: Cx, o: Opts, mut out: Out) {
+    let flow = Flow {}
+    for root in leaving_paths(c) { flow.reach(c, root) }
+    let list: Vec<Visit> = []
+    let calling: Set<u32> = []
+    for s in c.all(.Super) { if c.is_callee(s) { calling.insert(constructor_around(c, s)) } }
+    // Fields can't be initialized in a derived class whose constructor never calls `super()`.
+    for i in c.all(.MethodDefinition) {
+        let x = c.n(i)
+        let class = c.n(c.up(x.parent))
+        if x.flags & CTOR == 0 || class.b == 0 || c.n(x.b).c == 0 { continue }
+        let own = false
+        for y in c.list(c.n(x.parent).a) { if is_instance_field(c, y) { own = true } }
+        if !own || calling.contains(i) { continue }
+        for y in c.list(c.n(x.parent).a) { if is_instance_field(c, y) { list.push(Visit { at: x.end, end: NO, node: y, dead: true }) } }
+    }
+    let any = list.len() > 0
+    if flow.has_dead() || any {
+        for k in [K.BlockStatement, K.BreakStatement, K.ClassDeclaration, K.ContinueStatement, K.DebuggerStatement, K.DoWhileStatement,
+            K.ExpressionStatement, K.ForInStatement, K.ForOfStatement, K.ForStatement, K.IfStatement, K.LabeledStatement,
+            K.ReturnStatement, K.SwitchStatement, K.ThrowStatement, K.TryStatement, K.VariableDeclaration, K.WhileStatement,
+            K.WithStatement, K.ExportNamedDeclaration, K.ExportDefaultDeclaration, K.ExportAllDeclaration] {
+            for i in c.all(k) {
+                let x = c.n(i)
+                if k == .VariableDeclaration && x.flags & (LET | CONST | USING) == 0 {
+                    let set = false
+                    for d in c.list(x.a) { if c.n(d).b != 0 { set = true } }
+                    if !set { continue }
+                }
+                list.push(Visit { at: x.start, end: x.end, node: i, dead: !flow.reached(i) })
+            }
+        }
+    }
+    // Outer nodes come first, and fields once their constructor has ended.
+    list.sort_by { a, b => a.at.cmp(b.at).then(b.end.cmp(a.end)) }
+    let from: u32 = 0
+    let to: u32 = 0
+    for v in list {
+        if v.dead {
+            let x = c.n(v.node)
+            if from == 0 {
+                from = v.node
+                to = v.node
+                continue
+            }
+            let (start, end) = (c.n(from).start, c.n(to).end)
+            if x.start >= start && x.end <= end { continue }
+            let prev = c.before(v.node)
+            if prev != NO && c.tok(prev).start >= start && c.tok(prev).end <= end {
+                to = v.node
+                continue
+            }
+        }
+        if from != 0 { out.span(c.n(from).start, c.n(to).end, "Unreachable code.") }
+        from = if v.dead { v.node } else { 0 }
+        to = from
+    }
+    if from != 0 { out.span(c.n(from).start, c.n(to).end, "Unreachable code.") }
+}
+
+priv fn is_instance_field(c: Cx, n: u32) -> bool { c.kind(n) == .PropertyDefinition && c.n(n).flags & (STATIC | ABSTRACT) == 0 }
+
+/// The nearest constructor around a node, as a method, or 0.
+priv fn constructor_around(c: Cx, n: u32) -> u32 {
+    let at = c.up(n)
+    while at != 0 && !(c.kind(at) == .MethodDefinition && c.n(at).flags & CTOR != 0) { at = c.up(at) }
+    at
+}
+
+pub fn no_fallthrough(c: Cx, o: Opts, mut out: Out) {
+    if c.all(.SwitchCase).len() < 2 { return }
+    let allow_empty = o.flag("allowEmptyCase", false)
+    let unused = o.flag("reportUnusedFallthroughComment", false)
+    let pattern = o.text("commentPattern", "")
+    let own: Option<JsRegex> = if pattern == "" { .None } else { option_regex(pattern, "u", mut out) }
+    let flow = Flow {}
+    for i in c.all(.SwitchStatement) {
+        let cases = c.list(c.n(i).b)
+        for j in 1..cases.len() {
+            let at = cases[j - 1]
+            let x = c.n(at)
+            let body = c.list(x.b)
+            let next = c.n(cases[j])
+            let falls = body.len() > 0 || !allow_empty && c.line_of(c.tok(c.after(at)).start) > c.line_of(x.end) + 1
+            if !falls && !unused { continue }
+            if body.len() > 0 && c.kind(body[body.len() - 1]) is .BreakStatement | .ReturnStatement | .ContinueStatement | .ThrowStatement && !unused { continue }
+            flow.reach_once(c, c.path_of(i))
+            let reached = flow.end_reached(at)
+            if reached && !falls || !reached && !unused { continue }
+            let excuse = fall_comment(c, at, cases[j], own)
+            if reached {
+                if excuse == NO { out.node(next, if next.a != 0 { "Expected a 'break' statement before 'case'." } else { "Expected a 'break' statement before 'default'." }) }
+            } else if excuse != NO {
+                out.span(c.comment(excuse).start, c.comment(excuse).end, "Found a comment that would permit fallthrough, but case cannot fall through.")
+            }
+        }
+    }
+}
+
+/// The comment allowing one case to run into the next, or `NO`.
+priv fn fall_comment(c: Cx, at: u32, next: u32, pattern: Option<JsRegex>) -> u32 {
+    let body = c.list(c.n(at).b)
+    if body.len() == 1 && c.kind(body[0]) == .BlockStatement {
+        let last = c.last(body[0])
+        let (a, b) = c.comments(c.tok(last - 1).end, c.tok(last).start)
+        if a != b && allows_falling(c, b - 1, pattern) { return b - 1 }
+    }
+    let i = c.comment_before(next)
+    if i != NO && allows_falling(c, i, pattern) { i } else { NO }
+}
+
+priv fn allows_falling(c: Cx, comment: u32, pattern: Option<JsRegex>) -> bool {
+    let text = c.comment_text(comment)
+    let ok = if pattern is .Some(re) { re.test(text) } else { says_falls_through(text) }
+    if !ok { return false }
+    // A directive says something else.
+    let word = trim(text)
+    let end: u64 = 0
+    while end < word.len() && !is_blank(word[end]) { end += 1 }
+    !one_of(word[..end], ["eslint", "eslint-env", "eslint-enable", "eslint-disable", "eslint-disable-line", "eslint-disable-next-line",
+        "exported", "global", "globals"])
+}
+
+/// `/falls?\s?through/i`
+priv fn says_falls_through(text: [u8]) -> bool {
+    let i: u64 = 0
+    while i + 11 <= text.len() {
+        if text[i] | 32 == 'f' && matches_word(text, i, "fall") {
+            let j = i + 4
+            if peek(text, j) | 32 == 's' { j += 1 }
+            if matches_word(text, j, "through") { return true }
+            let space = wide_space(text, j).0
+            if space == 0 && j < text.len() && is_blank(text[j]) { space = 1 }
+            if space > 0 && matches_word(text, j + space, "through") { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Whether a lower-case word is at an offset, in any case.
+priv fn matches_word(text: [u8], at: u64, word: [u8]) -> bool {
+    if at + word.len() > text.len() { return false }
+    for i in 0..word.len() { if text[at + i] | 32 != word[i] { return false } }
+    true
+}
+
+pub fn no_unreachable_loop(c: Cx, o: Opts, mut out: Out) {
+    let ignored = o.names("ignore")
+    // Only something that leaves a loop's body can make it run once.
+    let roots: Vec<u32> = []
+    let seen: Set<u32> = []
+    for k in [K.ReturnStatement, K.ThrowStatement, K.BreakStatement, K.ContinueStatement, K.WhileStatement, K.DoWhileStatement, K.ForStatement] {
+        for i in c.all(k) {
+            if k is .WhileStatement | .DoWhileStatement | .ForStatement && !is_endless(c, i) { continue }
+            let looped = false
+            let at = i
+            while !c.starts_path(at) {
+                at = c.up(at)
+                if is_loop(c.kind(at)) { looped = true }
+            }
+            if looped && !seen.contains(at) {
+                seen.insert(at)
+                roots.push(at)
+            }
+        }
+    }
+    if roots.len() == 0 { return }
+    let flow = Flow {}
+    for root in roots {
+        flow.trace(c, root)
+        // The loop whose next turn starts with each segment.
+        let turns: Vec<u32> = Vec.filled<u32>(flow.seg_count(), 0)
+        let repeats: Vec<u32> = []
+        let loops: Vec<u32> = []
+        for e in flow.log {
+            match e.step {
+                .Start => if e.node != root && flow.live(e.seg) && starts_turn(c, e.node) { turns[e.seg.to_u64()] = c.up(e.node) },
+                .Enter => if is_loop(c.kind(e.node)) && flow.reached(e.node) { loops.push(e.node) },
+                .Loop => {
+                    let at = turns[e.to.to_u64()]
+                    if at != 0 && (e.node == at || c.kind(e.node) == .ContinueStatement) { repeats.push(at) }
+                },
+                _ => {},
+            }
+        }
+        let again: Set<u32> = []
+        for r in repeats { again.insert(r) }
+        for i in loops {
+            if again.contains(i) || ignored.len() > 0 && one_of(loop_name(c.kind(i)), ignored) { continue }
+            out.node(c.n(i), "Invalid loop. Its body allows only one iteration.")
+        }
+    }
+}
+
+priv fn loop_name(k: K) -> str {
+    match k {
+        .WhileStatement => "WhileStatement",
+        .DoWhileStatement => "DoWhileStatement",
+        .ForStatement => "ForStatement",
+        .ForInStatement => "ForInStatement",
+        _ => "ForOfStatement",
+    }
+}
+
+/// Whether a loop comes back to this node for its next turn.
+priv fn starts_turn(c: Cx, n: u32) -> bool {
+    let p = c.n(c.up(n))
+    match p.kind {
+        .WhileStatement | .DoWhileStatement | .ForInStatement | .ForOfStatement => p.a == n,
+        .ForStatement => n == if p.c != 0 { p.c } else if p.b != 0 { p.b } else { p.d },
+        _ => false,
+    }
+}
+
+/// What `no-useless-return` knows about a segment.
+priv struct ReturnInfo {
+    seen: Vec<bool>
+    returned: Vec<bool>
+    useless: Vec<Vec<u32>>
+    /// Marks unreachable segments a search has been through, by the number of the search.
+    passed: Vec<u32>
+    pass: u32 = 0
+    tries: Vec<u32>
+    list: Vec<u32>
+}
+
+pub fn no_useless_return(c: Cx, o: Opts, mut out: Out) {
+    let roots: Vec<u32> = []
+    let seen: Set<u32> = []
+    for i in c.all(.ReturnStatement) {
+        if !may_be_useless(c, i) { continue }
+        let root = c.returns_from(i)
+        if !seen.contains(root) {
+            seen.insert(root)
+            roots.push(root)
+        }
+    }
+    if roots.len() == 0 { return }
+    let flow = Flow {}
+    for root in roots {
+        flow.trace(c, root)
+        let n = flow.seg_count()
+        let r = ReturnInfo {
+            seen: Vec.filled<bool>(n, false), returned: Vec.filled<bool>(n, false), useless: Vec.with_capacity(n), passed: Vec.filled<u32>(n, 0),
+            tries: [], list: [],
+        }
+        for _ in 0..n { r.useless.push([]) }
+        let cur: Vec<u32> = []
+        for e in flow.log {
+            e.track(mut cur)
+            match e.step {
+                .Start => if flow.live(e.seg) {
+                    let found: Vec<u32> = []
+                    r.pass += 1
+                    r.gather(flow, e.seg, mut found)
+                    r.useless[e.seg.to_u64()] = move found
+                    r.returned[e.seg.to_u64()] = false
+                    r.seen[e.seg.to_u64()] = true
+                },
+                .Enter => {
+                    let x = c.n(e.node)
+                    if x.kind == .ReturnStatement {
+                        if x.a != 0 { r.use_all(c, flow, cur) }
+                        if !may_be_useless(c, e.node) || !flow.reached(e.node) { continue }
+                        for s in cur {
+                            if !r.seen[s.to_u64()] { continue }
+                            r.useless[s.to_u64()].push(e.node)
+                            r.returned[s.to_u64()] = true
+                        }
+                        r.list.push(e.node)
+                    } else if uses_returns(x.kind) {
+                        r.use_all(c, flow, cur)
+                    }
+                },
+                .Exit => {
+                    let x = c.n(e.node)
+                    if x.kind == .BlockStatement && c.kind(x.parent) == .TryStatement && c.n(x.parent).a == e.node { r.tries.push(e.node) }
+                    if x.kind == .TryStatement && r.tries.len() > 0 { r.tries.truncate(r.tries.len() - 1) }
+                },
+                _ => {},
+            }
+        }
+        for i in r.list {
+            let x = c.n(i)
+            out.node(x, "Unnecessary return statement.")
+            if !(c.kind(x.parent) is .Program | .BlockStatement | .StaticBlock | .SwitchCase) || c.has_comment(x.start, x.end) { continue }
+            // The fix spans the function so that no other fix changes how it flows at the same time.
+            let whole = c.n(root)
+            if root == c.t.root && !c.opts.ts {
+                whole.start = if std.bytes.starts_with(c.t.src, b"\xEF\xBB\xBF") { 3 } else { 0 }
+                whole.end = c.t.src.len().to_u32()
+            }
+            out.fix(whole.start, whole.end, "${show(c.src(whole.start, x.start))}${show(c.src(x.end, whole.end))}")
+        }
+    }
+}
+
+/// A bare `return` that no loop or `finally` gives a purpose.
+priv fn may_be_useless(c: Cx, n: u32) -> bool {
+    if c.n(n).a != 0 || c.in_loop(n) { return false }
+    let at = n
+    while at != 0 && !is_function(c.kind(at)) {
+        let up = c.up(at)
+        if c.kind(up) == .TryStatement && c.n(up).c == at { return false }
+        at = up
+    }
+    true
+}
+
+/// Statements that would run if a `return` before them didn't leave.
+priv fn uses_returns(k: K) -> bool {
+    k is .ClassDeclaration | .ContinueStatement | .DebuggerStatement | .DoWhileStatement | .EmptyStatement | .ExpressionStatement
+        | .ForInStatement | .ForOfStatement | .ForStatement | .IfStatement | .ImportDeclaration | .LabeledStatement | .SwitchStatement
+        | .ThrowStatement | .TryStatement | .VariableDeclaration | .WhileStatement | .WithStatement | .ExportNamedDeclaration
+        | .ExportDefaultDeclaration | .ExportAllDeclaration
+}
+
+/// Whether a `return` ended the segment, or the walk hasn't been on it.
+priv fn ReturnInfo.is_returned(r: ReturnInfo, s: u32) -> bool { !r.seen[s.to_u64()] || r.returned[s.to_u64()] }
+
+/// Collects the `return`s that lead to a segment, seen through the unreachable code after them.
+priv fn ReturnInfo.gather(mut r: ReturnInfo, f: Flow, s: u32, mut out: Vec<u32>) {
+    let e = f.first_prev(s)
+    while e != 0 {
+        let p = f.link_seg(e)
+        e = f.link(e)
+        if !f.live(s) && !r.is_returned(p) { continue }
+        if f.live(p) {
+            for x in r.useless[p.to_u64()] { if !has_u32(out, x) { out.push(x) } }
+        } else if r.passed[p.to_u64()] != r.pass {
+            r.passed[p.to_u64()] = r.pass
+            r.gather(f, p, mut out)
+        }
+    }
+}
+
+/// Clears the `return`s that keep the code of the current segments from running.
+priv fn ReturnInfo.use_all(mut r: ReturnInfo, c: Cx, f: Flow, cur: [u32]) {
+    if r.list.len() == 0 { return }
+    for s in cur {
+        r.pass += 1
+        r.use_segment(c, f, s)
+    }
+}
+
+priv fn ReturnInfo.use_segment(mut r: ReturnInfo, c: Cx, f: Flow, s: u32) {
+    if !f.live(s) {
+        r.passed[s.to_u64()] = r.pass
+        let e = f.first_prev(s)
+        while e != 0 {
+            let p = f.link_seg(e)
+            e = f.link(e)
+            if r.is_returned(p) && r.passed[p.to_u64()] != r.pass { r.use_segment(c, f, p) }
+        }
+        return
+    }
+    if !r.seen[s.to_u64()] { return }
+    let kept: Vec<u32> = []
+    for i in 0..r.useless[s.to_u64()].len() {
+        let x = r.useless[s.to_u64()][i]
+        let tried = false
+        for t in r.tries { if c.inside(x, t) { tried = true } }
+        if tried { kept.push(x) } else if (try r.list.index_of(x)).ok() is .Some(at) { let _ = try r.list.remove(at) }
+    }
+    r.useless[s.to_u64()] = move kept
+}

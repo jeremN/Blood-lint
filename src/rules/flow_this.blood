@@ -1,0 +1,138 @@
+/// ESLint rules: flow. Those about `this` and `await`.
+namespace bloodlint
+
+pub fn no_invalid_this(c: Cx, o: Opts, mut out: Out) {
+    let list = c.all(.ThisExpression)
+    // ES3 has no strict mode.
+    if list.len() == 0 || c.ecma < 5 { return }
+    let caps = o.flag("capIsConstructor", true)
+    // ESLint trusts the top level of a CommonJS file unless `globalReturn` made it one.
+    let top_valid = !(c.opts.module || c.opts.global_return && c.s.scopes.len() > 1 && c.s.scopes[1].strict)
+    let last: u32 = 0
+    let last_valid = true
+    for i in list {
+        // What gives the expression its `this`: a function that isn't an arrow, a class field or static block, or the program.
+        let at = i
+        let field = false
+        while at != 0 {
+            let k = c.kind(at)
+            if k is .FunctionDeclaration | .FunctionExpression | .StaticBlock | .Program { break }
+            let up = c.n(c.up(at))
+            if up.kind is .PropertyDefinition | .AccessorProperty && up.b == at {
+                field = true
+                break
+            }
+            at = c.up(at)
+        }
+        if field { continue }
+        if at != last {
+            last = at
+            let k = c.kind(at)
+            last_valid = if k == .Program { top_valid } else { k == .StaticBlock || !c.s.scopes[c.scope_of(at).to_u64()].strict || !c.is_default_this(at, caps) }
+        }
+        if !last_valid { out.node(c.n(i), "Unexpected 'this'.") }
+    }
+}
+
+pub fn class_methods_use_this(c: Cx, o: Opts, mut out: Out) {
+    if c.all(.ClassBody).len() == 0 { return }
+    let fields = o.flag("enforceForClassFields", true)
+    let except = o.names("exceptMethods")
+    let overrides = o.flag("ignoreOverrideMethods", false)
+    let implements = o.text("ignoreClassesWithImplements", "")
+    let users: Set<u32> = []
+    for k in [K.ThisExpression, K.Super] {
+        for i in c.all(k) { users.insert(this_user(c, i, fields)) }
+    }
+    for k in [K.MethodDefinition, K.PropertyDefinition, K.AccessorProperty] {
+        if k != .MethodDefinition && !fields { continue }
+        for i in c.all(k) {
+            let x = c.n(i)
+            if x.flags & (STATIC | ABSTRACT) != 0 || k == .MethodDefinition && x.flags & CTOR != 0 || overrides && x.flags & OVERRIDE != 0 { continue }
+            for f in [x.a, x.b] {
+                let g = c.kind(f)
+                if !(g == .FunctionExpression || g == .ArrowFunctionExpression && k != .MethodDefinition && f == x.b) || users.contains(f) { continue }
+                let key = c.n(x.a)
+                if implements != "" && has_implements(c, c.up(x.parent)) {
+                    if implements == "all" || key.kind != .PrivateIdentifier && x.flags & (PRIVATE | PROTECTED) == 0 { continue }
+                }
+                if x.flags & COMPUTED == 0 && except.len() > 0 {
+                    let name = if key.kind is .Identifier | .PrivateIdentifier { c.name(x.a) } else { c.static_str(x.a) ?? [] }
+                    if one_of(if key.kind == .PrivateIdentifier { to_vec("#${show(name)}") } else { move name }, except) { continue }
+                }
+                let (a, b) = c.func_head(f)
+                out.span(a, b, "Expected 'this' to be used by class ${c.func_label(f)}.")
+            }
+        }
+    }
+}
+
+priv fn has_implements(c: Cx, class: u32) -> bool {
+    for e in c.list(c.n(class).d) { if c.kind(e) == .TSClassImplements { return true } }
+    false
+}
+
+/// The function, field or static block whose `this` an expression uses; arrow functions count only as class fields.
+priv fn this_user(c: Cx, n: u32, fields: bool) -> u32 {
+    let at = n
+    while at != 0 {
+        let k = c.kind(at)
+        if k is .FunctionDeclaration | .FunctionExpression | .StaticBlock { return at }
+        let up = c.n(c.up(at))
+        if up.kind is .PropertyDefinition | .AccessorProperty && up.b == at { return if fields && k == .ArrowFunctionExpression { at } else { c.up(at) } }
+        at = c.up(at)
+    }
+    0
+}
+
+/// Whether a node waits without being an `await` expression: `for await` or `await using`.
+priv fn is_waiting(x: Node) -> bool {
+    x.kind == .ForOfStatement && x.flags & ASYNC != 0 || x.kind == .VariableDeclaration && x.flags & USING != 0 && x.flags & ASYNC != 0
+}
+
+pub fn require_await(c: Cx, o: Opts, mut out: Out) {
+    let list: Vec<u32> = []
+    for k in [K.FunctionDeclaration, K.FunctionExpression, K.ArrowFunctionExpression] {
+        for f in c.all(k) {
+            let x = c.n(f)
+            if x.flags & (ASYNC | GENERATOR) != ASYNC || c.kind(x.c) == .BlockStatement && c.len(c.n(x.c).a) == 0 { continue }
+            list.push(f)
+        }
+    }
+    if list.len() == 0 { return }
+    let waits: Set<u32> = []
+    for i in c.all(.AwaitExpression) { waits.insert(c.fn_around(i)) }
+    for k in [K.ForOfStatement, K.VariableDeclaration] {
+        for i in c.all(k) { if is_waiting(c.n(i)) { waits.insert(c.fn_around(i)) } }
+    }
+    for f in list {
+        if waits.contains(f) { continue }
+        let (a, b) = c.func_head(f)
+        out.span(a, b, "${flow_capital(c.func_label(f))} has no 'await' expression.")
+    }
+}
+
+pub fn no_await_in_loop(c: Cx, o: Opts, mut out: Out) {
+    for k in [K.AwaitExpression, K.ForOfStatement, K.VariableDeclaration] {
+        for i in c.all(k) {
+            if k != .AwaitExpression && !is_waiting(c.n(i)) { continue }
+            let at = i
+            while at != 0 {
+                let up = c.up(at)
+                let p = c.n(up)
+                if is_function(p.kind) || p.kind == .ForOfStatement && p.flags & ASYNC != 0 { break }
+                let looped = match p.kind {
+                    .ForStatement => p.a != at,
+                    .ForInStatement | .ForOfStatement => p.c == at || p.a == at && is_waiting(c.n(at)) && c.kind(at) == .VariableDeclaration,
+                    .WhileStatement | .DoWhileStatement => true,
+                    _ => false,
+                }
+                if looped {
+                    out.node(c.n(i), "Unexpected `await` inside a loop.")
+                    break
+                }
+                at = up
+            }
+        }
+    }
+}

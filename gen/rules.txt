@@ -1,6 +1,7 @@
 accessor-pairs accessor_pairs
 array-bracket-newline array_bracket_newline
 array-bracket-spacing array_bracket_spacing
+array-callback-return array_callback_return
 array-element-newline array_element_newline
 arrow-body-style arrow_body_style
 arrow-parens arrow_parens
@@ -11,11 +12,15 @@ brace-style brace_style
 callback-return callback_return
 camelcase camelcase
 capitalized-comments capitalized_comments
+class-methods-use-this class_methods_use_this
 comma-dangle comma_dangle
 comma-spacing comma_spacing
 comma-style comma_style
+complexity complexity
 computed-property-spacing computed_property_spacing
+consistent-return consistent_return
 consistent-this consistent_this
+constructor-super constructor_super recommended
 curly curly
 default-case default_case
 default-case-last default_case_last
@@ -32,6 +37,7 @@ func-style func_style
 function-call-argument-newline function_call_argument_newline
 function-paren-newline function_paren_newline
 generator-star-spacing generator_star_spacing
+getter-return getter_return recommended
 global-require global_require
 grouped-accessor-pairs grouped_accessor_pairs
 guard-for-in guard_for_in
@@ -54,7 +60,14 @@ lines-around-comment lines_around_comment
 lines-around-directive lines_around_directive
 lines-between-class-members lines_between_class_members
 logical-assignment-operators logical_assignment_operators
+max-classes-per-file max_classes_per_file
+max-depth max_depth
 max-len max_len
+max-lines max_lines
+max-lines-per-function max_lines_per_function
+max-nested-callbacks max_nested_callbacks
+max-params max_params
+max-statements max_statements
 max-statements-per-line max_statements_per_line
 multiline-comment-style multiline_comment_style
 multiline-ternary multiline_ternary
@@ -66,6 +79,7 @@ newline-per-chained-call newline_per_chained_call
 no-alert no_alert
 no-array-constructor no_array_constructor
 no-async-promise-executor no_async_promise_executor recommended
+no-await-in-loop no_await_in_loop
 no-bitwise no_bitwise
 no-buffer-constructor no_buffer_constructor
 no-caller no_caller
@@ -79,6 +93,7 @@ no-console no_console
 no-const-assign no_const_assign recommended
 no-constant-binary-expression no_constant_binary_expression recommended
 no-constant-condition no_constant_condition recommended
+no-constructor-return no_constructor_return
 no-continue no_continue
 no-control-regex no_control_regex recommended
 no-debugger no_debugger recommended
@@ -105,6 +120,7 @@ no-extra-boolean-cast no_extra_boolean_cast recommended
 no-extra-label no_extra_label
 no-extra-parens no_extra_parens
 no-extra-semi no_extra_semi
+no-fallthrough no_fallthrough recommended
 no-floating-decimal no_floating_decimal
 no-func-assign no_func_assign recommended
 no-global-assign no_global_assign recommended
@@ -115,12 +131,14 @@ no-import-assign no_import_assign recommended
 no-inline-comments no_inline_comments
 no-inner-declarations no_inner_declarations
 no-invalid-regexp no_invalid_regexp recommended
+no-invalid-this no_invalid_this
 no-irregular-whitespace no_irregular_whitespace recommended
 no-iterator no_iterator
 no-label-var no_label_var
 no-labels no_labels
 no-lone-blocks no_lone_blocks
 no-lonely-if no_lonely_if
+no-loop-func no_loop_func
 no-loss-of-precision no_loss_of_precision recommended
 no-magic-numbers no_magic_numbers
 no-misleading-character-class no_misleading_character_class recommended
@@ -152,6 +170,7 @@ no-path-concat no_path_concat
 no-plusplus no_plusplus
 no-process-env no_process_env
 no-process-exit no_process_exit
+no-promise-executor-return no_promise_executor_return
 no-proto no_proto
 no-prototype-builtins no_prototype_builtins recommended
 no-redeclare no_redeclare recommended
@@ -163,6 +182,7 @@ no-restricted-modules no_restricted_modules
 no-restricted-properties no_restricted_properties
 no-restricted-syntax no_restricted_syntax
 no-return-assign no_return_assign
+no-return-await no_return_await
 no-script-url no_script_url
 no-self-assign no_self_assign recommended
 no-self-compare no_self_compare
@@ -176,6 +196,7 @@ no-sync no_sync
 no-tabs no_tabs
 no-template-curly-in-string no_template_curly_in_string
 no-ternary no_ternary
+no-this-before-super no_this_before_super recommended
 no-throw-literal no_throw_literal
 no-trailing-spaces no_trailing_spaces
 no-unassigned-vars no_unassigned_vars recommended
@@ -184,7 +205,10 @@ no-undef-init no_undef_init
 no-undefined no_undefined
 no-underscore-dangle no_underscore_dangle
 no-unexpected-multiline no_unexpected_multiline recommended
+no-unmodified-loop-condition no_unmodified_loop_condition
 no-unneeded-ternary no_unneeded_ternary
+no-unreachable no_unreachable recommended
+no-unreachable-loop no_unreachable_loop
 no-unsafe-finally no_unsafe_finally recommended
 no-unsafe-negation no_unsafe_negation recommended
 no-unsafe-optional-chaining no_unsafe_optional_chaining recommended
@@ -193,6 +217,7 @@ no-unused-labels no_unused_labels recommended
 no-unused-private-class-members no_unused_private_class_members recommended
 no-unused-vars no_unused_vars recommended
 no-use-before-define no_use_before_define
+no-useless-assignment no_useless_assignment recommended
 no-useless-backreference no_useless_backreference recommended
 no-useless-call no_useless_call
 no-useless-catch no_useless_catch recommended
@@ -201,6 +226,7 @@ no-useless-concat no_useless_concat
 no-useless-constructor no_useless_constructor
 no-useless-escape no_useless_escape recommended
 no-useless-rename no_useless_rename
+no-useless-return no_useless_return
 no-var no_var
 no-void no_void
 no-warning-comments no_warning_comments
@@ -236,6 +262,8 @@ preserve-caught-error preserve_caught_error recommended
 quote-props quote_props
 quotes quotes
 radix radix
+require-atomic-updates require_atomic_updates
+require-await require_await
 require-unicode-regexp require_unicode_regexp
 require-yield require_yield recommended
 rest-spread-spacing rest_spread_spacing

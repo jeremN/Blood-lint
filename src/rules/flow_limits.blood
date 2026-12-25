@@ -1,0 +1,238 @@
+/// ESLint rules: flow. Those that count something and compare it with a limit.
+namespace bloodlint
+
+/// A limit nothing exceeds, for options that leave it out.
+const NO_LIMIT: u64 = 0xFFFFFFFF
+
+/// The limit an option gives as a number or as `max` or `maximum`.
+priv fn limit_of(o: Opts, default: u64) -> u64 {
+    let .Some(x) = o.v.at_view(0) else { return default }
+    if x.as_u64() is .Some(n) { return n }
+    if !x.is_object() { return default }
+    let long = if x.get_view("maximum") is .Some(m) { m.as_u64() ?? 0 } else { 0 }
+    if long != 0 { return long }
+    if x.get_view("max") is .Some(m) { return m.as_u64() ?? NO_LIMIT }
+    if x.get_view("maximum") is .Some(_) { NO_LIMIT } else { default }
+}
+
+pub fn complexity(c: Cx, o: Opts, mut out: Out) {
+    let max = limit_of(o, 20)
+    let modified = o.text("variant", "classic") == "modified"
+    let count: Vec<u32> = Vec.filled<u32>(c.t.nodes.len(), 0)
+    for k in [K.CatchClause, K.ConditionalExpression, K.LogicalExpression, K.ForStatement, K.ForInStatement, K.ForOfStatement, K.IfStatement,
+        K.WhileStatement, K.DoWhileStatement, K.AssignmentPattern, K.SwitchCase, K.SwitchStatement, K.AssignmentExpression,
+        K.MemberExpression, K.CallExpression] {
+        for i in c.all(k) {
+            let x = c.n(i)
+            let counts = match k {
+                .SwitchCase => !modified && x.a != 0,
+                .SwitchStatement => modified,
+                .AssignmentExpression => x.op is .AndAndEq | .OrOrEq | .QQEq,
+                .MemberExpression | .CallExpression => x.flags & OPTIONAL != 0,
+                _ => true,
+            }
+            if counts { count[c.path_of(i).to_u64()] += 1 }
+        }
+    }
+    for k in [K.FunctionDeclaration, K.FunctionExpression, K.ArrowFunctionExpression, K.StaticBlock] {
+        for i in c.all(k) {
+            let n = count[i.to_u64()].to_u64() + 1
+            if n <= max { continue }
+            if k == .StaticBlock {
+                out.tok(c.tok(c.first(i)), "Class static block has a complexity of $n. Maximum allowed is $max.")
+                continue
+            }
+            let (a, b) = c.func_head(i)
+            out.span(a, b, "${flow_capital(c.func_label(i))} has a complexity of $n. Maximum allowed is $max.")
+        }
+    }
+    for i in c.all(.PropertyDefinition) {
+        let value = c.n(i).b
+        if value == 0 { continue }
+        // A function there is a path inside the initializer's.
+        let n = if is_function(c.kind(value)) { 1 } else { count[value.to_u64()].to_u64() + 1 }
+        if n > max { out.node(c.n(value), "Class field initializer has a complexity of $n. Maximum allowed is $max.") }
+    }
+}
+
+pub fn max_classes_per_file(c: Cx, o: Opts, mut out: Out) {
+    let max = limit_of(o, 1)
+    if max == 0 { max = 1 }
+    let n = c.all(.ClassDeclaration).len()
+    if !o.flag("ignoreExpressions", false) { n += c.all(.ClassExpression).len() }
+    if n <= max { return }
+    let body = c.list(c.n(c.t.root).a)
+    out.span(c.n(body[0]).start, c.n(body[body.len() - 1]).end, "File has too many classes ($n). Maximum allowed is $max.")
+}
+
+priv fn flow_else_if(c: Cx, n: u32) -> bool { c.kind(n) == .IfStatement && c.kind(c.up(n)) == .IfStatement && c.n(c.up(n)).c == n }
+
+priv fn nests(k: K) -> bool { is_loop(k) || k is .IfStatement | .SwitchStatement | .TryStatement | .WithStatement }
+
+pub fn max_depth(c: Cx, o: Opts, mut out: Out) {
+    let max = limit_of(o, 4)
+    for k in [K.IfStatement, K.SwitchStatement, K.TryStatement, K.DoWhileStatement, K.WhileStatement, K.WithStatement, K.ForStatement,
+        K.ForInStatement, K.ForOfStatement] {
+        for i in c.all(k) {
+            if flow_else_if(c, i) { continue }
+            let depth: u64 = 0
+            let at = i
+            while at != 0 && !is_function(c.kind(at)) && c.kind(at) != .StaticBlock {
+                if nests(c.kind(at)) && !flow_else_if(c, at) { depth += 1 }
+                at = c.up(at)
+            }
+            if depth > max { out.tok(c.tok(c.first(i)), "Blocks are nested too deeply ($depth). Maximum allowed is $max.") }
+        }
+    }
+}
+
+/// Whether each line has nothing but comments on it.
+priv fn comment_lines(c: Cx) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled<bool>(c.lines.len(), false)
+    for x in c.t.comments {
+        let from = c.line_of(x.start)
+        let to = c.line_of(x.end) + 1
+        let next = c.tok_from(x.start)
+        if next > 0 && c.line_of(c.tok(next - 1).end) == from { from += 1 }
+        if c.tok(next).kind != .Eof && c.line_of(c.tok(next).start) + 1 == to { to -= 1 }
+        for l in from..to { out[l.to_u64()] = true }
+    }
+    out
+}
+
+priv fn is_blank_line(c: Cx, l: u64) -> bool {
+    let line = c.t.src[c.lines[l].to_u64()..if l + 1 < c.lines.len() { c.lines[l + 1].to_u64() } else { c.t.src.len() }]
+    let i: u64 = 0
+    while i < line.len() {
+        let wide = wide_space(line, i).0
+        if wide == 0 && !is_blank(line[i]) { return false }
+        i += if wide == 0 { 1 } else { wide }
+    }
+    true
+}
+
+pub fn max_lines(c: Cx, o: Opts, mut out: Out) {
+    let max = limit_of(o, 300)
+    let total = c.lines.len()
+    if total > 1 && c.lines[total - 1].to_u64() == c.t.src.len() { total -= 1 }
+    if total <= max { return }
+    let comments: Vec<bool> = if o.flag("skipComments", false) { comment_lines(c) } else { [] }
+    let blanks = o.flag("skipBlankLines", false)
+    let n: u64 = 0
+    let at: u32 = 0
+    for l in 0..total {
+        if comments.len() > 0 && comments[l] || blanks && is_blank_line(c, l) { continue }
+        if n == max { at = c.lines[l] }
+        n += 1
+    }
+    if n > max { out.span(at, c.t.src.len().to_u32(), "File has too many lines ($n). Maximum allowed is $max.") }
+}
+
+/// A function called right where it's written.
+priv fn is_iife(c: Cx, n: u32) -> bool { c.kind(n) is .FunctionExpression | .ArrowFunctionExpression && c.is_callee(n) }
+
+pub fn max_lines_per_function(c: Cx, o: Opts, mut out: Out) {
+    let max = limit_of(o, 50)
+    if c.lines.len() <= max { return }
+    let iifes = o.flag("IIFEs", false)
+    let blanks = o.flag("skipBlankLines", false)
+    let comments: Vec<bool> = if o.flag("skipComments", false) { comment_lines(c) } else { [] }
+    // How many lines before each one don't count.
+    let skipped: Vec<u32> = []
+    if blanks || comments.len() > 0 {
+        let n: u32 = 0
+        for l in 0..c.lines.len() {
+            skipped.push(n)
+            if comments.len() > 0 && comments[l] || blanks && is_blank_line(c, l) { n += 1 }
+        }
+        skipped.push(n)
+    }
+    for k in [K.FunctionDeclaration, K.FunctionExpression, K.ArrowFunctionExpression] {
+        for f in c.all(k) {
+            let up = c.n(c.up(f))
+            let member = up.b == f && (up.kind == .MethodDefinition || up.kind == .Property && up.flags & (METHOD | GET | SET) != 0)
+            if !member && !iifes && is_iife(c, f) { continue }
+            let x = if member { up } else { c.n(f) }
+            let from = c.line_of(x.start).to_u64()
+            let to = c.line_of(x.end).to_u64() + 1
+            let n = to - from
+            if skipped.len() > 0 { n -= (skipped[to] - skipped[from]).to_u64() }
+            if n <= max { continue }
+            let (a, b) = c.func_head(f)
+            out.span(a, b, "${flow_capital(c.func_label(f))} has too many lines ($n). Maximum allowed is $max.")
+        }
+    }
+}
+
+pub fn max_nested_callbacks(c: Cx, o: Opts, mut out: Out) {
+    let max = limit_of(o, 10)
+    let news = o.flag("checkConstructorCallCallbacks", false)
+    for k in [K.FunctionExpression, K.ArrowFunctionExpression] {
+        for f in c.all(k) {
+            if !is_callback(c, f, news) { continue }
+            let n: u64 = 0
+            let at = f
+            while at != 0 {
+                if is_callback(c, at, news) { n += 1 }
+                at = c.up(at)
+            }
+            if n <= max { continue }
+            let (a, b) = c.func_head(f)
+            out.span(a, b, "Too many nested callbacks ($n). Maximum allowed is $max.")
+        }
+    }
+}
+
+priv fn is_callback(c: Cx, n: u32, news: bool) -> bool {
+    if !(c.kind(n) is .FunctionExpression | .ArrowFunctionExpression) { return false }
+    let up = c.n(c.up(n))
+    (up.kind == .CallExpression || news && up.kind == .NewExpression) && up.a != n
+}
+
+pub fn max_params(c: Cx, o: Opts, mut out: Out) {
+    let max = limit_of(o, 3)
+    let this = o.text("countThis", if o.flag("countVoidThis", false) { "always" } else { "except-void" })
+    for k in [K.FunctionDeclaration, K.ArrowFunctionExpression, K.FunctionExpression, K.TSDeclareFunction, K.TSFunctionType] {
+        for f in c.all(k) {
+            let params = c.list(c.n(f).b)
+            let n = params.len()
+            if n <= max { continue }
+            if c.is_id(params[0], "this") && this != "always" {
+                let ty = c.n(c.n(params[0]).a).a
+                if this == "never" || c.kind(ty) == .TSKeywordType && c.text(ty).eq("void") { n -= 1 }
+            }
+            if n <= max { continue }
+            let (a, b) = c.func_head(f)
+            out.span(a, b, "${flow_capital(c.func_label(f))} has too many parameters ($n). Maximum allowed is $max.")
+        }
+    }
+}
+
+/// The function or static block around a node, or 0.
+priv fn body_around(c: Cx, n: u32) -> u32 {
+    let at = c.up(n)
+    while at != 0 && !is_function(c.kind(at)) && c.kind(at) != .StaticBlock { at = c.up(at) }
+    at
+}
+
+pub fn max_statements(c: Cx, o: Opts, mut out: Out) {
+    let max = limit_of(o, 10)
+    let count: Vec<u32> = Vec.filled<u32>(c.t.nodes.len(), 0)
+    for b in c.all(.BlockStatement) { count[body_around(c, b).to_u64()] += c.len(c.n(b).a) }
+    let skip_top = o.flag("ignoreTopLevelFunctions", false)
+    let top: u32 = 0
+    if skip_top {
+        for k in [K.FunctionDeclaration, K.FunctionExpression, K.ArrowFunctionExpression] {
+            for f in c.all(k) { if body_around(c, f) == 0 { top += 1 } }
+        }
+    }
+    for k in [K.FunctionDeclaration, K.FunctionExpression, K.ArrowFunctionExpression] {
+        for f in c.all(k) {
+            let n = count[f.to_u64()].to_u64()
+            // A file that is one big function, such as a module wrapper, is let off.
+            if n <= max || skip_top && top == 1 && body_around(c, f) == 0 { continue }
+            let (a, b) = c.func_head(f)
+            out.span(a, b, "${flow_capital(c.func_label(f))} has too many statements ($n). Maximum allowed is $max.")
+        }
+    }
+}

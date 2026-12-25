@@ -1,0 +1,1341 @@
+/// Which code can run after which: a port of ESLint's code path analysis, quirks included, for one function, class
+/// static block, field initializer or program (a "path") at a time.
+///
+/// A path is cut into segments, runs of code that execute together. `reach` only finds unreachable statements and is
+/// cheap, since it skips expressions; `trace` also records the segments, their links, and a log of the walk that rules
+/// replay. A `Flow` can be reused for any number of paths, which saves its buffers.
+namespace bloodlint
+
+@derive(Copy)
+priv struct Seg {
+    live: bool
+    /// Whether the walk has been on it. An unused segment is only a joint between others.
+    used: bool = false
+    prev: u32 = 0
+    prev_last: u32 = 0
+    next: u32 = 0
+    next_last: u32 = 0
+    /// The latest segment that listed this one while its links were being made.
+    stamp: u32 = 0
+}
+
+/// One entry of a segment's linked list of neighbours.
+@derive(Copy)
+priv struct Edge {
+    seg: u32
+    link: u32 = 0
+    looped: bool = false
+    /// Missing from the links that `live_link` answers, though its segment can run.
+    hidden: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum Step { Enter, Exit, Start, End, Loop, Nested }
+
+/// One step of a traced walk: entering or leaving `node`, starting or ending segment `seg` there, looping back from
+/// `seg` to `to`, or passing a node that is a path of its own.
+@derive(Copy)
+pub struct PathEvent {
+    pub step: Step
+    pub node: u32
+    pub seg: u32 = 0
+    pub to: u32 = 0
+}
+
+/// Parallel segments, as a slice of `Flow.rows`; there is more than one inside `finally`, which runs once for code that
+/// goes on and once for code that leaves.
+@derive(Copy)
+priv struct Row {
+    at: u32 = 0
+    len: u32 = 0
+}
+
+@derive(Copy)
+priv struct Cell {
+    row: Row
+    link: u32 = 0
+}
+
+/// A list of rows, each with `count` segments: the places that will join.
+@derive(Copy)
+priv struct Fork {
+    up: u32
+    count: u32
+    first: u32 = 0
+    last: u32 = 0
+}
+
+@derive(Copy, Eq)
+priv enum Choice { And, Or, Nullish, Test, Loop }
+
+@derive(Copy)
+priv struct ChoiceCx {
+    kind: Choice
+    forking: bool
+    on_true: u32
+    on_false: u32
+    on_null: u32
+    processed: bool = false
+}
+
+@derive(Copy)
+priv struct LoopCx {
+    kind: K
+    label: u32
+    broken: u32
+    /// The test is a literal that is always true.
+    endless: bool = false
+    /// Where `continue` goes, or, in a `do` loop, the places that continue to a test not reached yet.
+    dest: Row = Row {}
+    waiting: u32 = 0
+    entry: Row = Row {}
+    before: Row = Row {}
+    cond: Row = Row {}
+    cond_end: Row = Row {}
+    update: Row = Row {}
+    update_end: Row = Row {}
+    left_end: Row = Row {}
+}
+
+@derive(Copy)
+priv struct SwitchCx {
+    has_case: bool
+    default: Row = Row {}
+    default_body: Row = Row {}
+    empty_default: bool = false
+    last_is_default: bool = false
+    forks: u32 = 0
+}
+
+@derive(Copy, Eq)
+priv enum Part { Try, Catch, Finally }
+
+@derive(Copy)
+priv struct TryCx {
+    finalizer: bool
+    part: Part = .Try
+    returned: u32
+    thrown: u32
+    jumped: u32
+    jumps: u32 = 0
+    /// How many breakable statements and loops were open around it.
+    breaks: u32
+    loops: u32
+}
+
+@derive(Copy)
+priv struct BreakCx {
+    breakable: bool
+    label: u32
+    broken: u32
+}
+
+/// A `break` or `continue` that has to run a `finally` block first.
+@derive(Copy)
+priv struct Jump {
+    to_loop: bool
+    label: u32
+    node: u32
+    link: u32 = 0
+}
+
+@derive(Copy, Eq)
+priv enum Make { Next, Dead, Apart }
+
+pub struct Flow {
+    /// The walk's steps, once traced.
+    pub log: Vec<PathEvent> = []
+    /// The segments the path returns from, including by reaching its end.
+    pub returned: Vec<u32> = []
+    segs: Vec<Seg> = []
+    edges: Vec<Edge> = []
+    /// Per node: 1 when it can't be reached, 2 when its end can't, and 4 on a path `reach_once` has done.
+    marks: Vec<u8> = []
+    full: bool = false
+    generator: bool = false
+    root: u32 = 0
+    node: u32 = 0
+    stack: Vec<u32> = []
+    kids: Vec<u32> = []
+    rows: Vec<u32> = []
+    cells: Vec<Cell> = []
+    forks: Vec<Fork> = []
+    jumps: Vec<Jump> = []
+    pick: Vec<u32> = []
+    pick2: Vec<u32> = []
+    fork: u32 = 0
+    cur: Row = Row {}
+    choices: Vec<ChoiceCx> = []
+    loops: Vec<LoopCx> = []
+    switches: Vec<SwitchCx> = []
+    tries: Vec<TryCx> = []
+    breaks: Vec<BreakCx> = []
+    chains: Vec<u32> = []
+}
+
+const LIVE: u32 = 1
+const DEAD: u32 = 2
+
+/// Whether a node runs as a path of its own.
+pub fn Cx.starts_path(c: Cx, n: u32) -> bool {
+    let x = c.n(n)
+    is_function(x.kind) || x.kind is .StaticBlock | .Program || c.kind(x.parent) == .PropertyDefinition && c.n(x.parent).b == n
+}
+
+/// The root of the path that runs a node.
+pub fn Cx.path_of(c: Cx, n: u32) -> u32 {
+    let at = n
+    while at != 0 && !c.starts_path(at) { at = c.up(at) }
+    at
+}
+
+/// Nodes with nothing but expressions inside, whose insides can't stop the code after them from running.
+priv fn has_no_statements(k: K) -> bool {
+    !(k is .Program | .BlockStatement | .StaticBlock | .WithStatement | .ReturnStatement | .ThrowStatement | .LabeledStatement
+        | .BreakStatement | .ContinueStatement | .IfStatement | .SwitchStatement | .SwitchCase | .TryStatement | .CatchClause
+        | .WhileStatement | .DoWhileStatement | .ForStatement | .ForInStatement | .ForOfStatement | .FunctionDeclaration
+        | .FunctionExpression | .ArrowFunctionExpression | .ExportNamedDeclaration | .ExportDefaultDeclaration
+        | .TSModuleDeclaration | .TSModuleBlock)
+}
+
+// Asking
+
+/// Whether a statement can run, as far as the paths walked so far tell.
+pub fn Flow.reached(f: Flow, n: u32) -> bool { f.marks.len() == 0 || f.marks[n.to_u64()] & 1 == 0 }
+
+/// Whether execution can go on past the end of a statement or path.
+pub fn Flow.end_reached(f: Flow, n: u32) -> bool { f.marks.len() == 0 || f.marks[n.to_u64()] & 2 == 0 }
+
+@inline
+pub fn Flow.live(f: Flow, s: u32) -> bool { f.segs[s.to_u64()].live }
+
+pub fn Flow.seg_count(f: Flow) -> u64 { f.segs.len() }
+
+/// The links to a segment's neighbours: start from `first_*`, go on with `link`, stop at 0; `link_seg` is the neighbour.
+/// Wrap each in `live_link` to see only the neighbours that can run.
+@inline
+pub fn Flow.first_prev(f: Flow, s: u32) -> u32 { f.segs[s.to_u64()].prev }
+
+@inline
+pub fn Flow.first_next(f: Flow, s: u32) -> u32 { f.segs[s.to_u64()].next }
+
+@inline
+pub fn Flow.link(f: Flow, e: u32) -> u32 { f.edges[e.to_u64()].link }
+
+@inline
+pub fn Flow.link_seg(f: Flow, e: u32) -> u32 { f.edges[e.to_u64()].seg }
+
+/// The first link from `e` on whose segment can run.
+pub fn Flow.live_link(f: Flow, e: u32) -> u32 {
+    let at = e
+    while at != 0 && (!f.live(f.link_seg(at)) || f.edges[at.to_u64()].hidden) { at = f.link(at) }
+    at
+}
+
+/// Whether `from` only comes before `s` because a loop goes back to it.
+priv fn Flow.is_loop_link(f: Flow, s: u32, from: u32) -> bool {
+    let e = f.first_prev(s)
+    while e != 0 {
+        if f.link_seg(e) == from && f.edges[e.to_u64()].looped { return true }
+        e = f.link(e)
+    }
+    false
+}
+
+/// A walk over segments in running order: `traverseSegments`. Call `step` until it answers 0, and `skip` to leave out what
+/// can only run after the segment just given.
+pub struct SegWalk {
+    first: u32
+    last: u32
+    stack: Vec<(u32, u32)>
+    /// Per segment: 1 visited, 2 skipped.
+    state: Vec<u8>
+    skipped: bool = false
+    cur: u32 = 0
+}
+
+/// Walks from `first`, not going past `last` unless that is 0.
+pub fn SegWalk.new(f: Flow, first: u32, last: u32) -> SegWalk {
+    SegWalk { first, last, stack: [(first, 0)], state: Vec.filled<u8>(f.segs.len(), 0) }
+}
+
+pub fn SegWalk.skip(mut w: SegWalk) {
+    w.state[w.cur.to_u64()] |= 2
+    w.skipped = true
+}
+
+pub fn SegWalk.step(mut w: SegWalk, f: Flow) -> u32 {
+    while w.stack.len() > 0 {
+        let top = w.stack.len() - 1
+        let (s, e) = w.stack[top]
+        if e != 0 {
+            // Back from a neighbour: go on with the next one.
+            let follow = f.live_link(f.link(e))
+            w.stack[top] = (s, follow)
+            if follow == 0 { w.stack.truncate(top) } else { w.stack.push((f.link_seg(follow), 0)) }
+            continue
+        }
+        if w.state[s.to_u64()] & 1 != 0 || s != w.first && !w.all_prev(f, s, 1) {
+            w.stack.truncate(top)
+            continue
+        }
+        w.state[s.to_u64()] |= 1
+        let follow = f.live_link(f.first_next(s))
+        if follow == 0 { w.stack.truncate(top) } else {
+            w.stack[top] = (s, follow)
+            w.stack.push((f.link_seg(follow), 0))
+        }
+        w.cur = s
+        if w.skipped && w.has_prev(f, s) && w.all_prev(f, s, 2) {
+            w.state[s.to_u64()] |= 2
+            continue
+        }
+        if s == w.last { w.skip() }
+        return s
+    }
+    0
+}
+
+priv fn SegWalk.has_prev(w: SegWalk, f: Flow, s: u32) -> bool { f.live_link(f.first_prev(s)) != 0 }
+
+priv fn SegWalk.all_prev(w: SegWalk, f: Flow, s: u32, bit: u8) -> bool {
+    let e = f.live_link(f.first_prev(s))
+    while e != 0 {
+        let p = f.link_seg(e)
+        if w.state[p.to_u64()] & bit == 0 && !f.is_loop_link(s, p) { return false }
+        e = f.live_link(f.link(e))
+    }
+    true
+}
+
+/// Keeps `cur` the segments the walk is on, given each step of the log.
+pub fn PathEvent.track(e: PathEvent, mut cur: Vec<u32>) {
+    if e.step == .Start { cur.push(e.seg) } else if e.step == .End {
+        for i in 0..cur.len() {
+            if cur[i] == e.seg {
+                let _ = try cur.remove(i)
+                return
+            }
+        }
+    }
+}
+
+// Walking
+
+/// Finds which statements of a path can run.
+pub fn Flow.reach(mut f: Flow, c: Cx, root: u32) { f.walk(c, root, false) }
+
+/// Finds which statements of a path can run, unless that is known already.
+pub fn Flow.reach_once(mut f: Flow, c: Cx, root: u32) {
+    if f.marks.len() > 0 && f.marks[root.to_u64()] & 4 != 0 { return }
+    f.reach(c, root)
+    f.marks[root.to_u64()] |= 4
+}
+
+/// Records everything about a path.
+pub fn Flow.trace(mut f: Flow, c: Cx, root: u32) { f.walk(c, root, true) }
+
+priv fn Flow.walk(mut f: Flow, c: Cx, root: u32, full: bool) {
+    if f.marks.len() == 0 { f.marks = Vec.filled<u8>(c.t.nodes.len(), 0) }
+    f.log.clear()
+    f.returned.clear()
+    f.rows.clear()
+    f.segs.clear()
+    f.edges.clear()
+    f.cells.clear()
+    f.forks.clear()
+    f.jumps.clear()
+    f.edges.push(Edge { seg: 0 })
+    f.segs.push(Seg { live: false })
+    f.segs.push(Seg { live: true })
+    if !full { f.segs.push(Seg { live: false }) }
+    f.cells.push(Cell { row: Row {} })
+    f.forks.push(Fork { up: 0, count: 0 })
+    f.jumps.push(Jump { to_loop: false, label: 0, node: 0 })
+    f.full = full
+    f.generator = c.n(root).flags & GENERATOR != 0 && is_function(c.kind(root))
+    f.root = root
+    f.cur = Row {}
+    f.fork = f.new_fork(0, 1)
+    f.rows.push(1)
+    f.add(f.fork, Row { at: 0, len: 1 })
+    f.stack.push(root * 2)
+    while (try f.stack.pop()).ok() is .Some(top) {
+        let n = top / 2
+        f.node = n
+        if top & 1 != 0 { f.leave(c, n) } else { f.enter(c, n) }
+    }
+}
+
+priv fn Flow.enter(mut f: Flow, c: Cx, n: u32) {
+    let x = c.n(n)
+    if n != f.root {
+        f.place(c, n, x.parent)
+        if c.starts_path(n) {
+            f.forward(n)
+            if f.full { f.log.push(PathEvent { step: .Nested, node: n }) }
+            return
+        }
+    }
+    let plain = !f.full && has_no_statements(x.kind) && !f.may_throw() && !(f.generator && f.tries.len() > 0)
+    if !plain { f.open(c, n, x) }
+    f.forward(n)
+    if !f.row_live(f.cur) { f.marks[n.to_u64()] |= 1 }
+    if plain { return }
+    if f.full { f.log.push(PathEvent { step: .Enter, node: n }) }
+    f.stack.push(n * 2 + 1)
+    f.kids.clear()
+    c.t.children(n, mut f.kids)
+    let i = f.kids.len()
+    // The walk follows the source; decorators and the like sit in later slots. The stack takes the last one first.
+    for j in 1..i {
+        let k = j
+        while k > 0 && c.n(f.kids[k]).start < c.n(f.kids[k - 1]).start {
+            let t = f.kids[k]
+            f.kids[k] = f.kids[k - 1]
+            f.kids[k - 1] = t
+            k -= 1
+        }
+    }
+    while i > 0 {
+        i -= 1
+        f.stack.push(f.kids[i] * 2)
+    }
+}
+
+/// What a node's place in its parent does to the path.
+priv fn Flow.place(mut f: Flow, c: Cx, n: u32, parent: u32) {
+    let p = c.n(parent)
+    match p.kind {
+        .CallExpression => if p.flags & OPTIONAL != 0 && c.len(p.b) > 0 && c.item(p.b, 0) == n { f.optional_right() },
+        .MemberExpression => if p.flags & OPTIONAL != 0 && p.b == n { f.optional_right() },
+        .LogicalExpression => if p.b == n { f.logical_right() },
+        .AssignmentExpression => if p.b == n && p.op is .AndAndEq | .OrOrEq | .QQEq { f.logical_right() },
+        .ConditionalExpression | .IfStatement => if p.b == n { f.consequent() } else if p.c == n { f.alternate() },
+        .SwitchCase => if c.len(p.b) > 0 && c.item(p.b, 0) == n { f.case_body(false, p.a == 0) },
+        .TryStatement => if p.b == n { f.catch_block() } else if p.c == n { f.finally_block() },
+        .WhileStatement => if p.a == n { f.while_test(c, n) } else { f.while_body() },
+        .DoWhileStatement => if p.a == n { f.do_body() } else { f.do_test(c, n) },
+        .ForStatement => if p.b == n { f.for_test(c, n) } else if p.c == n { f.for_update() } else if p.d == n { f.for_body() },
+        .ForInStatement | .ForOfStatement => if p.a == n { f.each_left() } else if p.b == n { f.each_right() } else { f.each_body() },
+        .AssignmentPattern => if p.b == n {
+            f.push_fork(false)
+            f.fork_bypass()
+            f.fork_path()
+        },
+        _ => {},
+    }
+}
+
+/// What entering a node of its kind does to the path.
+priv fn Flow.open(mut f: Flow, c: Cx, n: u32, x: Node) {
+    match x.kind {
+        .ChainExpression => f.chains.push(0),
+        .CallExpression | .MemberExpression => {
+            let top = f.chains.len()
+            if x.flags & OPTIONAL != 0 && top > 0 {
+                f.chains[top - 1] += 1
+                f.push_choice(.Nullish, false)
+            }
+        },
+        .LogicalExpression => f.push_choice(if x.op == .AmpAmp { .And } else if x.op == .PipePipe { .Or } else { .Nullish }, f.forks_by_truth(c, n)),
+        .AssignmentExpression => {
+            if x.op is .AndAndEq | .OrOrEq | .QQEq {
+                f.push_choice(if x.op == .AndAndEq { .And } else if x.op == .OrOrEq { .Or } else { .Nullish }, f.forks_by_truth(c, n))
+            }
+        },
+        .ConditionalExpression | .IfStatement => f.push_choice(.Test, false),
+        .SwitchStatement => {
+            let has_case = false
+            for s in c.list(x.b) { if c.n(s).a != 0 { has_case = true } }
+            f.switches.push(SwitchCx { has_case })
+            f.push_break(true, label_of(c, n))
+        },
+        .TryStatement => {
+            let count = f.forks[f.fork.to_u64()].count
+            let returned = f.new_fork(f.fork, count)
+            let thrown = f.new_fork(f.fork, count)
+            let jumped = f.new_fork(f.fork, count)
+            f.tries.push(TryCx { finalizer: x.c != 0, returned, thrown, jumped, breaks: f.breaks.len().to_u32(), loops: f.loops.len().to_u32() })
+        },
+        .SwitchCase => if c.item(c.n(x.parent).b, 0) != n { f.fork_path() },
+        .WhileStatement | .DoWhileStatement | .ForStatement | .ForInStatement | .ForOfStatement => {
+            let label = label_of(c, n)
+            f.push_break(true, label)
+            if !(x.kind is .ForInStatement | .ForOfStatement) { f.push_choice(.Loop, false) }
+            let broken = f.breaks[f.breaks.len() - 1].broken
+            let waiting = if x.kind == .DoWhileStatement { f.new_fork(f.fork, f.forks[f.fork.to_u64()].count) } else { 0 }
+            f.loops.push(LoopCx { kind: x.kind, label, broken, waiting })
+        },
+        .LabeledStatement => if !is_breakable(c.kind(x.b)) { f.push_break(false, x.a) },
+        _ => {},
+    }
+}
+
+priv fn is_breakable(k: K) -> bool { is_loop(k) || k == .SwitchStatement }
+
+/// The label right around a statement, or 0.
+priv fn label_of(c: Cx, n: u32) -> u32 {
+    let up = c.n(c.up(n))
+    if up.kind == .LabeledStatement { up.a } else { 0 }
+}
+
+/// Whether an expression's truth decides where its parent goes.
+priv fn Flow.forks_by_truth(f: Flow, c: Cx, n: u32) -> bool {
+    if n == f.root { return false }
+    let p = c.n(c.up(n))
+    match p.kind {
+        .ConditionalExpression | .IfStatement | .WhileStatement => p.a == n,
+        .DoWhileStatement | .ForStatement => p.b == n,
+        .LogicalExpression => true,
+        .AssignmentExpression => p.op is .AndAndEq | .OrOrEq | .QQEq,
+        _ => false,
+    }
+}
+
+priv fn Flow.leave(mut f: Flow, c: Cx, n: u32) {
+    let x = c.n(n)
+    let stay = false
+    match x.kind {
+        .ChainExpression => {
+            let top = f.chains.len() - 1
+            let left = f.chains[top]
+            f.chains.truncate(top)
+            while left > 0 {
+                f.pop_choice(c)
+                left -= 1
+            }
+        },
+        .IfStatement | .ConditionalExpression | .LogicalExpression => f.pop_choice(c),
+        .AssignmentExpression => if x.op is .AndAndEq | .OrOrEq | .QQEq { f.pop_choice(c) },
+        .SwitchStatement => f.pop_switch(),
+        .SwitchCase => {
+            if c.len(x.b) == 0 { f.case_body(true, x.a == 0) }
+            if f.row_live(f.head()) { stay = true }
+        },
+        .TryStatement => f.pop_try(c),
+        .BreakStatement | .ContinueStatement => {
+            f.forward(n)
+            if f.row_live(f.head()) {
+                if x.kind == .BreakStatement { f.add_break(c, x.a, f.head()) } else { f.add_continue(c, x.a, f.head(), n) }
+                f.cut()
+            }
+            stay = true
+        },
+        .ReturnStatement | .ThrowStatement => {
+            f.forward(n)
+            if f.row_live(f.head()) {
+                if x.kind == .ReturnStatement { f.add_returned(f.head()) } else { f.add_thrown(f.head()) }
+                f.cut()
+            }
+            stay = true
+        },
+        .Identifier => {
+            if n == f.root || is_name_use(c, n) {
+                f.first_throw()
+                stay = true
+            }
+        },
+        .CallExpression | .ImportExpression | .MemberExpression | .NewExpression => f.first_throw(),
+        .YieldExpression => {
+            if f.row_live(f.head()) {
+                f.add_returned(f.head())
+                f.add_thrown(f.head())
+                f.set_head(f.make_last(.Next))
+            }
+        },
+        .WhileStatement | .DoWhileStatement | .ForStatement | .ForInStatement | .ForOfStatement => f.pop_loop(),
+        .AssignmentPattern => f.pop_fork(),
+        .LabeledStatement => if !is_breakable(c.kind(x.b)) { let _ = f.pop_break() },
+        _ => {},
+    }
+    if !stay { f.forward(n) }
+    if !f.row_live(f.head()) { f.marks[n.to_u64()] |= 2 }
+    if f.full { f.log.push(PathEvent { step: .Exit, node: n }) }
+    if n == f.root {
+        if f.cur.len > 0 && f.live(f.rows[f.cur.at.to_u64()]) { f.returns(f.cur) }
+        if f.full { for i in 0..f.cur.len { f.log.push(PathEvent { step: .End, node: n, seg: f.rows[(f.cur.at + i).to_u64()] }) } }
+    }
+    if x.kind == .CallExpression && x.flags & OPTIONAL != 0 && c.len(x.b) == 0 { f.optional_right() }
+}
+
+/// Whether an identifier reads or writes something, going by its place alone.
+priv fn is_name_use(c: Cx, n: u32) -> bool {
+    let p = c.n(c.up(n))
+    match p.kind {
+        .LabeledStatement | .BreakStatement | .ContinueStatement | .ArrayPattern | .RestElement | .ImportSpecifier
+        | .ImportDefaultSpecifier | .ImportNamespaceSpecifier | .CatchClause => false,
+        .FunctionDeclaration | .FunctionExpression | .ArrowFunctionExpression | .ClassDeclaration | .ClassExpression
+        | .VariableDeclarator => p.a != n,
+        .Property | .PropertyDefinition | .MethodDefinition => p.a != n || p.flags & (COMPUTED | SHORTHAND) != 0,
+        _ => true,
+    }
+}
+
+/// Moves the walk to where the path now is.
+priv fn Flow.forward(mut f: Flow, n: u32) {
+    let to = f.head()
+    let from = f.cur
+    f.cur = to
+    if !f.full || from.at == to.at && from.len == to.len { return }
+    let end = if from.len > to.len { from.len } else { to.len }
+    for i in 0..end {
+        let a = if i < from.len { f.rows[(from.at + i).to_u64()] } else { 0 }
+        let b = if i < to.len { f.rows[(to.at + i).to_u64()] } else { 0 }
+        if a != b && a != 0 { f.log.push(PathEvent { step: .End, node: n, seg: a }) }
+    }
+    for i in 0..end {
+        let a = if i < from.len { f.rows[(from.at + i).to_u64()] } else { 0 }
+        let b = if i < to.len { f.rows[(to.at + i).to_u64()] } else { 0 }
+        if a != b && b != 0 {
+            f.use_seg(b)
+            f.log.push(PathEvent { step: .Start, node: n, seg: b })
+        }
+    }
+}
+
+// Segments
+
+priv fn Flow.link_prev(mut f: Flow, s: u32, p: u32, looped: bool) {
+    let e = f.edges.len().to_u32()
+    f.edges.push(Edge { seg: p, looped })
+    let last = f.segs[s.to_u64()].prev_last
+    if last == 0 { f.segs[s.to_u64()].prev = e } else { f.edges[last.to_u64()].link = e }
+    f.segs[s.to_u64()].prev_last = e
+}
+
+priv fn Flow.link_next(mut f: Flow, s: u32, to: u32) {
+    let e = f.edges.len().to_u32()
+    f.edges.push(Edge { seg: to })
+    let last = f.segs[s.to_u64()].next_last
+    if last == 0 { f.segs[s.to_u64()].next = e } else { f.edges[last.to_u64()].link = e }
+    f.segs[s.to_u64()].next_last = e
+}
+
+/// Makes a segment that follows the ones in `pick`.
+priv fn Flow.new_seg(mut f: Flow, how: Make) -> u32 {
+    let live = false
+    if how != .Dead { for p in f.pick { if f.segs[p.to_u64()].live { live = true } } }
+    if !f.full { return if live { LIVE } else { DEAD } }
+    let s = f.segs.len().to_u32()
+    f.segs.push(Seg { live })
+    if how != .Apart {
+        for i in 0..f.pick.len() {
+            let p = f.pick[i]
+            let y = f.segs[p.to_u64()]
+            if y.stamp == s { continue }
+            if y.used {
+                f.segs[p.to_u64()].stamp = s
+                f.link_prev(s, p, false)
+                continue
+            }
+            // Nothing ran in it, so what came before it leads straight here.
+            let e = y.prev
+            while e != 0 {
+                let q = f.edges[e.to_u64()].seg
+                e = f.edges[e.to_u64()].link
+                if f.segs[q.to_u64()].stamp == s { continue }
+                f.segs[q.to_u64()].stamp = s
+                f.link_prev(s, q, false)
+            }
+        }
+    }
+    if how == .Dead { f.use_seg(s) }
+    s
+}
+
+priv fn Flow.use_seg(mut f: Flow, s: u32) {
+    let x = f.segs[s.to_u64()]
+    if x.used { return }
+    f.segs[s.to_u64()].used = true
+    let e = x.prev
+    while e != 0 {
+        f.link_next(f.edges[e.to_u64()].seg, s)
+        e = f.edges[e.to_u64()].link
+    }
+}
+
+/// Fills `pick` (or `pick2`) with a row's segments, an unused one standing for those before it.
+priv fn Flow.flatten(f: Flow, r: Row, mut out: Vec<u32>) {
+    out.clear()
+    for i in 0..r.len {
+        let s = f.rows[(r.at + i).to_u64()]
+        let x = f.segs[s.to_u64()]
+        if x.used {
+            if !has_u32(out, s) { out.push(s) }
+            continue
+        }
+        let e = x.prev
+        while e != 0 {
+            let q = f.edges[e.to_u64()].seg
+            if !has_u32(out, q) { out.push(q) }
+            e = f.edges[e.to_u64()].link
+        }
+    }
+}
+
+pub fn has_u32(v: [u32], x: u32) -> bool {
+    for y in v { if y == x { return true } }
+    false
+}
+
+/// Goes back from one row to an earlier one.
+priv fn Flow.loop_back(mut f: Flow, from: Row, to: Row, node: u32) {
+    if !f.full { return }
+    let a: Vec<u32> = std.mem.take(mut f.pick)
+    let b: Vec<u32> = std.mem.take(mut f.pick2)
+    f.flatten(from, mut a)
+    f.flatten(to, mut b)
+    for i in 0..if a.len() < b.len() { a.len() } else { b.len() } {
+        let looped = f.segs[b[i].to_u64()].prev != 0
+        f.link_next(a[i], b[i])
+        f.link_prev(b[i], a[i], looped)
+        if f.live(a[i]) && f.live(b[i]) { f.log.push(PathEvent { step: .Loop, node, seg: a[i], to: b[i] }) }
+    }
+    f.pick = move a
+    f.pick2 = move b
+}
+
+/// Takes `to` out of the segments after `from`, and back.
+priv fn Flow.disconnect(mut f: Flow, from: Row, to: Row) {
+    if !f.full { return }
+    for i in 0..from.len {
+        let a = f.rows[(from.at + i).to_u64()].to_u64()
+        let b = f.rows[(to.at + i).to_u64()].to_u64()
+        let (first, last) = f.unlink(f.segs[a].next, b.to_u32())
+        f.segs[a].next = first
+        f.segs[a].next_last = last
+        if !f.segs[b].live { f.hide_last(first) }
+        let (first2, last2) = f.unlink(f.segs[b].prev, a.to_u32())
+        f.segs[b].prev = first2
+        f.segs[b].prev_last = last2
+        if !f.segs[a].live { f.hide_last(first2) }
+    }
+}
+
+/// Hides the last link to a segment that can run: ESLint keeps those links apart, and drops the last one when it doesn't
+/// find the one to remove.
+priv fn Flow.hide_last(mut f: Flow, first: u32) {
+    let last: u32 = 0
+    let e = f.live_link(first)
+    while e != 0 {
+        last = e
+        e = f.live_link(f.link(e))
+    }
+    if last != 0 { f.edges[last.to_u64()].hidden = true }
+}
+
+/// Drops a segment from a list, or, as ESLint does, the last one when it isn't there.
+priv fn Flow.unlink(mut f: Flow, first: u32, seg: u32) -> (u32, u32) {
+    let before: u32 = 0
+    let at = first
+    if at == 0 { return (0, 0) }
+    while f.edges[at.to_u64()].seg != seg && f.edges[at.to_u64()].link != 0 {
+        before = at
+        at = f.edges[at.to_u64()].link
+    }
+    let after = f.edges[at.to_u64()].link
+    if before != 0 { f.edges[before.to_u64()].link = after }
+    let head = if before == 0 { after } else { first }
+    let last = if after == 0 { before } else { after }
+    while last != 0 && f.edges[last.to_u64()].link != 0 { last = f.edges[last.to_u64()].link }
+    (head, last)
+}
+
+// Forks
+
+priv fn Flow.row_live(f: Flow, r: Row) -> bool {
+    for i in 0..r.len { if f.live(f.rows[(r.at + i).to_u64()]) { return true } }
+    false
+}
+
+priv fn Flow.new_fork(mut f: Flow, up: u32, count: u32) -> u32 {
+    f.forks.push(Fork { up, count })
+    (f.forks.len() - 1).to_u32()
+}
+
+priv fn Flow.is_empty(f: Flow, k: u32) -> bool { f.forks[k.to_u64()].first == 0 }
+
+/// The row the path is on.
+priv fn Flow.head(f: Flow) -> Row { f.last_row(f.fork) }
+
+priv fn Flow.last_row(f: Flow, k: u32) -> Row { f.cells[f.forks[k.to_u64()].last.to_u64()].row }
+
+/// Joins pairs of segments until a row is as narrow as its fork.
+priv fn Flow.narrow(mut f: Flow, k: u32, r: Row) -> Row {
+    let count = f.forks[k.to_u64()].count
+    let cur = r
+    while cur.len > count && cur.len > 1 {
+        let half = cur.len / 2
+        let at = f.rows.len().to_u32()
+        for i in 0..half {
+            f.pick.clear()
+            f.pick.push(f.rows[(cur.at + i).to_u64()])
+            f.pick.push(f.rows[(cur.at + i + half).to_u64()])
+            let s = f.new_seg(.Next)
+            f.rows.push(s)
+        }
+        cur = Row { at, len: half }
+    }
+    cur
+}
+
+priv fn Flow.add(mut f: Flow, k: u32, r: Row) {
+    let row = f.narrow(k, r)
+    let cell = f.cells.len().to_u32()
+    f.cells.push(Cell { row })
+    let last = f.forks[k.to_u64()].last
+    if last == 0 { f.forks[k.to_u64()].first = cell } else { f.cells[last.to_u64()].link = cell }
+    f.forks[k.to_u64()].last = cell
+}
+
+/// Moves the rows of `from`, which is done with, to the end of `to`.
+priv fn Flow.add_all(mut f: Flow, to: u32, from: u32) {
+    let y = f.forks[from.to_u64()]
+    if y.first == 0 { return }
+    let last = f.forks[to.to_u64()].last
+    if last == 0 { f.forks[to.to_u64()].first = y.first } else { f.cells[last.to_u64()].link = y.first }
+    f.forks[to.to_u64()].last = y.last
+    f.clear_fork(from)
+}
+
+priv fn Flow.clear_fork(mut f: Flow, k: u32) {
+    f.forks[k.to_u64()].first = 0
+    f.forks[k.to_u64()].last = 0
+}
+
+priv fn Flow.set_head(mut f: Flow, r: Row) {
+    let row = f.narrow(f.fork, r)
+    f.cells[f.forks[f.fork.to_u64()].last.to_u64()].row = row
+}
+
+/// A new row after a fork's rows, from its cell `from` on.
+priv fn Flow.make(mut f: Flow, k: u32, from: u32, how: Make) -> Row {
+    let count = f.forks[k.to_u64()].count
+    let at = f.rows.len().to_u32()
+    for i in 0..count {
+        f.pick.clear()
+        let cell = from
+        while cell != 0 {
+            let x = f.cells[cell.to_u64()]
+            f.pick.push(f.rows[(x.row.at + i).to_u64()])
+            cell = x.link
+        }
+        let s = f.new_seg(how)
+        f.rows.push(s)
+    }
+    Row { at, len: count }
+}
+
+/// A new row that every row of a fork leads to.
+priv fn Flow.join(mut f: Flow, k: u32) -> Row { f.make(k, f.forks[k.to_u64()].first, .Next) }
+
+/// A new row after the current one.
+priv fn Flow.make_last(mut f: Flow, how: Make) -> Row { f.make(f.fork, f.forks[f.fork.to_u64()].last, how) }
+
+/// Nothing after this runs.
+priv fn Flow.cut(mut f: Flow) { f.set_head(f.make_last(.Dead)) }
+
+priv fn Flow.push_fork(mut f: Flow, twice: bool) {
+    let count = f.forks[f.fork.to_u64()].count
+    f.fork = f.new_fork(f.fork, if twice { count * 2 } else { count })
+}
+
+priv fn Flow.pop_fork(mut f: Flow) {
+    let k = f.fork
+    f.fork = f.forks[k.to_u64()].up
+    f.set_head(f.join(k))
+}
+
+priv fn Flow.fork_path(mut f: Flow) {
+    let up = f.forks[f.fork.to_u64()].up
+    f.add(f.fork, f.make(up, f.forks[up.to_u64()].last, .Next))
+}
+
+priv fn Flow.fork_bypass(mut f: Flow) { f.add(f.fork, f.last_row(f.forks[f.fork.to_u64()].up)) }
+
+// Choices
+
+priv fn Flow.push_choice(mut f: Flow, kind: Choice, forking: bool) {
+    let count = f.forks[f.fork.to_u64()].count
+    let on_true = f.new_fork(f.fork, count)
+    let on_false = f.new_fork(f.fork, count)
+    let on_null = f.new_fork(f.fork, count)
+    f.choices.push(ChoiceCx { kind, forking, on_true, on_false, on_null })
+}
+
+priv fn Flow.choice(f: Flow) -> ChoiceCx { f.choices[f.choices.len() - 1] }
+
+/// Sends the current row every way a choice can go, unless an inner choice already did.
+priv fn Flow.settle(mut f: Flow, x: ChoiceCx) {
+    if x.processed { return }
+    let head = f.head()
+    f.add(x.on_true, head)
+    f.add(x.on_false, head)
+    f.add(x.on_null, head)
+}
+
+priv fn Flow.pop_choice(mut f: Flow, c: Cx) {
+    let x = f.choice()
+    f.choices.truncate(f.choices.len() - 1)
+    if x.kind == .Test {
+        let k = if x.processed { x.on_false } else { x.on_true }
+        f.clear_fork(k)
+        f.add(k, f.head())
+    } else {
+        f.settle(x)
+        if x.forking {
+            let top = f.choices.len() - 1
+            let up = f.choices[top]
+            f.add_all(up.on_true, x.on_true)
+            f.add_all(up.on_false, x.on_false)
+            f.add_all(up.on_null, x.on_null)
+            f.choices[top].processed = true
+            return
+        }
+    }
+    f.add_all(x.on_true, x.on_false)
+    f.set_head(f.join(x.on_true))
+}
+
+priv fn Flow.logical_right(mut f: Flow) {
+    let x = f.choice()
+    if x.processed {
+        let k = match x.kind { .And => x.on_true, .Or => x.on_false, _ => x.on_null }
+        f.set_head(f.join(k))
+        f.clear_fork(k)
+        f.choices[f.choices.len() - 1].processed = false
+        return
+    }
+    let head = f.head()
+    match x.kind {
+        .And => {
+            f.add(x.on_false, head)
+            f.add(x.on_null, head)
+        },
+        .Or => f.add(x.on_true, head),
+        _ => {
+            f.add(x.on_true, head)
+            f.add(x.on_false, head)
+        },
+    }
+    f.set_head(f.make_last(.Next))
+}
+
+priv fn Flow.optional_right(mut f: Flow) { if f.chains.len() > 0 { f.logical_right() } }
+
+priv fn Flow.consequent(mut f: Flow) {
+    let x = f.choice()
+    f.settle(x)
+    f.choices[f.choices.len() - 1].processed = false
+    f.set_head(f.join(x.on_true))
+}
+
+priv fn Flow.alternate(mut f: Flow) {
+    let x = f.choice()
+    f.clear_fork(x.on_true)
+    f.add(x.on_true, f.head())
+    f.choices[f.choices.len() - 1].processed = true
+    f.set_head(f.join(x.on_false))
+}
+
+// Switches
+
+priv fn Flow.pop_switch(mut f: Flow) {
+    let x = f.switches[f.switches.len() - 1]
+    f.switches.truncate(f.switches.len() - 1)
+    let broken = f.pop_break()
+    if x.forks == 0 {
+        if !f.is_empty(broken) {
+            f.add(broken, f.make_last(.Next))
+            f.set_head(f.join(broken))
+        }
+        return
+    }
+    let last = f.head()
+    f.fork_bypass()
+    let last_case = f.head()
+    f.add(broken, last)
+    if !x.last_is_default {
+        if x.default_body.len > 0 {
+            // No case matched, so the `default` in the middle runs after all.
+            f.disconnect(x.default, x.default_body)
+            f.loop_back(last_case, x.default_body, f.node)
+        } else {
+            f.add(broken, last_case)
+        }
+    }
+    for _ in 0..x.forks { f.fork = f.forks[f.fork.to_u64()].up }
+    f.set_head(f.join(broken))
+}
+
+priv fn Flow.case_body(mut f: Flow, empty: bool, is_default: bool) {
+    let top = f.switches.len() - 1
+    if !f.switches[top].has_case { return }
+    let outer = f.fork
+    f.push_fork(false)
+    f.add(f.fork, f.join(outer))
+    let x = f.switches[top]
+    if is_default {
+        x.default = f.last_row(outer)
+        if empty { x.empty_default = true } else { x.default_body = f.head() }
+    } else if !empty && x.empty_default {
+        x.empty_default = false
+        x.default_body = f.head()
+    }
+    x.last_is_default = is_default
+    x.forks += 1
+    f.switches[top] = x
+}
+
+// Tries
+
+priv fn Flow.pop_try(mut f: Flow, c: Cx) {
+    let x = f.tries[f.tries.len() - 1]
+    f.tries.truncate(f.tries.len() - 1)
+    if x.part == .Catch {
+        f.pop_fork()
+        return
+    }
+    if f.is_empty(x.returned) && f.is_empty(x.thrown) && f.is_empty(x.jumped) { return }
+    let head = f.head()
+    f.fork = f.forks[f.fork.to_u64()].up
+    let half = head.len / 2
+    let normal = Row { at: head.at, len: half }
+    let leaving = Row { at: head.at + half, len: head.len - half }
+    if !f.is_empty(x.returned) { f.add_returned(leaving) }
+    if !f.is_empty(x.thrown) { f.add_thrown(leaving) }
+    let j = x.jumps
+    while j != 0 {
+        let y = f.jumps[j.to_u64()]
+        if y.to_loop { f.add_continue(c, y.label, leaving, y.node) } else { f.add_break(c, y.label, leaving) }
+        j = y.link
+    }
+    f.set_head(normal)
+}
+
+priv fn Flow.catch_block(mut f: Flow) {
+    let top = f.tries.len() - 1
+    let thrown = f.tries[top].thrown
+    f.tries[top].part = .Catch
+    f.tries[top].thrown = f.new_fork(f.fork, f.forks[f.fork.to_u64()].count)
+    f.add(thrown, f.head())
+    let row = f.join(thrown)
+    f.push_fork(false)
+    f.fork_bypass()
+    f.add(f.fork, row)
+}
+
+priv fn Flow.finally_block(mut f: Flow) {
+    let top = f.tries.len() - 1
+    let leaving = f.head()
+    if f.tries[top].part == .Catch { f.pop_fork() }
+    f.tries[top].part = .Finally
+    let x = f.tries[top]
+    if f.is_empty(x.returned) && f.is_empty(x.thrown) && f.is_empty(x.jumped) { return }
+    let count = f.forks[f.fork.to_u64()].count
+    let normal = f.make_last(.Next)
+    let out: Vec<u32> = []
+    for i in 0..count { out.push(f.rows[(normal.at + i).to_u64()]) }
+    for i in 0..count {
+        f.pick.clear()
+        f.pick.push(f.rows[(leaving.at + i).to_u64()])
+        for k in [x.returned, x.thrown, x.jumped] {
+            let cell = f.forks[k.to_u64()].first
+            while cell != 0 {
+                f.pick.push(f.rows[(f.cells[cell.to_u64()].row.at + i).to_u64()])
+                cell = f.cells[cell.to_u64()].link
+            }
+        }
+        out.push(f.new_seg(.Next))
+    }
+    let at = f.rows.len().to_u32()
+    for s in out { f.rows.push(s) }
+    f.push_fork(true)
+    f.add(f.fork, Row { at, len: count * 2 })
+}
+
+priv fn Flow.returns(mut f: Flow, r: Row) {
+    for i in 0..r.len { f.returned.push(f.rows[(r.at + i).to_u64()]) }
+}
+
+/// Leaves by `return`, through the nearest `finally` if there is one.
+priv fn Flow.add_returned(mut f: Flow, r: Row) {
+    let i = f.tries.len()
+    while i > 0 {
+        i -= 1
+        let x = f.tries[i]
+        if x.finalizer && x.part != .Finally {
+            f.add(x.returned, r)
+            return
+        }
+    }
+    f.returns(r)
+}
+
+/// The fork that takes what is thrown here, or 0 when it leaves the path.
+priv fn Flow.thrower(f: Flow) -> u32 {
+    let i = f.tries.len()
+    while i > 0 {
+        i -= 1
+        let x = f.tries[i]
+        if x.part == .Try || x.finalizer && x.part == .Catch { return x.thrown }
+    }
+    0
+}
+
+priv fn Flow.add_thrown(mut f: Flow, r: Row) {
+    let k = f.thrower()
+    if k != 0 { f.add(k, r) }
+}
+
+/// Whether the next thing that could throw would be the first in its `try` block.
+priv fn Flow.may_throw(f: Flow) -> bool {
+    if f.tries.len() == 0 { return false }
+    let k = f.thrower()
+    k != 0 && f.is_empty(k) && f.row_live(f.head())
+}
+
+priv fn Flow.first_throw(mut f: Flow) {
+    if !f.may_throw() { return }
+    f.add(f.thrower(), f.head())
+    f.set_head(f.make_last(.Next))
+}
+
+// Jumps
+
+priv fn Flow.push_break(mut f: Flow, breakable: bool, label: u32) {
+    let broken = f.new_fork(f.fork, f.forks[f.fork.to_u64()].count)
+    f.breaks.push(BreakCx { breakable, label, broken })
+}
+
+/// Closes a breakable statement and answers the fork of its breaks.
+priv fn Flow.pop_break(mut f: Flow) -> u32 {
+    let x = f.breaks[f.breaks.len() - 1]
+    f.breaks.truncate(f.breaks.len() - 1)
+    if !x.breakable && !f.is_empty(x.broken) {
+        f.add(x.broken, f.head())
+        f.set_head(f.join(x.broken))
+    }
+    x.broken
+}
+
+/// The innermost `try` whose `finally` runs before a jump to statement `dest` (counting from 1), or -1.
+priv fn Flow.jump_try(f: Flow, dest: u64, to_loop: bool) -> i64 {
+    let i = f.tries.len()
+    while i > 0 {
+        i -= 1
+        let x = f.tries[i]
+        if (if to_loop { x.loops } else { x.breaks }).to_u64() < dest { return -1 }
+        if x.finalizer && x.part != .Finally { return i.to_i64() }
+    }
+    -1
+}
+
+priv fn Flow.jump_out(mut f: Flow, c: Cx, at: u64, jump: Jump, r: Row) {
+    f.add(f.tries[at].jumped, r)
+    let last: u32 = 0
+    let j = f.tries[at].jumps
+    while j != 0 {
+        let y = f.jumps[j.to_u64()]
+        if y.to_loop == jump.to_loop && same_label(c, y.label, jump.label) { return }
+        last = j
+        j = y.link
+    }
+    let new = f.jumps.len().to_u32()
+    f.jumps.push(jump)
+    if last == 0 { f.tries[at].jumps = new } else { f.jumps[last.to_u64()].link = new }
+}
+
+priv fn same_label(c: Cx, a: u32, b: u32) -> bool {
+    if a == 0 || b == 0 { a == b } else { c.same_name(a, b) }
+}
+
+priv fn Flow.add_break(mut f: Flow, c: Cx, label: u32, r: Row) {
+    let i = f.breaks.len()
+    while i > 0 {
+        let x = f.breaks[i - 1]
+        if if label != 0 { same_label(c, x.label, label) } else { x.breakable } { break }
+        i -= 1
+    }
+    if i == 0 { return }
+    let t = f.jump_try(i, false)
+    if t >= 0 { f.jump_out(c, t.to_u64(), Jump { to_loop: false, label, node: 0 }, r) } else { f.add(f.breaks[i - 1].broken, r) }
+}
+
+priv fn Flow.add_continue(mut f: Flow, c: Cx, label: u32, r: Row, node: u32) {
+    let i = f.loops.len()
+    while i > 0 && label != 0 && !same_label(c, f.loops[i - 1].label, label) { i -= 1 }
+    if i == 0 { return }
+    let t = f.jump_try(i, true)
+    if t >= 0 {
+        f.jump_out(c, t.to_u64(), Jump { to_loop: true, label, node }, r)
+        return
+    }
+    let x = f.loops[i - 1]
+    if x.dest.len == 0 {
+        if x.waiting != 0 { f.add(x.waiting, r) }
+        return
+    }
+    f.loop_back(r, x.dest, node)
+    if x.kind is .ForInStatement | .ForOfStatement { f.add(x.broken, r) }
+}
+
+// Loops
+
+priv fn is_true(c: Cx, n: u32) -> bool { is_literal(c.kind(n)) && c.is_truthy(n) }
+
+priv fn Flow.top_loop(f: Flow) -> LoopCx { f.loops[f.loops.len() - 1] }
+
+priv fn Flow.set_loop(mut f: Flow, x: LoopCx) {
+    let top = f.loops.len() - 1
+    f.loops[top] = x
+}
+
+priv fn Flow.pop_loop(mut f: Flow) {
+    let x = f.top_loop()
+    f.loops.truncate(f.loops.len() - 1)
+    let broken = f.pop_break()
+    match x.kind {
+        .WhileStatement | .ForStatement => {
+            f.choices.truncate(f.choices.len() - 1)
+            f.loop_back(f.head(), x.dest, f.node)
+        },
+        .DoWhileStatement => {
+            let y = f.choice()
+            f.choices.truncate(f.choices.len() - 1)
+            f.settle(y)
+            if !x.endless { f.add_all(broken, y.on_false) }
+            let cell = f.forks[y.on_true.to_u64()].first
+            while cell != 0 {
+                f.loop_back(f.cells[cell.to_u64()].row, x.entry, f.node)
+                cell = f.cells[cell.to_u64()].link
+            }
+        },
+        _ => {
+            f.add(broken, f.head())
+            f.loop_back(f.head(), x.dest, f.node)
+        },
+    }
+    if f.is_empty(broken) { f.cut() } else { f.set_head(f.join(broken)) }
+}
+
+priv fn Flow.while_test(mut f: Flow, c: Cx, n: u32) {
+    let x = f.top_loop()
+    x.endless = is_true(c, n)
+    x.dest = f.join(f.fork)
+    f.set_loop(x)
+    f.set_head(x.dest)
+}
+
+priv fn Flow.while_body(mut f: Flow) {
+    let x = f.top_loop()
+    let y = f.choice()
+    f.settle(y)
+    if !x.endless { f.add_all(x.broken, y.on_false) }
+    f.set_head(f.join(y.on_true))
+}
+
+priv fn Flow.do_body(mut f: Flow) {
+    let x = f.top_loop()
+    x.entry = f.make_last(.Next)
+    f.set_loop(x)
+    f.set_head(x.entry)
+}
+
+priv fn Flow.do_test(mut f: Flow, c: Cx, n: u32) {
+    let x = f.top_loop()
+    x.endless = is_true(c, n)
+    f.set_loop(x)
+    if !f.is_empty(x.waiting) {
+        f.add(x.waiting, f.head())
+        f.set_head(f.join(x.waiting))
+    }
+}
+
+priv fn Flow.for_test(mut f: Flow, c: Cx, n: u32) {
+    let x = f.top_loop()
+    x.endless = is_true(c, n)
+    x.before = f.head()
+    x.cond = f.make_last(.Next)
+    x.dest = x.cond
+    f.set_loop(x)
+    f.set_head(x.cond)
+}
+
+/// Ends a `for` loop's test, or, without one, its first part.
+priv fn Flow.end_for_test(mut f: Flow, mut x: LoopCx) {
+    if x.cond.len == 0 {
+        x.before = f.head()
+        return
+    }
+    let y = f.choice()
+    f.settle(y)
+    if !x.endless { f.add_all(x.broken, y.on_false) }
+    x.cond_end = f.join(y.on_true)
+}
+
+priv fn Flow.for_update(mut f: Flow) {
+    let x = f.top_loop()
+    f.end_for_test(mut x)
+    x.update = f.make_last(.Apart)
+    x.dest = x.update
+    f.set_loop(x)
+    f.set_head(x.update)
+}
+
+priv fn Flow.for_body(mut f: Flow) {
+    let x = f.top_loop()
+    if x.update.len > 0 {
+        x.update_end = f.head()
+        if x.cond.len > 0 { f.loop_back(x.update_end, x.cond, f.node) }
+    } else {
+        f.end_for_test(mut x)
+    }
+    let body = x.cond_end
+    if body.len == 0 {
+        let k = f.new_fork(f.fork, f.forks[f.fork.to_u64()].count)
+        f.add(k, x.before)
+        if x.update_end.len > 0 { f.add(k, x.update_end) }
+        body = f.join(k)
+    }
+    if x.dest.len == 0 { x.dest = body }
+    f.set_loop(x)
+    f.set_head(body)
+}
+
+priv fn Flow.each_left(mut f: Flow) {
+    let x = f.top_loop()
+    x.before = f.head()
+    x.dest = f.make_last(.Apart)
+    f.set_loop(x)
+    f.set_head(x.dest)
+}
+
+/// A new row after just one.
+priv fn Flow.after_row(mut f: Flow, r: Row) -> Row {
+    let k = f.new_fork(f.fork, f.forks[f.fork.to_u64()].count)
+    f.add(k, r)
+    f.join(k)
+}
+
+priv fn Flow.each_right(mut f: Flow) {
+    let x = f.top_loop()
+    x.left_end = f.head()
+    f.set_loop(x)
+    f.set_head(f.after_row(x.before))
+}
+
+priv fn Flow.each_body(mut f: Flow) {
+    let x = f.top_loop()
+    let body = f.after_row(x.left_end)
+    f.loop_back(f.head(), x.dest, f.node)
+    f.add(x.broken, f.head())
+    f.set_head(body)
+}
+
+/// Whether any walk so far found something unreachable.
+pub fn Flow.has_dead(f: Flow) -> bool {
+    for m in f.marks { if m & 1 != 0 { return true } }
+    false
+}

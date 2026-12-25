@@ -184,7 +184,7 @@ priv fn this_is_global(c: Cx, n: u32) -> bool {
         // Classes are strict, so their `this` never falls back to the global object.
         if x.kind == .StaticBlock || x.kind == .PropertyDefinition && x.b == at { return false }
         if up == 0 || x.kind == .Program {
-            return !c.opts.module && !(c.opts.commonjs && c.is_strict(n))
+            return !c.opts.module && !(c.opts.global_return && c.is_strict(n))
         }
         at = up
     }

@@ -1,0 +1,366 @@
+/// ESLint rules: flow. `no-useless-assignment`.
+namespace bloodlint
+
+/// A write to a variable that `no-useless-assignment` follows.
+@derive(Copy)
+priv struct Assigned {
+    var: u32
+    ident: u32
+    /// The value written, or 0 for `x++`.
+    value: u32
+    /// The segments it's on, as `pool[at .. at + n]`.
+    at: u32
+    n: u32
+}
+
+/// What `no-useless-assignment` learns on one path.
+priv struct Writes {
+    list: Vec<Assigned> = []
+    pool: Vec<u32> = []
+    /// The first and last names of each segment, or 0.
+    first: Vec<u32> = []
+    last: Vec<u32> = []
+    /// Per segment, the first write to the variable at hand, plus one, valid if `owner` says so.
+    head: Vec<u32> = []
+    owner: Vec<u32> = []
+    /// The writes to the variable at hand on each of their segments, each with the next one there, plus one.
+    next: Vec<(u32, u32)> = []
+    /// Per write to that variable, its first entry in `next`, and how far the values of the writes before it go.
+    own: Vec<u32> = []
+    reach: Vec<u32> = []
+    /// The search that last came by each segment.
+    seen: Vec<u32> = []
+    search: u32 = 0
+}
+
+/// The names a pattern writes to.
+priv fn pattern_targets(c: Cx, n: u32, mut out: Vec<u32>) {
+    if n == 0 { return }
+    let x = c.n(n)
+    match x.kind {
+        .Identifier => out.push(n),
+        .ObjectPattern => for p in c.list(x.a) { pattern_targets(c, if c.kind(p) == .Property { c.n(p).b } else { p }, mut out) },
+        .ArrayPattern => for p in c.list(x.a) { pattern_targets(c, p, mut out) },
+        .RestElement | .AssignmentPattern => pattern_targets(c, x.a, mut out),
+        _ => {},
+    }
+}
+
+/// The path that a scope's code belongs to, as its root.
+priv fn path_of_scope(c: Cx, scope: u32) -> u32 {
+    let at = scope
+    while at != 0 {
+        let s = c.s.scopes[at.to_u64()]
+        if s.kind is .Function | .ClassField | .ClassStaticBlock && s.node != c.t.root && c.starts_path(s.node) { return s.node }
+        at = s.up
+    }
+    c.t.root
+}
+
+/// The pattern and value of a node that assigns something.
+priv fn assignment_parts(x: Node) -> (u32, u32) { (x.a, if x.kind == .UpdateExpression { 0 } else { x.b }) }
+
+/// Whether an `exported` comment names a global variable.
+priv fn is_exported_name(c: Cx, sym: u32) -> bool {
+    for x in c.exported { if same(x, c.s.names[sym.to_u64()]) { return true } }
+    false
+}
+
+/// Whether the values of a variable matter only to code on one path.
+priv fn stays_on_path(c: Cx, v: u32, root: u32) -> bool {
+    let x = c.var(v)
+    if x.scope == 0 && (x.defs == 0 || is_exported_name(c, x.sym)) { return false }
+    if c.s.scopes[x.scope.to_u64()].kind == .Module {
+        for d in c.defs(v) {
+            let y = c.def(d)
+            let k = c.kind(if y.kind == .Variable { c.up(c.up(y.node)) } else { c.up(y.node) })
+            if y.kind is .Variable | .FunctionName | .ClassName && (k == .ExportNamedDeclaration || y.kind != .Variable && k == .ExportDefaultDeclaration) { return false }
+        }
+    }
+    let read = false
+    let scope = NO
+    for r in c.refs(v) {
+        let y = c.ref_at(r)
+        if !(c.kind(y.ident) is .Identifier | .JSXIdentifier) || c.kind(c.up(y.ident)) == .ExportSpecifier && c.s.scopes[x.scope.to_u64()].kind == .Module { return false }
+        if y.flags & READ == 0 { continue }
+        read = true
+        if y.scope == scope { continue }
+        scope = y.scope
+        if path_of_scope(c, scope) != root { return false }
+    }
+    read
+}
+
+/// Whether the one value of a `let` or `const` plainly reaches a read of it.
+priv fn is_plainly_read(c: Cx, v: u32, ident: u32, node: u32, stops: [u32]) -> bool {
+    let x = c.n(node)
+    if x.kind == .VariableDeclarator && c.n(x.parent).flags & (LET | CONST | USING) == 0 { return false }
+    let writes: u32 = 0
+    let near = NO
+    let counts = false
+    for r in c.refs(v) {
+        let y = c.ref_at(r)
+        let at = c.n(y.ident).start
+        if y.flags & WRITE != 0 {
+            writes += 1
+            let up = c.up(y.ident)
+            if y.ident != ident {
+                // The usual counter: `for (let i = 0; i < n; i++)`.
+                let around = c.n(c.up(x.parent))
+                if x.kind != .VariableDeclarator || c.kind(up) != .UpdateExpression || around.kind != .ForStatement || around.c != up { return false }
+                counts = true
+            }
+        } else if at >= x.end && at < near { near = at }
+    }
+    if near == NO || x.kind != .VariableDeclarator { return false }
+    if counts {
+        let whole = c.n(c.up(x.parent))
+        return writes == 2 && whole.a == x.parent && whole.b != 0 && near >= c.n(whole.b).start && near < c.n(whole.b).end
+    }
+    if writes != 1 { return false }
+    // The test of a later `case` runs before this one, and the end of a `for` after its body.
+    let around = c.n(c.up(x.parent))
+    if around.kind == .SwitchCase && near >= around.end || around.kind == .ForStatement && around.a == x.parent && around.c != 0
+        && near >= c.n(around.c).start && near < c.n(around.c).end { return false }
+    // Nothing between the two may leave.
+    let lo: u64 = 0
+    let hi = stops.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if stops[mid] < x.end { lo = mid + 1 } else { hi = mid }
+    }
+    lo == stops.len() || stops[lo] >= near
+}
+
+pub fn no_useless_assignment(c: Cx, o: Opts, mut out: Out) {
+    // Where code may stop short of what comes after it.
+    let stops: Vec<u32> = []
+    for k in [K.ReturnStatement, K.ThrowStatement, K.BreakStatement, K.ContinueStatement, K.WhileStatement, K.DoWhileStatement, K.ForStatement] {
+        for i in c.all(k) { stops.push(c.n(i).start) }
+    }
+    stops.sort()
+    let names: Vec<u32> = []
+    let followed: Set<u32> = []
+    let settled: Set<u32> = []
+    let roots: Vec<u32> = []
+    let known: Set<u32> = []
+    for k in [K.VariableDeclarator, K.AssignmentExpression, K.UpdateExpression] {
+        for i in c.all(k) {
+            let (pattern, value) = assignment_parts(c.n(i))
+            if value == 0 && k == .VariableDeclarator { continue }
+            names.clear()
+            pattern_targets(c, pattern, mut names)
+            for ident in names {
+                let v = c.written_var(ident)
+                if v == NO || settled.contains(v) || followed.contains(v) { continue }
+                let root = c.path_of(i)
+                if path_of_scope(c, c.var(v).scope) != root { continue }
+                if !stays_on_path(c, v, root) || is_plainly_read(c, v, ident, i, stops) {
+                    settled.insert(v)
+                    continue
+                }
+                followed.insert(v)
+                if known.insert(root) { roots.push(root) }
+            }
+        }
+    }
+    if roots.len() == 0 { return }
+    let flow = Flow {}
+    for root in roots { follow_writes(c, mut flow, root, followed, mut out) }
+}
+
+/// The variable an assignment's target means, even inside `with`, or `NO`.
+priv fn Cx.written_var(c: Cx, ident: u32) -> u32 {
+    let v = c.var_of(ident)
+    if v != NO { v } else { c.lookup(ident, c.name(ident)) }
+}
+
+priv fn follow_writes(c: Cx, mut flow: Flow, root: u32, followed: Set<u32>, mut out: Out) {
+    flow.trace(c, root)
+    let n = flow.seg_count()
+    let w = Writes {
+        first: Vec.filled<u32>(n, 0), last: Vec.filled<u32>(n, 0), head: Vec.filled<u32>(n, 0), owner: Vec.filled<u32>(n, NO), seen: Vec.filled<u32>(n, 0),
+    }
+    let cur: Vec<u32> = []
+    let names: Vec<u32> = []
+    for e in flow.log {
+        e.track(mut cur)
+        if e.step != .Enter && e.step != .Exit { continue }
+        let x = c.n(e.node)
+        if e.step == .Enter {
+            if !(x.kind is .Identifier | .JSXIdentifier) { continue }
+            for s in cur {
+                if !flow.live(s) { continue }
+                if w.first[s.to_u64()] == 0 { w.first[s.to_u64()] = e.node }
+                w.last[s.to_u64()] = e.node
+            }
+            continue
+        }
+        if !(x.kind is .VariableDeclarator | .AssignmentExpression | .UpdateExpression) { continue }
+        let (pattern, value) = assignment_parts(x)
+        if value == 0 && x.kind == .VariableDeclarator { continue }
+        let at = w.pool.len().to_u32()
+        for s in cur { if flow.live(s) { w.pool.push(s) } }
+        let count = w.pool.len().to_u32() - at
+        if count == 0 { continue }
+        names.clear()
+        pattern_targets(c, pattern, mut names)
+        for ident in names {
+            let v = c.written_var(ident)
+            if v != NO && followed.contains(v) && path_of_scope(c, c.var(v).scope) == root { w.list.push(Assigned { var: v, ident, value, at, n: count }) }
+        }
+    }
+    w.list.sort_by { a, b => a.var.cmp(b.var).then(c.n(a.ident).start.cmp(c.n(b.ident).start)) }
+    let from: u64 = 0
+    while from < w.list.len() {
+        let to = from + 1
+        while to < w.list.len() && w.list[to].var == w.list[from].var { to += 1 }
+        w.index(c, from, to)
+        for i in from..to { if w.is_useless(c, flow, from, i) {
+            let id = w.list[i].ident
+            out.node(c.n(id), "The value assigned to '${show(c.name(id))}' is not used in subsequent statements.")
+        } }
+        from = to
+    }
+}
+
+/// Files the writes to one variable by segment.
+priv fn Writes.index(mut w: Writes, c: Cx, from: u64, to: u64) {
+    let var = w.list[from].var
+    w.next.clear()
+    w.own.clear()
+    w.reach.clear()
+    let far: u32 = 0
+    for i in from..to {
+        w.own.push(0)
+        w.reach.push(far)
+        let value = w.list[i].value
+        if value != 0 && c.n(value).end > far { far = c.n(value).end }
+    }
+    let i = to
+    while i > from {
+        i -= 1
+        let a = w.list[i]
+        w.own[i - from] = w.next.len().to_u32()
+        for j in a.at..a.at + a.n {
+            let s = w.pool[j.to_u64()].to_u64()
+            let rest = if w.owner[s] == var { w.head[s] } else { 0 }
+            w.next.push((i.to_u32(), rest))
+            w.owner[s] = var
+            w.head[s] = w.next.len().to_u32()
+        }
+    }
+}
+
+/// Whether an identifier runs once a write is done.
+priv fn is_after_write(c: Cx, a: Assigned, ident: u32) -> bool {
+    c.n(ident).start >= c.n(a.ident).end && !(a.value != 0 && c.inside(ident, a.value))
+}
+
+/// Whether an identifier sits between a target and the `=`, as the later ones of a pattern do.
+priv fn is_before_equals(c: Cx, a: Assigned, ident: u32) -> bool {
+    a.value != 0 && c.n(a.ident).end <= c.n(ident).start && c.n(ident).end <= c.n(a.value).start
+}
+
+priv fn Writes.names_in(w: Writes, c: Cx, s: u32, ident: u32) -> bool {
+    let first = w.first[s.to_u64()]
+    first != 0 && c.n(first).start <= c.n(ident).start && c.n(ident).end <= c.n(w.last[s.to_u64()]).end
+}
+
+/// The write that takes over from write `i` on its own segment, or `NO`.
+priv fn Writes.overwrite(w: Writes, c: Cx, from: u64, i: u64) -> u32 {
+    let a = w.list[i]
+    let best = NO
+    // An earlier write counts only if this one is part of its value.
+    let earlier = w.reach[i - from] >= c.n(a.ident).end
+    for j in 0..a.n {
+        let e = if earlier { w.head[w.pool[(a.at + j).to_u64()].to_u64()] } else { w.next[(w.own[i - from] + j).to_u64()].1 }
+        while e != 0 {
+            let (k, rest) = w.next[(e - 1).to_u64()]
+            e = rest
+            if k >= best { break }
+            if k.to_u64() == i { continue }
+            let b = w.list[k.to_u64()]
+            if is_after_write(c, a, b.ident) || b.value != 0 && c.inside(a.ident, b.value) {
+                best = k
+                break
+            }
+        }
+    }
+    best
+}
+
+priv fn Writes.is_useless(mut w: Writes, c: Cx, f: Flow, from: u64, i: u64) -> bool {
+    let a = w.list[i]
+    // What a `try` block writes may be read after an exception anywhere.
+    let at = a.ident
+    while !c.starts_path(at) {
+        let up = c.up(at)
+        if c.kind(up) == .TryStatement && c.n(up).a == at { return false }
+        at = up
+    }
+    let over = w.overwrite(c, from, i)
+    w.search += 1
+    let queue: Vec<u32> = []
+    for j in a.at..a.at + a.n { push_next(f, w.pool[j.to_u64()], mut queue) }
+    let head: u64 = 0
+    // The segments that can run next, each with the write found there or `NO`.
+    let later: Vec<(u32, u32)> = []
+    // Those after the write are the likely ones.
+    let refs = c.refs(a.var)
+    let first: u64 = 0
+    let hi = refs.len()
+    while first < hi {
+        let mid = (first + hi) / 2
+        if c.n(c.ref_at(refs[mid]).ident).start < c.n(a.ident).end { first = mid + 1 } else { hi = mid }
+    }
+    for j in 0..refs.len() {
+        let y = c.ref_at(refs[(first + j) % refs.len()])
+        if y.flags & READ == 0 { continue }
+        if is_after_write(c, a, y.ident) {
+            let used = is_before_equals(c, a, y.ident)
+            for j in a.at..a.at + a.n { if !used && w.names_in(c, w.pool[j.to_u64()], y.ident) { used = true } }
+            if used {
+                if over != NO && is_after_write(c, w.list[over.to_u64()], y.ident) { continue }
+                return false
+            }
+        }
+        if over != NO { continue }
+        let k: u64 = 0
+        loop {
+            if k == later.len() {
+                while head < queue.len() && w.seen[queue[head].to_u64()] == w.search { head += 1 }
+                if head == queue.len() { break }
+                let s = queue[head]
+                head += 1
+                w.seen[s.to_u64()] = w.search
+                let found = w.write_on(c, s, a)
+                if found == NO { push_next(f, s, mut queue) }
+                later.push((s, found))
+            }
+            let (s, write) = later[k]
+            k += 1
+            if w.names_in(c, s, y.ident) && !(write != NO && is_after_write(c, w.list[write.to_u64()], y.ident)) { return false }
+        }
+    }
+    true
+}
+
+/// The first write to the variable on a segment, leaving out ones of a pattern that `a` is also in.
+priv fn Writes.write_on(w: Writes, c: Cx, s: u32, a: Assigned) -> u32 {
+    let e = if w.owner[s.to_u64()] == a.var { w.head[s.to_u64()] } else { 0 }
+    while e != 0 {
+        let (k, rest) = w.next[(e - 1).to_u64()]
+        if !is_before_equals(c, w.list[k.to_u64()], a.ident) { return k }
+        e = rest
+    }
+    NO
+}
+
+priv fn push_next(f: Flow, s: u32, mut queue: Vec<u32>) {
+    let e = f.live_link(f.first_next(s))
+    while e != 0 {
+        queue.push(f.link_seg(e))
+        e = f.live_link(f.link(e))
+    }
+}

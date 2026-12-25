@@ -1,0 +1,556 @@
+/// ESLint rules: flow. `require-atomic-updates`.
+///
+/// Along each path of an async or generator function, a variable read before a pause is out of date after it, until it's
+/// read again; writing it then loses what others wrote meanwhile.
+namespace bloodlint
+
+@derive(Copy, Eq)
+priv enum AtomOp { Read, Check, Pause, Open, Close }
+
+/// Something a segment does to the state.
+@derive(Copy)
+priv struct Atom {
+    op: AtomOp
+    /// The variable read, the check made, the scope opened, or where the scopes to close start in `Atoms.nodes`.
+    a: u32 = 0
+    /// How many scopes to close, or where a failed wait goes on: a `try`, or 0.
+    b: u32 = 0
+    to_finally: bool = false
+}
+
+@derive(Copy)
+priv struct AtomCheck {
+    ident: u32
+    value: u32
+    /// The variable, as `Atoms` numbers them.
+    var: u32
+    outdated: bool = false
+}
+
+@derive(Copy)
+priv struct AtomSeg {
+    known: bool = false
+    /// Its first and last operation in `Atoms.cells`.
+    head: u32 = 0
+    tail: u32 = 0
+    start: u32 = 0
+    leaving: bool = false
+    lane: u32 = 0
+    dirty: bool = false
+    returned: bool = false
+}
+
+/// The state of one function's analysis: `FunctionAnalyzer`.
+priv struct Atoms {
+    root: u32
+    segs: Vec<AtomSeg>
+    order: Vec<u32> = []
+    ops: Vec<Atom> = []
+    /// Operations of segments, as linked lists; cell 0 is unused.
+    cells: Vec<(u32, u32)>
+    checks: Vec<AtomCheck> = []
+    /// The segments being walked, side by side; 0 is a gap.
+    lanes: Vec<u32> = []
+    nodes: Vec<u32> = []
+    entered: Set<u32> = []
+    /// Nodes that wait when they are left, because of `await using` or `for await`.
+    scopes: Vec<u32> = []
+    /// Segments at the start of each `try`'s handler and after its `finally` starts, as ranges of `nodes`.
+    handlers: Map<u32, (u32, u32)> = []
+    leavings: Map<u32, (u32, u32)> = []
+    widths: Map<u32, u32> = []
+    started: Vec<(u32, u32)> = []
+    /// Words for variables and for scopes in a state, which is what was read, what of it is outdated, and the open scopes.
+    vars: u64 = 0
+    opens: u64 = 0
+    /// The state each segment starts with, one after the other.
+    states: Vec<u64> = []
+    dirty: u32 = 0
+}
+
+/// The scope whose `var` declarations a scope shares.
+pub fn Cx.variable_scope(c: Cx, scope: u32) -> u32 {
+    let at = scope
+    while !(c.s.scopes[at.to_u64()].kind is .Global | .Module | .Function | .ClassField | .ClassStaticBlock | .TsModule) { at = c.s.scopes[at.to_u64()].up }
+    at
+}
+
+/// The last reference an identifier makes to something known, or `NO`.
+priv fn known_ref(c: Cx, ident: u32) -> u32 {
+    let last = NO
+    let r = c.ref_of(ident)
+    while r != NO {
+        last = r
+        r = c.ref_after(r)
+    }
+    if last != NO && c.ref_at(last).var == NO && c.global(c.name(ident)) == 0 { NO } else { last }
+}
+
+/// The value written to a reference, or to a property of it; or 0.
+priv fn written_value(c: Cx, ref: Ref) -> u32 {
+    if ref.value != 0 { return ref.value }
+    let at = ref.ident
+    loop {
+        let up = c.up(at)
+        let p = c.n(up)
+        if p.a != at { return 0 }
+        if p.kind == .AssignmentExpression { return p.b }
+        if p.kind != .MemberExpression { return 0 }
+        at = up
+    }
+}
+
+/// Whether writing through a reference could upset, or be upset by, code outside the function.
+priv fn is_shared_write(c: Cx, ref: Ref, mut memo: Map<u32, bool>) -> bool {
+    if ref.var == NO { return true }
+    if c.kind(c.up(ref.ident)) == .MemberExpression {
+        for d in c.defs(ref.var) { if c.def(d).kind == .Parameter { return true } }
+    }
+    if memo.lookup(ref.var) is .Some(shared) { return shared }
+    let home = c.variable_scope(c.var(ref.var).scope)
+    let shared = false
+    for r in c.refs(ref.var) {
+        if c.variable_scope(c.ref_at(r).scope) != home {
+            shared = true
+            break
+        }
+    }
+    memo.insert(ref.var, shared)
+    shared
+}
+
+/// Whether an identifier's value is assigned in a way the rule looks at.
+priv fn is_checked_write(c: Cx, ref: Ref, value: u32) -> bool {
+    let p = c.n(c.up(value))
+    value != 0 && p.b == value && p.kind is .AssignmentExpression | .AssignmentPattern | .ForInStatement | .ForOfStatement
+}
+
+pub fn require_atomic_updates(c: Cx, o: Opts, mut out: Out) {
+    let pausing: Set<u32> = []
+    for k in [K.AwaitExpression, K.YieldExpression, K.ForOfStatement, K.VariableDeclaration] {
+        for i in c.all(k) { if k is .AwaitExpression | .YieldExpression || is_waiting(c.n(i)) { pausing.insert(c.path_of(i)) } }
+    }
+    if pausing.len() == 0 { return }
+    let memo: Map<u32, bool> = []
+    let known: Set<u32> = []
+    let roots: Vec<u32> = []
+    for k in [K.AssignmentExpression, K.AssignmentPattern, K.ForInStatement, K.ForOfStatement] {
+        for i in c.all(k) {
+            let root = c.path_of(i)
+            if !pausing.contains(root) || known.contains(root) || c.n(root).flags & (ASYNC | GENERATOR) == 0 || !is_function(c.kind(root)) { continue }
+            let base = c.n(i).a
+            while c.kind(base) == .MemberExpression { base = c.n(base).a }
+            if c.kind(base) == .Identifier {
+                let r = known_ref(c, base)
+                if r == NO || !is_shared_write(c, c.ref_at(r), mut memo) { continue }
+            }
+            known.insert(root)
+            roots.push(root)
+        }
+    }
+    let flow = Flow {}
+    let properties = !o.flag("allowProperties", false)
+    for root in roots {
+        flow.trace(c, root)
+        let a = record_atoms(c, flow, root, mut memo)
+        if a.checks.len() == 0 { continue }
+        a.analyze(c, flow)
+        for x in a.checks {
+            if !x.outdated { continue }
+            let up = c.n(c.up(x.value))
+            let name = show(c.name(x.ident))
+            if up.a == x.ident {
+                out.node(up, "Possible race condition: `$name` might be reassigned based on an outdated value of `$name`.")
+            } else if properties {
+                let left = c.n(up.a)
+                out.node(up, "Possible race condition: `${show(c.src(left.start, left.end))}` might be assigned based on an outdated state of `$name`.")
+            }
+        }
+    }
+}
+
+/// Follows a traced function and notes what each segment does.
+priv fn record_atoms(c: Cx, f: Flow, root: u32, mut memo: Map<u32, bool>) -> Atoms {
+    let a = Atoms { root, segs: Vec.filled<AtomSeg>(f.seg_count(), AtomSeg {}), cells: [(0, 0)] }
+    // Writes whose value is still being worked out.
+    let waiting: Vec<AtomCheck> = []
+    let globals = c.s.vars.len().to_u32()
+    for e in f.log {
+        let x = c.n(e.node)
+        match e.step {
+            .Start => a.start(c, f, e.seg, e.node),
+            .End => a.leave(e.seg),
+            .Loop => {},
+            .Enter => match x.kind {
+                .BlockStatement | .ForStatement | .ForOfStatement => a.enter(c, e.node),
+                .TryStatement => if x.c != 0 { a.widths.insert(e.node, a.lanes.len().to_u32()) },
+                .CatchClause => { a.handlers.insert(x.parent, a.keep_lanes()) },
+                .ContinueStatement => if a.scopes.len() > 0 { a.go_on(c, e.node) },
+                .Identifier => {
+                    let r = known_ref(c, e.node)
+                    if r == NO { continue }
+                    let ref = c.ref_at(r)
+                    let value = written_value(c, ref)
+                    let var = if ref.var == NO { globals + c.s.sym_of[e.node.to_u64()] } else { ref.var }
+                    if ref.flags & READ != 0 && !(value != 0 && c.kind(c.up(value)) == .AssignmentExpression && c.n(c.up(value)).op == .Eq) {
+                        a.record(Atom { op: .Read, a: var })
+                    }
+                    if is_checked_write(c, ref, value) && is_shared_write(c, ref, mut memo) { waiting.push(AtomCheck { ident: e.node, value, var }) }
+                },
+                _ => {},
+            },
+            .Exit | .Nested => {
+                if e.step == .Exit {
+                    if x.kind is .AwaitExpression | .YieldExpression { a.record(Atom { op: .Pause }) }
+                    let kept: u64 = 0
+                    for i in 0..waiting.len() {
+                        if waiting[i].value == e.node && !(x.kind is .JSXElement | .JSXFragment | .TSTypeAssertion) {
+                            a.checks.push(waiting[i])
+                            a.record(Atom { op: .Check, a: a.checks.len().to_u32() - 1 })
+                        } else {
+                            waiting[kept] = waiting[i]
+                            kept += 1
+                        }
+                    }
+                    waiting.truncate(kept)
+                    match x.kind {
+                        .BlockStatement | .ForStatement | .ForOfStatement => {
+                            a.entered.remove(e.node)
+                            if has_u32(a.scopes, e.node) { a.close([e.node]) }
+                        },
+                        .VariableDeclarator => {
+                            let y = c.n(x.parent)
+                            if y.flags & USING == 0 || y.flags & ASYNC == 0 { continue }
+                            let up = c.n(y.parent)
+                            if up.kind == .BlockStatement || up.kind is .ForStatement | .ForOfStatement && up.a == x.parent { a.open(y.parent) }
+                        },
+                        _ => {},
+                    }
+                }
+                let up = c.n(x.parent)
+                if up.kind != .ForOfStatement { continue }
+                let waits = up.flags & ASYNC != 0
+                if waits && (up.b == e.node || up.c == e.node) { a.pause(c, x.parent) }
+                if waits && up.b == e.node { a.open(x.parent) }
+                if !waits && up.c == e.node && c.kind(up.a) == .VariableDeclaration && is_waiting(c.n(up.a)) { a.close([x.parent]) }
+            },
+        }
+    }
+    a
+}
+
+/// Where an exception thrown at `node` is dealt with: a `try`, and whether by its `finally`.
+priv fn Atoms.throw_target(a: Atoms, c: Cx, node: u32) -> (u32, bool) {
+    let at = node
+    while at != a.root && at != 0 {
+        let up = c.up(at)
+        let p = c.n(up)
+        if up != a.root && p.kind == .TryStatement {
+            if p.a == at && p.b != 0 { return (up, false) }
+            if (p.a == at || p.b == at) && p.c != 0 { return (up, true) }
+        }
+        at = up
+    }
+    (0, false)
+}
+
+priv fn Atoms.record(mut a: Atoms, op: Atom) {
+    let id = a.ops.len().to_u32()
+    a.ops.push(op)
+    for s in a.lanes {
+        if s == 0 || !a.segs[s.to_u64()].known { continue }
+        let cell = a.cells.len().to_u32()
+        a.cells.push((id, 0))
+        let tail = a.segs[s.to_u64()].tail
+        if tail == 0 { a.segs[s.to_u64()].head = cell } else { a.cells[tail.to_u64()].1 = cell }
+        a.segs[s.to_u64()].tail = cell
+    }
+}
+
+priv fn Atoms.pause(mut a: Atoms, c: Cx, node: u32) {
+    let (b, to_finally) = a.throw_target(c, node)
+    a.record(Atom { op: .Pause, b, to_finally })
+}
+
+priv fn Atoms.open(mut a: Atoms, scope: u32) {
+    if !has_u32(a.scopes, scope) { a.scopes.push(scope) }
+    a.record(Atom { op: .Open, a: scope })
+}
+
+priv fn Atoms.close(mut a: Atoms, scopes: [u32]) {
+    let at = a.nodes.len().to_u32()
+    for s in scopes { a.nodes.push(s) }
+    a.record(Atom { op: .Close, a: at, b: scopes.len().to_u32() })
+}
+
+priv fn Atoms.keep_lanes(mut a: Atoms) -> (u32, u32) {
+    let at = a.nodes.len().to_u32()
+    for s in a.lanes { a.nodes.push(s) }
+    (at, a.lanes.len().to_u32())
+}
+
+priv fn Atoms.start(mut a: Atoms, c: Cx, f: Flow, seg: u32, node: u32) {
+    let lane: u64 = 0
+    while lane < a.lanes.len() && a.lanes[lane] != 0 { lane += 1 }
+    if lane == a.lanes.len() { a.lanes.push(seg) } else { a.lanes[lane] = seg }
+    let entered = a.entered.contains(node)
+    let up = c.up(node)
+    if !entered && c.kind(up) == .TryStatement && c.n(up).c == node { a.started.push((up, seg)) }
+    if !f.live(seg) { return }
+    if !a.segs[seg.to_u64()].known { a.order.push(seg) }
+    a.segs[seg.to_u64()] = AtomSeg { known: true, start: node, leaving: entered, lane: lane.to_u32() }
+}
+
+priv fn Atoms.leave(mut a: Atoms, seg: u32) {
+    for i in 0..a.lanes.len() {
+        if a.lanes[i] != seg { continue }
+        a.lanes[i] = 0
+        break
+    }
+    let n = a.lanes.len()
+    while n > 0 && a.lanes[n - 1] == 0 { n -= 1 }
+    a.lanes.truncate(n)
+}
+
+priv fn Atoms.enter(mut a: Atoms, c: Cx, node: u32) {
+    a.entered.insert(node)
+    let up = c.up(node)
+    if c.kind(up) != .TryStatement || c.n(up).c != node { return }
+    // The segments of a `finally` that leave once it's done come after those that go on.
+    let before = a.widths.lookup(up) ?? 0
+    let started: Vec<u32> = []
+    for (t, s) in a.started { if t == up { started.push(s) } }
+    if before > 0 && started.len().to_u32() == before * 2 {
+        let at = a.nodes.len().to_u32()
+        for i in before.to_u64()..started.len() { a.nodes.push(started[i]) }
+        a.leavings.insert(up, (at, before))
+    } else {
+        a.leavings.insert(up, a.keep_lanes())
+    }
+}
+
+/// Notes the scopes a `continue` leaves.
+priv fn Atoms.go_on(mut a: Atoms, c: Cx, node: u32) {
+    let label = c.n(node).a
+    let left: Vec<u32> = []
+    let at = c.up(node)
+    let waits: u32 = 0
+    while at != 0 && at != a.root {
+        let x = c.n(at)
+        if is_loop(x.kind) {
+            let target = label == 0
+            let up = c.up(at)
+            while !target && c.kind(up) == .LabeledStatement {
+                target = same(c.name(c.n(up).a), c.name(label))
+                up = c.up(up)
+            }
+            if target {
+                if x.kind == .ForOfStatement {
+                    if x.flags & ASYNC != 0 { waits = at }
+                    else if c.kind(x.a) == .VariableDeclaration && is_waiting(c.n(x.a)) { left.push(at) }
+                }
+                break
+            }
+        }
+        if x.kind is .BlockStatement | .ForStatement | .ForOfStatement { left.push(at) }
+        at = x.parent
+    }
+    if left.len() > 0 { a.close(left) }
+    if waits != 0 { a.pause(c, waits) }
+}
+
+// The analysis
+
+priv fn set_bit(mut s: Vec<u64>, at: u64, bit: u32) { s[at + (bit >> 6).to_u64()] |= 1 << (bit & 63).to_u64() }
+
+priv fn get_bit(s: [u64], at: u64, bit: u32) -> bool { s[at + (bit >> 6).to_u64()] & 1 << (bit & 63).to_u64() != 0 }
+
+/// Makes everything read so far outdated.
+priv fn Atoms.outdate(a: Atoms, mut s: Vec<u64>) { for i in 0..a.vars { s[a.vars + i] |= s[i] } }
+
+/// The index of a scope among those that wait, or `NO`.
+priv fn Atoms.scope_bit(a: Atoms, scope: u32) -> u32 {
+    for i in 0..a.scopes.len() { if a.scopes[i] == scope { return i.to_u32() } }
+    NO
+}
+
+priv fn Atoms.has_open(a: Atoms, s: [u64]) -> bool {
+    for i in 2 * a.vars..s.len() { if s[i] != 0 { return true } }
+    false
+}
+
+/// The scopes around a node, as bits after the variables of a state.
+priv fn Atoms.scopes_around(a: Atoms, c: Cx, node: u32) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled<u64>(2 * a.vars + a.opens, 0)
+    let at = node
+    while at != 0 && at != a.root {
+        let bit = a.scope_bit(at)
+        if bit != NO { set_bit(mut out, 2 * a.vars, bit) }
+        at = c.up(at)
+    }
+    out
+}
+
+/// Adds a state to what a segment starts with.
+priv fn Atoms.merge(mut a: Atoms, seg: u32, s: [u64]) {
+    let at = seg.to_u64() * s.len()
+    let changed = false
+    for i in 0..s.len() {
+        if s[i] & ~a.states[at + i] == 0 { continue }
+        a.states[at + i] |= s[i]
+        changed = true
+    }
+    if changed && !a.segs[seg.to_u64()].dirty {
+        a.segs[seg.to_u64()].dirty = true
+        a.dirty += 1
+    }
+}
+
+priv fn Atoms.spread(mut a: Atoms, c: Cx, seg: u32, s: [u64], may_throw: bool, lane: u32) {
+    if !a.segs[seg.to_u64()].known { return }
+    if !a.has_open(s) { return a.merge(seg, s) }
+    let x = a.segs[seg.to_u64()]
+    let around = a.scopes_around(c, if x.leaving { c.up(x.start) } else { x.start })
+    let next: Vec<u64> = Vec.with_capacity(s.len())
+    let left = false
+    for i in 0..s.len() {
+        next.push(if i < 2 * a.vars { s[i] } else { s[i] & around[i] })
+        if next[i] != s[i] { left = true }
+    }
+    if !left { return a.merge(seg, s) }
+    a.outdate(mut next)
+    a.merge(seg, next)
+    if !may_throw { return }
+    for bit in 0..a.scopes.len().to_u32() {
+        if !get_bit(s, 2 * a.vars, bit) || get_bit(around, 2 * a.vars, bit) { continue }
+        let scope = a.scopes[bit.to_u64()]
+        let to = a.thrown_to(a.throw_target(c, scope), lane)
+        if to != 0 && to != seg { a.spread(c, to, a.with_outer(c, next, s, scope), false, lane) }
+    }
+}
+
+/// A state with only those of the open scopes that are around `scope`.
+priv fn Atoms.with_outer(a: Atoms, c: Cx, s: [u64], open: [u64], scope: u32) -> Vec<u64> {
+    let out = a.scopes_around(c, c.up(scope))
+    for i in 0..out.len() { out[i] = if i < 2 * a.vars { s[i] } else { out[i] & open[i] } }
+    out
+}
+
+/// The segment that an exception on a lane goes to, or 0.
+priv fn Atoms.thrown_to(a: Atoms, target: (u32, bool), lane: u32) -> u32 {
+    if target.0 == 0 { return 0 }
+    let (at, n) = (if target.1 { a.leavings.lookup(target.0) } else { a.handlers.lookup(target.0) }) ?? (0, 0)
+    if n == 0 { return 0 }
+    let s = a.nodes[(at + lane % n).to_u64()]
+    if s != 0 && a.segs[s.to_u64()].known { s } else { 0 }
+}
+
+/// Runs a segment on the state it starts with; `spreading` passes on exceptions, otherwise outdated writes are marked.
+priv fn Atoms.run(mut a: Atoms, c: Cx, seg: u32, spreading: bool, mut s: Vec<u64>) {
+    let lane = a.segs[seg.to_u64()].lane
+    let from = seg.to_u64() * s.len()
+    for i in 0..s.len() { s[i] = a.states[from + i] }
+    let cell = a.segs[seg.to_u64()].head
+    while cell != 0 {
+        let (id, rest) = a.cells[cell.to_u64()]
+        cell = rest
+        let x = a.ops[id.to_u64()]
+        match x.op {
+            .Read => if x.a != NO {
+                set_bit(mut s, 0, x.a)
+                s[a.vars + (x.a >> 6).to_u64()] &= ~(1 << (x.a & 63).to_u64())
+            },
+            .Check => if !spreading && get_bit(s, a.vars, a.checks[x.a.to_u64()].var) { a.checks[x.a.to_u64()].outdated = true },
+            .Pause => {
+                a.outdate(mut s)
+                if !spreading { continue }
+                let to = a.thrown_to((x.b, x.to_finally), lane)
+                if to != 0 { a.spread(c, to, s, false, lane) }
+            },
+            .Open => set_bit(mut s, 2 * a.vars, a.scope_bit(x.a)),
+            .Close => for i in x.a..x.a + x.b {
+                let scope = a.nodes[i.to_u64()]
+                let bit = a.scope_bit(scope)
+                if bit == NO || !get_bit(s, 2 * a.vars, bit) { continue }
+                s[2 * a.vars + (bit >> 6).to_u64()] &= ~(1 << (bit & 63).to_u64())
+                a.outdate(mut s)
+                if !spreading { continue }
+                let to = a.thrown_to(a.throw_target(c, scope), lane)
+                if to != 0 { a.spread(c, to, s, false, lane) }
+            },
+        }
+    }
+}
+
+priv fn Atoms.analyze(mut a: Atoms, c: Cx, f: Flow) {
+    // Only variables that are written matter.
+    let bits: Map<u32, u32> = []
+    for i in 0..a.checks.len() {
+        let v = a.checks[i].var
+        let bit = bits.lookup(v) ?? bits.len().to_u32()
+        bits.insert(v, bit)
+        a.checks[i].var = bit
+    }
+    for i in 0..a.ops.len() { if a.ops[i].op == .Read { a.ops[i].a = bits.lookup(a.ops[i].a) ?? NO } }
+    a.vars = (bits.len() + 63) / 64
+    a.opens = (a.scopes.len() + 63) / 64
+    let size = 2 * a.vars + a.opens
+    a.states = Vec.filled<u64>(a.segs.len() * size, 0)
+    for s in f.returned { a.segs[s.to_u64()].returned = true }
+    let order = a.running_order(f)
+    for s in order { a.segs[s.to_u64()].dirty = true }
+    a.dirty = order.len().to_u32()
+    let now: Vec<u64> = Vec.filled<u64>(size, 0)
+    while a.dirty > 0 {
+        for s in order {
+            if !a.segs[s.to_u64()].dirty { continue }
+            a.segs[s.to_u64()].dirty = false
+            a.dirty -= 1
+            a.run(c, s, true, mut now)
+            let lane = a.segs[s.to_u64()].lane
+            let e = f.live_link(f.first_next(s))
+            while e != 0 {
+                a.spread(c, f.link_seg(e), now, true, lane)
+                e = f.live_link(f.link(e))
+            }
+            if !a.segs[s.to_u64()].returned || !a.has_open(now) { continue }
+            let open = now.clone()
+            a.outdate(mut now)
+            for bit in 0..a.scopes.len().to_u32() {
+                if !get_bit(open, 2 * a.vars, bit) { continue }
+                let scope = a.scopes[bit.to_u64()]
+                let to = a.thrown_to(a.throw_target(c, scope), lane)
+                if to != 0 { a.spread(c, to, a.with_outer(c, now, open, scope), false, lane) }
+            }
+        }
+    }
+    for s in order { a.run(c, s, false, mut now) }
+}
+
+/// The segments, each before those that follow it wherever loops allow.
+priv fn Atoms.running_order(a: Atoms, f: Flow) -> Vec<u32> {
+    let seen: Vec<bool> = Vec.filled<bool>(a.segs.len(), false)
+    let done: Vec<u32> = []
+    let stack: Vec<(u32, u32)> = []
+    for i in 0..a.order.len() + 1 {
+        let first = if i == 0 { 1 } else { a.order[i - 1] }
+        if seen[first.to_u64()] || !a.segs[first.to_u64()].known { continue }
+        seen[first.to_u64()] = true
+        stack.push((first, f.live_link(f.first_next(first))))
+        while stack.len() > 0 {
+            let (s, e) = stack[stack.len() - 1]
+            if e == 0 {
+                done.push(s)
+                stack.truncate(stack.len() - 1)
+                continue
+            }
+            stack[stack.len() - 1].1 = f.live_link(f.link(e))
+            let next = f.link_seg(e)
+            if seen[next.to_u64()] || !a.segs[next.to_u64()].known { continue }
+            seen[next.to_u64()] = true
+            stack.push((next, f.live_link(f.first_next(next))))
+        }
+    }
+    done.reverse()
+    done
+}

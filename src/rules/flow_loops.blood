@@ -1,0 +1,338 @@
+/// ESLint rules: flow. Those about variables that loops change, or don't.
+namespace bloodlint
+
+/// Functions in loops, and what they use from outside.
+priv struct LoopFns {
+    /// Per scope, its last descendant, and its first and last reference with those of its descendants.
+    until: Vec<u32> = []
+    first: Vec<u32> = []
+    last: Vec<u32> = []
+    /// References that write to names no file declares.
+    global_writes: Vec<u32> = []
+    /// The loop each function is in, or 0.
+    loops: Map<u32, u32> = []
+    /// Functions called on the spot, whose loop is theirs too.
+    called: Map<u32, bool> = []
+    /// What `last_write` found out.
+    writes: Map<u32, u32> = []
+}
+
+pub fn no_loop_func(c: Cx, o: Opts, mut out: Out) {
+    if c.all(.ForStatement).len() + c.all(.ForOfStatement).len() + c.all(.ForInStatement).len() + c.all(.WhileStatement).len()
+        + c.all(.DoWhileStatement).len() == 0 { return }
+    let l = LoopFns {}
+    for k in [K.FunctionDeclaration, K.FunctionExpression, K.ArrowFunctionExpression] {
+        for f in c.all(k) {
+            let around = l.loop_of(c, f)
+            if around == 0 { continue }
+            if l.until.len() == 0 { l.index_refs(c) }
+            if l.is_called(c, f) { continue }
+            let names: Vec<u32> = []
+            let scope = c.scope_opened(f)
+            for r in l.first[scope.to_u64()]..l.last[scope.to_u64()] {
+                let ref = c.ref_at(r)
+                if !l.passes(c, ref, scope) || has_u32(names, c.s.sym_of[ref.ident.to_u64()]) || l.is_steady(c, ref, around) { continue }
+                names.push(c.s.sym_of[ref.ident.to_u64()])
+            }
+            if names.len() == 0 { continue }
+            let list = ""
+            for x in names { list = "${list}${if list == "" { "" } else { ", " }}'${show(c.s.names[x.to_u64()])}'" }
+            out.node(c.n(f), "Function declared in a loop contains unsafe references to variable(s) $list.")
+        }
+    }
+}
+
+priv fn LoopFns.index_refs(mut l: LoopFns, c: Cx) {
+    let n = c.s.scopes.len()
+    l.first = Vec.filled<u32>(n, NO)
+    l.last = Vec.filled<u32>(n, 0)
+    l.until = Vec.filled<u32>(n, 0)
+    for i in 0..c.s.refs.len().to_u32() {
+        let r = c.ref_at(i)
+        let s = r.scope.to_u64()
+        if l.first[s] == NO { l.first[s] = i }
+        l.last[s] = i + 1
+        if r.var == NO && r.flags & WRITE != 0 { l.global_writes.push(i) }
+    }
+    let i = n
+    while i > 0 {
+        i -= 1
+        if l.until[i] < i.to_u32() { l.until[i] = i.to_u32() }
+        if l.first[i] == NO { l.first[i] = l.last[i] }
+        if i == 0 { break }
+        let up = c.s.scopes[i].up.to_u64()
+        if l.until[up] < l.until[i] { l.until[up] = l.until[i] }
+        if l.last[i] == 0 { continue }
+        if l.first[i] < l.first[up] { l.first[up] = l.first[i] }
+        if l.last[i] > l.last[up] { l.last[up] = l.last[i] }
+    }
+}
+
+/// Whether a reference from inside a scope means something known outside it.
+priv fn LoopFns.passes(l: LoopFns, c: Cx, ref: Ref, scope: u32) -> bool {
+    let end = l.until[scope.to_u64()]
+    if ref.scope < scope || ref.scope > end { return false }
+    if ref.var == NO { return c.global(c.name(ref.ident)) != 0 }
+    let home = c.var(ref.var).scope
+    home < scope || home > end
+}
+
+/// The loop a function runs anew with each turn of, or 0.
+priv fn LoopFns.loop_of(mut l: LoopFns, c: Cx, f: u32) -> u32 {
+    if l.loops.lookup(f) is .Some(x) { return x }
+    let found = l.loop_around(c, f)
+    l.loops.insert(f, found)
+    found
+}
+
+priv fn LoopFns.loop_around(mut l: LoopFns, c: Cx, n: u32) -> u32 {
+    let at = n
+    loop {
+        let up = c.up(at)
+        if up == 0 { return 0 }
+        let p = c.n(up)
+        match p.kind {
+            .WhileStatement | .DoWhileStatement => return up,
+            .ForStatement => if p.a != at { return up },
+            .ForInStatement | .ForOfStatement => if p.b != at { return up },
+            .FunctionDeclaration | .FunctionExpression | .ArrowFunctionExpression => return if l.loop_of(c, up) != 0 && l.is_called(c, up) { l.loop_of(c, up) } else { 0 },
+            _ => {},
+        }
+        at = up
+    }
+}
+
+/// Whether a function in a loop is only called where it's written.
+priv fn LoopFns.is_called(mut l: LoopFns, c: Cx, f: u32) -> bool {
+    if l.called.lookup(f) is .Some(x) { return x }
+    let x = c.n(f)
+    let called = x.flags & (ASYNC | GENERATOR) == 0 && is_iife(c, f)
+    if called && x.a != 0 {
+        if l.until.len() == 0 { l.index_refs(c) }
+        let scope = c.scope_opened(f)
+        for r in l.first[scope.to_u64()]..l.last[scope.to_u64()] {
+            let ref = c.ref_at(r)
+            if !same(c.name(ref.ident), c.name(x.a)) || ref.scope < scope || ref.scope > l.until[scope.to_u64()] { continue }
+            let home = if ref.var == NO { 0 } else { c.var(ref.var).scope }
+            if home < scope || home > l.until[scope.to_u64()] { called = false }
+        }
+    }
+    l.called.insert(f, called)
+    called
+}
+
+/// Whether a variable can't change between the turns of a loop.
+priv fn LoopFns.is_steady(mut l: LoopFns, c: Cx, ref: Ref, around: u32) -> bool {
+    let decl: u32 = 0
+    if ref.var != NO && c.var(ref.var).defs > 0 {
+        let d = c.def(c.defs(ref.var)[0])
+        if d.kind == .Variable { decl = c.up(d.node) }
+    }
+    let x = c.n(decl)
+    if decl != 0 && x.flags & (CONST | USING) != 0 { return true }
+    let is_let = decl != 0 && x.flags & LET != 0
+    if is_let && x.start > c.n(around).start && x.end < c.n(around).end { return true }
+    let last = l.last_write(c, ref)
+    if last == 0 || last == NO { return last == 0 }
+    // The outermost loop that starts after the declaration; writes before it are done with.
+    let top = around
+    let at = around
+    while at != 0 && c.n(at).start >= if is_let { x.end } else { 0 } {
+        top = at
+        at = l.loop_around(c, at)
+    }
+    last <= c.n(top).start
+}
+
+/// Where the last write to a variable starts, plus one; 0 for none and `NO` when another function writes to it.
+priv fn LoopFns.last_write(mut l: LoopFns, c: Cx, ref: Ref) -> u32 {
+    let key = if ref.var == NO { c.s.vars.len().to_u32() + c.s.sym_of[ref.ident.to_u64()] } else { ref.var }
+    if l.writes.lookup(key) is .Some(x) { return x }
+    let home = if ref.var == NO { 0 } else { c.variable_scope(c.var(ref.var).scope) }
+    let last: u32 = 0
+    for r in if ref.var == NO { l.global_writes[..] } else { c.refs(ref.var) } {
+        let w = c.ref_at(r)
+        if w.flags & WRITE == 0 || ref.var == NO && c.s.sym_of[w.ident.to_u64()] != c.s.sym_of[ref.ident.to_u64()] { continue }
+        if c.variable_scope(w.scope) != home {
+            last = NO
+            break
+        }
+        let at = c.n(w.ident).start + 1
+        if at > last { last = at }
+    }
+    l.writes.insert(key, last)
+    last
+}
+
+/// An identifier that a loop's test depends on.
+@derive(Copy)
+priv struct TestName {
+    ident: u32
+    /// The comparison it's part of, or 0; one side of that changing is enough.
+    group: u32
+    changed: bool = false
+}
+
+/// Where variables are written, for looking up which loops that is in. Every list is a range of `pool`.
+priv struct Changes {
+    pool: Vec<u32> = []
+    /// Per variable, the offsets of its writes, in order.
+    writes: Map<u32, (u32, u32)> = []
+    /// Per variable, the function declarations that write to it, as variables.
+    writers: Map<u32, (u32, u32)> = []
+    /// Per variable, the offsets of its references, in order.
+    uses: Map<u32, (u32, u32)> = []
+    /// References that write to names no file declares.
+    globals: Option<Vec<u32>> = .None
+}
+
+pub fn no_unmodified_loop_condition(c: Cx, o: Opts, mut out: Out) {
+    let split = o.flag("checkConditionalExpressions", false)
+    let names: Vec<TestName> = []
+    let changes = Changes {}
+    for k in [K.WhileStatement, K.DoWhileStatement, K.ForStatement] {
+        for i in c.all(k) {
+            let cond = if k == .WhileStatement { c.n(i).a } else { c.n(i).b }
+            if cond == 0 { continue }
+            names.clear()
+            test_names(c, cond, 0, split, mut names)
+            for j in 0..names.len() { names[j].changed = changes.any_in(c, names[j].ident, i) }
+            for j in 0..names.len() {
+                let x = names[j]
+                if x.changed || x.group != 0 && group_changes(names, x.group) { continue }
+                out.node(c.n(x.ident), "'${show(c.name(x.ident))}' is not modified in this loop.")
+            }
+        }
+    }
+}
+
+priv fn group_changes(names: Vec<TestName>, group: u32) -> bool {
+    for x in names { if x.group == group && x.changed { return true } }
+    false
+}
+
+/// Collects the known variables that decide a test, without those that go through a call or a property.
+priv fn test_names(c: Cx, n: u32, within: u32, split: bool, mut out: Vec<TestName>) {
+    let group = within
+    match c.kind(n) {
+        .Identifier | .JSXIdentifier => {
+            let r = known_ref(c, n)
+            if r != NO && c.ref_at(r).flags & INIT == 0 { out.push(TestName { ident: n, group }) }
+        },
+        .CallExpression | .ClassExpression | .FunctionExpression | .ArrowFunctionExpression | .MemberExpression | .NewExpression | .YieldExpression => return,
+        .BinaryExpression => if group == 0 { group = n },
+        .ConditionalExpression => if group == 0 && !split { group = n },
+        _ => {},
+    }
+    if group == n && is_dynamic(c, n) { return }
+    let kids: Vec<u32> = []
+    c.t.children(n, mut kids)
+    for k in kids { test_names(c, k, group, split, mut out) }
+}
+
+/// Whether an expression may have another value each time without a variable changing.
+priv fn is_dynamic(c: Cx, n: u32) -> bool {
+    match c.kind(n) {
+        .CallExpression | .MemberExpression | .NewExpression | .TaggedTemplateExpression | .YieldExpression => return true,
+        .ArrowFunctionExpression | .ClassExpression | .FunctionExpression => return false,
+        _ => {},
+    }
+    let kids: Vec<u32> = []
+    c.t.children(n, mut kids)
+    for k in kids { if is_dynamic(c, k) { return true } }
+    false
+}
+
+/// Adds a list to the pool, in order and without repeats.
+priv fn Changes.keep(mut h: Changes, mut list: Vec<u32>) -> (u32, u32) {
+    list.sort()
+    let at = h.pool.len().to_u32()
+    for x in list { if h.pool.len().to_u32() == at || h.pool[h.pool.len() - 1] != x { h.pool.push(x) } }
+    (at, h.pool.len().to_u32() - at)
+}
+
+/// Whether one of a range of offsets is in a loop, other than in what a `for` does first.
+priv fn Changes.hits(h: Changes, c: Cx, range: (u32, u32), around: u32) -> bool {
+    let x = c.n(around)
+    if x.kind != .ForStatement || x.a == 0 { return h.has_between(range, x.start, x.end) }
+    h.has_between(range, x.start, c.n(x.a).start) || h.has_between(range, c.n(x.a).end, x.end)
+}
+
+priv fn Changes.has_between(h: Changes, range: (u32, u32), from: u32, to: u32) -> bool {
+    let lo = range.0.to_u64()
+    let end = lo + range.1.to_u64()
+    let hi = end
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if h.pool[mid] < from { lo = mid + 1 } else { hi = mid }
+    }
+    lo < end && h.pool[lo] < to
+}
+
+/// Whether a loop writes to a variable, itself or through a function declaration it mentions.
+priv fn Changes.any_in(mut h: Changes, c: Cx, ident: u32, around: u32) -> bool {
+    let v = c.var_of(ident)
+    let key = if v == NO { c.s.vars.len().to_u32() + c.s.sym_of[ident.to_u64()] } else { v }
+    if !h.writes.contains(key) { h.gather(c, ident, v, key) }
+    if h.hits(c, h.writes.lookup(key) ?? (0, 0), around) { return true }
+    let (at, n) = h.writers.lookup(key) ?? (0, 0)
+    for i in at..at + n {
+        let f = h.pool[i.to_u64()]
+        if !h.uses.contains(f) {
+            let list: Vec<u32> = []
+            for r in c.refs(f) { list.push(c.n(c.ref_at(r).ident).start) }
+            let range = h.keep(mut list)
+            h.uses.insert(f, range)
+        }
+        if h.hits(c, h.uses.lookup(f) ?? (0, 0), around) { return true }
+    }
+    false
+}
+
+/// Looks up everything that writes to a variable.
+priv fn Changes.gather(mut h: Changes, c: Cx, ident: u32, v: u32, key: u32) {
+    let starts: Vec<u32> = []
+    let writers: Vec<u32> = []
+    if v == NO {
+        if h.globals is .None {
+            let found: Vec<u32> = []
+            for i in 0..c.s.refs.len() { if c.s.refs[i].var == NO && c.s.refs[i].flags & WRITE != 0 { found.push(i.to_u32()) } }
+            h.globals = .Some(move found)
+        }
+        if h.globals is .Some(list) {
+            for i in list {
+                let r = c.ref_at(i)
+                if c.s.sym_of[r.ident.to_u64()] == c.s.sym_of[ident.to_u64()] { note_write(c, r, mut starts, mut writers) }
+            }
+        }
+    } else {
+        let is_var = c.var(v).defs > 0 && c.def(c.defs(v)[0]).kind == .Variable && c.n(c.up(c.def(c.defs(v)[0]).node)).flags & (LET | CONST | USING) == 0
+        for i in c.refs(v) {
+            let r = c.ref_at(i)
+            if r.flags & WRITE != 0 && (r.flags & INIT == 0 || is_var) { note_write(c, r, mut starts, mut writers) }
+        }
+    }
+    let range = h.keep(mut starts)
+    h.writes.insert(key, range)
+    range = h.keep(mut writers)
+    h.writers.insert(key, range)
+}
+
+/// Adds where a write is and the variable of the function declaration around it.
+priv fn note_write(c: Cx, r: Ref, mut starts: Vec<u32>, mut writers: Vec<u32>) {
+    starts.push(c.n(r.ident).start)
+    let f = c.up(r.ident)
+    while f != 0 && c.kind(f) != .FunctionDeclaration { f = c.up(f) }
+    if f == 0 || c.n(f).a == 0 || r.scope == 0 { return }
+    let sym = c.s.sym_of[c.n(f).a.to_u64()]
+    let at = c.s.scopes[r.scope.to_u64()].up
+    loop {
+        let v = c.var_in(at, sym)
+        if v != NO {
+            writers.push(v)
+            return
+        }
+        if at == 0 { return }
+        at = c.s.scopes[at.to_u64()].up
+    }
+}

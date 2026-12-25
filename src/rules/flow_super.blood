@@ -1,0 +1,271 @@
+/// ESLint rules: flow. Those about `super()` and other things of constructors and executors.
+namespace bloodlint
+
+/// The constructors of classes that extend something, as functions.
+priv fn derived_constructors(c: Cx) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in c.all(.MethodDefinition) {
+        let x = c.n(i)
+        if x.flags & CTOR != 0 && c.kind(x.b) == .FunctionExpression && c.n(c.up(x.parent)).b != 0 { out.push(x.b) }
+    }
+    out
+}
+
+/// Whether calling an expression with `new` could work: `isPossibleConstructor`.
+priv fn could_construct(c: Cx, n: u32) -> bool {
+    if n == 0 { return false }
+    let x = c.n(n)
+    match x.kind {
+        .ClassExpression | .FunctionExpression | .ThisExpression | .MemberExpression | .CallExpression | .NewExpression | .ChainExpression
+        | .YieldExpression | .TaggedTemplateExpression | .MetaProperty => true,
+        .AwaitExpression => could_construct(c, x.a),
+        .Identifier => !c.is_id(n, "undefined"),
+        .AssignmentExpression => match x.op {
+            .Eq | .AndAndEq => could_construct(c, x.b),
+            .OrOrEq | .QQEq => could_construct(c, x.a) || could_construct(c, x.b),
+            _ => false,
+        },
+        .LogicalExpression => could_construct(c, x.b) || x.op != .AmpAmp && could_construct(c, x.a),
+        .ConditionalExpression => could_construct(c, x.b) || could_construct(c, x.c),
+        .SequenceExpression => could_construct(c, c.item(x.a, c.len(x.a) - 1)),
+        _ => false,
+    }
+}
+
+/// `super()` is called on some path to a segment.
+const CALLED_SOME: u8 = 1
+/// `super()` isn't needed any more on some, or every, path to a segment.
+const DONE_SOME: u8 = 2
+const DONE_ALL: u8 = 4
+const SEG_SEEN: u8 = 8
+
+/// What the segments before one say together.
+priv fn super_before(f: Flow, state: [u8], s: u32) -> u8 {
+    let all = DONE_ALL
+    let some: u8 = 0
+    let e = f.live_link(f.first_prev(s))
+    while e != 0 {
+        let p = state[f.link_seg(e).to_u64()]
+        if p & SEG_SEEN != 0 {
+            all &= p
+            some |= p & (CALLED_SOME | DONE_SOME)
+        }
+        e = f.live_link(f.link(e))
+    }
+    all | some
+}
+
+pub fn constructor_super(c: Cx, o: Opts, mut out: Out) {
+    let bad = "Unexpected 'super()' because 'super' is not a constructor."
+    let list = derived_constructors(c)
+    if list.len() == 0 { return }
+    let flow = Flow {}
+    for f in list {
+        let method = c.up(f)
+        let can = could_construct(c, c.n(c.up(c.up(method))).b)
+        flow.trace(c, f)
+        let state: Vec<u8> = Vec.filled<u8>(flow.seg_count(), 0)
+        // The calls that were fine so far, with their segment; a loop may yet make them run twice.
+        let calls: Vec<(u32, u32)> = []
+        let cur: Vec<u32> = []
+        for e in flow.log {
+            e.track(mut cur)
+            match e.step {
+                .Start => if flow.live(e.seg) {
+                    let before = super_before(flow, state, e.seg)
+                    let any = false
+                    let p = flow.live_link(flow.first_prev(e.seg))
+                    while p != 0 {
+                        if state[flow.link_seg(p).to_u64()] & SEG_SEEN != 0 { any = true }
+                        p = flow.live_link(flow.link(p))
+                    }
+                    let up = c.n(c.up(e.node))
+                    state[e.seg.to_u64()] = SEG_SEEN | (if any { before } else { 0 }) | if up.kind == .ForStatement && up.c == e.node { DONE_ALL } else { 0 }
+                },
+                .Loop => {
+                    let w = SegWalk.new(flow, e.to, e.seg)
+                    while true {
+                        let s = w.step(flow)
+                        if s == 0 { break }
+                        if state[s.to_u64()] & SEG_SEEN == 0 {
+                            w.skip()
+                            continue
+                        }
+                        let before = super_before(flow, state, s)
+                        state[s.to_u64()] |= before
+                        if before & CALLED_SOME == 0 { continue }
+                        for j in 0..calls.len() {
+                            if calls[j].0 != s { continue }
+                            out.node(c.n(calls[j].1), "Unexpected duplicate 'super()'.")
+                            calls[j] = (0, 0)
+                        }
+                    }
+                },
+                .Enter => if c.kind(e.node) == .ReturnStatement && c.n(e.node).a != 0 {
+                    for s in cur { if flow.live(s) { state[s.to_u64()] |= DONE_SOME | DONE_ALL } }
+                },
+                .Exit => {
+                    if c.kind(e.node) != .CallExpression || c.kind(c.n(e.node).a) != .Super { continue }
+                    let at: u32 = 0
+                    let twice = false
+                    for s in cur {
+                        if !flow.live(s) { continue }
+                        at = s
+                        if state[s.to_u64()] & CALLED_SOME != 0 { twice = true }
+                        state[s.to_u64()] |= CALLED_SOME | DONE_SOME | DONE_ALL
+                    }
+                    if at == 0 { continue }
+                    if twice { out.node(c.n(e.node), "Unexpected duplicate 'super()'.") }
+                    else if !can { out.node(c.n(e.node), bad) }
+                    else { calls.push((at, e.node)) }
+                },
+                _ => {},
+            }
+        }
+        let every = true
+        let some = false
+        for s in flow.returned {
+            let x = if flow.live(s) { state[s.to_u64()] } else { 0 }
+            if x & DONE_ALL == 0 { every = false }
+            if x & DONE_SOME != 0 { some = true }
+        }
+        if !every { out.node(c.n(method), if some { "Lacked a call of 'super()' in some code paths." } else { "Expected to call 'super()'." }) }
+    }
+}
+
+pub fn no_this_before_super(c: Cx, o: Opts, mut out: Out) {
+    let list = derived_constructors(c)
+    if list.len() == 0 { return }
+    // Only constructors that mention `this`, or `super` other than to call it, can be wrong.
+    let users: Set<u32> = []
+    for i in c.all(.ThisExpression) { users.insert(c.path_of(i)) }
+    for i in c.all(.Super) { if !c.is_callee(i) { users.insert(c.path_of(i)) } }
+    let flow = Flow {}
+    for f in list {
+        if !users.contains(f) || c.is_nullish(c.n(c.up(c.up(c.up(f)))).b) { continue }
+        flow.trace(c, f)
+        let called: Vec<bool> = Vec.filled<bool>(flow.seg_count(), false)
+        let early: Vec<(u32, u32)> = []
+        let cur: Vec<u32> = []
+        for e in flow.log {
+            e.track(mut cur)
+            match e.step {
+                .Start => if flow.live(e.seg) { called[e.seg.to_u64()] = all_called(flow, called, e.seg) },
+                .Loop => {
+                    let w = SegWalk.new(flow, e.to, e.seg)
+                    while true {
+                        let s = w.step(flow)
+                        if s == 0 { break }
+                        if called[s.to_u64()] { w.skip() } else if all_called(flow, called, s) { called[s.to_u64()] = true }
+                    }
+                },
+                .Enter | .Exit => {
+                    let k = c.kind(e.node)
+                    let call = e.step == .Exit && k == .CallExpression && c.kind(c.n(e.node).a) == .Super
+                    let use = e.step == .Enter && (k == .ThisExpression || k == .Super && !c.is_callee(e.node))
+                    if !call && !use { continue }
+                    let before = false
+                    for s in cur { if flow.live(s) && !called[s.to_u64()] { before = true } }
+                    if !before { continue }
+                    for s in cur {
+                        if !flow.live(s) { continue }
+                        if call { called[s.to_u64()] = true } else { early.push((s, e.node)) }
+                    }
+                },
+                _ => {},
+            }
+        }
+        if early.len() == 0 { continue }
+        let told: Vec<u32> = []
+        let w = SegWalk.new(flow, 1, 0)
+        while true {
+            let s = w.step(flow)
+            if s == 0 { break }
+            for (at, n) in early {
+                if at != s || has_u32(told, n) { continue }
+                told.push(n)
+                out.node(c.n(n), if c.kind(n) == .Super { "'super' is not allowed before 'super()'." } else { "'this' is not allowed before 'super()'." })
+            }
+            if called[s.to_u64()] { w.skip() }
+        }
+    }
+}
+
+/// Whether every way to a segment has called `super()`.
+priv fn all_called(f: Flow, called: [bool], s: u32) -> bool {
+    let e = f.live_link(f.first_prev(s))
+    if e == 0 { return false }
+    while e != 0 {
+        if !called[f.link_seg(e).to_u64()] { return false }
+        e = f.live_link(f.link(e))
+    }
+    true
+}
+
+pub fn no_constructor_return(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.ReturnStatement) {
+        if c.n(i).a == 0 { continue }
+        let up = c.n(c.up(c.fn_around(i)))
+        if up.kind == .MethodDefinition && up.flags & CTOR != 0 { out.node(c.n(i), "Unexpected return statement in constructor.") }
+    }
+}
+
+pub fn no_promise_executor_return(c: Cx, o: Opts, mut out: Out) {
+    let executors: Set<u32> = []
+    let any = false
+    let allow_void = o.flag("allowVoid", false)
+    let msg = "Return values from promise executor functions cannot be read."
+    for i in c.all(.NewExpression) {
+        let x = c.n(i)
+        if !c.is_id(x.a, "Promise") || c.len(x.b) == 0 { continue }
+        let f = c.item(x.b, 0)
+        if !(c.kind(f) is .FunctionExpression | .ArrowFunctionExpression) || !c.is_global(x.a) { continue }
+        let y = c.n(f)
+        if y.flags & EXPR_BODY != 0 {
+            if !(allow_void && is_void(c, y.c)) { out.node(c.n(y.c), msg) }
+        } else {
+            executors.insert(f)
+            any = true
+        }
+    }
+    if !any { return }
+    for i in c.all(.ReturnStatement) {
+        let x = c.n(i)
+        if x.a != 0 && !(allow_void && is_void(c, x.a)) && executors.contains(c.fn_around(i)) { out.node(x, msg) }
+    }
+}
+
+pub fn no_return_await(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.AwaitExpression) {
+        if is_tail_await(c, i) && !handles_errors(c, i) { out.node(c.n(i), "Redundant use of `await` on a return value.") }
+    }
+}
+
+/// Whether an expression's value is what its function gives back.
+priv fn is_tail_await(c: Cx, n: u32) -> bool {
+    let at = n
+    loop {
+        let up = c.up(at)
+        let p = c.n(up)
+        match p.kind {
+            .ArrowFunctionExpression => return true,
+            .ReturnStatement => return !handles_errors(c, up),
+            .ConditionalExpression if p.a != at => {},
+            .LogicalExpression if p.b == at => {},
+            .SequenceExpression if c.item(p.a, c.len(p.a) - 1) == at => {},
+            _ => return false,
+        }
+        at = up
+    }
+}
+
+/// Whether a `try` around a node would see what it throws.
+priv fn handles_errors(c: Cx, n: u32) -> bool {
+    let at = n
+    while at != 0 && !is_function(c.kind(at)) {
+        let p = c.n(c.up(at))
+        if p.kind == .TryStatement && (p.a == at || p.b == at && p.c != 0) { return true }
+        at = c.up(at)
+    }
+    false
+}
