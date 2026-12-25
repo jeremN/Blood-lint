@@ -1,0 +1,839 @@
+/// Scopes, variables and references, with the semantics of eslint-scope for JavaScript and of
+/// typescript-eslint's scope manager for TypeScript.
+namespace bloodlint
+
+@derive(Copy, Eq, Show)
+pub enum SK {
+    Global, Module, Function, FunctionName, Block, Catch, For, Switch, Class, ClassField, ClassStaticBlock, With,
+    Type, TsModule, TsEnum, ConditionalType, FunctionType, MappedType,
+}
+
+@derive(Copy, Eq, Show)
+pub enum DK { Variable, Parameter, FunctionName, ClassName, ImportBinding, CatchClause, Type, TSEnumName, TSEnumMember, TSModuleName }
+
+@derive(Copy)
+pub struct Scope {
+    pub kind: SK
+    pub node: u32
+    /// The enclosing scope; the global scope is 0 and is its own parent.
+    pub up: u32
+    pub strict: bool = false
+}
+
+@derive(Copy)
+pub struct Def {
+    pub kind: DK
+    /// The defining identifier (or string literal, for an enum member).
+    pub name: u32
+    /// The declaring node: a declarator, function, class, specifier and so on.
+    pub node: u32
+    pub var: u32
+}
+
+@derive(Copy)
+pub struct Var {
+    pub sym: u32
+    pub scope: u32
+    /// Its definitions are `defs_by_var[def_at .. def_at + defs]`; `arguments` and configured globals have none.
+    pub def_at: u32 = 0
+    pub defs: u32 = 0
+    pub ref_at: u32 = 0
+    pub refs: u32 = 0
+    pub is_type: bool = false
+    pub is_value: bool = false
+}
+
+pub const READ: u8 = 1
+pub const WRITE: u8 = 2
+/// The write is part of a declaration.
+pub const INIT: u8 = 4
+pub const TYPE_REF: u8 = 8
+pub const VALUE_REF: u8 = 16
+/// The left side of a dotted type name, which can't mean the class it's written in.
+pub const NAMESPACE_REF: u8 = 32
+
+pub const NO_VAR: u32 = 0xFFFFFFFF
+
+@derive(Copy)
+pub struct Ref {
+    pub ident: u32
+    pub scope: u32
+    pub var: u32 = NO_VAR
+    pub flags: u8
+    /// The expression written, or 0.
+    pub value: u32 = 0
+}
+
+pub struct Scopes {
+    pub scopes: Vec<Scope>
+    pub vars: Vec<Var>
+    pub defs: Vec<Def>
+    pub refs: Vec<Ref>
+    /// Definitions and references grouped by variable, in source order.
+    pub defs_by_var: Vec<u32>
+    pub refs_by_var: Vec<u32>
+    /// Every distinct identifier name, and each node's index into it (0 for nodes that aren't names).
+    pub names: Vec<Vec<u8>>
+    pub sym_of: Vec<u32>
+    /// `scope << 32 | sym` to variable.
+    pub index: Map<u64, u32>
+}
+
+priv struct Binder {
+    t: Ast
+    s: Scopes
+    syms: Map<Vec<u8>, u32>
+    cur: u32
+    ts: bool
+    /// The defaults around the pattern being walked, outermost first; each one writes to its names.
+    defaults: Vec<u32>
+    pragma_done: bool
+    /// Offset where the enclosing function's body starts, per scope, for default-value lookups.
+    body_at: Vec<u32>
+}
+
+/// The name an identifier spells, with `\u` escapes decoded.
+pub fn decode_name(raw: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw[i] != '\\' {
+            out.push(raw[i])
+            i += 1
+            continue
+        }
+        i += 2
+        let v: u32 = 0
+        if peek(raw, i) == '{' {
+            i += 1
+            while i < raw.len() && raw[i] != '}' {
+                v = v.wrapping_mul(16).wrapping_add(hex(raw[i]))
+                i += 1
+            }
+            i += 1
+        } else {
+            let end = i + 4
+            while i < end && i < raw.len() {
+                v = v * 16 + hex(raw[i])
+                i += 1
+            }
+        }
+        let _ = out.push_scalar(v)
+    }
+    out
+}
+
+pub fn hex(c: u8) -> u32 {
+    if is_digit(c) { (c - '0').to_u32() } else if (c | 32) >= 'a' && (c | 32) <= 'f' { ((c | 32) - 'a').to_u32() + 10 } else { 0 }
+}
+
+priv fn Binder.node(b: Binder, n: u32) -> Node { b.t.nodes[n.to_u64()] }
+
+priv fn Binder.sym(mut b: Binder, n: u32) -> u32 {
+    let known = b.s.sym_of[n.to_u64()]
+    if known != 0 { return known }
+    let x = b.node(n)
+    let from = x.start.to_u64()
+    let to = x.end.to_u64()
+    if x.kind == .Identifier && x.a != 0 || x.flags & OPTIONAL != 0 || x.kind == .Identifier && x.d != 0 {
+        // An annotated binding spans its type, so find where the name itself stops.
+        to = from
+        while to < x.end.to_u64() && (is_id_part(b.t.src[to]) || b.t.src[to] == '\\') && wide_space(b.t.src, to).0 == 0 { to += 1 }
+    } else if x.kind == .StringLit {
+        from += 1
+        to -= 1
+    }
+    let raw = b.t.src[from..to]
+    let id: u32 = 0
+    if x.flags & ESCAPED != 0 {
+        id = intern(mut b.syms, mut b.s.names, decode_name(raw))
+    } else {
+        id = intern(mut b.syms, mut b.s.names, raw)
+    }
+    b.s.sym_of[n.to_u64()] = id
+    id
+}
+
+priv fn intern(mut syms: Map<Vec<u8>, u32>, mut names: Vec<Vec<u8>>, text: [u8]) -> u32 {
+    if (try syms.index_of_slice(text)).ok() is .Some(i) { return i.to_u32() + 1 }
+    let id = names.len().to_u32()
+    let copy = std.bytes.Bytes.with_capacity(text.len())
+    copy.push_bytes(text)
+    let own = copy.into_vec()
+    names.push(own.clone())
+    syms.insert(move own, id)
+    id
+}
+
+priv fn Binder.open(mut b: Binder, kind: SK, node: u32) -> u32 {
+    let up = b.cur
+    let strict = b.s.scopes[up.to_u64()].strict || kind == .Class || kind == .Module
+    b.s.scopes.push(Scope { kind, node, up, strict })
+    b.body_at.push(0)
+    b.cur = (b.s.scopes.len() - 1).to_u32()
+    up
+}
+
+priv fn Binder.var_in(mut b: Binder, scope: u32, sym: u32) -> u32 {
+    let key = scope.to_u64() << 32 | sym.to_u64()
+    if b.s.index.lookup(key) is .Some(v) { return v }
+    let v = b.s.vars.len().to_u32()
+    b.s.vars.push(Var { sym, scope })
+    b.s.index.insert(key, v)
+    v
+}
+
+priv fn Binder.define(mut b: Binder, scope: u32, kind: DK, name: u32, node: u32) {
+    let sym = b.sym(name)
+    let v = b.var_in(scope, sym)
+    b.s.defs.push(Def { kind, name, node, var: v })
+    let (ty, val) = match kind {
+        .Variable | .Parameter | .FunctionName | .CatchClause => (false, true),
+        .Type => (true, false),
+        .ClassName | .ImportBinding | .TSEnumName | .TSEnumMember | .TSModuleName => (true, true),
+    }
+    if ty { b.s.vars[v.to_u64()].is_type = true }
+    if val { b.s.vars[v.to_u64()].is_value = true }
+}
+
+priv fn Binder.refer(mut b: Binder, ident: u32, flags: u8, value: u32) {
+    let _ = b.sym(ident)
+    let f = if flags & (TYPE_REF | VALUE_REF) == 0 { flags | VALUE_REF } else { flags }
+    b.s.refs.push(Ref { ident, scope: b.cur, flags: f, value })
+}
+
+/// The nearest scope that `var` declares into.
+priv fn Binder.var_scope(b: Binder) -> u32 {
+    let s = b.cur
+    loop {
+        let k = b.s.scopes[s.to_u64()].kind
+        if s == 0 || k is .Module | .Function | .ClassStaticBlock | .ClassField | .TsModule { return s }
+        s = b.s.scopes[s.to_u64()].up
+    }
+}
+
+priv fn Binder.each(mut b: Binder, list: u32) {
+    for i in 0..b.t.len_of(list) { b.visit(b.t.item(list, i)) }
+}
+
+/// What a pattern's identifiers do.
+@derive(Copy)
+priv struct Bind {
+    /// Declare each name with this kind and node, in this scope.
+    define: Option<DK> = .None
+    node: u32 = 0
+    scope: u32 = 0
+    /// The value written to every name, or 0; and whether defaults write too.
+    value: u32 = 0
+    defaults: bool = true
+    init: bool = false
+}
+
+/// Walks a pattern: declares or writes its names, and visits defaults, computed keys and types.
+priv fn Binder.pattern(mut b: Binder, n: u32, w: Bind) {
+    if n == 0 { return }
+    let x = b.node(n)
+    match x.kind {
+        .Identifier => {
+            if w.define is .Some(k) { b.define(w.scope, k, n, w.node) }
+            let init: u8 = if w.init { INIT } else { 0 }
+            if w.defaults {
+                for i in 0..b.defaults.len() { b.refer(n, WRITE | init, b.defaults[i]) }
+            }
+            if w.value != 0 { b.refer(n, WRITE | init, w.value) }
+            b.visit(x.a)
+            b.each(x.d)
+        }
+        .ArrayPattern => {
+            for i in 0..b.t.len_of(x.a) { b.pattern(b.t.item(x.a, i), w) }
+            b.visit(x.b)
+            b.each(x.d)
+        }
+        .ObjectPattern => {
+            for i in 0..b.t.len_of(x.a) {
+                let p = b.t.item(x.a, i)
+                let y = b.node(p)
+                if y.kind == .Property {
+                    if y.flags & COMPUTED != 0 { b.visit(y.a) }
+                    b.pattern(y.b, w)
+                } else {
+                    b.pattern(p, w)
+                }
+            }
+            b.visit(x.b)
+            b.each(x.d)
+        }
+        .RestElement => {
+            b.pattern(x.a, w)
+            b.visit(x.b)
+            b.each(x.d)
+        }
+        .AssignmentPattern => {
+            b.defaults.push(x.b)
+            b.pattern(x.a, w)
+            b.defaults.truncate(b.defaults.len() - 1)
+            // The default's own patterns, such as an arrow's parameters, start afresh.
+            let outer = std.mem.take(mut b.defaults)
+            b.visit(x.b)
+            b.defaults = move outer
+            b.each(x.d)
+        }
+        .TSParameterProperty => {
+            b.pattern(x.a, w)
+            b.each(x.d)
+        }
+        .TSAsExpression | .TSSatisfiesExpression | .TSNonNullExpression if b.node(x.a).kind == .Identifier => {
+            b.pattern(x.a, w)
+            b.visit(x.b)
+        }
+        .TSTypeAssertion if b.node(x.b).kind == .Identifier => {
+            b.pattern(x.b, w)
+            b.visit(x.a)
+        }
+        _ => {
+            let outer = std.mem.take(mut b.defaults)
+            b.visit(n)
+            b.defaults = move outer
+        }
+    }
+}
+
+/// `"use strict"` among a body's directives.
+priv fn Binder.has_use_strict(b: Binder, list: u32) -> bool {
+    for i in 0..b.t.len_of(list) {
+        let x = b.node(b.t.item(list, i))
+        if x.flags & DIRECTIVE == 0 || x.kind != .ExpressionStatement { return false }
+        let l = b.node(x.a)
+        let raw = b.t.src[(l.start + 1).to_u64()..(l.end - 1).to_u64()]
+        if std.bytes.eq(raw, b"use strict") { return true }
+    }
+    false
+}
+
+priv fn Binder.function(mut b: Binder, n: u32) {
+    let x = b.node(n)
+    let outer = b.cur
+    if x.a != 0 {
+        if x.kind == .FunctionExpression || x.kind == .TSEmptyBodyFunctionExpression {
+            let _ = b.open(.FunctionName, n)
+        }
+        b.define(b.cur, .FunctionName, x.a, n)
+    }
+    // Parameter decorators run outside the function.
+    if b.ts {
+        for i in 0..b.t.len_of(x.b) {
+            let p = b.node(b.t.item(x.b, i))
+            b.each(p.d)
+        }
+    }
+    let _ = b.open(.Function, n)
+    let f = b.cur
+    let body = b.node(x.c)
+    if x.c != 0 {
+        b.body_at[f.to_u64()] = body.start
+        if body.kind == .BlockStatement && b.has_use_strict(body.a) { b.s.scopes[f.to_u64()].strict = true }
+    }
+    if x.kind != .ArrowFunctionExpression {
+        let a = intern(mut b.syms, mut b.s.names, b"arguments")
+        let v = b.var_in(f, a)
+        b.s.vars[v.to_u64()].is_value = true
+        b.s.vars[v.to_u64()].is_type = b.ts
+    }
+    if x.d != 0 { b.visit(b.t.item(x.d, 0)) }
+    let w = Bind { define: .Some(.Parameter), node: n, scope: f, init: true }
+    for i in 0..b.t.len_of(x.b) {
+        let p = b.t.item(x.b, i)
+        // Decorators were visited above, so hide them from the pattern walk.
+        let d = b.node(p).d
+        b.t.nodes[p.to_u64()].d = 0
+        b.pattern(p, w)
+        b.t.nodes[p.to_u64()].d = d
+    }
+    if x.d != 0 { b.visit(b.t.item(x.d, 1)) }
+    if x.c != 0 {
+        if body.kind == .BlockStatement { b.each(body.a) } else { b.visit(x.c) }
+    }
+    b.cur = outer
+}
+
+priv fn Binder.class(mut b: Binder, n: u32) {
+    let x = b.node(n)
+    let outer = b.cur
+    if x.kind == .ClassDeclaration && x.a != 0 { b.define(b.cur, .ClassName, x.a, n) }
+    let extras = b.t.len_of(x.d)
+    for i in 2..std.num.max(extras, 2) {
+        let e = b.t.item(x.d, i)
+        if b.node(e).kind == .Decorator { b.visit(e) }
+    }
+    let _ = b.open(.Class, n)
+    if x.a != 0 { b.define(b.cur, .ClassName, x.a, n) }
+    if extras > 0 { b.visit(b.t.item(x.d, 0)) }
+    b.visit(x.b)
+    if extras > 1 { b.visit(b.t.item(x.d, 1)) }
+    for i in 2..std.num.max(extras, 2) {
+        let e = b.t.item(x.d, i)
+        if b.node(e).kind != .Decorator { b.visit(e) }
+    }
+    b.visit(x.c)
+    b.cur = outer
+}
+
+/// Reads an identifier in type position; other nodes are visited as usual.
+priv fn Binder.type_name(mut b: Binder, n: u32) {
+    let x = b.node(n)
+    match x.kind {
+        .Identifier => b.refer(n, READ | TYPE_REF, 0),
+        .TSQualifiedName | .MemberExpression if b.node(x.a).kind == .Identifier => b.refer(x.a, READ | TYPE_REF | NAMESPACE_REF, 0),
+        .TSQualifiedName | .MemberExpression => b.type_name(x.a),
+        .ThisExpression => (),
+        _ => b.visit(n),
+    }
+}
+
+priv fn Binder.value_name(mut b: Binder, n: u32) {
+    let x = b.node(n)
+    match x.kind {
+        .Identifier => b.refer(n, READ, 0),
+        .TSQualifiedName => b.value_name(x.a),
+        .ThisExpression | .TSThisType => (),
+        _ => b.visit(n),
+    }
+}
+
+/// A function type or signature: its own scope, holding type parameters and parameters.
+priv fn Binder.signature(mut b: Binder, n: u32) {
+    let x = b.node(n)
+    if x.kind == .TSMethodSignature && x.flags & COMPUTED != 0 { b.visit(x.a) }
+    let outer = b.open(.FunctionType, n)
+    if x.d != 0 { b.visit(b.t.item(x.d, 0)) }
+    let w = Bind { define: .Some(.Parameter), node: n, scope: b.cur, defaults: false }
+    for i in 0..b.t.len_of(x.b) { b.pattern(b.t.item(x.b, i), w) }
+    b.visit(x.c)
+    b.cur = outer
+}
+
+/// Whether a JSX tag name refers to a component in scope, and which node names it.
+priv fn Binder.jsx_name(mut b: Binder, n: u32) {
+    let x = b.node(n)
+    if x.kind == .JSXMemberExpression {
+        let root = n
+        while b.node(root).kind == .JSXMemberExpression { root = b.node(root).a }
+        if !std.bytes.eq(b.t.text(root), b"this") { b.refer(root, READ, 0) }
+        return
+    }
+    if x.kind != .JSXIdentifier { return }
+    let text = b.t.text(n)
+    let c = text[0]
+    if std.bytes.eq(text, b"this") || (c >= 'a' && c <= 'z') { return }
+    b.refer(n, READ, 0)
+}
+
+/// TypeScript's classic JSX compiles to `React.createElement`, so JSX uses an imported `React`.
+priv fn Binder.jsx_pragma(mut b: Binder) {
+    if !b.ts || b.pragma_done { return }
+    let sym = intern(mut b.syms, mut b.s.names, b"React")
+    let s = b.cur
+    loop {
+        if b.s.index.lookup(s.to_u64() << 32 | sym.to_u64()) is .Some(v) {
+            b.pragma_done = true
+            for d in b.s.defs {
+                if d.var == v {
+                    b.s.refs.push(Ref { ident: d.name, scope: b.cur, flags: READ | VALUE_REF | TYPE_REF })
+                    return
+                }
+            }
+        }
+        if s == 0 { return }
+        s = b.s.scopes[s.to_u64()].up
+    }
+}
+
+pub fn Ast.text(t: Ast, n: u32) -> [u8] {
+    let x = t.nodes[n.to_u64()]
+    t.src[x.start.to_u64()..x.end.to_u64()]
+}
+
+priv fn Binder.visit(mut b: Binder, n: u32) {
+    if n == 0 { return }
+    let x = b.node(n)
+    match x.kind {
+        .Identifier => {
+            b.refer(n, READ, 0)
+            b.visit(x.a)
+        }
+        .FunctionDeclaration | .FunctionExpression | .ArrowFunctionExpression | .TSDeclareFunction
+        | .TSEmptyBodyFunctionExpression => b.function(n),
+        .ClassDeclaration | .ClassExpression => b.class(n),
+        .BlockStatement => {
+            let outer = b.open(.Block, n)
+            b.each(x.a)
+            b.cur = outer
+        }
+        .StaticBlock => {
+            let outer = b.open(.ClassStaticBlock, n)
+            b.each(x.a)
+            b.cur = outer
+        }
+        .VariableDeclaration => {
+            let scope = if x.flags & (LET | CONST | USING) == 0 { b.var_scope() } else { b.cur }
+            for i in 0..b.t.len_of(x.a) {
+                let d = b.t.item(x.a, i)
+                let y = b.node(d)
+                b.pattern(y.a, Bind { define: .Some(.Variable), node: d, scope, value: y.b, init: true })
+                b.visit(y.b)
+            }
+        }
+        .AssignmentExpression => {
+            let l = b.node(x.a)
+            if x.op == .Eq {
+                b.pattern(x.a, Bind { value: x.b })
+            } else if l.kind == .Identifier {
+                b.refer(x.a, READ | WRITE, x.b)
+            } else {
+                b.write_through(x.a, x.b)
+            }
+            b.visit(x.b)
+        }
+        .UpdateExpression => {
+            if b.node(x.a).kind == .Identifier { b.refer(x.a, READ | WRITE, 0) } else { b.write_through(x.a, 0) }
+        }
+        .MemberExpression => {
+            b.visit(x.a)
+            if x.flags & COMPUTED != 0 { b.visit(x.b) }
+        }
+        .Property => {
+            if x.flags & COMPUTED != 0 { b.visit(x.a) }
+            b.visit(x.b)
+        }
+        .MethodDefinition => {
+            b.each(x.d)
+            if x.flags & COMPUTED != 0 { b.visit(x.a) }
+            b.visit(x.b)
+        }
+        .PropertyDefinition | .AccessorProperty => {
+            b.each(x.d)
+            if x.flags & COMPUTED != 0 { b.visit(x.a) }
+            if x.b != 0 {
+                let outer = b.open(.ClassField, x.b)
+                b.visit(x.b)
+                b.cur = outer
+            }
+            b.visit(x.c)
+        }
+        .CatchClause => {
+            let outer = b.open(.Catch, n)
+            b.pattern(x.a, Bind { define: .Some(.CatchClause), node: n, scope: b.cur, init: true })
+            b.visit(x.b)
+            b.cur = outer
+        }
+        .ForStatement => {
+            let i = b.node(x.a)
+            let outer = b.cur
+            if i.kind == .VariableDeclaration && i.flags & (LET | CONST | USING) != 0 { let _ = b.open(.For, n) }
+            b.visit(x.a)
+            b.visit(x.b)
+            b.visit(x.c)
+            b.visit(x.d)
+            b.cur = outer
+        }
+        .ForInStatement | .ForOfStatement => {
+            let l = b.node(x.a)
+            let outer = b.cur
+            if l.kind == .VariableDeclaration {
+                if l.flags & (LET | CONST | USING) != 0 { let _ = b.open(.For, n) }
+                b.visit(x.a)
+                b.pattern_writes(b.node(b.t.item(l.a, 0)).a, x.b)
+            } else {
+                b.pattern(x.a, Bind { value: x.b })
+            }
+            b.visit(x.b)
+            b.visit(x.c)
+            b.cur = outer
+        }
+        .SwitchStatement => {
+            b.visit(x.a)
+            let outer = b.open(.Switch, n)
+            b.each(x.b)
+            b.cur = outer
+        }
+        .WithStatement => {
+            b.visit(x.a)
+            let outer = b.open(.With, n)
+            b.visit(x.b)
+            b.cur = outer
+        }
+        .LabeledStatement => b.visit(x.b),
+        .BreakStatement | .ContinueStatement | .MetaProperty | .PrivateIdentifier | .ImportAttribute => (),
+        .ImportDeclaration => {
+            for i in 0..b.t.len_of(x.a) {
+                let s = b.t.item(x.a, i)
+                let y = b.node(s)
+                b.define(b.cur, .ImportBinding, if y.kind == .ImportSpecifier { y.b } else { y.a }, s)
+            }
+        }
+        .ExportNamedDeclaration => {
+            b.visit(x.a)
+            if x.c == 0 {
+                for i in 0..b.t.len_of(x.b) {
+                    let s = b.node(b.t.item(x.b, i))
+                    if b.node(s.a).kind == .Identifier { b.export_ref(s.a, (x.flags | s.flags) & TYPE_ONLY != 0) }
+                }
+            }
+        }
+        .ExportDefaultDeclaration | .TSExportAssignment if b.node(x.a).kind == .Identifier => b.export_ref(x.a, false),
+        .ExportAllDeclaration | .TSNamespaceExportDeclaration => (),
+        .JSXOpeningElement | .JSXOpeningFragment => {
+            b.jsx_pragma()
+            if x.kind == .JSXOpeningFragment { return }
+            b.jsx_name(x.a)
+            b.visit(x.c)
+            b.each(x.b)
+        }
+        .JSXClosingElement | .JSXClosingFragment => (),
+        .JSXAttribute => b.visit(x.b),
+        .TSTypeReference => {
+            b.type_name(x.a)
+            b.visit(x.b)
+        }
+        .TSClassImplements | .TSInterfaceHeritage => {
+            b.type_name(x.a)
+            b.visit(x.b)
+        }
+        .TSTypeQuery => {
+            if b.node(x.a).kind == .TSImportType { b.visit(x.a) } else { b.value_name(x.a) }
+            b.visit(x.b)
+        }
+        .TSTypeParameter => {
+            b.define(b.cur, .Type, x.a, n)
+            b.visit(x.b)
+            b.visit(x.c)
+        }
+        .TSInferType => {
+            let p = b.node(x.a)
+            let s = b.cur
+            while s != 0 && b.s.scopes[s.to_u64()].kind != .ConditionalType { s = b.s.scopes[s.to_u64()].up }
+            b.define(if s == 0 { b.cur } else { s }, .Type, p.a, x.a)
+            b.visit(p.b)
+        }
+        .TSTypeAliasDeclaration => {
+            b.define(b.cur, .Type, x.a, n)
+            let outer = b.cur
+            if x.b != 0 { let _ = b.open(.Type, n) }
+            b.visit(x.b)
+            b.visit(x.c)
+            b.cur = outer
+        }
+        .TSInterfaceDeclaration => {
+            b.define(b.cur, .Type, x.a, n)
+            let outer = b.cur
+            if x.c != 0 { let _ = b.open(.Type, n) }
+            b.visit(x.c)
+            b.each(x.d)
+            b.visit(x.b)
+            b.cur = outer
+        }
+        .TSEnumDeclaration => {
+            b.define(b.cur, .TSEnumName, x.a, n)
+            let outer = b.open(.TsEnum, n)
+            let body = b.node(x.b)
+            for i in 0..b.t.len_of(body.a) {
+                let m = b.t.item(body.a, i)
+                let y = b.node(m)
+                let k = b.node(y.a).kind
+                if y.flags & COMPUTED == 0 && (k == .Identifier || k == .StringLit) { b.define(b.cur, .TSEnumMember, y.a, m) }
+                b.visit(y.b)
+            }
+            b.cur = outer
+        }
+        .TSModuleDeclaration => {
+            if x.flags & GLOBAL == 0 && b.node(x.a).kind == .Identifier { b.define(b.cur, .TSModuleName, x.a, n) }
+            let outer = b.open(.TsModule, n)
+            if x.b != 0 { b.each(b.node(x.b).a) }
+            b.cur = outer
+        }
+        .TSImportEqualsDeclaration => {
+            b.define(b.cur, .ImportBinding, x.a, n)
+            b.value_name(x.b)
+        }
+        .TSExternalModuleReference => (),
+        .TSFunctionType | .TSConstructorType | .TSCallSignatureDeclaration | .TSConstructSignatureDeclaration
+        | .TSMethodSignature => b.signature(n),
+        .TSPropertySignature => {
+            if x.flags & COMPUTED != 0 { b.visit(x.a) }
+            b.visit(x.b)
+        }
+        .TSIndexSignature => {
+            for i in 0..b.t.len_of(x.b) { b.visit(b.node(b.t.item(x.b, i)).a) }
+            b.visit(x.c)
+        }
+        .TSConditionalType => {
+            let outer = b.open(.ConditionalType, n)
+            b.visit(x.a)
+            b.visit(x.b)
+            b.visit(x.c)
+            b.cur = outer
+            b.visit(x.d)
+        }
+        .TSMappedType => {
+            let outer = b.open(.MappedType, n)
+            b.define(b.cur, .Type, x.a, n)
+            b.visit(x.b)
+            b.visit(x.c)
+            b.each(x.d)
+            b.cur = outer
+        }
+        .TSTypePredicate => {
+            b.value_name(x.a)
+            b.visit(x.b)
+        }
+        .TSImportType => b.visit(x.c),
+        .TSNamedTupleMember => b.visit(x.b),
+        .TSAsExpression if b.is_const_assertion(x.b) => b.visit(x.a),
+        .TSTypeAssertion if b.is_const_assertion(x.a) => b.visit(x.b),
+        _ => {
+            let kids: Vec<u32> = []
+            b.t.children(n, mut kids)
+            for k in kids { b.visit(k) }
+        }
+    }
+}
+
+priv fn Binder.is_const_assertion(b: Binder, ty: u32) -> bool {
+    let x = b.node(ty)
+    x.kind == .TSTypeReference && x.b == 0 && std.bytes.eq(b.t.text(x.a), b"const")
+}
+
+/// `for (let x of xs)` writes `xs` to every name in the pattern, defaults aside.
+priv fn Binder.pattern_writes(mut b: Binder, n: u32, value: u32) {
+    if n == 0 { return }
+    let x = b.node(n)
+    match x.kind {
+        .Identifier => b.refer(n, WRITE | INIT, value),
+        .ArrayPattern | .ObjectPattern => for i in 0..b.t.len_of(x.a) { b.pattern_writes(b.t.item(x.a, i), value) },
+        .Property => b.pattern_writes(x.b, value),
+        .RestElement | .AssignmentPattern => b.pattern_writes(x.a, value),
+        _ => (),
+    }
+}
+
+/// `(x as T) += 1` and `x!++` write `x`.
+priv fn Binder.write_through(mut b: Binder, n: u32, value: u32) {
+    let x = b.node(n)
+    let (inner, ty): (u32, u32) = match x.kind {
+        .TSAsExpression | .TSSatisfiesExpression => (x.a, x.b),
+        .TSTypeAssertion => (x.b, x.a),
+        .TSNonNullExpression => (x.a, 0),
+        _ => (0, 0),
+    }
+    if inner == 0 {
+        b.visit(n)
+    } else if b.node(inner).kind == .Identifier {
+        b.visit(ty)
+        b.refer(inner, READ | WRITE, value)
+    } else {
+        b.visit(ty)
+        b.write_through(inner, value)
+    }
+}
+
+priv fn Binder.export_ref(mut b: Binder, n: u32, type_only: bool) {
+    b.refer(n, if !b.ts { READ } else if type_only { READ | TYPE_REF } else { READ | TYPE_REF | VALUE_REF }, 0)
+}
+
+/// Binds a whole program. The tree is lent by move so that the binder can index it freely.
+pub fn bind(move t: Ast, opts: Options) -> (Ast, Scopes) {
+    let n = t.nodes.len()
+    let b = Binder {
+        t: move t,
+        s: Scopes {
+            scopes: [], vars: [], defs: [], refs: [], defs_by_var: [], refs_by_var: [], names: [[]],
+            sym_of: Vec.filled<u32>(n, 0), index: [],
+        },
+        syms: [], cur: 0, ts: opts.ts, defaults: [], pragma_done: false, body_at: [0],
+    }
+    let root = b.t.root
+    let body = b.node(root).a
+    b.s.scopes.push(Scope { kind: .Global, node: root, up: 0, strict: b.has_use_strict(body) && !opts.commonjs })
+    if opts.commonjs {
+        let _ = b.open(.Function, root)
+        let a = intern(mut b.syms, mut b.s.names, b"arguments")
+        let v = b.var_in(b.cur, a)
+        b.s.vars[v.to_u64()].is_value = true
+        if b.has_use_strict(body) { b.s.scopes[1].strict = true }
+    }
+    if opts.module {
+        let _ = b.open(.Module, root)
+    }
+    b.each(body)
+    b.resolve()
+    let Binder { t, s, .. } = move b
+    (move t, move s)
+}
+
+priv fn Binder.resolve(mut b: Binder) {
+    let nrefs = b.s.refs.len()
+    for i in 0..nrefs {
+        let r = b.s.refs[i]
+        let sym = b.s.sym_of[r.ident.to_u64()].to_u64()
+        let at = b.node(r.ident).start
+        let s = r.scope
+        let found = NO_VAR
+        loop {
+            if b.s.index.lookup(s.to_u64() << 32 | sym) is .Some(v) {
+                if b.reaches(r, at, s, v) {
+                    found = v
+                    break
+                }
+            }
+            if s == 0 { break }
+            // `with` hides what an outer name means, but ESLint still matches globals by name.
+            s = if b.s.scopes[s.to_u64()].kind == .With { 0 } else { b.s.scopes[s.to_u64()].up }
+        }
+        if found != NO_VAR {
+            b.s.refs[i].var = found
+            b.s.vars[found.to_u64()].refs += 1
+        }
+    }
+    for d in b.s.defs { b.s.vars[d.var.to_u64()].defs += 1 }
+    let (da, ra): (u32, u32) = (0, 0)
+    for v in mut b.s.vars {
+        v.def_at = da
+        v.ref_at = ra
+        da += v.defs
+        ra += v.refs
+    }
+    b.s.defs_by_var = Vec.filled<u32>(da.to_u64(), 0)
+    b.s.refs_by_var = Vec.filled<u32>(ra.to_u64(), 0)
+    let fill: Vec<u32> = Vec.filled<u32>(b.s.vars.len(), 0)
+    for i in 0..b.s.defs.len() {
+        let v = b.s.defs[i].var.to_u64()
+        b.s.defs_by_var[(b.s.vars[v].def_at + fill[v]).to_u64()] = i.to_u32()
+        fill[v] += 1
+    }
+    for f in mut fill { f = 0 }
+    for i in 0..nrefs {
+        let var = b.s.refs[i].var
+        if var == NO_VAR { continue }
+        let v = var.to_u64()
+        b.s.refs_by_var[(b.s.vars[v].ref_at + fill[v]).to_u64()] = i.to_u32()
+        fill[v] += 1
+    }
+}
+
+/// Whether a reference may resolve to a variable of that name in scope `s`.
+priv fn Binder.reaches(b: Binder, r: Ref, at: u32, s: u32, v: u32) -> bool {
+    let x = b.s.vars[v.to_u64()]
+    if b.ts && !((r.flags & TYPE_REF != 0 && x.is_type) || (r.flags & VALUE_REF != 0 && x.is_value)) { return false }
+    if r.flags & NAMESPACE_REF != 0 && b.s.scopes[s.to_u64()].kind == .Class { return false }
+    let body = b.body_at[s.to_u64()]
+    if body == 0 || at >= body { return true }
+    // A parameter's default can't see what the function's body declares.
+    let any = false
+    for d in b.s.defs {
+        if d.var == v {
+            any = true
+            if b.node(d.name).start < body { return true }
+        }
+    }
+    !any
+}

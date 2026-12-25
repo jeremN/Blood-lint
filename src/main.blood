@@ -1,8 +1,8 @@
 namespace bloodlint
 
 /// Parses each `[length u32][flags u8][source]` record on stdin and writes its tree, one node per
-/// line, for `test/ast-diff.mjs` to compare with espree and typescript-eslint.
-priv fn dump_trees() needs { std.sys.Stdio } fails { std.sys.IoError } {
+/// line, or its scopes, for `test/ast-diff.mjs` and `test/scope-diff.mjs` to compare with espree and typescript-eslint.
+priv fn dump(scopes: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
     let data = input.view_of()
     let out = std.bytes.Bytes.with_capacity(1 << 20)
@@ -14,7 +14,15 @@ priv fn dump_trees() needs { std.sys.Stdio } fails { std.sys.IoError } {
         text.push_bytes(data[at + 5..at + 5 + len])
         at += 5 + len
         let opts = Options { ts: f & 1 != 0, jsx: f & 2 != 0, module: f & 4 != 0, commonjs: f & 8 != 0 }
-        try { dump_tree(parse(text.into_vec(), opts)?, mut out) } catch {
+        try {
+            let t = parse(text.into_vec(), opts)?
+            if scopes {
+                let (t, s) = bind(move t, opts)
+                dump_scopes(t, s, mut out)
+            } else {
+                dump_tree(t, mut out)
+            }
+        } catch {
             SyntaxError { at, msg } => { out.push_str("!$at $msg\n") }
         }
         out.push_str("=\n")
@@ -31,8 +39,40 @@ priv fn dump_tree(t: Ast, mut out: std.bytes.Bytes) {
     }
 }
 
+/// `S kind start end` per scope; `V scope name | kind@start .. | start:flags ..` per variable;
+/// `U start:flags` per unresolved reference.
+priv fn dump_scopes(t: Ast, s: Scopes, mut out: std.bytes.Bytes) {
+    for x in s.scopes {
+        let n = t.nodes[x.node.to_u64()]
+        out.push_str("S ${x.kind} ${n.start} ${n.end}\n")
+    }
+    for v in s.vars {
+        out.push_str("V ${v.scope} ")
+        out.push_bytes(s.names[v.sym.to_u64()])
+        out.push_str(" |")
+        for i in v.def_at..v.def_at + v.defs {
+            let d = s.defs[s.defs_by_var[i.to_u64()].to_u64()]
+            out.push_str(" ${d.kind}@${t.nodes[d.name.to_u64()].start}")
+        }
+        out.push_str(" |")
+        for i in v.ref_at..v.ref_at + v.refs {
+            let r = s.refs[s.refs_by_var[i.to_u64()].to_u64()]
+            out.push_str(" ${t.nodes[r.ident.to_u64()].start}:${r.flags & 3}")
+        }
+        out.push_str("\n")
+    }
+    for r in s.refs {
+        if r.var == NO_VAR { out.push_str("U ${t.nodes[r.ident.to_u64()].start}:${r.flags & 3}\n") }
+    }
+}
+
 pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
     let args = std.os.args()
-    if args.len() > 0 && args[0] == "--dump-trees" { return dump_trees()? }
+    if args.len() > 0 && args[0] == "--dump-trees" {
+        return dump(false)?
+    }
+    if args.len() > 0 && args[0] == "--dump-scopes" {
+        return dump(true)?
+    }
     std.sys.Stdio.write_out("bloodlint\n")?
 }
