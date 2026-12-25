@@ -284,7 +284,9 @@ priv fn run_cli(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sy
             messages = move left
             std.sys.Stdio.write_out(text)?
         } else { messages = l.lint(src, a.stdin, sets[set]) }
-        return report(a, l, [Checked { path: a.stdin.clone(), messages: move messages, fixed: false, failed: "" }], cwd)?
+        let done: Vec<Checked> = [Checked { path: a.stdin.clone(), messages: move messages, fixed: false, failed: "" }]
+        if a.merge != "" { add_merged(read_json(a.merge)?, cwd, mut done) }
+        return report(a, l, done, cwd)?
     }
     let jobs: Vec<Job> = []
     let failed: Vec<Checked> = []

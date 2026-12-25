@@ -1,0 +1,116 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { after, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { lintFiles, lintText } from '../lib/index.mjs';
+
+const bin = fileURLToPath(new URL('../bin/bloodlint.mjs', import.meta.url));
+const dirs = [];
+after(() => dirs.forEach((d) => rmSync(d, { recursive: true, force: true })));
+
+/** Makes a project directory from `{path: text}`. */
+function project(files) {
+	const dir = mkdtempSync(join(tmpdir(), 'bloodlint-test-'));
+	dirs.push(dir);
+	for (const [path, text] of Object.entries(files)) {
+		mkdirSync(dirname(join(dir, path)), { recursive: true });
+		writeFileSync(join(dir, path), typeof text === 'string' ? text : JSON.stringify(text));
+	}
+	return dir;
+}
+
+function cli(cwd, args, input) {
+	const r = spawnSync(process.execPath, [bin, ...args], { cwd, input, encoding: 'utf8' });
+	return { code: r.status, out: r.stdout, err: r.stderr };
+}
+
+const messages = (r) => r.messages.map((m) => `${m.line}:${m.column} ${m.ruleId}`);
+const local = `const local = { rules: { 'no-foo': {
+	meta: { fixable: 'code' },
+	create: (c) => ({ Identifier(node) { if (node.name === 'foo') c.report({ node, message: 'No foo.', fix: (f) => f.replaceText(node, 'bar') }) } }),
+} } };\n`;
+let eslint = false;
+try {
+	createRequire(import.meta.url).resolve('eslint');
+	eslint = true;
+} catch {}
+const withEslint = { skip: !eslint && 'eslint is not installed' };
+
+test('exit codes and the unix format', () => {
+	const dir = project({ '.bloodlintrc.json': { rules: { 'no-var': 'error', eqeqeq: 'warn' } }, 'a.js': 'var a = 1;\n', 'b.js': 'a == b;\n', 'c.js': 'a;\n' });
+	assert.deepEqual([cli(dir, ['a.js']).code, cli(dir, ['b.js']).code, cli(dir, ['c.js']).code, cli(dir, ['nope.js']).code], [1, 0, 0, 2]);
+	assert.equal(cli(dir, ['b.js', '--max-warnings', '0']).code, 1);
+	assert.match(cli(dir, ['-f', 'unix', 'a.js']).out, /a\.js:1:1: Unexpected var, use let or const instead\. \[Error\/no-var\]/);
+});
+
+test('a configuration written in JavaScript applies to files, text and other directories', async () => {
+	const dir = project({
+		'eslint.config.mjs': `export default [{ files: ['src/**/*.js'], rules: { 'no-debugger': 'error' } }, { ignores: ['src/gen/**'] }];`,
+		'src/a.js': 'debugger;\n', 'src/gen/b.js': 'debugger;\n', 'other.js': 'debugger;\n',
+	});
+	const results = await lintFiles('.', { cwd: dir });
+	assert.deepEqual(results.filter((r) => r.messages.length).map((r) => r.filePath.slice(dir.length + 1)), ['src/a.js']);
+	assert.deepEqual(messages(await lintText('debugger;', { cwd: dir, filePath: 'src/x.js' })), ['1:1 no-debugger']);
+	assert.equal(cli(join(dir, 'src'), ['a.js']).code, 1);
+});
+
+test('text can be linted and fixed with a configuration given as an object', async () => {
+	const config = { rules: { 'no-var': 'error', eqeqeq: 'error' } };
+	const r = await lintText('var a = 1;\nif (a == b) a = 2;\n', { config });
+	assert.deepEqual(messages(r), ['1:1 no-var', '2:7 eqeqeq']);
+	const fixed = await lintText('var a = 1;\nif (a == b) a = 2;\n', { config, fix: true });
+	assert.equal(fixed.output, 'let a = 1;\nif (a == b) a = 2;\n');
+	assert.deepEqual(messages(fixed), ['2:7 eqeqeq']);
+});
+
+test('--fix writes files and reports what is left', () => {
+	const dir = project({ '.bloodlintrc.json': { rules: { 'no-var': 'error', 'no-empty': 'error' } }, 'a.js': 'var a = 1;\nif (a) {}\n' });
+	const r = cli(dir, ['--fix', '-f', 'json', 'a.js']);
+	assert.equal(readFileSync(join(dir, 'a.js'), 'utf8'), 'let a = 1;\nif (a) {}\n');
+	assert.deepEqual(messages(JSON.parse(r.out)[0]), ['2:8 no-empty']);
+});
+
+test('rules that only exist in JavaScript run in the project\'s ESLint', withEslint, async () => {
+	const dir = project({
+		'eslint.config.mjs': `${local}export default [{ plugins: { local }, rules: { 'local/no-foo': 'error', 'no-var': 'error', eqeqeq: 'error' } }];`,
+		'a.js': 'let bar;\nvar x = foo;\nx == 1;\n',
+	});
+	const [r] = await lintFiles('a.js', { cwd: dir });
+	assert.deepEqual(messages(r), ['2:1 no-var', '2:9 local/no-foo', '3:3 eqeqeq']);
+	assert.deepEqual(messages(await lintText('\nfoo;', { cwd: dir, filePath: 'b.js' })), ['2:1 local/no-foo']);
+	assert.equal((await lintText('var a = foo;', { cwd: dir, filePath: 'b.js', fix: true })).output, 'let a = bar;');
+	const fixed = cli(dir, ['--fix', '-f', 'json', '--', 'a.js']);
+	assert.equal(readFileSync(join(dir, 'a.js'), 'utf8'), 'let bar;\nlet x = bar;\nx == 1;\n');
+	assert.deepEqual(messages(JSON.parse(fixed.out)[0]), ['3:3 eqeqeq']);
+});
+
+test('comments naming rules from both sides are neither unknown nor unused', withEslint, async () => {
+	const dir = project({
+		'eslint.config.mjs': `${local}export default [{ linterOptions: { reportUnusedDisableDirectives: 'error' }, plugins: { local }, rules: { 'local/no-foo': 'error', 'no-var': 'error' } }];`,
+		'a.js': '// eslint-disable-next-line local/no-foo\nfoo;\n// eslint-disable-next-line no-var\nvar a;\n// eslint-disable-next-line nope\na;\n',
+	});
+	const [r] = await lintFiles('a.js', { cwd: dir });
+	assert.deepEqual(r.messages.map((m) => m.message), ["Definition for rule 'nope' was not found."]);
+});
+
+test('reports what ESLint reports for its own rules', withEslint, async () => {
+	const { ESLint } = createRequire(import.meta.url)('eslint');
+	const rules = { 'no-var': 2, eqeqeq: 1, 'no-unused-vars': 2, 'no-undef': 2, quotes: [2, 'single'], semi: 2, indent: 2, 'prefer-const': 2 };
+	const code = '/* global g:nope */\nvar a = "é";\nlet 𝒳 = a == b\n  if (𝒳) { g }\n/* eslint semi: 0 */ // eslint-disable-line\nfoo()\n';
+	const dir = project({ 'eslint.config.mjs': `export default [{ rules: ${JSON.stringify(rules)} }];`, 'a.js': code });
+	const [want] = await new ESLint({ cwd: dir }).lintFiles(['a.js']);
+	const [got] = await lintFiles('a.js', { cwd: dir });
+	const plain = (ms) => ms.map((m) => [m.line, m.column, m.endLine, m.endColumn, m.ruleId, m.severity, m.message, m.fix?.range, m.fix?.text]);
+	assert.deepEqual(plain(got.messages), plain(want.messages));
+});
+
+test('a mistake in the setup ends with exit code 2 and says why', () => {
+	const dir = project({ 'eslint.config.mjs': 'export default [{ files: [() => true] }];', 'a.js': '' });
+	const r = cli(dir, ['a.js']);
+	assert.equal(r.code, 2);
+	assert.match(r.err, /^bloodlint: .*function/);
+});

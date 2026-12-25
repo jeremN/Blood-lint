@@ -233,7 +233,7 @@ pub fn Config.resolve(cfg: Config, hit: Vec<bool>, rule_count: u64) -> Ruleset {
     let opts: Vec<Option<std.json.Value>> = []
     for i in 0..rule_count { opts.push(.None) }
     let out = Ruleset {
-        active: [], globals: [], envs: 0, ecma: 2026, source_type: .None, jsx: .None, settings: std.json.Value.Null, report_unused: OFF, shown: cfg.shown.clone(),
+        active: [], globals: [], envs: 0, ecma: 2026, source_type: .None, jsx: .None, settings: std.json.Value.Null, report_unused: if cfg.flat { WARN } else { OFF }, shown: cfg.shown.clone(),
         known: if cfg.flat { .Some(cfg.known.clone()) } else { .None },
     }
     for i in 0..cfg.entries.len() {

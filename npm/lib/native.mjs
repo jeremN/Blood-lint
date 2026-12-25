@@ -14,8 +14,8 @@ export function binary() {
 }
 
 /** Runs the native program with its output going to ours; gives the exit code. */
-export function run(args) {
-	const r = spawnSync(binary(), args, { stdio: 'inherit' });
+export function run(args, { cwd, input } = {}) {
+	const r = spawnSync(binary(), args, { cwd, input, stdio: [input === undefined ? 'inherit' : 'pipe', 'inherit', 'inherit'] });
 	if (r.error) throw r.error;
 	return r.status ?? 2;
 }

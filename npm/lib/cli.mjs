@@ -1,29 +1,35 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { run, capture } from './native.mjs';
+import { capture, run } from './native.mjs';
 import { findConfig, isFlat } from './config.mjs';
 
-/** The value of `-c`/`--config`, and the arguments without it. */
-function takeConfig(args) {
+/** Takes `--name VALUE` or `--name=VALUE` out of the arguments. */
+function take(args, names) {
 	const rest = [];
-	let config;
+	let value;
 	for (let i = 0; i < args.length; i++) {
 		const a = args[i];
-		if (a === '--') return { config, rest: rest.concat(args.slice(i)) };
-		if (a === '-c' || a === '--config') config = args[++i];
-		else if (a.startsWith('--config=')) config = a.slice(9);
-		else rest.push(a);
+		if (a === '--') return { value, rest: rest.concat(args.slice(i)) };
+		const name = names.find((n) => a === n || (n.startsWith('--') && a.startsWith(`${n}=`)));
+		if (!name) rest.push(a);
+		else value = a === name ? args[++i] : a.slice(name.length + 1);
 	}
-	return { config, rest };
+	return { value, rest };
 }
 
-/** Runs the command line; gives the exit code. Only an `eslint.config.*` needs more than the native program. */
-export async function main(args) {
-	const { config, rest } = takeConfig(args);
-	if (rest.some((a) => ['-h', '--help', '-V', '--version', '--rules', '--no-config'].includes(a))) return run(args);
-	const found = config ? { path: resolve(config), flat: isFlat(config) } : findConfig(process.cwd());
-	if (!found?.flat) return run(args);
+/**
+ * Runs the linter with command-line arguments. A configuration written in JavaScript is read here, and rules that
+ * only exist in JavaScript go to the project's own ESLint; everything else is the native program's work.
+ *
+ * With `inherit` the output goes to this process's own. `input` stands in for standard input.
+ */
+export async function lint(args, { cwd = process.cwd(), input, inherit = false } = {}) {
+	const go = (a, text = input) => (inherit ? run(a, { cwd, input: text }) : capture(a, { cwd, input: text }));
+	const { value: config, rest } = take(args, ['-c', '--config']);
+	if (rest.some((a) => ['-h', '--help', '-V', '--version', '--rules', '--no-config'].includes(a))) return go(args);
+	const found = config ? { path: resolve(cwd, config), flat: isFlat(config) } : findConfig(cwd);
+	if (!found?.flat) return go(args);
 
 	const [{ loadFlat, split }, { stdout }] = await Promise.all([import('./config.mjs'), capture(['--rules'])]);
 	const names = stdout.split('\n').filter((l) => l.includes('\t')).map((l) => l.split('\t')[0]);
@@ -33,26 +39,41 @@ export async function main(args) {
 	try {
 		const flat = join(dir, 'config.json');
 		writeFileSync(flat, JSON.stringify(parts.native));
-		const extra = ['--flat-config', flat];
-		const stdin = rest.some((a) => a.startsWith('--stdin-filename'));
-		if (parts.node && stdin) console.error(`bloodlint: not checked on standard input: ${parts.rules.join(', ')}`);
-		if (parts.node && !stdin && !rest.includes('--list-files')) {
-			const { runEslint } = await import('./handoff.mjs');
-			const listed = await capture([...extra, '--list-files', ...rest]);
-			if (listed.code) {
-				process.stderr.write(listed.stderr);
-				return listed.code;
-			}
-			const files = listed.stdout.split('\n').filter(Boolean);
-			const dryRun = rest.includes('--fix-dry-run');
-			const problems = files.length
-				? await runEslint({ entries: parts.node, rules: parts.rules, files, cwd: process.cwd(), base, fix: dryRun || rest.includes('--fix'), dryRun })
-				: [];
+		const native = ['--flat-config', flat, ...rest];
+		if (!parts.node || rest.includes('--list-files')) return await go(native);
+
+		const { openEslint } = await import('./handoff.mjs');
+		const eslint = await openEslint({ entries: parts.node, rules: parts.rules, base });
+		const merge = (problems) => {
 			writeFileSync(join(dir, 'merge.json'), JSON.stringify(problems));
-			extra.push('--merge', join(dir, 'merge.json'));
+			return ['--merge', join(dir, 'merge.json')];
+		};
+		// Fixes go in turns, so that both sides report on the text that comes out.
+		const fix = rest.includes('--fix');
+		const name = take(rest, ['--stdin-filename']).value;
+		if (name) {
+			let text = input ?? readFileSync(0, 'utf8');
+			if (fix) {
+				text = await eslint.fixText(text, resolve(cwd, name));
+				text = (await capture(native, { cwd, input: text })).stdout;
+			}
+			return await go([...merge(await eslint.text(text, resolve(cwd, name))), ...native], text);
 		}
-		return run([...extra, ...rest]);
+		const listed = await capture(['--list-files', ...native], { cwd });
+		if (listed.code) {
+			if (inherit) process.stderr.write(listed.stderr);
+			return inherit ? listed.code : listed;
+		}
+		const files = listed.stdout.split('\n').filter(Boolean);
+		if (fix) {
+			await eslint.fixFiles(files);
+			await capture(native, { cwd });
+		}
+		return await go([...merge(await eslint.files(files)), ...native]);
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
 }
+
+/** Runs the command line; gives the exit code. */
+export const main = (args) => lint(args, { inherit: true });
