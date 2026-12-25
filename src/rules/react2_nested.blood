@@ -1,0 +1,340 @@
+/// React rules about components defined inside others or next to them.
+namespace bloodlint
+
+/// What a function, class or call at some place is named: its own name, or that of the variable, property or target it's set to.
+priv fn Cx.react2_name(c: Cx, n: u32) -> Option<Vec<u8>> {
+    let x = c.n(n)
+    if x.kind is .FunctionDeclaration | .FunctionExpression | .ClassDeclaration | .ClassExpression && x.a != 0 { return .Some(c.name(x.a)) }
+    if c.parens(n) != 0 { return .None }
+    let up = c.n(x.parent)
+    match up.kind {
+        .VariableDeclarator => if c.kind(up.a) == .Identifier { .Some(c.name(up.a)) } else { .None },
+        .Property => if c.react2_is_prop(x.parent) { c.react2_key(x.parent) } else { .None },
+        .AssignmentExpression => c.react2_target_name(up.a),
+        _ => .None,
+    }
+}
+
+/// The name something assigned to ends in: `b` for `b` and `a.b`.
+fn Cx.react2_target_name(c: Cx, target: u32) -> Option<Vec<u8>> { if c.kind(target) == .Identifier { .Some(c.name(target)) } else { c.member_name(target) } }
+
+/// A file's functions with JSX and what they're wrapped in.
+priv struct React2Nesting { jsx: Vec<bool> }
+
+/// Whether a call is to a higher-order component such as `memo`, given a component with JSX.
+priv fn Cx.react2_wraps(c: Cx, call: u32, s: React2Nesting) -> bool {
+    let at = call
+    loop {
+        if c.kind(at) != .CallExpression || c.len(c.n(at).b) == 0 || !(c.callee_name(at) is .Some(name) && c.is_hoc_name(name)) { return false }
+        at = c.item(c.n(at).b, 0)
+        if c.parens(at) != 0 { return false }
+        if is_function(c.kind(at)) { return s.jsx[at.to_u64()] }
+    }
+}
+
+/// Whether a node is what such a call is given.
+priv fn Cx.react2_is_wrapped(c: Cx, n: u32, s: React2Nesting) -> bool {
+    let up = c.up(n)
+    c.kind(up) == .CallExpression && c.len(c.n(up).b) != 0 && c.item(c.n(up).b, 0) == n && c.react2_wraps(up, s) && c.parens(n) == 0
+}
+
+/// Whether a value is JSX, or a condition that may give some.
+priv fn Cx.react2_is_jsx(c: Cx, e: u32) -> bool {
+    let x = c.n(e)
+    match x.kind {
+        .JSXElement | .JSXFragment => true,
+        .CallExpression => c.is_create_element(e),
+        .ConditionalExpression => c.react2_is_jsx(x.b) || c.react2_is_jsx(x.c),
+        .LogicalExpression => {
+            let at = e
+            while c.kind(at) == .LogicalExpression {
+                if c.react2_is_jsx(c.n(at).b) { return true }
+                at = c.n(at).a
+            }
+            c.react2_is_jsx(at)
+        },
+        .SequenceExpression => c.len(x.a) != 0 && c.react2_is_jsx(c.item(x.a, c.len(x.a) - 1)),
+        .Identifier => {
+            let d = c.declarator_of(c.var_of(e))
+            c.kind(c.n(d).b) is .JSXElement | .JSXFragment
+        },
+        _ => false,
+    }
+}
+
+/// Whether a function returns JSX itself, not only inside something else it returns.
+priv fn Cx.react2_gives_jsx(c: Cx, f: u32) -> bool {
+    let body = c.n(f).c
+    if body == 0 { return false }
+    if c.kind(body) != .BlockStatement { return c.react2_is_jsx(body) }
+    let stack: Vec<u32> = [body]
+    while (try stack.pop()).ok() is .Some(at) {
+        let kind = c.kind(at)
+        if kind == .ReturnStatement {
+            if c.react2_is_jsx(c.n(at).a) { return true }
+        } else if !is_function(kind) { c.t.children(at, mut stack) }
+    }
+    false
+}
+
+/// Whether a component is given to an element as a prop, or is a property's value.
+priv fn Cx.react2_in_prop(c: Cx, n: u32) -> bool {
+    if c.react2_is_prop(c.up(n)) && c.parens(n) == 0 { return true }
+    let jsx = true
+    let props = true
+    let at = c.up(n)
+    while at != 0 && (jsx || props) {
+        let up = c.up(at)
+        match c.kind(at) {
+            .JSXExpressionContainer => {
+                if jsx && c.kind(up) == .JSXAttribute { return true }
+                jsx = false
+            },
+            .JSXElement | .JSXFragment | .FunctionDeclaration | .FunctionExpression | .ArrowFunctionExpression | .ClassDeclaration | .ClassExpression => { jsx = false },
+            .ObjectExpression => if props && c.kind(up) == .CallExpression && c.parens(at) == 0 && c.is_create_element(up) {
+                if c.len(c.n(up).b) > 1 && c.item(c.n(up).b, 1) == at { return true }
+                props = false
+            },
+            _ => {},
+        }
+        at = up
+    }
+    false
+}
+
+/// Whether a component's place makes it fine: a callback of `map`, something a hook's callback returns, or a render prop.
+priv fn Cx.react2_may_nest(c: Cx, n: u32, pattern: [Vec<u8>]) -> bool {
+    let up = c.up(n)
+    let bare = c.parens(n) == 0
+    if bare && c.kind(up) == .CallExpression {
+        let f = c.n(up).a
+        if c.is_bare_member(f) && c.item(c.n(up).b, 0) == n && c.member_name(f) is .Some(name) && same(name, "map") { return true }
+    }
+    if bare && c.kind(up) == .ReturnStatement {
+        let at = c.up(up)
+        while at != 0 && c.kind(at) != .CallExpression { at = c.up(at) }
+        if at != 0 && c.is_hook(c.n(at).a) { return true }
+    }
+    if bare && c.kind(up) == .JSXExpressionContainer && c.kind(c.up(up)) == .JSXElement && c.kind(n) is .FunctionExpression | .ArrowFunctionExpression { return true }
+    if bare && c.react2_is_prop(up) && c.react2_key(up) is .Some(key) && react2_matches(pattern, key) { return true }
+    while up != 0 {
+        let kind = c.kind(up)
+        if kind is .JSXElement | .JSXFragment { return false }
+        if kind == .JSXExpressionContainer {
+            let name = c.plain_attr(c.up(up))
+            return name.len() != 0 && (same(name, "children") || react2_matches(pattern, name))
+        }
+        up = c.up(up)
+    }
+    false
+}
+
+priv fn react2_matches(patterns: [Vec<u8>], name: [u8]) -> bool {
+    for p in patterns { if glob_match(p, name) { return true } }
+    false
+}
+
+/// The component around a node: whether there is one, and its name if it has one.
+priv fn Cx.react2_component_name(c: Cx, n: u32, s: React2Nesting) -> (bool, str) {
+    let at = c.up(n)
+    while at != 0 {
+        let kind = c.kind(at)
+        if is_function(kind) {
+            if s.jsx[at.to_u64()] && !c.react2_is_wrapped(at, s) {
+                if c.react2_name(at) is .Some(name) {
+                    if is_component_name(name) { return (true, show(name)) }
+                } else if c.kind(c.up(at)) == .ExportDefaultDeclaration && c.parens(at) == 0 { return (true, "") }
+            }
+        } else if kind is .ClassDeclaration | .ClassExpression {
+            if c.is_es6_component(at) && c.react2_name(at) is .Some(name) && is_component_name(name) { return (true, show(name)) }
+        } else if kind == .CallExpression && c.react2_wraps(at, s) && !c.react2_is_wrapped(at, s) {
+            if c.react2_name(at) is .Some(name) && is_component_name(name) { return (true, show(name)) }
+            let f = at
+            while c.kind(f) == .CallExpression { f = c.item(c.n(f).b, 0) }
+            let id = c.n(f).a
+            return (true, if c.kind(f) == .FunctionExpression && id != 0 && is_component_name(c.name(id)) { show(c.name(id)) } else { "" })
+        }
+        at = c.up(at)
+    }
+    (false, "")
+}
+
+pub fn react_no_unstable_nested_components(c: Cx, o: Opts, mut out: Out) {
+    if !c.opts.jsx || c.all(.JSXElement).len() + c.all(.JSXFragment).len() + c.all(.CallExpression).len() + c.all(.ClassBody).len() == 0 { return }
+    let as_props = o.flag("allowAsProps", false)
+    let pattern: Vec<Vec<u8>> = []
+    expand_braces(o.text("propNamePattern", "render*"), mut pattern)
+    let s = React2Nesting { jsx: c.react2_jsx_functions() }
+    for kind in [K.FunctionDeclaration, K.FunctionExpression, K.ArrowFunctionExpression, K.ClassDeclaration, K.ClassExpression, K.CallExpression] {
+        for n in c.all(kind) {
+            let jsx = s.jsx[n.to_u64()]
+            let prop = false
+            match kind {
+                .CallExpression => {
+                    if !c.react2_wraps(n, s) || c.react2_is_wrapped(n, s) { continue }
+                    prop = c.react2_in_prop(n)
+                },
+                .ClassDeclaration | .ClassExpression => {
+                    if !c.is_es6_component(n) { continue }
+                    prop = c.react2_in_prop(n)
+                    if !prop && !(c.react2_name(n) is .Some(name) && is_component_name(name)) { continue }
+                },
+                _ => {
+                    if !jsx && (kind == .ArrowFunctionExpression || !c.react2_gives_jsx(n)) || c.react2_is_wrapped(n, s) { continue }
+                    prop = c.react2_in_prop(n)
+                    if prop { if !c.react2_gives_jsx(n) { continue } }
+                    else if !jsx || !(c.react2_name(n) is .Some(name) && is_component_name(name)) { continue }
+                },
+            }
+            if prop && as_props || c.react2_may_nest(n, pattern) { continue }
+            let (inside, name) = c.react2_component_name(n, s)
+            if !inside { continue }
+            out.node(c.n(n), "Do not define components during render.")
+            let parent = if name.is_empty() { "" } else { " `$name`" }
+            let hint = if prop { " If you want to allow component creation in props, set `allowAsProps` option to true." } else { "" }
+            out.help("Move this component definition out of the parent component$parent and pass data as props.$hint")
+        }
+    }
+}
+
+// no-multi-comp
+
+@derive(Copy)
+priv struct React2Comp {
+    start: u32
+    end: u32
+    node: u32
+    /// The name's node, or 0.
+    name: u32 = 0
+    stateless: bool = true
+}
+
+/// Whether a function only passes its props on to one other component.
+priv fn Cx.react2_passes_on(c: Cx, f: u32) -> bool {
+    let e = c.n(f).c
+    if c.kind(e) == .BlockStatement {
+        let body = c.after_directives(c.n(e).a)
+        if body.len() != 1 || c.kind(body[0]) != .ReturnStatement { return false }
+        e = c.n(body[0]).a
+    }
+    if !c.is_bare(e, .JSXElement) || !is_component_name(c.simple_tag(c.n(e).a)) { return false }
+    let attrs = c.list(c.n(c.n(e).a).b)
+    if attrs.len() > 2 { return false }
+    for a in attrs { if c.kind(a) == .JSXSpreadAttribute { return true } }
+    false
+}
+
+/// Whether a call wraps a function that is a component of its own.
+priv fn Cx.react2_wraps_new(c: Cx, call: u32, jsx: Vec<bool>) -> bool {
+    if c.len(c.n(call).b) == 0 || !(c.callee_name(call) is .Some(name) && c.is_hoc_name(name)) { return false }
+    let f = c.item(c.n(call).b, 0)
+    is_function(c.kind(f)) && jsx[f.to_u64()] && c.parens(f) == 0 && !c.react2_passes_on(f)
+}
+
+/// Whether a variable is set to a function component.
+priv fn Cx.react2_is_component_var(c: Cx, d: Node, jsx: Vec<bool>) -> bool {
+    if d.b == 0 || c.kind(d.a) != .Identifier || !is_component_name(c.name(d.a)) { return false }
+    if c.kind(d.b) == .CallExpression { return c.react2_wraps_new(d.b, jsx) }
+    let f = d.b
+    if c.kind(f) == .SequenceExpression {
+        f = c.item(c.n(f).a, c.len(c.n(f).a) - 1)
+        if c.parens(f) != 0 { return false }
+    }
+    if !is_function(c.kind(f)) { return false }
+    if jsx[f.to_u64()] { return true }
+    let body = c.n(f).c
+    if c.kind(body) != .BlockStatement { return c.is_bare(body, .NullLit) }
+    c.react2_returns_null(body)
+}
+
+priv fn Cx.react2_returns_null(c: Cx, body: u32) -> bool {
+    for s in c.list(c.n(body).a) { if c.kind(s) == .ReturnStatement && c.is_bare(c.n(s).a, .NullLit) { return true } }
+    false
+}
+
+/// Whether an assigned value is a function with JSX, or one that returns such a function.
+priv fn Cx.react2_is_component_value(c: Cx, f: u32, jsx: Vec<bool>) -> bool {
+    if !is_function(c.kind(f)) || c.parens(f) != 0 { return false }
+    if jsx[f.to_u64()] { return true }
+    if c.kind(f) != .FunctionExpression { return false }
+    for s in c.list(c.n(c.n(f).c).a) {
+        let e = c.n(s).a
+        if c.kind(s) == .ReturnStatement && is_function(c.kind(e)) && jsx[e.to_u64()] && c.parens(e) == 0 { return true }
+    }
+    false
+}
+
+pub fn react_no_multi_comp(c: Cx, o: Opts, mut out: Out) {
+    if !c.opts.jsx { return }
+    let stateless = !o.flag("ignoreStateless", false)
+    let jsx = c.react2_jsx_functions()
+    let all: Vec<React2Comp> = []
+    for kind in [K.ClassDeclaration, K.ClassExpression, K.FunctionDeclaration, K.FunctionExpression, K.VariableDeclarator, K.CallExpression, K.ExportDefaultDeclaration, K.Property, K.AssignmentExpression] {
+        for n in c.all(kind) {
+            let x = c.n(n)
+            let named: u32 = match kind {
+                .ClassDeclaration | .ClassExpression => {
+                    if c.is_es6_component(n) { all.push(React2Comp { start: x.start, end: x.end, node: n, name: x.a, stateless: false }) }
+                    continue
+                },
+                .CallExpression => {
+                    if c.is_es5_component(n) { all.push(React2Comp { start: x.start, end: x.end, node: n, stateless: false }) }
+                    continue
+                },
+                .VariableDeclarator => if c.react2_is_component_var(x, jsx) { x.a } else { continue },
+                .ExportDefaultDeclaration => {
+                    if !c.is_bare(x.a, .CallExpression) || !c.react2_wraps_new(x.a, jsx) { continue }
+                    0
+                },
+                .Property => {
+                    if x.flags & COMPUTED != 0 || c.kind(x.b) != .FunctionExpression || !jsx[x.b.to_u64()] || !c.react2_is_prop(n) || c.parens(x.b) != 0 { continue }
+                    x.a
+                },
+                .AssignmentExpression => {
+                    let left = c.n(x.a)
+                    if left.kind != .MemberExpression || left.flags & COMPUTED != 0 || !c.react2_is_component_value(x.b, jsx) { continue }
+                    left.b
+                },
+                _ => if jsx[n.to_u64()] { x.a } else { continue },
+            }
+            if kind != .ExportDefaultDeclaration && (c.kind(named) != .Identifier || !is_component_name(c.name(named))) { continue }
+            all.push(React2Comp { start: x.start, end: x.end, node: n, name: named })
+        }
+    }
+    if all.len() < 2 { return }
+    all.sort_by { a, b => a.start.cmp(b.start).then(b.end.cmp(a.end)) }
+    let end: u32 = 0
+    let first = true
+    for i in 0..all.len() {
+        let x = all[i]
+        // A component inside another belongs to it.
+        if x.start < end { continue }
+        end = x.end
+        if x.stateless && !stateless { continue }
+        if first {
+            first = false
+            continue
+        }
+        let name = x.name
+        if c.kind(x.node) == .CallExpression {
+            let d = c.up(x.node)
+            while d != 0 && c.kind(d) != .VariableDeclarator { d = c.up(d) }
+            if d != 0 && c.kind(c.n(d).a) == .Identifier && !c.react2_name_forgotten(all, i, d) { name = c.n(d).a }
+        }
+        out.span(x.start, x.end, "Declare only one React component per file. Found: ${if name == 0 { "UnnamedComponent" } else { show(c.name(name)) }}")
+        out.help("Move this component to a separate file.")
+    }
+}
+
+/// Whether another variable in the same initializer is a component. oxlint then no longer knows what the variable around is called.
+priv fn Cx.react2_name_forgotten(c: Cx, all: Vec<React2Comp>, before: u64, outer: u32) -> bool {
+    let i = before
+    while i > 0 && all[i - 1].start > c.n(outer).start {
+        i -= 1
+        if c.kind(all[i].node) != .VariableDeclarator || all[i].end > c.n(all[before].node).start { continue }
+        let d = c.up(all[i].node)
+        while d != 0 && c.kind(d) != .VariableDeclarator { d = c.up(d) }
+        if d == outer { return true }
+    }
+    false
+}

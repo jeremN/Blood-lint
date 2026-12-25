@@ -1,0 +1,425 @@
+/// React rules about class components, their state and lifecycle, and calls to React's older functions.
+namespace bloodlint
+
+/// Whether an object's property, not a pattern's, is written here.
+fn Cx.react2_is_prop(c: Cx, n: u32) -> bool { c.kind(n) == .Property && c.kind(c.up(n)) == .ObjectExpression }
+
+/// The name a property or class member has when it's known; private names have none.
+fn Cx.react2_key(c: Cx, n: u32) -> Option<Vec<u8>> { if c.parens(c.n(n).a) == 0 { c.static_name(n) } else { .None } }
+
+fn Cx.react2_key_is(c: Cx, n: u32, name: [u8]) -> bool { c.name_is(n, name) && c.parens(c.n(n).a) == 0 }
+
+/// Whether a call is `this.name(..)`.
+fn Cx.react2_calls_this(c: Cx, call: u32, name: [u8]) -> bool {
+    let f = c.n(call).a
+    if c.kind(f) != .MemberExpression || c.kind(c.n(f).a) != .ThisExpression { return false }
+    c.parens(f) == 0 && c.parens(c.n(f).a) == 0 && c.member_name(f) is .Some(m) && same(m, name)
+}
+
+// no-did-mount-set-state, no-did-update-set-state, no-will-update-set-state, no-set-state
+
+/// Reports `this.setState(..)` in one of a component's lifecycle methods.
+priv fn Cx.react2_set_state_in(c: Cx, methods: [str], msg: str, help: str, o: Opts, mut out: Out) {
+    let everywhere = same(o.mode(0, "allowed"), "disallow-in-func")
+    for n in c.all(.CallExpression) {
+        if !c.react2_calls_this(n, "setState") { continue }
+        let functions: u32 = NO
+        for m in methods { if c.functions_to_lifecycle(n, m) is .Some(count) && count < functions { functions = count } }
+        if functions == NO || functions > 1 && !everywhere { continue }
+        out.node(c.n(c.n(n).a), msg)
+        out.help(help)
+    }
+}
+
+pub fn react_no_did_mount_set_state(c: Cx, o: Opts, mut out: Out) {
+    if !c.opts.jsx { return }
+    c.react2_set_state_in(["componentDidMount"], "Do not use `setState` in `componentDidMount`.",
+        "Updating state after a component mount triggers a second render() call and can lead to property/layout thrashing.", o, mut out)
+}
+
+pub fn react_no_did_update_set_state(c: Cx, o: Opts, mut out: Out) {
+    c.react2_set_state_in(["componentDidUpdate"], "Do not use `setState` in `componentDidUpdate`.",
+        "Updating state after a component update triggers a second render() call and can lead to property/layout thrashing.", o, mut out)
+}
+
+pub fn react_no_will_update_set_state(c: Cx, o: Opts, mut out: Out) {
+    if !c.opts.jsx { return }
+    let msg = "Do not use `setState` in `componentWillUpdate`."
+    let help = "Updating state during the update step can lead to indeterminate component state and is not allowed."
+    if c.react2_has_unsafe_names() { c.react2_set_state_in(["componentWillUpdate", "UNSAFE_componentWillUpdate"], msg, help, o, mut out) }
+    else { c.react2_set_state_in(["componentWillUpdate"], msg, help, o, mut out) }
+}
+
+/// Whether the React version used knows the `UNSAFE_` lifecycle methods.
+priv fn Cx.react2_has_unsafe_names(c: Cx) -> bool {
+    let .Some((major, minor, _)) = c.react_version() else { return true }
+    major > 16 || major == 16 && minor >= 3
+}
+
+pub fn react_no_set_state(c: Cx, _o: Opts, mut out: Out) {
+    if !c.opts.jsx { return }
+    for n in c.all(.CallExpression) {
+        if c.react2_calls_this(n, "setState") && c.component_around(n) != 0 { out.node(c.n(c.n(n).a), "Do not use `setState`.") }
+    }
+}
+
+// no-direct-mutation-state, state-in-constructor
+
+/// Whether something assigned to is `this.state` or a part of it.
+priv fn Cx.react2_is_state(c: Cx, target: u32) -> bool {
+    let at = target
+    if c.kind(at) != .MemberExpression { return false }
+    while c.kind(c.n(at).a) == .MemberExpression {
+        at = c.n(at).a
+        if c.parens(at) != 0 { return false }
+    }
+    c.is_this_state(at)
+}
+
+/// Whether a node is in a component, and not in its constructor outside every call.
+priv fn Cx.react2_may_not_mutate(c: Cx, n: u32) -> bool {
+    let constructing = false
+    let called = false
+    let component = false
+    let at = c.up(n)
+    while at != 0 {
+        match c.kind(at) {
+            .MethodDefinition => if c.n(at).flags & CTOR != 0 { constructing = true },
+            .CallExpression => {
+                called = true
+                if c.is_es5_component(at) { component = true }
+            },
+            .ClassDeclaration | .ClassExpression => {
+                if c.is_es6_component(at) { component = true }
+                break
+            },
+            _ => {},
+        }
+        at = c.up(at)
+    }
+    component && (called || !constructing)
+}
+
+pub fn react_no_direct_mutation_state(c: Cx, _o: Opts, mut out: Out) {
+    if !c.opts.jsx { return }
+    for kind in [K.AssignmentExpression, K.UpdateExpression] {
+        for n in c.all(kind) {
+            if !c.react2_is_state(c.n(n).a) || !c.react2_may_not_mutate(n) { continue }
+            out.node(c.n(if kind == .UpdateExpression { n } else { c.n(n).a }), "Never mutate `this.state` directly.")
+            out.help("Calling `setState()` afterwards will replace the mutations you made via `this.state`.")
+        }
+    }
+}
+
+pub fn react_state_in_constructor(c: Cx, o: Opts, mut out: Out) {
+    if same(o.mode(0, "always"), "never") {
+        for n in c.all(.AssignmentExpression) {
+            if !c.react2_is_state(c.n(n).a) { continue }
+            let at = c.up(n)
+            while at != 0 && c.kind(at) != .MethodDefinition { at = c.up(at) }
+            if at == 0 || c.n(at).flags & CTOR == 0 || !c.react2_in_class_component(n) { continue }
+            out.node(c.n(n), "State initialization should be in a class property")
+        }
+        return
+    }
+    for n in c.all(.PropertyDefinition) {
+        let x = c.n(n)
+        let named = if c.kind(x.a) == .PrivateIdentifier { same(c.name(x.a), "state") } else { c.react2_key_is(n, "state") }
+        if x.flags & STATIC != 0 || !named || !c.react2_in_class_component(n) { continue }
+        out.node(x, "State initialization should be in a constructor")
+    }
+}
+
+priv fn Cx.react2_in_class_component(c: Cx, n: u32) -> bool {
+    let at = c.up(n)
+    while at != 0 && !c.is_es6_component(at) { at = c.up(at) }
+    at != 0
+}
+
+// no-find-dom-node, no-is-mounted, no-react-children, no-render-return-value
+
+/// The member access a call goes through, less the wrappers and optional chain around it; or 0.
+priv fn Cx.react2_callee_member(c: Cx, call: u32) -> u32 {
+    let m = c.skip_chain(c.inner(c.n(call).a))
+    if c.kind(m) == .MemberExpression { m } else { 0 }
+}
+
+pub fn react_no_find_dom_node(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.CallExpression) {
+        let f = c.inner(c.n(n).a)
+        if c.kind(f) != .Identifier {
+            f = c.react2_callee_member(n)
+            if f == 0 { continue }
+            let object = c.inner(c.n(f).a)
+            if c.kind(object) != .Identifier || !one_of(c.name(object), ["React", "ReactDOM", "ReactDom"]) { continue }
+            if c.kind(c.n(f).b) == .RegExpLit || !(c.member_name(f) is .Some(m) && same(m, "findDOMNode")) { continue }
+            f = c.n(f).b
+        } else if !c.is_id(f, "findDOMNode") { continue }
+        out.node(c.n(f), "Unexpected call to `findDOMNode`.")
+        out.help("Replace `findDOMNode` with one of the alternatives documented at https://react.dev/reference/react-dom/findDOMNode#alternatives.")
+    }
+}
+
+pub fn react_no_is_mounted(c: Cx, _o: Opts, mut out: Out) {
+    if !c.opts.jsx { return }
+    for n in c.all(.CallExpression) {
+        if !c.react2_calls_this(n, "isMounted") { continue }
+        let at = c.up(n)
+        while at != 0 && c.kind(at) != .MethodDefinition && !c.react2_is_prop(at) { at = c.up(at) }
+        if at == 0 { continue }
+        out.node(c.n(n), "Do not use `isMounted`.")
+        out.help("`isMounted` is not supported in modern React, and does not work in class or function components.")
+    }
+}
+
+pub fn react_no_react_children(c: Cx, _o: Opts, mut out: Out) {
+    if c.all(.ImportDeclaration).len() == 0 { return }
+    for n in c.all(.CallExpression) {
+        let m = c.react2_callee_member(n)
+        if m == 0 { continue }
+        let object = c.inner(c.n(m).a)
+        let found = if c.kind(object) == .Identifier { c.is_react_named_import(object, "Children") } else if c.kind(object) == .MemberExpression {
+            let from = c.inner(c.n(object).a)
+            c.kind(from) == .Identifier && c.member_name(object) is .Some(name) && same(name, "Children") && c.is_react_import(from)
+        } else { false }
+        if !found { continue }
+        out.node(c.n(m), "`React.Children` should not be used.")
+        out.help("`React.Children` is uncommon and leads to fragile React components.")
+    }
+}
+
+pub fn react_no_render_return_value(c: Cx, _o: Opts, mut out: Out) {
+    if !c.opts.jsx { return }
+    for n in c.all(.CallExpression) {
+        let f = c.n(n).a
+        if !c.is_bare_member(f) || !c.is_bare_id(c.n(f).a) || !c.is_id(c.n(f).a, "ReactDOM") { continue }
+        if c.kind(c.n(f).b) == .RegExpLit || !(c.member_name(f) is .Some(m) && same(m, "render")) { continue }
+        let up = c.up(n)
+        let used = c.parens(n) == 0 && (c.kind(up) is .VariableDeclarator | .ReturnStatement | .AssignmentExpression | .ArrowFunctionExpression || c.react2_is_prop(up))
+        // An arrow function that is one expression returns the value too, however deep in it the call is.
+        let s = c.scope_opened(up)
+        s = if s == NO || c.parens(n) != 0 { c.scope_of(up) } else { c.s.scopes[s.to_u64()].up }
+        let around = c.n(c.s.scopes[s.to_u64()].node)
+        let returned = around.kind == .ArrowFunctionExpression && around.flags & EXPR_BODY != 0
+        for yes in [used, returned] {
+            if !yes { continue }
+            out.span(c.n(c.n(f).a).start, c.n(c.n(f).b).end, "Do not depend on the return value from `ReactDOM.render`.")
+            out.help("Using the return value is a legacy feature.")
+        }
+    }
+}
+
+// no-redundant-should-component-update, no-unsafe, require-render-return
+
+pub fn react_no_redundant_should_component_update(c: Cx, _o: Opts, mut out: Out) {
+    for kind in [K.ClassDeclaration, K.ClassExpression] {
+        for n in c.all(kind) {
+            let x = c.n(n)
+            if x.b == 0 || !c.is_es6_component(n) { continue }
+            let base = c.inner(x.b)
+            if !(if c.kind(base) == .MemberExpression { c.member_name(base) is .Some(m) && same(m, "PureComponent") } else { c.is_id(base, "PureComponent") }) { continue }
+            for m in c.list(c.n(x.c).a) {
+                if !(c.kind(m) is .MethodDefinition | .PropertyDefinition | .AccessorProperty) || !c.react2_key_is(m, "shouldComponentUpdate") { continue }
+                let up = c.n(x.parent)
+                let id = if x.a != 0 { x.a } else if up.kind == .VariableDeclarator && c.parens(n) == 0 && c.kind(up.a) == .Identifier { up.a } else { 0 }
+                let name = if id == 0 { "" } else { show(c.name(id)) }
+                out.node(c.n(c.n(m).a), "$name does not need `shouldComponentUpdate` when extending `React.PureComponent`.")
+                break
+            }
+        }
+    }
+}
+
+pub fn react_no_unsafe(c: Cx, o: Opts, mut out: Out) {
+    if !c.opts.jsx { return }
+    let prefixed = c.react2_has_unsafe_names()
+    let aliases = o.flag("checkAliases", false)
+    if !prefixed && !aliases { return }
+    for kind in [K.MethodDefinition, K.Property] {
+        for n in c.all(kind) {
+            let key = c.n(n).a
+            // Every name there is ends in one of these three words; look before decoding.
+            if c.n(key).end - c.n(key).start < 18 { continue }
+            let .Some(name) = c.react2_key(n) else { continue }
+            let plain: [u8] = if name.view_of().starts_with("UNSAFE_") { name[7..] } else { name[0..] }
+            let instead = if same(plain, "componentWillMount") { "componentDidMount" }
+                else if same(plain, "componentWillReceiveProps") { "getDerivedStateFromProps" }
+                else if same(plain, "componentWillUpdate") { "componentDidUpdate" }
+                else { continue }
+            if !(if plain.len() < name.len() { prefixed } else { aliases }) { continue }
+            if kind == .MethodDefinition { if c.component_around(n) == 0 { continue } } else {
+                if !c.react2_is_prop(n) { continue }
+                let at = c.up(n)
+                while at != 0 && !c.is_es5_component(at) { at = c.up(at) }
+                if at == 0 { continue }
+            }
+            out.node(c.n(key), "Unsafe lifecycle method `${show(name)}` is not allowed")
+            out.help("Use `$instead` instead. See https://legacy.reactjs.org/blog/2018/03/27/update-on-async-rendering.html")
+        }
+    }
+}
+
+pub fn react_require_render_return(c: Cx, _o: Opts, mut out: Out) {
+    let graph = MixedGraph {}
+    for kind in [K.MethodDefinition, K.PropertyDefinition, K.Property] {
+        for n in c.all(kind) {
+            if !c.react2_key_is(n, "render") { continue }
+            let f = c.n(n).b
+            let owner = c.up(n)
+            if !(c.kind(f) is .FunctionExpression | .ArrowFunctionExpression) || c.n(f).c == 0 || c.parens(f) != 0 { continue }
+            let ours = if kind == .Property { c.is_bare(owner, .ObjectExpression) && c.is_es5_component(c.up(owner)) } else { c.is_es6_component(c.up(owner)) }
+            if !ours || c.kind(c.n(f).c) != .BlockStatement || c.react2_plainly_returns(f) { continue }
+            if graph.blocks.len() == 0 { graph = mixed_graph(c) }
+            if react2_may_return(c, graph, graph.block_of[f.to_u64()]) { continue }
+            out.node(c.n(c.n(n).a), "Your `render` method should have a `return` statement.")
+            out.help("When writing the `render` method in a component it is easy to forget to return the JSX content. This rule will warn if the `return` statement is missing.")
+        }
+    }
+}
+
+/// Whether a function's body gets to a `return` with a value by going straight down its statements.
+priv fn Cx.react2_plainly_returns(c: Cx, f: u32) -> bool {
+    for s in c.list(c.n(c.n(f).c).a) {
+        let x = c.n(s)
+        if x.kind == .ReturnStatement { return x.a != 0 }
+        if !(x.kind is .VariableDeclaration | .ExpressionStatement | .FunctionDeclaration || x.kind == .IfStatement && x.c == 0) { return false }
+    }
+    false
+}
+
+/// Whether some way through the blocks from one gets to a `return` with a value.
+priv fn react2_may_return(c: Cx, g: MixedGraph, start: u32) -> bool {
+    let seen: Map<u32, bool> = []
+    seen.insert(start, true)
+    let stack: Vec<u32> = [start]
+    while (try stack.pop()).ok() is .Some(b) {
+        let ends = false
+        let s = g.blocks[b.to_u64()].first
+        while s != 0 && !ends {
+            let x = g.steps[(s - 1).to_u64()]
+            if x.kind == .Return && c.n(x.node).a != 0 { return true }
+            ends = x.kind is .Dead | .Throw
+            s = x.next
+        }
+        if ends { continue }
+        let e = g.blocks[b.to_u64()].out
+        while e != 0 {
+            let x = g.edges[(e - 1).to_u64()]
+            if x.kind is .Jump | .Normal && seen.lookup(x.to) is .None {
+                seen.insert(x.to, true)
+                stack.push(x.to)
+            }
+            e = x.next_out
+        }
+    }
+    false
+}
+
+// prefer-es6-class, prefer-function-component
+
+pub fn react_prefer_es6_class(c: Cx, o: Opts, mut out: Out) {
+    if !c.opts.jsx { return }
+    if same(o.mode(0, "always"), "never") {
+        for kind in [K.ClassDeclaration, K.ClassExpression] {
+            for n in c.all(kind) {
+                if !c.is_es6_component(n) { continue }
+                out.node(c.n(if c.n(n).a != 0 { c.n(n).a } else { n }), "Components should use `createReactClass` instead of an ES2015 class.")
+            }
+        }
+        return
+    }
+    for n in c.all(.CallExpression) {
+        if !c.is_es5_component(n) { continue }
+        let (start, end) = c.with_parens(c.n(n).a)
+        out.span(start, end, "Components should use an ES2015 class instead of `createReactClass`.")
+    }
+}
+
+pub fn react_prefer_function_component(c: Cx, o: Opts, mut out: Out) {
+    if !c.opts.jsx || c.all(.ClassBody).len() == 0 { return }
+    let boundaries = o.flag("allowErrorBoundary", true)
+    let utilities = o.flag("allowJsxUtilityClass", false)
+    let with_jsx: Vec<bool> = []
+    for kind in [K.ClassDeclaration, K.ClassExpression] {
+        for n in c.all(kind) {
+            let x = c.n(n)
+            let members = c.list(c.n(x.c).a)
+            if !c.is_es6_component(n) {
+                if utilities { continue }
+                if with_jsx.len() == 0 { with_jsx = c.react2_jsx_functions() }
+                let found = false
+                for m in members {
+                    let f = c.n(m).b
+                    if c.kind(m) is .MethodDefinition | .PropertyDefinition && f != 0 && with_jsx[f.to_u64()] && c.parens(f) == 0 { found = true }
+                }
+                if !found { continue }
+            }
+            if boundaries && c.react2_is_boundary(members) { continue }
+            out.node(c.n(if x.a != 0 { x.a } else { n }), "Class component should be written as a function component.")
+            out.help("Convert the class component to a function component.")
+        }
+    }
+}
+
+/// Whether a class catches its children's errors.
+priv fn Cx.react2_is_boundary(c: Cx, members: [u32]) -> bool {
+    for m in members {
+        if !(c.kind(m) is .MethodDefinition | .PropertyDefinition) { continue }
+        if c.react2_key_is(m, if c.n(m).flags & STATIC != 0 { "getDerivedStateFromError" } else { "componentDidCatch" }) { return true }
+    }
+    false
+}
+
+/// By node, the functions with JSX or a `createElement` call in their own body.
+fn Cx.react2_jsx_functions(c: Cx) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(c.t.nodes.len(), false)
+    for kind in [K.JSXElement, K.JSXFragment, K.CallExpression] {
+        for n in c.all(kind) {
+            if kind == .CallExpression { if !c.is_create_element(n) { continue } } else if c.kind(c.up(n)) is .JSXElement | .JSXFragment { continue }
+            let from = n
+            let at = c.climb(n)
+            while at != 0 && !is_function(c.kind(at)) {
+                from = at
+                at = c.climb(at)
+            }
+            if at != 0 && c.n(at).c == from { out[at.to_u64()] = true }
+        }
+    }
+    out
+}
+
+// no-this-in-sfc
+
+pub fn react_no_this_in_sfc(c: Cx, _o: Opts, mut out: Out) {
+    if !c.opts.jsx { return }
+    for n in c.all(.ThisExpression) {
+        if c.kind(c.up(n)) != .MemberExpression || c.parens(n) != 0 { continue }
+        let f = c.react2_this_component(n)
+        if f == 0 || c.component_around(f) != 0 { continue }
+        out.node(c.n(n), "Stateless functional components should not use `this`")
+        out.help("Use props and context directly as function parameters instead of accessing them through `this`")
+    }
+}
+
+/// The function component whose `this` an expression reads, or 0. Class members have their own.
+priv fn Cx.react2_this_component(c: Cx, n: u32) -> u32 {
+    let own = false
+    let at = n
+    loop {
+        let from = at
+        at = c.climb(at)
+        if at == 0 { return 0 }
+        let x = c.n(at)
+        match x.kind {
+            .ArrowFunctionExpression => {
+                let v = c.n(x.parent)
+                if v.kind == .VariableDeclarator && c.kind(v.a) == .Identifier && is_component_name(c.name(v.a)) && c.parens(at) == 0 { return if own { 0 } else { at } }
+            },
+            .FunctionDeclaration | .FunctionExpression => return if !own && x.a != 0 && is_component_name(c.name(x.a)) { at } else { 0 },
+            .StaticBlock => return 0,
+            .MethodDefinition | .PropertyDefinition => { own = true },
+            .AccessorProperty => if x.b == from { own = true },
+            _ => {},
+        }
+    }
+}

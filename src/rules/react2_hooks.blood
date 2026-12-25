@@ -1,0 +1,314 @@
+/// The React rule about where hooks may be called.
+namespace bloodlint
+
+/// A name in quotes, escaped as oxlint prints it.
+priv fn react2_quote(name: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len() + 2)
+    out.push_byte('"')
+    let i: u64 = 0
+    while i < name.len() {
+        let b = name[i]
+        if b == 0xED && i + 2 < name.len() && name[i + 1] >= 0xA0 {
+            // Half of a surrogate pair.
+            out.push_str("\u{FFFD}")
+            i += 3
+            continue
+        }
+        if b == '"' || b == '\\' {
+            out.push_byte('\\')
+            out.push_byte(b)
+        } else if b == '\n' { out.push_str(r"\n") } else if b == '\r' { out.push_str(r"\r") } else if b == '\t' { out.push_str(r"\t") }
+        else if b == 0 { out.push_str(r"\0") } else if b < 32 || b == 127 {
+            out.push_str(r"\u{")
+            if b >= 16 { out.push_hex((b / 16).to_u64(), 1, .Lower) }
+            out.push_hex((b % 16).to_u64(), 1, .Lower)
+            out.push_byte('}')
+        } else { out.push_byte(b) }
+        i += 1
+    }
+    out.push_byte('"')
+    show(out.view_of())
+}
+
+/// The name a function has or is set to right where it's written.
+priv fn Cx.react2_function_name(c: Cx, f: u32) -> Option<Vec<u8>> {
+    let x = c.n(f)
+    if x.kind != .ArrowFunctionExpression && x.a != 0 { return .Some(c.name(x.a)) }
+    if c.parens(f) != 0 { return .None }
+    let up = c.n(x.parent)
+    match up.kind {
+        .VariableDeclarator => if c.kind(up.a) == .Identifier { .Some(c.name(up.a)) } else { .None },
+        .AssignmentExpression => if up.op == .Eq { c.react2_target_name(up.a) } else { .None },
+        // A parameter's own default isn't part of a pattern.
+        .AssignmentPattern => if is_function(c.kind(up.parent)) || c.kind(up.parent) == .TSParameterProperty { .None } else { c.react2_target_name(up.a) },
+        .Property => if c.react2_is_prop(x.parent) { c.react2_key(x.parent) } else { .None },
+        _ => .None,
+    }
+}
+
+/// Whether a function itself is a component or hook, going by its name; an expression counts by what it's set to only when it's an arrow function.
+priv fn Cx.react2_is_render_name(c: Cx, f: u32) -> bool {
+    let x = c.n(f)
+    if x.kind != .ArrowFunctionExpression { return x.a != 0 && is_component_or_hook_name(c.name(x.a)) }
+    c.react2_function_name(f) is .Some(name) && is_component_or_hook_name(name)
+}
+
+/// Whether a call is to something named `memo` or `forwardRef`.
+priv fn Cx.react2_is_memo(c: Cx, call: u32) -> bool {
+    c.kind(call) == .CallExpression && c.callee_name(call) is .Some(name) && one_of(name, ["memo", "forwardRef"])
+}
+
+/// Whether some function around a node is a component or hook.
+priv fn Cx.react2_in_render(c: Cx, n: u32) -> bool {
+    let function = false
+    let at = c.up(n)
+    while at != 0 {
+        if is_function(c.kind(at)) {
+            if c.react2_is_render_name(at) { return true }
+            function = true
+        } else if function && c.react2_is_memo(at) { return true }
+        at = c.up(at)
+    }
+    false
+}
+
+/// Whether a node in a function is in a `try` statement of it.
+priv fn Cx.react2_in_try(c: Cx, n: u32, f: u32) -> bool {
+    let at = c.up(n)
+    while at != f && at != 0 {
+        if c.kind(at) == .TryStatement { return true }
+        at = c.up(at)
+    }
+    false
+}
+
+/// Whether a loop of a function runs a node again and again; what a loop does once at its start doesn't count.
+priv fn Cx.react2_in_loop(c: Cx, n: u32, f: u32) -> bool {
+    let from = n
+    let at = c.up(n)
+    while at != f && at != 0 {
+        let x = c.n(at)
+        match x.kind {
+            .WhileStatement | .DoWhileStatement => return true,
+            .ForStatement => if x.a != from { return true },
+            .ForInStatement | .ForOfStatement => if x.c == from { return true },
+            _ => {},
+        }
+        from = at
+        at = c.up(at)
+    }
+    false
+}
+
+/// What's known about the blocks of the functions looked at so far.
+priv struct React2Flow {
+    g: MixedGraph = MixedGraph {}
+    /// By block, the `REACT2_` flags below.
+    state: Vec<u8> = []
+}
+
+/// The function can get to the block.
+const REACT2_REACHED: u8 = 1
+/// The function can't return without going through the block.
+const REACT2_CERTAIN: u8 = 2
+const REACT2_SEEN: u8 = 4
+
+/// Works out which blocks a function reaches, and which of them it can't return without going through.
+priv fn React2Flow.look(mut w: React2Flow, start: u32) {
+    if w.state[start.to_u64()] & REACT2_REACHED != 0 { return }
+    let stack: Vec<u32> = [start]
+    w.state[start.to_u64()] |= REACT2_REACHED
+    while (try stack.pop()).ok() is .Some(b) {
+        let e = w.g.blocks[b.to_u64()].out
+        while e != 0 {
+            let x = w.g.edges[(e - 1).to_u64()]
+            e = x.next_out
+            if x.kind is .NewFunction | .Unreachable || w.state[x.to.to_u64()] & REACT2_REACHED != 0 { continue }
+            w.state[x.to.to_u64()] |= REACT2_REACHED
+            stack.push(x.to)
+        }
+    }
+    // One way from the start to a return. Only blocks on it can be on every way.
+    let from: Map<u32, u32> = []
+    from.insert(start, start)
+    let queue: Vec<u32> = [start]
+    let exit = NO
+    let i: u64 = 0
+    while i < queue.len() && exit == NO {
+        let b = queue[i]
+        i += 1
+        if w.returns(b) { exit = b } else {
+            for to in w.next(b) {
+                if from.lookup(to) is .Some(_) { continue }
+                from.insert(to, b)
+                queue.push(to)
+            }
+        }
+    }
+    if exit == NO {
+        // It never returns, so nothing in it is skipped.
+        for b in queue { w.state[b.to_u64()] |= REACT2_CERTAIN }
+        return
+    }
+    let way: Vec<u32> = [exit]
+    while way[way.len() - 1] != start { way.push(from.lookup(way[way.len() - 1]) ?? start) }
+    let place: Map<u32, u64> = []
+    for j in 0..way.len() { place.insert(way[j], way.len() - 1 - j) }
+    // How far along that way the blocks before each one lead without it.
+    let far: u64 = 0
+    for j in 0..way.len() {
+        let b = way[way.len() - 1 - j]
+        if far < j { far = j }
+        if far == j { w.state[b.to_u64()] |= REACT2_CERTAIN }
+        let todo: Vec<u32> = [b]
+        while (try todo.pop()).ok() is .Some(at) {
+            if at != b && w.returns(at) { far = way.len() }
+            for to in w.next(at) {
+                if place.lookup(to) is .Some(k) {
+                    if k > far { far = k }
+                } else if w.state[to.to_u64()] & REACT2_SEEN == 0 {
+                    w.state[to.to_u64()] |= REACT2_SEEN
+                    todo.push(to)
+                }
+            }
+        }
+    }
+}
+
+/// Whether a block ends its function by returning.
+priv fn React2Flow.returns(w: React2Flow, b: u32) -> bool { w.g.has_step(b, .Return) || w.g.has_step(b, .ImplicitReturn) }
+
+/// The blocks that may run after one, errors outside every `try` aside.
+priv fn React2Flow.next(w: React2Flow, b: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if w.g.has_step(b, .Dead) { return out }
+    let e = w.g.blocks[b.to_u64()].out
+    while e != 0 {
+        let x = w.g.edges[(e - 1).to_u64()]
+        if !(x.kind is .NewFunction | .MayThrow | .Unreachable) { out.push(x.to) }
+        e = x.next_out
+    }
+    out
+}
+
+pub fn react_rules_of_hooks(c: Cx, _o: Opts, mut out: Out) {
+    let path: [u8] = c.path
+    if c.svelte || path.ends_with(".vue") || path.ends_with(".svelte") { return }
+    let w = React2Flow {}
+    for n in c.all(.CallExpression) {
+        let callee = c.n(n).a
+        if !c.is_hook(callee) { continue }
+        let x = c.n(n)
+        let at = c.n(callee)
+        let hook = react2_quote(if at.kind == .Identifier { c.name(callee) } else { c.name(at.b) })
+        let f = c.fn_around(n)
+        if f == 0 {
+            out.node(x, "React Hook $hook cannot be called at the top level. React Hooks must be called in a React function component or a custom React Hook function.")
+            continue
+        }
+        if c.is_react_call(n, "useEffectEvent") { c.react2_effect_event(n, mut out) }
+        let y = c.n(f)
+        let up = c.n(y.parent)
+        let bare = c.parens(f) == 0
+        if bare && up.kind is .MethodDefinition | .StaticBlock | .PropertyDefinition {
+            out.node(x, "React Hook $hook cannot be called in a class component. React Hooks must be called in a React function component or a custom React Hook function.")
+            continue
+        }
+        let use = c.is_react_call(n, "use")
+        let named = y.kind != .ArrowFunctionExpression && y.a != 0
+        let wrong = ""
+        if named && !is_component_or_hook_name(c.name(y.a)) { wrong = react2_quote(c.name(y.a)) }
+        else if !named && bare && (up.kind is .NewExpression | .JSXExpressionContainer || up.kind == .CallExpression && !c.is_react_call(y.parent, "memo") && !c.is_react_call(y.parent, "forwardRef")) {
+            if !use && c.react2_in_render(f) {
+                out.node(x, "React Hook $hook cannot be called inside a callback. React Hooks must be called in a React function component or a custom React Hook function.")
+            }
+            continue
+        } else {
+            let async = y.flags & ASYNC != 0 && (named || y.kind == .ArrowFunctionExpression)
+            if async && c.react2_is_render(f) {
+                out.node(x, "React Hook $hook cannot be called in an async function. ")
+                continue
+            }
+            if (async || !named) && c.react2_function_name(f) is .Some(name) && !is_component_or_hook_name(name) { wrong = if async { "\"Anonymous\"" } else { react2_quote(name) } }
+        }
+        if !wrong.is_empty() {
+            out.node(at, "React Hook $hook is called in function $wrong that is neither a React function component nor a custom React Hook function. React component names must start with an uppercase letter. React Hook names must start with the word \"use\".")
+            continue
+        }
+        let in_try = c.react2_in_try(n, f)
+        if use {
+            if in_try { out.node(x, "React Hook $hook cannot be called in a try/catch block.") }
+            continue
+        }
+        if w.state.len() == 0 {
+            w.g = mixed_graph(c)
+            w.state = Vec.filled(w.g.blocks.len(), 0)
+        }
+        let block = w.g.block_of[n.to_u64()]
+        let start = w.g.block_of[f.to_u64()]
+        if block == start { continue }
+        w.look(start)
+        if !in_try && w.state[block.to_u64()] & REACT2_REACHED == 0 { continue }
+        if c.react2_in_loop(n, f) {
+            out.node(x, "React Hook $hook may be executed more than once. Possibly because it is called in a loop. React Hooks must be called in the exact same order in every component render.")
+        } else if in_try || w.state[block.to_u64()] & REACT2_CERTAIN == 0 {
+            out.node(x, "React Hook $hook is called conditionally. React Hooks must be called in the exact same order in every component render.")
+            out.help("Move the Hook call before the condition, or call it unconditionally and branch inside the Hook/effect instead.")
+        }
+    }
+}
+
+/// Whether a function is a component or hook by name, or somewhere in an argument of `memo` or `forwardRef`.
+priv fn Cx.react2_is_render(c: Cx, f: u32) -> bool {
+    if c.react2_is_render_name(f) { return true }
+    let at = c.up(f)
+    while at != 0 && !c.react2_is_memo(at) { at = c.up(at) }
+    at != 0
+}
+
+// useEffectEvent
+
+/// Reports an effect event that isn't kept in a variable, or used outside effects.
+priv fn Cx.react2_effect_event(c: Cx, call: u32, mut out: Out) {
+    let up = c.n(c.up(call))
+    if up.kind == .ExpressionStatement && c.parens(call) == 0 { return }
+    if up.kind != .VariableDeclarator || c.parens(call) != 0 {
+        out.node(c.n(call), "React Hook \"useEffectEvent\" can only be called at the top level of your component. It cannot be passed down.")
+        return
+    }
+    if c.kind(up.a) != .Identifier || !c.react2_in_render(call) { return }
+    let more: Option<JsRegex> = .None
+    if c.setting("react-hooks", "additionalEffectHooks").as_str() is .Some(pattern) { more = (try js_regex(pattern, "")).ok() }
+    let sym = c.s.sym_of[up.a.to_u64()]
+    let v = NO
+    for d in c.declared(c.up(call)) { if c.var(d).sym == sym { v = d } }
+    if v == NO { return }
+    let last: u32 = 0
+    let declared: u32 = 0
+    for d in c.defs(v) { if declared == 0 { declared = c.def(d).name } }
+    for r in c.refs(v) {
+        let ref = c.ref_at(r)
+        // JSX counts as a use of a variable called `React`, at its first declaration.
+        if ref.flags & INIT != 0 || ref.ident == last || ref.ident == declared { continue }
+        last = ref.ident
+        let at = c.up(ref.ident)
+        while at != 0 && !(c.kind(at) == .CallExpression && c.react2_is_effect(at, more)) { at = c.up(at) }
+        if at != 0 { continue }
+        let caller = c.n(c.up(ref.ident))
+        let called = caller.kind == .CallExpression && caller.a == ref.ident && c.parens(ref.ident) == 0
+        let rest = if called { "" } else { " It cannot be assigned to a variable or passed down." }
+        out.node(c.n(ref.ident), "`${show(c.name(ref.ident))}` is a function created with React Hook \"useEffectEvent\", and can only be called from Effects and Effect Events in the same component.$rest")
+    }
+}
+
+/// Whether a call takes a callback that may call effect events; `more` matches further hooks from the settings.
+priv fn Cx.react2_is_effect(c: Cx, call: u32, more: Option<JsRegex>) -> bool {
+    for name in ["useEffect", "useLayoutEffect", "useInsertionEffect", "useEffectEvent"] { if c.is_react_call(call, name) { return true } }
+    let .Some(regex) = more else { return false }
+    let f = c.n(call).a
+    if c.kind(f) == .MemberExpression {
+        let object = c.inner(c.n(f).a)
+        if c.kind(object) != .Identifier || !is_component_name(c.name(object)) { return false }
+    }
+    c.callee_name(call) is .Some(name) && regex.test(name)
+}

@@ -1,0 +1,321 @@
+/// The React rule about what a module may export for fast refresh to work.
+namespace bloodlint
+
+/// What an exported name is to fast refresh.
+@derive(Copy, Eq)
+priv enum React2Export { Component, Other, Context, Allowed }
+
+priv struct React2Exports {
+    names: Vec<str>
+    constants: bool
+    compounds: bool
+    wrappers: Vec<str>
+    /// Whether a component is exported, and the exports that aren't one, with whether each is a context.
+    component: bool = false
+    others: Vec<(u32, bool)> = []
+}
+
+priv fn React2Exports.add(mut s: React2Exports, kind: React2Export, at: u32) {
+    match kind {
+        .Component => { s.component = true },
+        .Allowed => {},
+        .Other | .Context => s.others.push((at, kind == .Context)),
+    }
+}
+
+priv fn React2Exports.wraps(s: React2Exports, name: [u8]) -> bool { one_of(name, ["memo", "forwardRef", "lazy"]) || one_of(name, s.wrappers) }
+
+/// Whether a callee is a higher-order component's, such as `memo`, `React.lazy` or `connect(..)`.
+priv fn Cx.react2_is_wrapper(c: Cx, callee: u32, s: React2Exports) -> bool {
+    let at = callee
+    loop {
+        if c.parens(at) != 0 { return false }
+        let x = c.n(at)
+        match x.kind {
+            .Identifier => return s.wraps(c.name(at)),
+            .CallExpression => {
+                at = x.a
+                if c.is_bare_id(at) && c.is_id(at, "connect") { return true }
+            },
+            .MemberExpression => {
+                if x.flags & COMPUTED != 0 || c.kind(x.b) != .Identifier { return false }
+                if s.wraps(c.name(x.b)) { return true }
+                if !c.is_bare(x.a, .CallExpression) { return c.is_bare_id(x.a) && s.wraps(c.name(x.a)) }
+                at = c.n(x.a).a
+            },
+            _ => return false,
+        }
+    }
+}
+
+/// An expression without the outermost `as` or `satisfies`.
+priv fn Cx.react2_uncast(c: Cx, e: u32) -> u32 { if c.kind(e) is .TSAsExpression | .TSSatisfiesExpression && c.parens(e) == 0 { c.n(e).a } else { e } }
+
+/// Whether a function has a body, at most two parameters, and a component's name if any; `unnamed` answers for one without.
+priv fn Cx.react2_component_shape(c: Cx, f: u32, unnamed: bool) -> bool {
+    let x = c.n(f)
+    x.c != 0 && c.params(f).len() <= 2 && (if x.a != 0 { is_component_name(c.name(x.a)) } else { unnamed })
+}
+
+/// Whether a variable's value may be a function component.
+priv fn Cx.react2_may_be_component(c: Cx, init: u32, s: React2Exports) -> bool {
+    if init == 0 { return false }
+    let e = c.inner(init)
+    match c.kind(e) {
+        .ObjectExpression => s.compounds && c.react2_is_compound(e, s),
+        .ArrowFunctionExpression => true,
+        .FunctionExpression => c.react2_component_shape(e, true),
+        .CallExpression => c.react2_is_wrapper(c.n(e).a, s),
+        _ => false,
+    }
+}
+
+/// Whether an object holds nothing but components.
+priv fn Cx.react2_is_compound(c: Cx, object: u32, s: React2Exports) -> bool {
+    for p in c.list(c.n(object).a) {
+        let x = c.n(p)
+        if x.kind != .Property || x.flags & (GET | SET) != 0 { return false }
+        let named = c.kind(x.a) == .Identifier && x.flags & COMPUTED == 0 && is_component_name(c.name(x.a))
+            || c.kind(x.a) == .StringLit && x.flags & COMPUTED == 0 && is_component_name(c.str_value(x.a))
+        if !(if x.flags & METHOD != 0 { named && c.params(x.b).len() <= 2 } else { c.react2_is_part(x.b, named, s) }) { return false }
+    }
+    c.len(c.n(object).a) != 0
+}
+
+/// Whether a value in such an object is a component; `named` tells whether its key is a component's name.
+priv fn Cx.react2_is_part(c: Cx, value: u32, named: bool, s: React2Exports) -> bool {
+    let e = c.inner(value)
+    let x = c.n(e)
+    match x.kind {
+        .Identifier => is_component_name(c.name(e)),
+        .MemberExpression => x.flags & COMPUTED == 0 && c.kind(x.b) == .Identifier && is_component_name(c.name(x.b)),
+        .ArrowFunctionExpression => named && c.params(e).len() <= 2,
+        .FunctionExpression => c.react2_component_shape(e, named),
+        .ConditionalExpression => c.react2_is_part(x.b, named, s) && c.react2_is_part(x.c, named, s),
+        .CallExpression => {
+            if !c.react2_is_wrapper(x.a, s) { return false }
+            let f = c.n(x.a)
+            let id = if f.kind == .MemberExpression { f.b } else { x.a }
+            if c.kind(id) != .Identifier || !one_of(c.name(id), ["memo", "forwardRef"]) { return true }
+            c.len(x.b) != 0 && c.kind(c.item(x.b, 0)) != .SpreadElement && c.react2_is_part(c.item(x.b, 0), named, s)
+        },
+        .TaggedTemplateExpression => named && c.react2_is_wrapper(x.a, s),
+        _ => false,
+    }
+}
+
+/// Whether one side of a condition is a component.
+priv fn Cx.react2_is_side(c: Cx, side: u32, s: React2Exports) -> bool {
+    let e = c.react2_uncast(side)
+    if c.parens(e) != 0 { return false }
+    let x = c.n(e)
+    match x.kind {
+        .ArrowFunctionExpression => true,
+        .FunctionExpression => x.a != 0,
+        .Identifier => is_component_name(c.name(e)),
+        .CallExpression => c.len(x.b) != 0 && c.react2_is_wrapper(x.a, s),
+        _ => false,
+    }
+}
+
+/// What a name exported with an initializer, if it's known, is. `function` tells whether the value may be a component.
+priv fn Cx.react2_classify(c: Cx, name: [u8], function: bool, init: u32, s: React2Exports) -> React2Export {
+    let component = is_component_name(name)
+    let e = c.react2_uncast(init)
+    let x = if init == 0 || c.parens(e) != 0 { c.n(0) } else { c.n(e) }
+    if component && x.kind == .CallExpression && c.len(x.b) != 0 && c.react2_is_wrapper(x.a, s) { return .Component }
+    if component && x.kind == .ConditionalExpression && c.react2_is_side(x.b, s) && c.react2_is_side(x.c, s) { return .Component }
+    if one_of(name, s.names) { return .Allowed }
+    let constant = x.kind is .BoolLit | .NumberLit | .StringLit | .UnaryExpression | .TemplateLiteral | .BinaryExpression
+    if s.constants && constant { return .Allowed }
+    if !function {
+        if init != 0 && c.kind(c.inner(init)) is .ObjectExpression | .JSXElement | .JSXFragment || constant { return .Other }
+        match x.kind {
+            .CallExpression => {
+                let f = c.n(x.a)
+                let id = if f.kind == .MemberExpression && f.flags & COMPUTED == 0 { f.b } else { x.a }
+                return if c.is_id(id, "createContext") && c.parens(x.a) == 0 { .Context } else { .Other }
+            },
+            .ArrayExpression | .AwaitExpression | .ChainExpression | .ConditionalExpression | .LogicalExpression | .ObjectExpression | .ThisExpression | .UpdateExpression => return .Other,
+            _ => {},
+        }
+    }
+    if component { .Component } else { .Other }
+}
+
+/// The value a module's variable starts with, or 0.
+priv fn Cx.react2_root_value(c: Cx, name: [u8]) -> u32 {
+    let sym = c.sym(name)
+    if sym == 0 { return 0 }
+    for i in 0..2u32 {
+        if i != 0 && (c.s.scopes.len() < 2 || c.s.scopes[1].kind != .Module) { break }
+        let v = c.var_in(i, sym)
+        if v == NO { continue }
+        let d = c.n(c.declarator_of(v))
+        return if c.kind(d.a) == .Identifier { d.b } else { 0 }
+    }
+    0
+}
+
+/// What `export default name` exports. Only an object in the variable matters there.
+priv fn Cx.react2_default_name(c: Cx, id: u32, s: React2Exports) -> React2Export {
+    let name = c.name(id)
+    let value = c.inner(c.react2_root_value(name))
+    let object = if c.kind(value) == .ObjectExpression { value } else { 0 }
+    c.react2_classify(name, c.react2_may_be_component(object, s), object, s)
+}
+
+/// Whether a call wraps a component that has a name.
+priv fn Cx.react2_wraps_named(c: Cx, call: u32, s: React2Exports) -> bool {
+    let at = call
+    loop {
+        let x = c.n(at)
+        if c.len(x.b) == 0 || !c.react2_is_wrapper(x.a, s) { return false }
+        at = c.react2_uncast(c.item(x.b, 0))
+        if c.parens(at) != 0 { return false }
+        match c.kind(at) {
+            .Identifier => return true,
+            .FunctionExpression => return c.n(at).a != 0,
+            .CallExpression => {},
+            _ => return false,
+        }
+    }
+}
+
+priv fn Cx.react2_export_default(c: Cx, n: u32, mut s: React2Exports, mut out: Out) {
+    let e = c.n(n).a
+    let x = c.n(e)
+    if s.compounds && c.kind(c.inner(e)) == .ObjectExpression {
+        let object = c.inner(e)
+        s.add(if c.react2_is_compound(object, s) { .Component } else { .Other }, object)
+        return
+    }
+    let bad = n
+    match x.kind {
+        .TSInterfaceDeclaration => return,
+        .FunctionDeclaration | .TSDeclareFunction | .ClassDeclaration => {
+            if x.a != 0 {
+                c.react2_export_declaration(e, mut s)
+                return
+            }
+            bad = e
+        },
+        _ => if c.parens(e) == 0 {
+            let inner = c.react2_uncast(e)
+            if c.is_bare_id(inner) {
+                s.add(c.react2_default_name(inner, s), inner)
+                return
+            }
+            if c.is_bare(inner, .CallExpression) && c.react2_wraps_named(inner, s) {
+                s.component = true
+                return
+            }
+        },
+    }
+    out.node(c.n(bad), "Fast refresh can't handle anonymous components. Add a name to your export.")
+}
+
+/// Takes in what `export const ..`, `export function ..` and the like export.
+priv fn Cx.react2_export_declaration(c: Cx, d: u32, mut s: React2Exports) {
+    let x = c.n(d)
+    match x.kind {
+        .VariableDeclaration => for v in c.list(x.a) {
+            let y = c.n(v)
+            if c.kind(y.a) != .Identifier { s.add(.Other, y.a) } else {
+                s.add(c.react2_classify(c.name(y.a), c.react2_may_be_component(y.b, s), y.b, s), y.a)
+            }
+        },
+        .FunctionDeclaration | .TSDeclareFunction => if x.a != 0 { s.add(c.react2_classify(c.name(x.a), true, 0, s), x.a) },
+        .ClassDeclaration => if x.a != 0 { s.add(if is_component_name(c.name(x.a)) && c.is_es6_component(d) { .Component } else { .Other }, x.a) },
+        .TSEnumDeclaration => s.add(.Other, x.a),
+        _ => {},
+    }
+}
+
+/// Whether the rule reads a file, going by its name.
+priv fn react2_checks_file(path: [u8], js: bool) -> bool {
+    let from = path.len()
+    while from > 0 && path[from - 1] != '/' { from -= 1 }
+    let name = path[from..]
+    let dot = name.len()
+    while dot > 0 && name[dot - 1] != '.' { dot -= 1 }
+    let ext = name[dot..]
+    if !(same_ignoring_case(ext, "tsx") || same_ignoring_case(ext, "jsx") || js && same_ignoring_case(ext, "js")) { return false }
+    for mark in [".test.", ".spec.", ".cy.", ".stories."] { if std.bytes.rfind(name, mark) is .Some(_) { return false } }
+    true
+}
+
+/// Whether the file imports a name from React.
+priv fn Cx.react2_imports_react(c: Cx) -> bool {
+    for n in c.all(.ImportDeclaration) { if c.len(c.n(n).a) != 0 && same(c.str_value(c.n(n).b), "react") { return true } }
+    false
+}
+
+/// The names of the components a module declares without exporting them on the spot, the first one of each declaration.
+priv fn Cx.react2_local_components(c: Cx, s: React2Exports) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for n in c.list(c.n(c.t.root).a) {
+        let x = c.n(n)
+        if x.kind is .FunctionDeclaration | .TSDeclareFunction {
+            if x.a != 0 && is_component_name(c.name(x.a)) { out.push(x.a) }
+        } else if x.kind == .VariableDeclaration {
+            for d in c.list(x.a) {
+                let y = c.n(d)
+                if c.kind(y.a) != .Identifier || !is_component_name(c.name(y.a)) || !c.react2_may_be_component(y.b, s) { continue }
+                out.push(y.a)
+                break
+            }
+        }
+    }
+    out
+}
+
+pub fn react_only_export_components(c: Cx, o: Opts, mut out: Out) {
+    let js = o.flag("checkJS", false)
+    if !react2_checks_file(c.path, js) || js && !c.react2_imports_react() { return }
+    let s = React2Exports {
+        names: o.names("allowExportNames"), constants: o.flag("allowConstantExport", false),
+        compounds: o.flag("allowCompoundComponents", false), wrappers: o.names("customHOCs"),
+    }
+    // Exports in a namespace are looked at too, but don't make the file a module that exports.
+    let exports = false
+    for n in c.all(.ExportDefaultDeclaration) { if c.up(n) == c.t.root { exports = true } }
+    for n in c.all(.ExportAllDeclaration) { if c.up(n) == c.t.root { exports = true } }
+    for n in c.all(.ExportNamedDeclaration) { if c.up(n) == c.t.root && (c.n(n).a != 0 || c.len(c.n(n).b) != 0) { exports = true } }
+    if exports {
+        for n in c.all(.ExportAllDeclaration) {
+            if c.n(n).flags & TYPE_ONLY == 0 { out.node(c.n(n), "This rule can't verify that `export *` only exports components.") }
+        }
+        for n in c.all(.ExportDefaultDeclaration) { c.react2_export_default(n, mut s, mut out) }
+        for n in c.all(.ExportNamedDeclaration) {
+            let x = c.n(n)
+            if x.a != 0 {
+                c.react2_export_declaration(x.a, mut s)
+                continue
+            }
+            if x.flags & TYPE_ONLY != 0 { continue }
+            for e in c.list(x.b) {
+                let y = c.n(e)
+                let local = if c.kind(y.a) == .StringLit { c.str_value(y.a) } else { c.name(y.a) }
+                if c.kind(y.b) == .StringLit {
+                    s.add(.Other, y.a)
+                    continue
+                }
+                let init = if x.c == 0 { c.react2_root_value(local) } else { 0 }
+                let name = if c.is_id(y.b, "default") { local } else { c.name(y.b) }
+                s.add(c.react2_classify(name, c.react2_may_be_component(init, s), init, s), y.a)
+            }
+        }
+        if s.component {
+            for (at, context) in s.others {
+                out.span(c.n(at).start, c.ts_binding_end(at), if context { "Fast refresh only works when a file only exports components. Move your React context(s) to a separate file." }
+                    else { "Fast refresh only works when a file only exports components. Use a new file to share constants or functions between components." })
+            }
+            return
+        }
+    }
+    for at in c.react2_local_components(s) {
+        out.span(c.n(at).start, c.ts_binding_end(at), if exports { "Fast refresh only works when a file only exports components. Move your component(s) to a separate file." }
+            else { "Fast refresh only works when a file has exports. Move your component(s) to a separate file." })
+    }
+}

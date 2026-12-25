@@ -15,7 +15,7 @@ pub fn Parser.jsx(mut p: Parser, outer: bool) -> u32 fails { SyntaxError } {
         let (cs, cname) = p.jsx_closing(0, outer)?
         let close = if cname == 0 { p.leaf(.JSXClosingFragment, cs) } else { 0 }
         let l = p.list(kids)
-        p.depth -= 1
+        p.depth -= NESTED
         return p.add(.JSXFragment, s, a: open, b: l, c: close)
     }
     let name = p.jsx_name()?
@@ -30,7 +30,7 @@ pub fn Parser.jsx(mut p: Parser, outer: bool) -> u32 fails { SyntaxError } {
     if p.eat(.Slash)? {
         p.jsx_close(outer)?
         let open = p.add(.JSXOpeningElement, s, a: name, b: al, c: ta, flags: SELF_CLOSING)
-        p.depth -= 1
+        p.depth -= NESTED
         return p.add(.JSXElement, s, a: open)
     }
     p.take()
@@ -39,7 +39,7 @@ pub fn Parser.jsx(mut p: Parser, outer: bool) -> u32 fails { SyntaxError } {
     let (cs, cname) = p.jsx_closing(name, outer)?
     let close = p.add(.JSXClosingElement, cs, a: cname)
     let l = p.list(kids)
-    p.depth -= 1
+    p.depth -= NESTED
     p.add(.JSXElement, s, a: open, b: l, c: close)
 }
 

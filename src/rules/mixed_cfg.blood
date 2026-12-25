@@ -43,7 +43,7 @@ struct MixedGraph {
     blocks: Vec<MixedFlowBlock> = []
     edges: Vec<MixedFlowEdge> = []
     steps: Vec<MixedFlowStep> = []
-    /// The block each function starts and each `new` is evaluated in, by node.
+    /// The block each function starts and each call and `new` is evaluated in, by node.
     block_of: Vec<u32> = []
     now: u32 = 0
     targets: Vec<MixedFlowTarget> = []
@@ -216,7 +216,7 @@ fn MixedGraph.visit(mut g: MixedGraph, c: Cx, n: u32) {
         .Identifier if x.a == 0 && x.d == 0 => (),
         .TSTypeAnnotation | .TSInterfaceDeclaration | .TSTypeAliasDeclaration | .TSTypeParameterInstantiation | .TSTypeParameterDeclaration => (),
         .FunctionDeclaration | .FunctionExpression | .ArrowFunctionExpression | .TSDeclareFunction | .TSEmptyBodyFunctionExpression => g.function(c, n, x),
-        .NewExpression => {
+        .NewExpression | .CallExpression => {
             g.block_of[n.to_u64()] = g.now
             g.children(c, n)
         },

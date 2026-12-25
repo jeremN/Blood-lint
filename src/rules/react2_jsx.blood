@@ -1,0 +1,271 @@
+/// React rules about elements: their names, props and children.
+namespace bloodlint
+
+// no-danger-with-children
+
+/// Whether an object held by the variable `name` means at a node is written with a property.
+priv fn Cx.react2_var_has(c: Cx, at: u32, name: [u8], prop: [u8]) -> bool {
+    let from = at
+    let wanted = to_vec(name)
+    let todo: Vec<(u32, Vec<u8>)> = [(from, move wanted)]
+    let seen: Vec<u32> = []
+    while (try todo.pop()).ok() is .Some((place, id)) {
+        let d = c.declarator_of(c.lookup(place, id))
+        if d == 0 || seen.contains(d) || !c.is_bare(c.n(d).b, .ObjectExpression) { continue }
+        seen.push(d)
+        for p in c.list(c.n(c.n(d).b).a) {
+            if c.kind(p) == .Property {
+                if c.react2_key_is(p, prop) { return true }
+                continue
+            }
+            let spread = c.inner(c.n(p).a)
+            if c.kind(spread) == .Identifier { todo.push((d, c.name(spread))) }
+        }
+    }
+    false
+}
+
+priv fn Cx.react2_element_has(c: Cx, open: u32, prop: [u8]) -> bool {
+    for a in c.list(c.n(open).b) {
+        if c.kind(a) == .JSXAttribute {
+            if same(c.plain_attr(a), prop) { return true }
+            continue
+        }
+        let e = c.inner(c.n(a).a)
+        if c.kind(e) == .Identifier && c.react2_var_has(c.up(open), c.name(e), prop) { return true }
+    }
+    false
+}
+
+/// Whether an argument holding props has one: an object literal, or a variable set to one.
+priv fn Cx.react2_props_have(c: Cx, call: u32, props: u32, prop: [u8]) -> bool {
+    if c.parens(props) != 0 { return false }
+    if c.kind(props) == .Identifier { return c.react2_var_has(call, c.name(props), prop) }
+    if c.kind(props) != .ObjectExpression { return false }
+    for p in c.list(c.n(props).a) { if c.kind(p) == .Property && c.react2_key_is(p, prop) { return true } }
+    false
+}
+
+priv fn react2_danger(at: Node, mut out: Out) {
+    out.node(at, "Only set one of `children` or `props.dangerouslySetInnerHTML`")
+    out.help("`dangerouslySetInnerHTML` is not compatible with also passing children and React will throw a warning at runtime.")
+}
+
+pub fn react_no_danger_with_children(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.JSXElement) {
+        let x = c.n(n)
+        if c.len(c.n(x.a).b) == 0 { continue }
+        let children = c.len(x.b) != 0 && !c.is_jsx_line_break(c.item(x.b, 0))
+        if (children || c.react2_element_has(x.a, "children")) && c.react2_element_has(x.a, "dangerouslySetInnerHTML") { react2_danger(x, mut out) }
+    }
+    for n in c.all(.CallExpression) {
+        let x = c.n(n)
+        if c.len(x.b) < 2 || !c.is_bare_member(x.a) || c.n(x.a).flags & COMPUTED != 0 || !c.name_is(x.a, "createElement") { continue }
+        let props = c.item(x.b, 1)
+        if c.len(x.b) == 2 && !c.react2_props_have(n, props, "children") { continue }
+        if c.react2_props_have(n, props, "dangerouslySetInnerHTML") { react2_danger(x, mut out) }
+    }
+}
+
+// no-namespace, no-object-type-as-default-prop
+
+pub fn react_no_namespace(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.JSXOpeningElement) {
+        let x = c.n(c.n(n).a)
+        if x.kind != .JSXNamespacedName { continue }
+        out.node(x, "React component ${show(c.text(x.a))}:${show(c.text(x.b))} must not be in a namespace, as React does not support them.")
+    }
+    for n in c.all(.CallExpression) {
+        let s = c.first_string(n)
+        if s == 0 || !c.is_create_element(n) { continue }
+        let name = c.str_value(s)
+        if has_byte(name, ':') { out.node(c.n(s), "React component ${show_js(name)} must not be in a namespace, as React does not support them.") }
+    }
+}
+
+pub fn react_no_object_type_as_default_prop(c: Cx, _o: Opts, mut out: Out) {
+    if !c.opts.jsx { return }
+    for n in c.all(.AssignmentPattern) {
+        let e = c.inner(c.n(n).b)
+        let what = match c.kind(e) {
+            .ObjectExpression => "an object literal",
+            .ArrayExpression => "an array literal",
+            .ArrowFunctionExpression | .FunctionExpression => "a function expression",
+            .ClassExpression => "a class expression",
+            .NewExpression => "a `new` expression",
+            .RegExpLit => "a regular expression literal",
+            .JSXElement | .JSXFragment => "a JSX element",
+            _ => continue,
+        }
+        if !c.react2_in_props(n) { continue }
+        out.node(c.n(e), "Do not use $what as default prop value. Use a stable reference instead.")
+        out.help("Default values are re-created on every render and break referential equality, causing unnecessary re-renders. Move the value out of the component or memoize it.")
+    }
+}
+
+/// Whether a default is somewhere in the pattern that takes a function component's props.
+priv fn Cx.react2_in_props(c: Cx, n: u32) -> bool {
+    let param = c.up(n)
+    if !(c.kind(param) is .Property | .ArrayPattern) { return false }
+    while c.kind(c.up(param)) is .Property | .ObjectPattern | .ArrayPattern | .AssignmentPattern | .RestElement { param = c.up(param) }
+    let f = c.up(param)
+    let x = c.n(f)
+    if !is_function(x.kind) || c.kind(param) == .RestElement || c.params(f).len() == 0 || c.params(f)[0] != param { return false }
+    if x.a != 0 && is_component_name(c.name(x.a)) { return true }
+    let up = c.n(x.parent)
+    match up.kind {
+        .VariableDeclarator => c.kind(up.a) == .Identifier && is_component_name(c.name(up.a)),
+        .CallExpression => c.callee_name(x.parent) is .Some(name) && c.is_hoc_name(name),
+        _ => false,
+    }
+}
+
+// no-string-refs, no-unescaped-entities, react-in-jsx-scope, self-closing-comp
+
+pub fn react_no_string_refs(c: Cx, o: Opts, mut out: Out) {
+    if !c.opts.jsx { return }
+    let templates = o.flag("noTemplateLiterals", false)
+    for n in c.all(.JSXAttribute) {
+        if !same(c.plain_attr(n), "ref") { continue }
+        let v = c.n(n).b
+        let e = c.attr_expr(n)
+        if c.kind(v) != .StringLit && !c.is_bare(e, .StringLit) && !(templates && c.is_bare(e, .TemplateLiteral)) { continue }
+        out.node(c.n(n), "Using string literals in ref attributes is deprecated.")
+        out.help("Using reference callback instead")
+    }
+    for n in c.all(.ThisExpression) {
+        let m = c.up(n)
+        if c.kind(m) != .MemberExpression || c.n(m).a != n || c.parens(n) != 0 { continue }
+        if !(c.member_name(m) is .Some(name) && same(name, "refs")) || c.component_around(m) == 0 { continue }
+        out.node(c.n(m), "Using this.refs is deprecated.")
+        out.help("Using this.xxx instead of this.refs.xxx")
+    }
+}
+
+pub fn react_no_unescaped_entities(c: Cx, _o: Opts, mut out: Out) {
+    if !c.opts.jsx { return }
+    for n in c.all(.JSXText) {
+        let at = c.n(n).start
+        for b in c.text(n) {
+            if b == '"' { out.span(at, at + 1, "`\"` can be escaped with &quot; or &ldquo; or &#34; or &rdquo;") }
+            if b == '\'' { out.span(at, at + 1, "`'` can be escaped with &apos; or &lsquo; or &#39; or &rsquo;") }
+            at += 1
+        }
+    }
+}
+
+pub fn react_react_in_jsx_scope(c: Cx, _o: Opts, mut out: Out) {
+    if !c.opts.jsx || c.all(.JSXOpeningElement).len() + c.all(.JSXOpeningFragment).len() == 0 { return }
+    if c.lookup(c.t.root, "React") != NO { return }
+    for s in c.s.scopes { if s.kind == .Module && c.lookup(s.node, "React") != NO { return } }
+    for kind in [K.JSXOpeningElement, K.JSXOpeningFragment] {
+        for n in c.all(kind) {
+            if c.lookup(n, "React") != NO { continue }
+            out.node(c.n(if kind == .JSXOpeningElement { c.n(n).a } else { n }), "`React` must be in scope when using JSX.")
+            out.help("When using JSX, `<a />` expands to `React.createElement(\"a\")`. Therefore the `React` variable must be in scope.")
+        }
+    }
+}
+
+pub fn react_self_closing_comp(c: Cx, o: Opts, mut out: Out) {
+    if !c.opts.jsx { return }
+    let component = o.flag("component", true)
+    let html = o.flag("html", true)
+    for n in c.all(.JSXElement) {
+        let x = c.n(n)
+        if x.c == 0 || c.len(x.b) > 1 || c.len(x.b) == 1 && !c.is_jsx_line_break(c.item(x.b, 0)) { continue }
+        if !(if in_sorted(HTML_TAGS, c.simple_tag(x.a)) { html } else { component }) { continue }
+        out.node(c.n(x.c), "Unnecessary closing tag")
+        out.help("Make the component self closing")
+        out.fix(c.n(x.a).end - 1, c.n(x.c).end, " />")
+    }
+}
+
+// style-prop-object, void-dom-elements-no-children
+
+/// Whether a value can't be a style: text, a boolean, or a variable declared as one of those or a number.
+priv fn Cx.react2_not_a_style(c: Cx, value: u32) -> bool {
+    let e = value
+    // Variables set to each other would go round for ever.
+    for _ in 0..64 {
+        if e == 0 || c.parens(e) != 0 { return false }
+        if c.kind(e) is .StringLit | .BoolLit | .TemplateLiteral { return true }
+        if c.kind(e) != .Identifier { return false }
+        let d = c.declarator_of(c.var_of(e))
+        if d == 0 { return false }
+        let id = c.n(c.n(d).a)
+        let ty = if id.kind is .ObjectPattern | .ArrayPattern { id.b } else { id.a }
+        if ty != 0 { return c.react2_not_a_style_type(c.n(ty).a) }
+        e = c.n(d).b
+    }
+    false
+}
+
+priv fn Cx.react2_not_a_style_type(c: Cx, ty: u32) -> bool {
+    if c.parens(ty) != 0 { return false }
+    match c.kind(ty) {
+        .TSKeywordType => one_of(c.text(ty), ["string", "number", "boolean"]),
+        .TSUnionType | .TSIntersectionType => {
+            for t in c.list(c.n(ty).a) { if c.react2_not_a_style_type(t) { return true } }
+            false
+        },
+        _ => false,
+    }
+}
+
+pub fn react_style_prop_object(c: Cx, o: Opts, mut out: Out) {
+    if !c.opts.jsx { return }
+    let allowed = o.names("allow")
+    let msg = "`style` prop value must be an object."
+    for n in c.all(.JSXAttribute) {
+        if !same(c.plain_attr(n), "style") { continue }
+        let v = c.n(n).b
+        if c.kind(v) != .StringLit && !c.react2_not_a_style(c.attr_expr(n)) { continue }
+        let tag = c.simple_tag(c.up(n))
+        if tag.len() != 0 && !one_of(tag, allowed) { out.node(c.n(v), msg) }
+    }
+    for n in c.all(.CallExpression) {
+        let props = c.object_arg(n, 1)
+        if props == 0 || !c.is_create_element(n) { continue }
+        let tag = c.item(c.n(n).b, 0)
+        if c.parens(tag) != 0 || !(c.kind(tag) is .StringLit | .Identifier) { continue }
+        if one_of(if c.kind(tag) == .Identifier { c.name(tag) } else { c.str_value(tag) }, allowed) { continue }
+        for p in c.list(c.n(props).a) {
+            let x = c.n(p)
+            if x.kind != .Property || x.flags & (METHOD | GET | SET) != 0 || !c.react2_key_is(p, "style") { continue }
+            if c.react2_not_a_style(x.b) { out.node(c.n(x.b), msg) }
+        }
+    }
+}
+
+const REACT2_VOID: [str; 16] = ["area", "base", "br", "col", "embed", "hr", "img", "input", "keygen", "link", "menuitem", "meta",
+    "param", "source", "track", "wbr"]
+
+priv fn react2_void(tag: [u8], at: Node, mut out: Out) {
+    out.node(at, "Void DOM element <\"${show(tag)}\" /> cannot receive children.")
+    out.help("Remove this element's children or use a non-void element.")
+}
+
+pub fn react_void_dom_elements_no_children(c: Cx, _o: Opts, mut out: Out) {
+    if !c.opts.jsx { return }
+    for n in c.all(.JSXElement) {
+        let x = c.n(n)
+        let tag = c.simple_tag(x.a)
+        if !in_sorted(REACT2_VOID, tag) { continue }
+        if c.len(x.b) == 0 && c.attr_index(x.a, "children") == 0 && c.attr_index(x.a, "dangerouslySetInnerHTML") == 0 { continue }
+        react2_void(tag, c.n(c.n(x.a).a), mut out)
+    }
+    for n in c.all(.CallExpression) {
+        let props = c.object_arg(n, 1)
+        if props == 0 || !c.is_create_element(n) { continue }
+        let tag = c.first_string(n)
+        if tag == 0 || !in_sorted(REACT2_VOID, c.str_value(tag)) { continue }
+        let children = c.len(c.n(n).b) > 2
+        for p in c.list(c.n(props).a) {
+            let x = c.n(p)
+            if x.kind != .Property || x.flags & COMPUTED != 0 || c.kind(x.a) != .Identifier { continue }
+            if one_of(c.name(x.a), ["children", "dangerouslySetInnerHTML"]) { children = true }
+        }
+        if children { react2_void(c.str_value(tag), c.n(tag), mut out) }
+    }
+}

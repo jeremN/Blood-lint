@@ -46,7 +46,9 @@ priv fn Parser.assign_inner(mut p: Parser, own: bool) -> u32 fails { SyntaxError
     }
     if op == .Eq { p.check_lval(left, .Assign, false)? } else { p.check_simple(left, .Assign)? }
     p.advance()?
+    p.link()?
     let right = p.js_assign(true)?
+    p.depth -= 1
     if !own {
         if was.proto != NOWHERE { p.pending.proto = was.proto }
         if was.trailing != NOWHERE { p.pending.trailing = was.trailing }
@@ -360,7 +362,7 @@ pub fn Parser.js_binding(mut p: Parser) -> u32 fails { SyntaxError } {
     p.enter()?
     p.advance()?
     let l = p.list(p.binding_list(.RBrack)?)
-    p.depth -= 1
+    p.depth -= NESTED
     p.add(.ArrayPattern, s, a: l)
 }
 
@@ -430,7 +432,7 @@ pub fn Parser.js_object(mut p: Parser, pattern: bool, own: bool) -> u32 fails { 
             proto = true
         }
     }
-    if pattern { p.depth -= 1 }
+    if pattern { p.depth -= NESTED }
     p.no_in = no_in
     let l = p.list(items)
     p.add(if pattern { .ObjectPattern } else { .ObjectExpression }, s, a: l)

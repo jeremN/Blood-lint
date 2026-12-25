@@ -67,7 +67,10 @@ pub struct Parser {
 @derive(Copy)
 pub struct Mark { at: u64, tok: Tok, w: W, prev_end: u32, nodes: u64, lists: u64, toks: u64, comments: u64, depth: u32, cx: Ctx }
 
-pub const MAX_DEPTH: u32 = 1200
+/// How deep code can go, in links of a chain such as `a ? b : c ? d : ..`. Real nesting takes more of the
+/// stack, so each level counts as `NESTED` links.
+pub const MAX_DEPTH: u32 = 4800
+pub const NESTED: u32 = 4
 
 pub fn Parser.fault(p: Parser, msg: str) -> SyntaxError { SyntaxError { at: p.tok.start, msg: msg.clone() } }
 
@@ -183,6 +186,12 @@ pub fn Parser.expect_word(mut p: Parser, w: W) fails { SyntaxError } {
 }
 
 pub fn Parser.enter(mut p: Parser) fails { SyntaxError } {
+    p.depth += NESTED
+    if p.depth > MAX_DEPTH { fail p.fault("Code is nested too deeply") }
+}
+
+/// Like `enter`, for the next link of a chain; `p.depth -= 1` ends it.
+pub fn Parser.link(mut p: Parser) fails { SyntaxError } {
     p.depth += 1
     if p.depth > MAX_DEPTH { fail p.fault("Code is nested too deeply") }
 }
@@ -342,7 +351,9 @@ pub fn Parser.assign(mut p: Parser) -> u32 fails { SyntaxError } {
     p.check_assigned(left, s)?
     if p.nodes[left.to_u64()].start == s && p.kind(left) is .ArrayExpression | .ObjectExpression { p.to_pattern(left, false)? }
     p.advance()?
+    p.link()?
     let right = p.assign()?
+    p.depth -= 1
     p.check_private_operand(right)?
     p.add(.AssignmentExpression, s, a: left, b: right, op: op)
 }
@@ -360,7 +371,11 @@ pub fn Parser.yield_expr(mut p: Parser) -> u32 fails { SyntaxError } {
     let star = p.eat(.Star)?
     let arg: u32 = 0
     let ends = p.tok.kind is .RParen | .RBrack | .RBrace | .Comma | .Semi | .Colon | .Eof || p.w == .In || p.w == .Of && !p.opts.ts
-    if star || (if p.opts.ts { !ends } else { p.starts_expr() }) { arg = p.assign()? }
+    if star || (if p.opts.ts { !ends } else { p.starts_expr() }) {
+        p.link()?
+        arg = p.assign()?
+        p.depth -= 1
+    }
     p.add(.YieldExpression, s, a: arg, flags: if star { GENERATOR } else { 0 })
 }
 
@@ -446,6 +461,7 @@ pub fn Parser.conditional(mut p: Parser) -> u32 fails { SyntaxError } {
         if t.kind is .Colon | .Comma | .RParen | .Eq { return cond }
     }
     p.advance()?
+    p.link()?
     let (no_in, cover, cons) = (p.no_in, p.cover, p.consequent)
     p.no_in = false
     p.cover = false
@@ -456,6 +472,7 @@ pub fn Parser.conditional(mut p: Parser) -> u32 fails { SyntaxError } {
     p.expect(.Colon)?
     let no = p.assign()?
     p.cover = cover
+    p.depth -= 1
     p.add(.ConditionalExpression, s, a: cond, b: yes, c: no)
 }
 
@@ -519,7 +536,7 @@ priv fn Parser.binary(mut p: Parser, min: u32) -> u32 fails { SyntaxError } {
         if !js && op != .In { p.check_private_operand(left)? }
         // `**` groups to the right, and in JavaScript `??` stops at `&&` for the error below.
         let right = p.binary(if prec == 12 { 11 } else if js && op == .QQ { 3 } else { prec })?
-        p.depth -= 1
+        p.depth -= NESTED
         if !js { p.check_private_operand(right)? } else if p.kind(right) == .PrivateIdentifier {
             fail p.raise(p.nodes[right.to_u64()].start, "Private identifier can only be left side of binary expression")
         }
@@ -553,7 +570,7 @@ priv fn Parser.unary(mut p: Parser) -> u32 fails { SyntaxError } {
         p.advance()?
         p.maybe_pattern = false
         let arg = p.unary()?
-        p.depth -= 1
+        p.depth -= NESTED
         let update = op == .PlusPlus || op == .MinusMinus
         if !update { p.no_power()? }
         if js && maybe_pattern && p.pending.bad_expr() { p.check_expr()? }
@@ -570,7 +587,7 @@ priv fn Parser.unary(mut p: Parser) -> u32 fails { SyntaxError } {
         p.advance()?
         p.maybe_pattern = false
         let arg = p.unary()?
-        p.depth -= 1
+        p.depth -= NESTED
         p.no_power()?
         return p.add(.AwaitExpression, s, a: arg)
     }
@@ -616,8 +633,11 @@ priv fn Parser.generic_arrow(mut p: Parser) -> Option<u32> fails { SyntaxError }
     let m = p.mark()
     let s = p.tok.start
     let got: Option<u32> = try {
+        p.enter()?
         let tp = p.type_params(false)?
-        if p.at(.LParen) { .Some(p.paren(s, false, tp, true)?) } else { .None }
+        let f: Option<u32> = if p.at(.LParen) { .Some(p.paren(s, false, tp, true)?) } else { .None }
+        p.depth -= NESTED
+        f
     } catch { SyntaxError { .. } => .None }
     if got is .None { p.reset(m) }
     got
@@ -641,13 +661,13 @@ pub fn Parser.postfix(mut p: Parser) -> u32 fails { SyntaxError } {
     } else {
         e = p.primary()?
         if p.is_bare_arrow(e, s) {
-            p.depth -= 1
+            p.depth -= NESTED
             return e
         }
     }
     p.in_decorator = decorates
     let r = p.tail(s, e, true)?
-    p.depth -= 1
+    p.depth -= NESTED
     if waits {
         if r != e {
             // A member or call can be assigned to, whatever its first part was.
@@ -828,7 +848,7 @@ priv fn Parser.new_expr(mut p: Parser) -> u32 fails { SyntaxError } {
     if p.w == .Import && p.opts.ts { fail p.unexpected() }
     let callee: u32 = if p.w == .Super && p.opts.ts { p.advance()?; p.leaf(.Super, cs) } else if p.w == .New { p.new_expr()? } else if p.w == .Async && p.opts.ts && p.peek()?.1 != .Function { p.name()? } else if p.w == .Import && !p.opts.ts { p.js_import_expr(true)? } else { p.primary()? }
     callee = p.tail(cs, callee, false)?
-    p.depth -= 1
+    p.depth -= NESTED
     if !p.opts.ts {
         if p.kind(callee) == .Super { fail p.raise(cs, "Invalid use of 'super'") }
         let args: u32 = if p.eat(.LParen)? { p.list(p.js_items(.RParen, true)?) } else { 0 }

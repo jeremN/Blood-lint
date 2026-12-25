@@ -1,0 +1,297 @@
+/// The React rule about properties DOM elements don't have.
+namespace bloodlint
+
+priv struct React2Pair { name: str, value: str }
+
+/// Properties only some elements have, and those elements in the order oxlint names them; sorted by name.
+const REACT2_ONLY_ON: [React2Pair; 70] = [
+    React2Pair { name: "abbr", value: "td, th" },
+    React2Pair { name: "align", value: "table, th, colgroup, img, caption, hr, tfoot, thead, tr, col, iframe, td, applet, tbody" },
+    React2Pair { name: "allowFullScreen", value: "video, iframe" }, React2Pair { name: "as", value: "link" },
+    React2Pair { name: "autoPictureInPicture", value: "video" }, React2Pair { name: "charset", value: "meta" },
+    React2Pair { name: "checked", value: "input" }, React2Pair { name: "closedby", value: "dialog" },
+    React2Pair { name: "controls", value: "audio, video" }, React2Pair { name: "controlsList", value: "audio, video" },
+    React2Pair { name: "credentialless", value: "iframe" },
+    React2Pair { name: "crossOrigin", value: "audio, script, link, image, video, img" },
+    React2Pair { name: "disablePictureInPicture", value: "video" },
+    React2Pair { name: "disableRemotePlayback", value: "audio, video" }, React2Pair { name: "displaystyle", value: "math" },
+    React2Pair { name: "download", value: "a, area" }, React2Pair { name: "fetchPriority", value: "script, img, link" },
+    React2Pair { name: "fill", value: "tspan, set, animateColor, line, svg, path, text, ellipse, use, marker, tref, rect, polygon, symbol, g, mask, textPath, altGlyph, animateMotion, polyline, circle, animateTransform, animate" },
+    React2Pair { name: "focusable", value: "svg" }, React2Pair { name: "imageSizes", value: "link" },
+    React2Pair { name: "imageSrcSet", value: "link" }, React2Pair { name: "loop", value: "audio, video" },
+    React2Pair { name: "mozAllowFullScreen", value: "video, iframe" }, React2Pair { name: "muted", value: "audio, video" },
+    React2Pair { name: "noModule", value: "script" }, React2Pair { name: "onAbort", value: "audio, video" },
+    React2Pair { name: "onCanPlay", value: "audio, video" }, React2Pair { name: "onCanPlayThrough", value: "audio, video" },
+    React2Pair { name: "onCancel", value: "dialog" }, React2Pair { name: "onClose", value: "dialog" },
+    React2Pair { name: "onDurationChange", value: "audio, video" }, React2Pair { name: "onEmptied", value: "audio, video" },
+    React2Pair { name: "onEncrypted", value: "audio, video" }, React2Pair { name: "onEnded", value: "audio, video" },
+    React2Pair { name: "onError", value: "img, iframe, video, picture, audio, link, source, script" },
+    React2Pair { name: "onLoad", value: "iframe, link, body, script, source, object, img, picture" },
+    React2Pair { name: "onLoadStart", value: "audio, video" }, React2Pair { name: "onLoadedData", value: "audio, video" },
+    React2Pair { name: "onLoadedMetadata", value: "audio, video" }, React2Pair { name: "onPause", value: "audio, video" },
+    React2Pair { name: "onPlay", value: "audio, video" }, React2Pair { name: "onPlaying", value: "audio, video" },
+    React2Pair { name: "onProgress", value: "audio, video" }, React2Pair { name: "onRateChange", value: "audio, video" },
+    React2Pair { name: "onResize", value: "audio, video" }, React2Pair { name: "onSeeked", value: "audio, video" },
+    React2Pair { name: "onSeeking", value: "audio, video" }, React2Pair { name: "onStalled", value: "audio, video" },
+    React2Pair { name: "onSuspend", value: "audio, video" }, React2Pair { name: "onTimeUpdate", value: "audio, video" },
+    React2Pair { name: "onVolumeChange", value: "audio, video" }, React2Pair { name: "onWaiting", value: "audio, video" },
+    React2Pair { name: "playsInline", value: "video" }, React2Pair { name: "popoverTarget", value: "input, button" },
+    React2Pair { name: "popoverTargetAction", value: "input, button" }, React2Pair { name: "poster", value: "video" },
+    React2Pair { name: "precedence", value: "link, style" }, React2Pair { name: "preload", value: "audio, video" },
+    React2Pair { name: "property", value: "meta" }, React2Pair { name: "returnValue", value: "dialog" },
+    React2Pair { name: "scrolling", value: "iframe" }, React2Pair { name: "shadowrootclonable", value: "template" },
+    React2Pair { name: "shadowrootdelegatesfocus", value: "template" },
+    React2Pair { name: "shadowrootmode", value: "template" }, React2Pair { name: "shadowrootserializable", value: "template" },
+    React2Pair { name: "transform-origin", value: "rect" },
+    React2Pair { name: "valign", value: "tfoot, col, tr, th, td, colgroup, thead, tbody" },
+    React2Pair { name: "viewBox", value: "symbol, svg, marker, pattern, view" },
+    React2Pair { name: "webkitAllowFullScreen", value: "video, iframe" },
+    React2Pair { name: "webkitDirectory", value: "input" },
+]
+
+/// Every other property of DOM elements as React spells it, sorted by its lower-case form.
+const REACT2_DOM_PROPS: [str; 575] = [
+    "accentHeight", "accept", "acceptCharset", "accessKey", "accumulate", "action", "additive", "alignmentBaseline", "allow",
+    "alphabetic", "alt", "amplitude", "arabicForm", "as", "ascent", "async", "attributeName", "attributeType", "autoCapitalize",
+    "autoComplete", "autoCorrect", "autoFocus", "autoPictureInPicture", "autoPlay", "autoSave", "azimuth", "baseFrequency",
+    "baselineShift", "baseProfile", "bbox", "begin", "bias", "border", "buffered", "by", "calcMode", "capHeight", "capture",
+    "cellPadding", "cellSpacing", "challenge", "children", "cite", "classID", "className", "clip", "clipPath", "clipPathUnits",
+    "clipRule", "code", "codeBase", "color", "colorInterpolation", "colorInterpolationFilters", "colorProfile",
+    "colorRendering", "cols", "colSpan", "content", "contentEditable", "contentScriptType", "contentStyleType", "contextMenu",
+    "controls", "controlsList", "coords", "crossOrigin", "csp", "cursor", "cx", "cy", "d", "dangerouslySetInnerHTML", "data",
+    "dateTime", "decelerate", "decoding", "default", "defaultChecked", "defaultValue", "defer", "descent", "diffuseConstant",
+    "dir", "direction", "disabled", "disablePictureInPicture", "disableRemotePlayback", "display", "divisor",
+    "dominantBaseline", "draggable", "dur", "dx", "dy", "edgeMode", "elevation", "enableBackground", "encType", "end",
+    "enterKeyHint", "exponent", "exportParts", "fill", "fillOpacity", "fillRule", "filter", "filterRes", "filterUnits",
+    "floodColor", "floodOpacity", "fontFamily", "fontSize", "fontSizeAdjust", "fontStretch", "fontStyle", "fontVariant",
+    "fontWeight", "form", "formAction", "format", "formEncType", "formMethod", "formNoValidate", "formTarget", "fr",
+    "frameBorder", "from", "fx", "fy", "g1", "g2", "glyphName", "glyphOrientationHorizontal", "glyphOrientationVertical",
+    "glyphRef", "gradientTransform", "gradientUnits", "hanging", "headers", "height", "hidden", "high", "horizAdvX",
+    "horizOriginX", "href", "hrefLang", "hreflang", "htmlFor", "httpEquiv", "icon", "id", "ideographic", "imageRendering",
+    "imageSizes", "imageSrcSet", "importance", "in", "in2", "inert", "inputMode", "integrity", "intercept", "isMap", "itemID",
+    "itemProp", "itemRef", "itemScope", "itemType", "k", "k1", "k2", "k3", "k4", "kernelMatrix", "kernelUnitLength", "kerning",
+    "key", "keyParams", "keyPoints", "keySplines", "keyTimes", "keyType", "kind", "label", "lang", "language", "lengthAdjust",
+    "letterSpacing", "lightingColor", "limitingConeAngle", "list", "loading", "local", "loop", "low", "manifest",
+    "marginHeight", "marginWidth", "markerEnd", "markerHeight", "markerMid", "markerStart", "markerUnits", "markerWidth",
+    "mask", "maskContentUnits", "maskType", "maskUnits", "mathematical", "max", "maxLength", "media", "mediaGroup", "method",
+    "min", "minLength", "mode", "multiple", "muted", "name", "nonce", "noValidate", "numOctaves", "offset", "onAbort",
+    "onAbortCapture", "onAnimationEnd", "onAnimationEndCapture", "onAnimationIteration", "onAnimationStart",
+    "onAnimationStartCapture", "onAuxClick", "onAuxClickCapture", "onBeforeInput", "onBeforeInputCapture", "onBeforeToggle",
+    "onBlur", "onBlurCapture", "onCanPlay", "onCanPlayCapture", "onCanPlayThrough", "onCanPlayThroughCapture", "onChange",
+    "onChangeCapture", "onClick", "onClickCapture", "onCompositionEnd", "onCompositionEndCapture", "onCompositionStart",
+    "onCompositionStartCapture", "onCompositionUpdate", "onCompositionUpdateCapture", "onContextMenu", "onContextMenuCapture",
+    "onCopy", "onCopyCapture", "onCut", "onCutCapture", "onDoubleClick", "onDoubleClickCapture", "onDrag", "onDragCapture",
+    "onDragEnd", "onDragEndCapture", "onDragEnter", "onDragEnterCapture", "onDragExit", "onDragExitCapture", "onDragLeave",
+    "onDragLeaveCapture", "onDragOver", "onDragOverCapture", "onDragStart", "onDragStartCapture", "onDrop", "onDropCapture",
+    "onDurationChange", "onDurationChangeCapture", "onEmptied", "onEmptiedCapture", "onEncrypted", "onEncryptedCapture",
+    "onEnded", "onEndedCapture", "onError", "onErrorCapture", "onFocus", "onFocusCapture", "onFullscreenChange",
+    "onFullscreenChangeCapture", "onFullscreenError", "onFullscreenErrorCapture", "onGotPointerCaptureCapture", "onInput",
+    "onInputCapture", "onInvalid", "onInvalidCapture", "onKeyDown", "onKeyDownCapture", "onKeyPress", "onKeyPressCapture",
+    "onKeyUp", "onKeyUpCapture", "onLoad", "onLoadCapture", "onLoadedData", "onLoadedDataCapture", "onLoadedMetadata",
+    "onLoadedMetadataCapture", "onLoadStart", "onLoadStartCapture", "onLostPointerCapture", "onLostPointerCaptureCapture",
+    "onMouseDown", "onMouseDownCapture", "onMouseEnter", "onMouseLeave", "onMouseMove", "onMouseMoveCapture", "onMouseOut",
+    "onMouseOutCapture", "onMouseOver", "onMouseOverCapture", "onMouseUp", "onMouseUpCapture", "onPaste", "onPasteCapture",
+    "onPause", "onPauseCapture", "onPlay", "onPlayCapture", "onPlaying", "onPlayingCapture", "onPointerCancel",
+    "onPointerCancelCapture", "onPointerDown", "onPointerDownCapture", "onPointerEnter", "onPointerEnterCapture",
+    "onPointerLeave", "onPointerLeaveCapture", "onPointerMove", "onPointerMoveCapture", "onPointerOut", "onPointerOutCapture",
+    "onPointerOver", "onPointerOverCapture", "onPointerUp", "onPointerUpCapture", "onProgress", "onProgressCapture",
+    "onRateChange", "onRateChangeCapture", "onReset", "onResetCapture", "onResize", "onScroll", "onScrollCapture",
+    "onScrollEnd", "onScrollEndCapture", "onSeeked", "onSeekedCapture", "onSeeking", "onSeekingCapture", "onSelect",
+    "onSelectCapture", "onStalled", "onStalledCapture", "onSubmit", "onSubmitCapture", "onSuspend", "onSuspendCapture",
+    "onTimeUpdate", "onTimeUpdateCapture", "onToggle", "onTouchCancel", "onTouchCancelCapture", "onTouchEnd",
+    "onTouchEndCapture", "onTouchMove", "onTouchMoveCapture", "onTouchStart", "onTouchStartCapture", "onTransitionCancel",
+    "onTransitionCancelCapture", "onTransitionEnd", "onTransitionEndCapture", "onTransitionRun", "onTransitionRunCapture",
+    "onTransitionStart", "onTransitionStartCapture", "onVolumeChange", "onVolumeChangeCapture", "onWaiting", "onWaitingCapture",
+    "onWheel", "onWheelCapture", "opacity", "open", "operator", "optimum", "order", "orient", "orientation", "origin",
+    "overflow", "overlinePosition", "overlineThickness", "paintOrder", "panose1", "part", "path", "pathLength", "pattern",
+    "patternContentUnits", "patternTransform", "patternUnits", "ping", "placeholder", "pointerEvents", "points", "pointsAtX",
+    "pointsAtY", "pointsAtZ", "popover", "poster", "preload", "preserveAlpha", "preserveAspectRatio", "primitiveUnits",
+    "profile", "property", "r", "radioGroup", "radius", "readOnly", "ref", "referrerPolicy", "refX", "refY", "rel",
+    "rendering-intent", "repeatCount", "repeatDur", "required", "requiredExtensions", "requiredFeatures", "restart", "result",
+    "results", "reversed", "role", "rotate", "rows", "rowSpan", "rx", "ry", "sandbox", "scale", "scope", "seamless", "security",
+    "seed", "selected", "shape", "shapeRendering", "size", "sizes", "slope", "slot", "spacing", "span", "specularConstant",
+    "specularExponent", "speed", "spellCheck", "spreadMethod", "src", "srcDoc", "srcLang", "srcSet", "start", "startOffset",
+    "stdDeviation", "stemh", "stemv", "step", "stitchTiles", "stopColor", "stopOpacity", "strikethroughPosition",
+    "strikethroughThickness", "string", "stroke", "strokeDasharray", "strokeDashoffset", "strokeLinecap", "strokeLinejoin",
+    "strokeMiterlimit", "strokeOpacity", "strokeWidth", "style", "summary", "suppressContentEditableWarning",
+    "suppressHydrationWarning", "surfaceScale", "systemLanguage", "tabIndex", "tableValues", "target", "targetX", "targetY",
+    "textAnchor", "textDecoration", "textLength", "textRendering", "title", "to", "transform", "transformOrigin", "translate",
+    "type", "u1", "u2", "underlinePosition", "underlineThickness", "unicode", "unicodeBidi", "unicodeRange", "unitsPerEm",
+    "useMap", "vAlphabetic", "value", "values", "vectorEffect", "version", "vertAdvY", "vertOriginX", "vertOriginY", "vHanging",
+    "vIdeographic", "viewBox", "viewTarget", "visibility", "vMathematical", "width", "widths", "wmode", "wordSpacing", "wrap",
+    "writingMode", "x", "x1", "x2", "xChannelSelector", "xHeight", "xlinkActuate", "xlinkArcrole", "xlinkHref", "xlinkRole",
+    "xlinkShow", "xlinkTitle", "xlinkType", "xmlBase", "xmlLang", "xmlns", "xmlnsXlink", "xmlSpace", "y", "y1", "y2",
+    "yChannelSelector", "z", "zoomAndPan",
+]
+
+/// What React calls the attributes that HTML and SVG write in another way.
+const REACT2_RENAMED: [React2Pair; 92] = [
+    React2Pair { name: "accent-height", value: "accentHeight" }, React2Pair { name: "accept-charset", value: "acceptCharset" },
+    React2Pair { name: "alignment-baseline", value: "alignmentBaseline" },
+    React2Pair { name: "arabic-form", value: "arabicForm" }, React2Pair { name: "baseline-shift", value: "baselineShift" },
+    React2Pair { name: "cap-height", value: "capHeight" }, React2Pair { name: "class", value: "className" },
+    React2Pair { name: "clip-path", value: "clipPath" }, React2Pair { name: "clip-rule", value: "clipRule" },
+    React2Pair { name: "color-interpolation", value: "colorInterpolation" },
+    React2Pair { name: "color-interpolation-filters", value: "colorInterpolationFilters" },
+    React2Pair { name: "color-profile", value: "colorProfile" },
+    React2Pair { name: "color-rendering", value: "colorRendering" }, React2Pair { name: "crossorigin", value: "crossOrigin" },
+    React2Pair { name: "dominant-baseline", value: "dominantBaseline" },
+    React2Pair { name: "enable-background", value: "enableBackground" },
+    React2Pair { name: "fetchpriority", value: "fetchPriority" }, React2Pair { name: "fill-opacity", value: "fillOpacity" },
+    React2Pair { name: "fill-rule", value: "fillRule" }, React2Pair { name: "flood-color", value: "floodColor" },
+    React2Pair { name: "flood-opacity", value: "floodOpacity" }, React2Pair { name: "font-family", value: "fontFamily" },
+    React2Pair { name: "font-size", value: "fontSize" }, React2Pair { name: "font-size-adjust", value: "fontSizeAdjust" },
+    React2Pair { name: "font-stretch", value: "fontStretch" }, React2Pair { name: "font-style", value: "fontStyle" },
+    React2Pair { name: "font-variant", value: "fontVariant" }, React2Pair { name: "font-weight", value: "fontWeight" },
+    React2Pair { name: "for", value: "htmlFor" }, React2Pair { name: "glyph-name", value: "glyphName" },
+    React2Pair { name: "glyph-orientation-horizontal", value: "glyphOrientationHorizontal" },
+    React2Pair { name: "glyph-orientation-vertical", value: "glyphOrientationVertical" },
+    React2Pair { name: "horiz-adv-x", value: "horizAdvX" }, React2Pair { name: "horiz-origin-x", value: "horizOriginX" },
+    React2Pair { name: "http-equiv", value: "httpEquiv" }, React2Pair { name: "image-rendering", value: "imageRendering" },
+    React2Pair { name: "letter-spacing", value: "letterSpacing" },
+    React2Pair { name: "lighting-color", value: "lightingColor" }, React2Pair { name: "marker-end", value: "markerEnd" },
+    React2Pair { name: "marker-mid", value: "markerMid" }, React2Pair { name: "marker-start", value: "markerStart" },
+    React2Pair { name: "mask-type", value: "maskType" }, React2Pair { name: "nomodule", value: "noModule" },
+    React2Pair { name: "overline-position", value: "overlinePosition" },
+    React2Pair { name: "overline-thickness", value: "overlineThickness" },
+    React2Pair { name: "paint-order", value: "paintOrder" }, React2Pair { name: "panose-1", value: "panose1" },
+    React2Pair { name: "pointer-events", value: "pointerEvents" }, React2Pair { name: "popovertarget", value: "popoverTarget" },
+    React2Pair { name: "popovertargetaction", value: "popoverTargetAction" },
+    React2Pair { name: "rendering-intent", value: "renderingIntent" },
+    React2Pair { name: "shape-rendering", value: "shapeRendering" }, React2Pair { name: "stop-color", value: "stopColor" },
+    React2Pair { name: "stop-opacity", value: "stopOpacity" },
+    React2Pair { name: "strikethrough-position", value: "strikethroughPosition" },
+    React2Pair { name: "strikethrough-thickness", value: "strikethroughThickness" },
+    React2Pair { name: "stroke-dasharray", value: "strokeDasharray" },
+    React2Pair { name: "stroke-dashoffset", value: "strokeDashoffset" },
+    React2Pair { name: "stroke-linecap", value: "strokeLinecap" },
+    React2Pair { name: "stroke-linejoin", value: "strokeLinejoin" },
+    React2Pair { name: "stroke-miterlimit", value: "strokeMiterlimit" },
+    React2Pair { name: "stroke-opacity", value: "strokeOpacity" }, React2Pair { name: "stroke-width", value: "strokeWidth" },
+    React2Pair { name: "text-anchor", value: "textAnchor" }, React2Pair { name: "text-decoration", value: "textDecoration" },
+    React2Pair { name: "text-rendering", value: "textRendering" },
+    React2Pair { name: "underline-position", value: "underlinePosition" },
+    React2Pair { name: "underline-thickness", value: "underlineThickness" },
+    React2Pair { name: "unicode-bidi", value: "unicodeBidi" }, React2Pair { name: "unicode-range", value: "unicodeRange" },
+    React2Pair { name: "units-per-em", value: "unitsPerEm" }, React2Pair { name: "v-alphabetic", value: "vAlphabetic" },
+    React2Pair { name: "v-hanging", value: "vHanging" }, React2Pair { name: "v-ideographic", value: "vIdeographic" },
+    React2Pair { name: "v-mathematical", value: "vMathematical" }, React2Pair { name: "vector-effect", value: "vectorEffect" },
+    React2Pair { name: "vert-adv-y", value: "vertAdvY" }, React2Pair { name: "vert-origin-x", value: "vertOriginX" },
+    React2Pair { name: "vert-origin-y", value: "vertOriginY" }, React2Pair { name: "word-spacing", value: "wordSpacing" },
+    React2Pair { name: "writing-mode", value: "writingMode" }, React2Pair { name: "x-height", value: "xHeight" },
+    React2Pair { name: "xlink:actuate", value: "xlinkActuate" }, React2Pair { name: "xlink:arcrole", value: "xlinkArcrole" },
+    React2Pair { name: "xlink:href", value: "xlinkHref" }, React2Pair { name: "xlink:role", value: "xlinkRole" },
+    React2Pair { name: "xlink:show", value: "xlinkShow" }, React2Pair { name: "xlink:title", value: "xlinkTitle" },
+    React2Pair { name: "xlink:type", value: "xlinkType" }, React2Pair { name: "xml:base", value: "xmlBase" },
+    React2Pair { name: "xml:lang", value: "xmlLang" }, React2Pair { name: "xml:space", value: "xmlSpace" },
+]
+
+/// Properties recognised whatever their case.
+const REACT2_ANY_CASE: [str; 5] = ["charset", "allowFullScreen", "webkitAllowFullScreen", "mozAllowFullScreen", "webkitDirectory"]
+
+/// Where a sorted table has a name, or its length.
+priv fn react2_find(table: [React2Pair], name: [u8]) -> u64 {
+    let lo: u64 = 0
+    let hi = table.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let at: [u8] = table[mid].name
+        match at.cmp(name) {
+            .Less => { lo = mid + 1 },
+            .Greater => { hi = mid },
+            .Equal => return mid,
+        }
+    }
+    table.len()
+}
+
+/// The first of `REACT2_DOM_PROPS` that spells a name in any case, or the list's length.
+priv fn react2_dom_prop(name: [u8]) -> u64 {
+    let lo: u64 = 0
+    let hi = REACT2_DOM_PROPS.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if react2_before(REACT2_DOM_PROPS[mid], name) { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < REACT2_DOM_PROPS.len() && same_ignoring_case(REACT2_DOM_PROPS[lo], name) { lo } else { REACT2_DOM_PROPS.len() }
+}
+
+/// Whether one text sorts before another in lower case.
+priv fn react2_before(a: [u8], b: [u8]) -> bool {
+    let i: u64 = 0
+    while i < a.len() && i < b.len() {
+        let x = lower_byte(a[i])
+        let y = lower_byte(b[i])
+        if x != y { return x < y }
+        i += 1
+    }
+    a.len() < b.len()
+}
+
+/// Whether a list like `audio, video` names a tag.
+priv fn react2_lists(list: [u8], tag: [u8]) -> bool {
+    let from: u64 = 0
+    for i in 0..list.len() + 1 {
+        if i < list.len() && list[i] != ',' { continue }
+        if same(list[from..i], tag) { return true }
+        from = if i + 2 < list.len() { i + 2 } else { list.len() }
+    }
+    false
+}
+
+/// Whether an attribute is a `data-*` one.
+priv fn react2_is_data(name: [u8]) -> bool {
+    name.len() > 5 && name.starts_with("data-") && !(name.len() >= 8 && same_ignoring_case(name[5..8], "xml")) && !has_byte(name, ':')
+}
+
+priv fn react2_lower(name: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len())
+    for b in name { out.push_byte(lower_byte(b)) }
+    show(out.view_of())
+}
+
+pub fn react_no_unknown_property(c: Cx, o: Opts, mut out: Out) {
+    if !c.opts.jsx { return }
+    let ignored = o.names("ignore")
+    let lower_data = o.flag("requireDataLowercase", false)
+    for n in c.all(.JSXOpeningElement) {
+        let tag = c.text(c.n(n).a)
+        if c.len(c.n(n).b) == 0 || !c.is_dom_tag(n) || !react1_lower_start(tag) || one_of(tag, ["fbt", "fbs"]) { continue }
+        let known = tag[0] < 128 && !has_byte(tag, '-') && c.attr_index(n, "is") == 0
+        for a in c.list(c.n(n).b) {
+            if c.kind(a) != .JSXAttribute { continue }
+            let key = c.n(c.n(a).a)
+            let written = c.text(c.n(a).a)
+            // `a : b` may have space around the colon.
+            let joined = if key.kind == .JSXNamespacedName { to_vec("${show(c.text(key.a))}:${show(c.text(key.b))}") } else { [] }
+            let name: [u8] = if key.kind == .JSXNamespacedName { joined } else { written }
+            if one_of(name, ignored) { continue }
+            if react2_is_data(name) {
+                let text = show(name)
+                if !lower_data || std.text.lower(text) == text { continue }
+                out.node(key, "React does not recognize data-* props with uppercase characters on a DOM element")
+                out.help("Use '${react2_lower(name)}' instead")
+                continue
+            }
+            let aria = a11y_prop(name)
+            if !known || aria < ARIA_PROPS.len() && same(ARIA_PROPS[aria].name, name) { continue }
+            let usual = ""
+            for p in REACT2_ANY_CASE { if same_ignoring_case(p, name) { usual = p.clone() } }
+            let plain: [u8] = if usual.is_empty() { name } else { usual }
+            let only = react2_find(REACT2_ONLY_ON, plain)
+            if only < REACT2_ONLY_ON.len() {
+                let tags = REACT2_ONLY_ON[only].value
+                if react2_lists(tags, tag) { continue }
+                out.node(key, "Invalid property found")
+                out.help("Property '${show(name)}' is only allowed on: $tags")
+                continue
+            }
+            let at = react2_dom_prop(plain)
+            if at < REACT2_DOM_PROPS.len() && (same(REACT2_DOM_PROPS[at], plain) || same(plain, "hreflang")) { continue }
+            let renamed = react2_find(REACT2_RENAMED, plain)
+            let better = if at < REACT2_DOM_PROPS.len() { REACT2_DOM_PROPS[at] } else if renamed < REACT2_RENAMED.len() { REACT2_RENAMED[renamed].value } else { "" }
+            out.node(key, "Unknown property found")
+            out.help(if better.is_empty() { "Remove unknown property" } else { "Use '$better' instead" })
+        }
+    }
+}

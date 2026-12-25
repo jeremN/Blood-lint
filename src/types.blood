@@ -141,7 +141,7 @@ pub fn Parser.ts_type(mut p: Parser) -> u32 fails { SyntaxError } {
         let no = p.ts_type()?
         t = p.add(.TSConditionalType, s, a: t, b: ext, c: yes, d: no)
     }
-    p.depth -= 1
+    p.depth -= NESTED
     t
 }
 
@@ -224,7 +224,7 @@ priv fn Parser.operator_type(mut p: Parser) -> u32 fails { SyntaxError } {
         p.enter()?
         p.advance()?
         let t = p.operator_type()?
-        p.depth -= 1
+        p.depth -= NESTED
         return p.add(.TSTypeOperator, s, a: t, op: op)
     }
     if p.w == .Infer {
@@ -269,6 +269,12 @@ priv fn Parser.operator_type(mut p: Parser) -> u32 fails { SyntaxError } {
 priv fn Parser.entity_name(mut p: Parser) -> u32 fails { SyntaxError } {
     let s = p.tok.start
     let n = if p.eat_word(.This)? { p.leaf(.ThisExpression, s) } else { p.name()? }
+    p.qualify(s, n)?
+}
+
+/// The `.b.c` after a name that starts at `s`.
+priv fn Parser.qualify(mut p: Parser, s: u32, first: u32) -> u32 fails { SyntaxError } {
+    let n = first
     while p.eat(.Dot)? {
         let r = p.word_name()?
         n = p.add(.TSQualifiedName, s, a: n, b: r)
@@ -347,7 +353,11 @@ priv fn Parser.import_type(mut p: Parser) -> u32 fails { SyntaxError } {
     if p.eat(.Comma)? { opts = p.fresh_assign()? }
     p.expect(.RParen)?
     let q: u32 = 0
-    if p.eat(.Dot)? { q = p.entity_name()? }
+    if p.eat(.Dot)? {
+        let from = p.tok.start
+        let first = p.word_name()?
+        q = p.qualify(from, first)?
+    }
     let ta: u32 = if p.at(.Lt) { p.type_args()? } else { 0 }
     let d: u32 = if opts == 0 { 0 } else { p.list([opts]) }
     p.add(.TSImportType, s, a: arg, b: q, c: ta, d: d)

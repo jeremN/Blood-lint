@@ -95,7 +95,7 @@ pub fn Parser.function_body(mut p: Parser) -> u32 fails { SyntaxError } {
 pub fn Parser.statement(mut p: Parser, place: Place) -> u32 fails { SyntaxError } {
     p.enter()?
     let n = p.statement_inner(place)?
-    p.depth -= 1
+    p.depth -= NESTED
     n
 }
 
