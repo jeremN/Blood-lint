@@ -51,12 +51,6 @@ pub fn Cx.plain_text(c: Cx, n: u32) -> Option<Vec<u8>> {
     if c.kind(n) is .StringLit | .TemplateLiteral { c.static_str(n) } else { .None }
 }
 
-/// Whether text holds half of a surrogate pair, which oxlint can't handle as text.
-pub fn has_lone_surrogate(b: [u8]) -> bool {
-    for i in 1..b.len() { if b[i - 1] == 0xED && b[i] >= 0xA0 { return true } }
-    false
-}
-
 // Components
 
 @derive(Copy, Eq)

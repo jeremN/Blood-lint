@@ -51,7 +51,7 @@ pub fn can_lint(path: str) -> bool {
     }
 }
 
-priv fn scripts_of(src: [u8], ext: str, rules: Ruleset) -> Vec<Script> {
+priv fn scripts_of(src: [u8], ext: str) -> Vec<Script> {
     let whole = Script {
         start: 0, end: src.len().to_u32(), ts: ext == "ts" || ext == "mts" || ext == "cts" || ext == "tsx",
         jsx: ext == "jsx" || ext == "tsx" || ext == "js" || ext == "mjs" || ext == "cjs", module: true,
@@ -173,6 +173,36 @@ priv fn script_lang(attrs: [u8]) -> [u8] {
     attrs[from..i]
 }
 
+/// A file's tree, and how it was parsed.
+pub struct Parsed { opts: Options, tree: Ast }
+
+/// What each script of a file imports and exports; nothing when the last one can't be parsed.
+/// With `keep` also the tree, when the file is one script.
+pub fn records_of(src: Vec<u8>, path: str, jsx: bool, keep: bool) -> (Vec<Record>, Option<Parsed>) {
+    let ext = ext_of(path)
+    let out: Vec<Record> = []
+    let kept: Option<Parsed> = .None
+    let scripts = scripts_of(src, ext)
+    for i in 0..scripts.len() {
+        let s = scripts[i]
+        let last = i + 1 == scripts.len()
+        let whole = s.start == 0 && s.end.to_u64() == src.len()
+        let opts = Options { ts: s.ts, jsx: s.jsx || jsx && !(ext == "ts" || ext == "mts" || ext == "cts"), module: s.module, commonjs: !s.module, phases: true }
+        try {
+            let t = parse(if whole { src.clone() } else { to_vec(src[s.start.to_u64()..s.end.to_u64()]) }, opts)?
+            let r = module_record(t)
+            if keep && whole { kept = .Some(Parsed { opts, tree: move t }) }
+            // Only TypeScript lets a name be exported twice.
+            if !r.repeated || s.ts { out.push(move r) } else if last { return ([], move kept) }
+        } catch { SyntaxError { .. } => { if last { return ([], .None) } } }
+    }
+    (move out, move kept)
+}
+
+priv fn Options.same_as(a: Options, b: Options) -> bool {
+    a.ts == b.ts && a.jsx == b.jsx && a.module == b.module && a.commonjs == b.commonjs && a.implied_strict == b.implied_strict && a.es5 == b.es5 && a.es2015 == b.es2015 && a.global_return == b.global_return
+}
+
 pub fn has_text(b: [u8], text: [u8]) -> bool {
     if text.len() > b.len() { return false }
     for i in 0..b.len() - text.len() + 1 { if b[i] == text[0] && b[i..].starts_with(text) { return true } }
@@ -251,6 +281,7 @@ pub struct Linter {
     pub index: Map<str, u32>
     /// typescript-eslint's versions of ESLint's rules.
     pub versions: Map<u32, u32>
+    pub graph: Graph = Graph {}
 }
 
 pub fn Linter.new() -> Linter {
@@ -344,10 +375,30 @@ priv fn Linter.names(l: Linter, x: Comment, rest: [u8], known: Option<Map<str, b
 /// What Svelte defines in its own modules; its components take any name with a `$`.
 const RUNES: [str; 7] = ["$$state", "$$derived", "$$effect", "$$props", "$$bindable", "$$inspect", "$$host"]
 
+/// Parses code as a module, or as a script when it isn't one, as oxlint does.
+priv fn parse_either(move text: Vec<u8>, mut opts: Options) -> Ast fails { SyntaxError } {
+    let sloppy = opts
+    sloppy.module = false
+    let strict: Result<Ast, SyntaxError> = try parse(text.clone(), opts)
+    match strict {
+        .Ok(t) => t,
+        .Err(e) => match try parse(move text, sloppy) {
+            .Ok(t) => {
+                opts = sloppy
+                t
+            },
+            .Err(_) => fail e,
+        },
+    }
+}
+
 /// Runs a ruleset over a file's text.
-pub fn Linter.lint(l: Linter, src: Vec<u8>, path: str, set: Ruleset) -> Vec<Message> {
+pub fn Linter.lint(l: Linter, src: Vec<u8>, path: str, set: Ruleset) -> Vec<Message> { l.lint_parsed(src, path, set, .None) }
+
+/// Lints a file that may have been parsed already; a tree of another text or other options isn't used.
+pub fn Linter.lint_parsed(l: Linter, src: Vec<u8>, path: str, set: Ruleset, move ready: Option<Parsed>) -> Vec<Message> {
     let ext = ext_of(path)
-    let scripts = scripts_of(src, ext, set)
+    let scripts = scripts_of(src, ext)
     let part = ext == "svelte" || ext == "vue" || ext == "astro"
     let shared = if scripts.len() > 1 && ext != "astro" { names_of_scripts(src, scripts, set.ecma) } else { [] }
     let out: Vec<Message> = []
@@ -357,7 +408,7 @@ pub fn Linter.lint(l: Linter, src: Vec<u8>, path: str, set: Ruleset) -> Vec<Mess
         let s = scripts[at]
         let kind = if set.source_type is .Some(k) { if part { "module" } else { k.clone() } } else if s.module { "module" } else { "commonjs" }
         let lang = Lang {
-            ecma: set.ecma, opts: Options { ts: s.ts, jsx: s.jsx || (set.jsx ?? false) && !(ext == "ts" || ext == "mts" || ext == "cts"), module: kind == "module", commonjs: kind == "commonjs" || set.global_return, implied_strict: set.implied_strict, es5: set.ecma <= 5, es2015: set.ecma <= 2015, global_return: set.global_return },
+            ecma: set.ecma, opts: Options { ts: s.ts, jsx: s.jsx || (set.jsx ?? false) && !(ext == "ts" || ext == "mts" || ext == "cts"), module: kind == "module", commonjs: kind == "commonjs" || set.global_return, implied_strict: set.implied_strict, phases: set.oxlint, es5: set.ecma <= 5, es2015: set.ecma <= 2015, global_return: set.global_return },
             dts: is_dts(path),
             globals: set.globals.clone(), envs: set.envs, used: if part { words_outside(src, s, ext == "svelte") } else { [] }, svelte: ext == "svelte", oxlint: set.oxlint, settings: set.settings.clone(), path: path.clone(), first: at == 0,
             setup: s.setup,
@@ -374,24 +425,18 @@ pub fn Linter.lint(l: Linter, src: Vec<u8>, path: str, set: Ruleset) -> Vec<Mess
             lang.globals.insert(to_vec("exports"), 2)
         }
         let whole = s.start == 0 && s.end.to_u64() == src.len()
-        let text = if whole { src.clone() } else { to_vec(src[s.start.to_u64()..s.end.to_u64()]) }
+        let usable = if ready is .Some(p) { whole && p.opts.same_as(lang.opts) && p.tree.src.eq(src) } else { false }
         try {
-            let t = if set.oxlint && set.source_type is .None && lang.opts.module && (ext == "js" || ext == "jsx" || ext == "ts" || ext == "tsx") {
-                // As in oxlint, code that isn't a module gets a second chance as a script.
-                let sloppy = lang.opts
-                sloppy.module = false
-                let strict: Result<Ast, SyntaxError> = try parse(text.clone(), lang.opts)
-                match strict {
-                    .Ok(t) => t,
-                    .Err(e) => match try parse(move text, sloppy) {
-                        .Ok(t) => {
-                            lang.opts = sloppy
-                            t
-                        },
-                        .Err(_) => fail e,
-                    },
-                }
-            } else { parse(move text, lang.opts)? }
+            let known: Option<Parsed> = if usable { std.mem.replace(mut ready, .None) } else { .None }
+            let t = match move known {
+                .Some(p) => p.tree,
+                .None => {
+                    let text = if whole { src.clone() } else { to_vec(src[s.start.to_u64()..s.end.to_u64()]) }
+                    if set.oxlint && set.source_type is .None && lang.opts.module && one_of(ext, ["js", "jsx", "ts", "tsx"]) {
+                        parse_either(move text, mut lang.opts)?
+                    } else { parse(move text, lang.opts)? }
+                },
+            }
             let (t2, scopes) = bind(move t, lang.opts)
             let c = Cx.new(move t2, move scopes, lang)
             let from = out.len()
@@ -464,7 +509,7 @@ priv fn Linter.run(l: Linter, mut c: Cx, set: Ruleset, part: bool, mut out: Vec<
         }
         if part && blind_in_components(RULES[a.rule.to_u64()].name) { continue }
         rep.rule = a.rule
-        run_rule(l.version_of(c, a.rule), c, a.opts, mut rep)
+        run_rule(l.version_of(c, a.rule), c, a.opts, l.graph, mut rep)
     }
     for a in inline {
         rep.rule = a.rule
@@ -474,12 +519,12 @@ priv fn Linter.run(l: Linter, mut c: Cx, set: Ruleset, part: bool, mut out: Vec<
         if a.opts.v.len() == 0 {
             for b in set.active {
                 if b.rule == a.rule {
-                    run_rule(l.version_of(c, a.rule), c, b.opts, mut rep)
+                    run_rule(l.version_of(c, a.rule), c, b.opts, l.graph, mut rep)
                     kept = true
                 }
             }
         }
-        if !kept { run_rule(l.version_of(c, a.rule), c, a.opts, mut rep) }
+        if !kept { run_rule(l.version_of(c, a.rule), c, a.opts, l.graph, mut rep) }
     }
     let from = out.len()
     let list = rep.list

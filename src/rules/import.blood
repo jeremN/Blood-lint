@@ -1,0 +1,595 @@
+/// Rules from oxlint's `import` plugin that judge a file by itself.
+namespace bloodlint
+
+/// Node's own modules, sorted; the last ones only with `node:` before them.
+const IMPORT_BUILTINS: [str; 68] = [
+    "_http_agent", "_http_client", "_http_common", "_http_incoming", "_http_outgoing", "_http_server", "_stream_duplex",
+    "_stream_passthrough", "_stream_readable", "_stream_transform", "_stream_wrap", "_stream_writable", "_tls_common",
+    "_tls_wrap", "assert", "assert/strict", "async_hooks", "buffer", "child_process", "cluster", "console", "constants",
+    "crypto", "dgram", "diagnostics_channel", "dns", "dns/promises", "domain", "events", "fs", "fs/promises", "http",
+    "http2", "https", "inspector", "inspector/promises", "module", "net", "os", "path", "path/posix", "path/win32",
+    "perf_hooks", "process", "punycode", "querystring", "readline", "readline/promises", "repl", "stream",
+    "stream/consumers", "stream/promises", "stream/web", "string_decoder", "sys", "timers", "timers/promises", "tls",
+    "trace_events", "tty", "url", "util", "util/types", "v8", "vm", "wasi", "worker_threads", "zlib",
+]
+const IMPORT_PREFIXED: [str; 4] = ["sea", "sqlite", "test", "test/reporters"]
+
+pub fn is_node_builtin(name: [u8]) -> bool {
+    if !name.starts_with("node:") { return in_sorted(IMPORT_BUILTINS, name) }
+    in_sorted(IMPORT_BUILTINS, name[5..]) || in_sorted(IMPORT_PREFIXED, name[5..])
+}
+
+/// A glob with braces against text, `!` in front turning the answer around.
+pub fn import_glob(pat: [u8], text: [u8]) -> bool {
+    let from: u64 = 0
+    while from < pat.len() && pat[from] == '!' { from += 1 }
+    let alts: Vec<Vec<u8>> = []
+    expand_braces(pat[from..], mut alts)
+    let hit = false
+    for a in alts { if glob_match(a, text) { hit = true } }
+    hit != (from % 2 == 1)
+}
+
+/// Whether no function, block or other construct with its own scope stands around a node.
+pub fn import_at_top(c: Cx, n: u32) -> bool {
+    let from = n
+    let at = c.up(n)
+    while at != 0 {
+        let x = c.n(at)
+        match x.kind {
+            .BlockStatement | .StaticBlock | .ForStatement | .ForInStatement | .ForOfStatement | .CatchClause | .TSModuleDeclaration
+            | .TSEnumBody => return false,
+            .SwitchStatement => { if x.a != from { return false } }
+            .WithStatement => { if x.b == from { return false } }
+            .ClassDeclaration | .ClassExpression => {
+                let decorator = c.kind(from) == .Decorator
+                if !decorator { return false }
+            }
+            _ => { if is_function(x.kind) { return false } }
+        }
+        from = at
+        at = c.up(at)
+    }
+    true
+}
+
+/// The module a `require("x")` call loads, as a node; or 0.
+pub fn import_required(c: Cx, call: u32) -> u32 {
+    let x = c.n(call)
+    if c.len(x.b) != 1 { return 0 }
+    let arg = c.item(x.b, 0)
+    if c.is_bare(arg, .StringLit) && c.is_name(x.a, "require") { arg } else { 0 }
+}
+
+/// Whether a call is `require` with one string or template.
+priv fn import_is_require(c: Cx, call: u32) -> bool {
+    let x = c.n(call)
+    if c.len(x.b) != 1 || !c.is_id(x.a, "require") || c.parens(x.a) != 0 { return false }
+    let arg = c.item(x.b, 0)
+    c.is_bare(arg, .StringLit) || c.is_bare(arg, .TemplateLiteral)
+}
+
+/// Whether an import has something between `import` and the module, be it only `{}`.
+pub fn import_has_clause(c: Cx, decl: u32) -> bool { c.len(c.n(decl).a) > 0 || c.tok(c.first(decl) + 1).kind != .Str }
+
+/// The program's statements without its directives.
+priv fn import_body(c: Cx) -> [u32] { c.after_directives(c.n(c.t.root).a) }
+
+/// An `import x = require("y")`'s module, as a node; or 0.
+priv fn import_equals_source(c: Cx, n: u32) -> u32 {
+    let r = c.n(c.n(n).b)
+    if r.kind == .TSExternalModuleReference { r.a } else { 0 }
+}
+
+pub fn import_first(c: Cx, o: Opts, mut out: Out) {
+    let absolute = o.mode(0, "").eq("absolute-first")
+    let late = false
+    let relative = false
+    for n in import_body(c) {
+        let x = c.n(n)
+        if x.kind != .ImportDeclaration && x.kind != .TSImportEqualsDeclaration {
+            late = true
+            continue
+        }
+        let source = if x.kind == .ImportDeclaration { x.b } else { import_equals_source(c, n) }
+        if source == 0 { continue }
+        if absolute {
+            let name = c.str_value(source)
+            let path = name.view_of()
+            if path.starts_with("./") || path.starts_with("../") || path.starts_with("/") { relative = true } else if relative {
+                out.node(c.n(source), "Relative imports before absolute imports are prohibited")
+                out.help("Move absolute import above relative import")
+            }
+        }
+        if late {
+            out.node(x, "Import statements must come first")
+            out.help("Move import statement to the top of the file")
+        }
+    }
+}
+
+pub fn import_exports_last(c: Cx, _o: Opts, mut out: Out) {
+    let body = import_body(c)
+    let end = body.len()
+    while end > 0 && is_export(c.kind(body[end - 1])) { end -= 1 }
+    for n in body[..end] {
+        if !is_export(c.kind(n)) { continue }
+        out.node(c.n(n), "Export statements should appear at the end of the file")
+        out.help("Move this export to the end of the file, after all other statements.")
+    }
+}
+
+pub fn import_group_exports(c: Cx, _o: Opts, mut out: Out) {
+    let values: Vec<u32> = []
+    let types: Vec<u32> = []
+    let from: Map<Vec<u8>, Vec<u32>> = []
+    for n in c.all(.ExportNamedDeclaration) {
+        let x = c.n(n)
+        let d = c.n(x.a)
+        let type_only = x.flags & TYPE_ONLY != 0 || x.a != 0 && (d.flags & DECLARE != 0 || d.kind is .TSInterfaceDeclaration | .TSTypeAliasDeclaration)
+        if x.c != 0 {
+            let key = c.str_value(x.c)
+            key.push(if type_only { 't' } else { 'v' })
+            from.push_entry(move key, n)
+        } else if type_only { types.push(n) } else { values.push(n) }
+    }
+    for list in from.values_view() { import_ungrouped(c, list, false, mut out) }
+    import_ungrouped(c, values, false, mut out)
+    import_ungrouped(c, types, false, mut out)
+    let common: Vec<u32> = []
+    if c.sym("exports") != 0 || c.sym("module") != 0 {
+        for n in c.all(.AssignmentExpression) {
+            let m = c.n(n).a
+            if c.kind(m) != .MemberExpression { continue }
+            let object = c.n(m).a
+            if c.is_name(object, "exports") || import_is_module_exports(c, m) || c.is_plain_member(object) && import_is_module_exports(c, object) { common.push(n) }
+        }
+    }
+    import_ungrouped(c, common, true, mut out)
+}
+
+priv fn import_ungrouped(c: Cx, nodes: Vec<u32>, common: bool, mut out: Out) {
+    if nodes.len() < 2 { return }
+    for n in nodes {
+        out.node(c.n(n), if common { "Multiple CommonJS exports; consolidate all exports into a single assignment to `module.exports`" } else { "Multiple named export declarations; consolidate all named exports into a single export declaration" })
+        out.help(if common { "Combine multiple assignments into a single `module.exports = { ... }` statement" } else { "Use a single export declaration with multiple specifiers: `export { spec1, spec2 }`" })
+    }
+}
+
+/// Whether a member expression is `module.exports`.
+priv fn import_is_module_exports(c: Cx, m: u32) -> bool { c.is_name(c.n(m).a, "module") && c.prop_is(m, "exports") }
+
+pub fn import_max_dependencies(c: Cx, o: Opts, mut out: Out) {
+    let max = o.num("max", 10)
+    if o.v.at_view(0) is .Some(x) && x.as_u64() is .Some(n) { max = n }
+    if c.all(.ImportDeclaration).len() <= max { return }
+    let ignore_types = o.flag("ignoreTypeImports", false)
+    let seen: Map<Vec<u8>, bool> = []
+    let over: (u32, u32) = (0, 0)
+    for i in module_record(c.t).imports {
+        if ignore_types && i.type_only || seen.index_of_slice_opt(i.spec) is .Some(_) { continue }
+        seen.insert(i.spec.clone(), true)
+        if seen.len() == max + 1 { over = (i.at, i.to) }
+    }
+    if seen.len() <= max { return }
+    out.span(over.0, over.1, "File has too many dependencies (${seen.len()}). Maximum allowed is $max.")
+    out.help("Reduce the number of dependencies in this file")
+}
+
+pub fn import_newline_after_import(c: Cx, o: Opts, mut out: Out) {
+    let s = ImportSpacing { count: o.num("count", 1), exact: o.flag("exactCount", false), comments: o.flag("considerComments", false) }
+    let body = import_body(c)
+    for i in 1..std.num.max(body.len(), 1) {
+        if import_is_statement(c, body[i - 1]) { s.check(c, body[i - 1], body[i], "import", import_is_statement(c, body[i]), mut out) }
+    }
+    if c.sym("require") == 0 { return }
+    let calls: Vec<u32> = []
+    for n in c.all(.CallExpression) {
+        let x = c.n(n)
+        if c.is_id(x.a, "require") && c.len(x.b) == 1 && c.parens(x.a) == 0 && c.is_free(x.a) && c.is_bare(c.item(x.b, 0), .StringLit) && import_runs_at_top(c, n) { calls.push(n) }
+    }
+    let k: u64 = 0
+    for i in 1..std.num.max(body.len(), 1) {
+        let end = c.n(body[i - 1]).end
+        let from = k
+        while k < calls.len() && c.n(calls[k]).start < end { k += 1 }
+        if k == from { continue }
+        s.check(c, body[i - 1], body[i], "require", k < calls.len() && c.n(calls[k]).start < c.n(body[i]).end, mut out)
+    }
+}
+
+priv fn import_is_statement(c: Cx, n: u32) -> bool { c.kind(n) is .ImportDeclaration | .TSImportEqualsDeclaration }
+
+/// Whether a call isn't in a function, block, object or decorator.
+priv fn import_runs_at_top(c: Cx, n: u32) -> bool {
+    let at = c.up(n)
+    while at != 0 {
+        let k = c.kind(at)
+        if is_function(k) || k is .BlockStatement | .ObjectExpression | .Decorator { return false }
+        at = c.up(at)
+    }
+    true
+}
+
+@derive(Copy)
+priv struct ImportSpacing { count: u64, exact: bool, comments: bool }
+
+priv fn ImportSpacing.check(s: ImportSpacing, c: Cx, n: u32, next: u32, word: str, same_kind: bool, mut out: Out) {
+    if same_kind && !s.comments { return }
+    let end = c.n(n).end
+    let start = std.num.max(import_starts(c, next), end)
+    let wanted = s.count + 1
+    if s.comments {
+        let (from, to) = c.comments(end, start)
+        for i in from..to {
+            if import_newlines(c, end, c.comment(i).start) > wanted { break }
+            s.report(c, n, import_newlines(c, end, c.comment(i).start), word, false, mut out)
+            return
+        }
+    }
+    if !same_kind { s.report(c, n, import_newlines(c, end, start), word, s.exact, mut out) }
+}
+
+priv fn ImportSpacing.report(s: ImportSpacing, c: Cx, n: u32, lines: u64, word: str, exact: bool, mut out: Out) {
+    let wanted = s.count + 1
+    if lines >= wanted && !(exact && lines != wanted) { return }
+    out.node(c.n(n), "Expected ${s.count} empty line${if s.count == 1 { "" } else { "s" }} after $word statement not followed by another $word.")
+    if lines >= wanted { return }
+    out.help("Add empty line(s) after $word")
+    let text = ""
+    for _ in lines..std.num.min(wanted, lines + 1000) { text.push("\n") }
+    out.fix(c.n(n).end, c.n(n).end, text)
+}
+
+/// Where a statement starts; a class's decorators are its start even after `export`.
+priv fn import_starts(c: Cx, n: u32) -> u32 {
+    let x = c.n(n)
+    let class = if x.kind is .ExportNamedDeclaration | .ExportDefaultDeclaration { x.a } else { n }
+    if c.kind(class) == .ClassDeclaration && c.n(class).d != 0 {
+        for d in c.list(c.n(class).d) { if d != 0 && c.kind(d) == .Decorator { return c.n(d).start } }
+    }
+    x.start
+}
+
+priv fn import_newlines(c: Cx, from: u32, to: u32) -> u64 {
+    let count: u64 = 0
+    for b in c.src(from, to) { if b == '\n' { count += 1 } }
+    count
+}
+
+pub fn import_no_absolute_path(c: Cx, o: Opts, mut out: Out) {
+    if o.flag("esmodule", true) { for n in c.all(.ImportDeclaration) { import_absolute(c, c.n(n).b, mut out) } }
+    let common = o.flag("commonjs", true)
+    let amd = o.flag("amd", false)
+    for n in c.all(.CallExpression) {
+        let x = c.n(n)
+        let count = c.len(x.b)
+        if count == 0 || count > 2 || c.kind(x.a) != .Identifier || c.parens(x.a) != 0 || !c.id_in(x.a, ["require", "define"]) { continue }
+        let arg = c.item(x.b, 0)
+        if common && count == 1 && c.is_bare(arg, .StringLit) && c.is_id(x.a, "require") { import_absolute(c, arg, mut out) }
+        if amd && count == 2 && c.is_bare(arg, .ArrayExpression) {
+            for e in c.list(c.n(arg).a) { if c.is_bare(e, .StringLit) { import_absolute(c, e, mut out) } }
+        }
+    }
+}
+
+priv fn import_absolute(c: Cx, source: u32, mut out: Out) {
+    let name = c.str_value(source)
+    if !name.view_of().starts_with("/") { return }
+    out.node(c.n(source), "Do not import modules using an absolute path")
+    out.help("Replace the absolute path with a relative path or a module alias.")
+}
+
+pub fn import_no_amd(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.CallExpression) {
+        let x = c.n(n)
+        if c.len(x.b) != 2 || c.kind(x.a) != .Identifier || !c.id_in(x.a, ["require", "define"]) || c.parens(x.a) != 0 { continue }
+        if !c.is_bare(c.item(x.b, 0), .ArrayExpression) || !import_at_top(c, n) { continue }
+        out.node(c.n(x.a), "Do not use AMD `require` and `define` calls.")
+        out.help("Expected imports instead of AMD ${show(c.name(x.a))}()")
+    }
+}
+
+pub fn import_no_anonymous_default_export(c: Cx, o: Opts, mut out: Out) {
+    for n in c.all(.ExportDefaultDeclaration) {
+        let x = c.n(n)
+        let d = c.n(x.a)
+        let (option, msg) = match d.kind {
+            .FunctionDeclaration | .TSDeclareFunction if d.a == 0 => ("allowAnonymousFunction", "Unexpected default export of anonymous function"),
+            .ClassDeclaration if d.a == 0 => ("allowAnonymousClass", "Unexpected default export of anonymous class"),
+            .ArrowFunctionExpression => ("allowArrowFunction", "Assign arrow function to a variable before exporting as module default"),
+            .ObjectExpression => ("allowObject", "Assign object to a variable before exporting as module default"),
+            .CallExpression => ("allowCallExpression", "Assign call result to a variable before exporting as module default"),
+            .NewExpression => ("allowNew", "Assign instance to a variable before exporting as module default"),
+            .ArrayExpression => ("allowArray", "Assign array to a variable before exporting as module default"),
+            _ => if is_literal(d.kind) || d.kind == .TemplateLiteral { ("allowLiteral", "Assign literal to a variable before exporting as module default") } else { continue },
+        }
+        if !o.flag(option, option == "allowCallExpression") { out.node(x, msg) }
+    }
+}
+
+/// A node's parent the way oxc's tree has it, where each pair of parentheses is a node too: the node and how many of
+/// the pairs around it are included.
+priv fn import_oxc_up(c: Cx, n: u32, pairs: u32) -> (u32, u32) { if pairs < c.parens(n) { (n, pairs + 1) } else { (c.up(n), 0) } }
+
+pub fn import_no_commonjs(c: Cx, o: Opts, mut out: Out) {
+    if c.sym("module") != 0 || c.sym("exports") != 0 {
+        let primitive = o.flag("allowPrimitiveModules", false)
+        for n in c.all(.MemberExpression) {
+            let x = c.n(n)
+            if c.is_name(x.a, "module") && c.prop_is(n, "exports") {
+                if !primitive { import_common_export(x, "exports", mut out) }
+                let (p, pairs) = import_oxc_up(c, n, 0)
+                let (up, more) = import_oxc_up(c, p, pairs)
+                let y = c.n(up)
+                let statement = y.kind == .ExpressionStatement || y.kind == .ArrowFunctionExpression && more == 0 && y.c == p && y.flags & EXPR_BODY != 0
+                if more == 0 && statement && c.is_bare(if y.kind == .ExpressionStatement { y.a } else { y.c }, .AssignmentExpression) {
+                    let right = c.n(if y.kind == .ExpressionStatement { y.a } else { y.c }).b
+                    let k = c.kind(right)
+                    let plain = c.parens(right) == 0 && k is .FunctionExpression | .ArrowFunctionExpression | .StringLit | .TemplateLiteral
+                    if !plain { import_common_export(x, "exports", mut out) }
+                } else if more != 0 || y.kind != .AssignmentExpression || c.kind(y.b) == .ObjectExpression { import_common_export(x, "exports", mut out) }
+            } else if c.is_name(x.a, "exports") {
+                let .Some(name) = c.prop_name(n) else { continue }
+                if import_at_top(c, n) { import_common_export(x, show_js(name), mut out) }
+            }
+        }
+    }
+    let conditional = o.flag("allowConditionalRequire", true)
+    if c.sym("require") == 0 || o.flag("allowRequire", false) { return }
+    if import_root_var(c, "require") != NO { return }
+    for n in c.all(.CallExpression) {
+        let x = c.n(n)
+        if !import_is_require(c, n) || c.len(c.n(c.item(x.b, 0)).b) != 0 && c.kind(c.item(x.b, 0)) == .TemplateLiteral { continue }
+        if conditional {
+            if !import_at_top(c, n) { continue }
+            let at = c.up(n)
+            while at != 0 && !(c.kind(at) is .IfStatement | .TryStatement | .LogicalExpression | .ConditionalExpression) { at = c.up(at) }
+            if at != 0 { continue }
+        }
+        out.node(x, "Expected import instead of require")
+        out.help("Do not use CommonJS `require` calls and `module.exports` or `exports.*`")
+    }
+}
+
+/// The variable a file declares at its top, or `NO`.
+pub fn import_root_var(c: Cx, name: [u8]) -> u32 {
+    let sym = c.sym(name)
+    if sym == 0 { return NO }
+    for s in 0..std.num.min(c.s.scopes.len(), 2) {
+        if s > 0 && c.s.scopes[s].node != c.t.root { break }
+        let v = c.var_in(s.to_u32(), sym)
+        if v != NO { return v }
+    }
+    NO
+}
+
+priv fn import_common_export(x: Node, name: str, mut out: Out) {
+    out.node(x, "Expected export instead of $name")
+    out.help("Do not use CommonJS `require` calls and `module.exports` or `exports.*`")
+}
+
+pub fn import_no_default_export(c: Cx, _o: Opts, mut out: Out) {
+    if c.all(.ExportDefaultDeclaration).len() + c.all(.ExportSpecifier).len() + c.all(.ExportAllDeclaration).len() == 0 { return }
+    let .Some(at) = module_record(c.t).default else { return }
+    out.span(at.0, at.1, "Prefer named exports")
+    out.help("Replace this default export with a named export.")
+}
+
+pub fn import_no_dynamic_require(c: Cx, o: Opts, mut out: Out) {
+    if o.flag("esmodule", false) {
+        for n in c.all(.ImportExpression) { if !import_is_static(c, c.n(n).a) { import_dynamic(c, c.n(n).a, mut out) } }
+    }
+    if c.sym("require") == 0 { return }
+    for n in c.all(.CallExpression) {
+        let x = c.n(n)
+        if c.len(x.b) == 0 || !c.is_name(x.a, "require") { continue }
+        let arg = c.item(x.b, 0)
+        if c.kind(arg) != .SpreadElement && !import_is_static(c, arg) { import_dynamic(c, x.a, mut out) }
+    }
+}
+
+priv fn import_is_static(c: Cx, n: u32) -> bool { (c.kind(n) == .StringLit || c.is_static_template(n)) && c.parens(n) == 0 }
+
+priv fn import_dynamic(c: Cx, n: u32, mut out: Out) {
+    let (start, end) = c.with_parens(n)
+    out.span(start, end, "Expected a literal string or immutable template literal")
+    out.help("Replace the argument with a literal string or immutable template literal")
+}
+
+pub fn import_no_empty_named_blocks(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.ImportDeclaration) {
+        let x = c.n(n)
+        let count = c.len(x.a)
+        if count == 0 {
+            if !import_has_clause(c, n) { continue }
+            out.node(x, "Unexpected empty named `import` block.")
+            out.help("Delete this code.")
+            if x.flags & TYPE_ONLY != 0 { out.fix(x.start, x.end, "") }
+            continue
+        }
+        let s = c.n(c.item(x.a, 0))
+        if count != 1 || s.kind != .ImportDefaultSpecifier { continue }
+        let comma = c.tok_from(s.end)
+        if c.tok(comma).kind != .Comma { continue }
+        out.node(x, "Unexpected empty named `import` block.")
+        out.replace(c, s.end, c.tok(c.before(x.b)).start, " ")
+    }
+}
+
+pub fn import_no_mutable_exports(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.ExportNamedDeclaration) {
+        let x = c.n(n)
+        if x.a != 0 {
+            if c.kind(x.a) == .VariableDeclaration { import_mutable(c, x.a, mut out) }
+        } else if x.c == 0 {
+            for s in c.list(x.b) { import_mutable_ref(c, c.n(s).a, mut out) }
+        }
+    }
+    for n in c.all(.ExportDefaultDeclaration) { if c.is_bare(c.n(n).a, .Identifier) { import_mutable_ref(c, c.n(n).a, mut out) } }
+}
+
+priv fn import_mutable_ref(c: Cx, id: u32, mut out: Out) {
+    if c.kind(id) != .Identifier { return }
+    let v = c.var_of(id)
+    if v == NO || c.defs(v).len() == 0 { return }
+    let d = c.def(c.defs(v)[0]).node
+    if c.kind(d) == .VariableDeclarator { import_mutable(c, c.up(d), mut out) }
+}
+
+priv fn import_mutable(c: Cx, decl: u32, mut out: Out) {
+    let x = c.n(decl)
+    if x.kind != .VariableDeclaration || x.flags & (CONST | USING) != 0 { return }
+    let word = if x.flags & LET != 0 { "let" } else { "var" }
+    out.node(x, "Exporting mutable '$word' binding, use 'const' instead.")
+    out.help("Replace '$word' with 'const' to export an immutable binding.")
+}
+
+pub fn import_no_named_default(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.ImportSpecifier) {
+        let x = c.n(n)
+        if x.flags & TYPE_ONLY != 0 || !same(c.t.word(x.a), "default") { continue }
+        out.node(c.n(x.a), "Replace default import with named import.")
+        out.help("Forbid named default exports.")
+    }
+}
+
+pub fn import_no_named_export(c: Cx, _o: Opts, mut out: Out) {
+    for k in [K.ExportAllDeclaration, .ExportNamedDeclaration] {
+        for n in c.all(k) {
+            let x = c.n(n)
+            if k == .ExportNamedDeclaration && x.a == 0 && c.len(x.b) > 0 {
+                let named = false
+                for s in c.list(x.b) { if !same(c.t.word(c.n(s).b), "default") { named = true } }
+                if !named { continue }
+            }
+            out.node(x, "Named exports are not allowed.")
+            out.help("Replace named exports with a single export default to ensure a consistent module entry point.")
+        }
+    }
+}
+
+pub fn import_no_namespace(c: Cx, o: Opts, mut out: Out) {
+    let spaces = c.all(.ImportNamespaceSpecifier)
+    if spaces.len() == 0 { return }
+    let ignore = o.names("ignore")
+    for n in spaces {
+        let decl = c.up(n)
+        // Imports in a namespace's body don't count.
+        if c.up(decl) != c.t.root { continue }
+        let source = c.str_value(c.n(decl).b)
+        if has_lone_surrogate(source) { continue }
+        let base = source.len()
+        while base > 0 && source[base - 1] != '/' { base -= 1 }
+        let ignored = false
+        for p in ignore { if import_glob(p, if has_byte(p, '/') { source[..] } else { source[base..] }) { ignored = true } }
+        if ignored { continue }
+        out.node(c.n(c.n(n).a), "Usage of namespaced aka wildcard \"*\" imports prohibited")
+        out.help("Use named or default imports")
+    }
+}
+
+pub fn import_no_nodejs_modules(c: Cx, o: Opts, mut out: Out) {
+    let allow = o.names("allow")
+    for n in c.all(.ImportDeclaration) { import_node_module(c, n, c.n(n).b, allow, mut out) }
+    for n in c.all(.ExportAllDeclaration) { import_node_module(c, n, c.n(n).b, allow, mut out) }
+    for n in c.all(.ExportNamedDeclaration) { if c.n(n).c != 0 { import_node_module(c, n, c.n(n).c, allow, mut out) } }
+    for n in c.all(.TSImportEqualsDeclaration) { import_node_module(c, n, import_equals_source(c, n), allow, mut out) }
+    for n in c.all(.ImportExpression) { if import_is_static(c, c.n(n).a) { import_node_module(c, n, c.n(n).a, allow, mut out) } }
+    if c.sym("require") == 0 { return }
+    for n in c.all(.CallExpression) { if c.n(n).flags & OPTIONAL == 0 { import_node_module(c, n, import_required(c, n), allow, mut out) } }
+}
+
+priv fn import_node_module(c: Cx, n: u32, source: u32, allow: Vec<str>, mut out: Out) {
+    if source == 0 { return }
+    let .Some(name) = c.static_str(source) else { return }
+    if one_of(name, allow) || !name.view_of().starts_with("node:") && !is_node_builtin(name) { return }
+    out.node(c.n(n), "Do not import Node.js builtin module `${show_js(name)}`")
+    out.help("Use a browser-compatible alternative or add this module to the `allow` list if Node.js usage is intentional.")
+}
+
+pub fn import_no_relative_parent_imports(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.ImportDeclaration) { import_from_parent(c, c.n(n).b, mut out) }
+    for n in c.all(.ExportAllDeclaration) { import_from_parent(c, c.n(n).b, mut out) }
+    for n in c.all(.ExportNamedDeclaration) { import_from_parent(c, c.n(n).c, mut out) }
+    for n in c.all(.ImportExpression) { if c.is_bare(c.n(n).a, .StringLit) { import_from_parent(c, c.n(n).a, mut out) } }
+    if c.sym("require") == 0 { return }
+    for n in c.all(.CallExpression) { import_from_parent(c, import_required(c, n), mut out) }
+}
+
+priv fn import_from_parent(c: Cx, source: u32, mut out: Out) {
+    if source == 0 { return }
+    let name = c.str_value(source)
+    let i: u64 = 0
+    while name[i..].starts_with("./") { i += 2 }
+    if !(name[i..].starts_with("../") || name[i..].eq("..")) { return }
+    out.node(c.n(source), "Relative imports from parent directories are not allowed")
+    out.help("Move the file to the same directory, use dependency injection, or convert to a package.")
+}
+
+pub fn import_no_unassigned_import(c: Cx, o: Opts, mut out: Out) {
+    let allow = o.names("allow")
+    for n in c.all(.ImportDeclaration) { if !import_has_clause(c, n) { import_unassigned(c, n, c.n(n).b, allow, "Imported module should be assigned", mut out) } }
+    if c.sym("require") == 0 { return }
+    for n in c.all(.CallExpression) {
+        if c.kind(c.up(n)) != .ExpressionStatement || !import_is_require(c, n) || c.parens(n) != 0 { continue }
+        let arg = c.item(c.n(n).b, 0)
+        if c.kind(arg) == .StringLit { import_unassigned(c, n, arg, allow, "A `require()` style import is forbidden.", mut out) }
+    }
+}
+
+priv fn import_unassigned(c: Cx, n: u32, source: u32, allow: Vec<str>, msg: str, mut out: Out) {
+    if allow.len() > 0 {
+        let name = c.str_value(source)
+        for p in allow { if import_glob(p, name) && !has_lone_surrogate(name) { return } }
+    }
+    out.node(c.n(n), msg)
+    out.help("Consider assigning the import to a variable or removing it if it's unused.")
+}
+
+pub fn import_no_webpack_loader_syntax(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.ImportDeclaration) { if c.up(n) == c.t.root { import_loader(c, c.n(n).b, mut out) } }
+    if c.sym("require") == 0 { return }
+    for n in c.all(.CallExpression) {
+        if !import_is_require(c, n) { continue }
+        let arg = c.item(c.n(n).b, 0)
+        if c.kind(arg) == .StringLit && has_byte(c.text(arg), '!') && import_at_top(c, n) { import_loader(c, arg, mut out) }
+    }
+}
+
+priv fn import_loader(c: Cx, source: u32, mut out: Out) {
+    let name = c.str_value(source)
+    if !has_byte(name, '!') { return }
+    out.node(c.n(source), "Unexpected `!` in `${show_js(name)}`.")
+    out.help("Do not use import syntax to configure webpack loaders")
+}
+
+pub fn import_prefer_default_export(c: Cx, o: Opts, mut out: Out) {
+    if c.all(.ExportDefaultDeclaration).len() > 0 || c.all(.ExportNamedDeclaration).len() == 0 && c.all(.ExportAllDeclaration).len() == 0 { return }
+    let r = module_record(c.t)
+    if r.default is .Some(_) || r.star.len() > 0 { return }
+    for e in r.indirect { if e.type_only { return } }
+    for e in r.local { if e.type_only { return } }
+    if o.text("target", "single") != "any" {
+        if r.indirect.len() + r.local.len() != 1 { return }
+        for e in r.indirect { out.span(e.at, e.to, "Prefer default export on a file with single export.") }
+        for e in r.local { out.span(e.start, e.end, "Prefer default export on a file with single export.") }
+    } else {
+        let last: Option<(u32, u32)> = .None
+        for list in [r.indirect, r.local] {
+            for e in list {
+                let from = if last is .Some(l) { l.0 } else { 0 }
+                if e.start >= from { last = .Some((e.start, e.end)) }
+            }
+        }
+        let .Some(l) = last else { return }
+        out.span(l.0, l.1, "Prefer default export to be present on every file that has export.")
+    }
+    out.help("Prefer a default export")
+}
+
+pub fn import_unambiguous(c: Cx, _o: Opts, mut out: Out) {
+    if module_record(c.t).syntax { return }
+    out.span(0, 0, "This module could be mistakenly parsed as script instead of module")
+    out.help("Add at least one import or export statement to unambiguously mark this file as a module")
+}

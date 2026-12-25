@@ -69,6 +69,12 @@ pub struct Ruleset {
     pub known: Option<Map<str, bool>> = .None
 }
 
+/// Whether a rule that's on looks at the modules a file loads.
+pub fn Ruleset.needs_graph(s: Ruleset) -> bool {
+    for a in s.active { if RULES[a.rule.to_u64()].graph { return true } }
+    false
+}
+
 /// A rule's name the way bloodlint spells it, whichever plugin prefix it's written with.
 pub fn canonical(name: str) -> str {
     let aliases: [(str, str); 19] = [("@typescript-eslint/", "typescript/"), ("typescript-eslint/", "typescript/"), ("ts/", "typescript/"),

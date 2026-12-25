@@ -1,0 +1,317 @@
+/// `import/no-duplicates`.
+namespace bloodlint
+
+pub fn import_no_duplicates(c: Cx, o: Opts, g: Graph, mut out: Out) {
+    if c.all(.ImportDeclaration).len() < 2 { return }
+    let inline = o.flag("preferInline", o.flag("prefer-inline", false))
+    let query = o.flag("considerQueryString", false)
+    let me = g.file(c.path)
+    let groups: Map<Vec<u8>, Vec<u32>> = []
+    for n in c.list(c.n(c.t.root).a) {
+        if c.kind(n) != .ImportDeclaration { continue }
+        let spec = c.str_value(c.n(n).b)
+        if has_lone_surrogate(spec) { continue }
+        let to = g.load(me, spec)
+        let key = if to == NO { spec.clone() } else { to_vec("/$to") }
+        if query {
+            let i: u64 = 0
+            while i < spec.len() && spec[i] != '?' { i += 1 }
+            key.push_bytes(spec[i..])
+        }
+        key.push(0)
+        key.push_bytes(import_attributes(c, n))
+        groups.push_entry(move key, n)
+    }
+    for list in groups.values_view() { if list.len() > 1 { import_repeated(c, list, inline, mut out) } }
+}
+
+/// An import's attributes as text that doesn't depend on their order.
+priv fn import_attributes(c: Cx, n: u32) -> Vec<u8> {
+    let x = c.n(n)
+    let parts: Vec<Vec<u8>> = []
+    if x.c != 0 {
+        for a in c.list(x.c) {
+            let part = c.t.word(c.n(a).a)
+            part.push(0)
+            part.push_bytes(c.str_value(c.n(a).b))
+            parts.push(move part)
+        }
+    }
+    parts.sort_by { a, b => a.cmp(b) }
+    let out: Vec<u8> = []
+    for p in parts {
+        out.push_bytes(p)
+        out.push(0)
+    }
+    out
+}
+
+/// Sorts imports of one module by what they bring in, and reports the kinds there are several of.
+priv fn import_repeated(c: Cx, list: Vec<u32>, inline: bool, mut out: Out) {
+    let values: Vec<u32> = []
+    let named_types: Vec<u32> = []
+    let spaces: Vec<u32> = []
+    let default_types: Vec<u32> = []
+    let bare: Vec<u32> = []
+    let type_only: Vec<u32> = []
+    let runtime = false
+    for n in list {
+        let x = c.n(n)
+        let all_types = x.flags & TYPE_ONLY != 0
+        if c.len(x.a) == 0 {
+            if all_types && !inline { named_types.push(n) } else {
+                values.push(n)
+                if all_types { type_only.push(n) } else { bare.push(n) }
+            }
+            continue
+        }
+        for s in c.list(x.a) {
+            let types = all_types || c.n(s).flags & TYPE_ONLY != 0
+            match c.kind(s) {
+                .ImportNamespaceSpecifier => import_once(mut spaces, n),
+                .ImportSpecifier if types && !inline => import_once(mut named_types, n),
+                .ImportDefaultSpecifier if types => import_once(mut default_types, n),
+                _ => import_once(mut values, n),
+            }
+        }
+        if values.len() > 0 && values[values.len() - 1] == n { if all_types { type_only.push(n) } else { runtime = true } }
+    }
+    if runtime { import_merge(c, values, inline, mut out) } else {
+        import_merge(c, bare, inline, mut out)
+        import_merge(c, type_only, inline, mut out)
+    }
+    import_merge(c, named_types, inline, mut out)
+    import_merge(c, spaces, inline, mut out)
+    import_merge(c, default_types, inline, mut out)
+}
+
+priv fn import_once(mut list: Vec<u32>, n: u32) { if list.len() == 0 || list[list.len() - 1] != n { list.push(n) } }
+
+priv fn import_merge(c: Cx, decls: Vec<u32>, inline: bool, mut out: Out) {
+    if decls.len() < 2 { return }
+    let source = c.n(c.n(decls[0]).b)
+    let from = source.start + 1
+    let name = c.src(from, std.num.max(source.end - 1, from))
+    out.node(source, if name.len() > 16 { "Modules should not be imported multiple times in the same file" } else { "Module '${show(name)}' is imported more than once in this file" })
+    out.help("Merge these imports into a single import statement")
+    out.fixes(c, import_merged(c, decls, inline))
+}
+
+/// The specifiers between an import's braces, as written.
+priv struct MergedFrom { node: u32, open: u32, close: u32, empty: bool, types: bool }
+
+priv fn import_has(c: Cx, n: u32, kind: K) -> bool {
+    for s in c.list(c.n(n).a) { if c.kind(s) == kind { return true } }
+    false
+}
+
+/// Where an import's braces are, or `(0, 0)`.
+priv fn import_braces(c: Cx, n: u32) -> (u32, u32) {
+    let last = c.before(c.n(n).b)
+    let open = c.first(n)
+    while open < last && c.tok(open).kind != .LBrace { open += 1 }
+    let close = c.find_back(last, .RBrace)
+    if open >= last || close == NO || close <= open { (0, 0) } else { (c.tok(open).start, c.tok(close).start) }
+}
+
+/// Whether a comment stands where merging would lose or misplace it.
+priv fn import_commented(c: Cx, n: u32) -> bool {
+    if c.t.comments.len() == 0 { return false }
+    let x = c.n(n)
+    let (_, before) = c.comments(0, x.start)
+    if before > 0 && import_line_breaks(c.src(c.comment(before - 1).end, x.start)) <= 1 { return true }
+    let (after, _) = c.comments(x.end, c.t.src.len().to_u32())
+    if after.to_u64() < c.t.comments.len() && import_line_breaks(c.src(x.end, c.comment(after).start)) == 0 { return true }
+    let (open, close) = import_braces(c, n)
+    let (from, to) = c.comments(x.start, x.end)
+    for i in from..to { if close == 0 || c.comment(i).end <= open || c.comment(i).start >= close { return true } }
+    false
+}
+
+priv fn import_line_breaks(b: [u8]) -> u64 {
+    let count: u64 = 0
+    for x in b { if x == '\n' { count += 1 } }
+    count
+}
+
+priv fn import_merged(c: Cx, decls: Vec<u32>, inline: bool) -> Vec<Fix> {
+    let first = decls[0]
+    let x = c.n(first)
+    let name = c.str_value(x.b)
+    let default = ""
+    for n in decls {
+        let d = c.n(n)
+        if !same(c.str_value(d.b), name) || c.has_attributes(d) || import_phase_of(c, d) { return [] }
+        for s in c.list(d.a) {
+            if c.kind(s) != .ImportDefaultSpecifier { continue }
+            let local = show(c.name(c.n(s).a))
+            if default != "" && default != local { return [] }
+            default = local
+        }
+    }
+    if import_has(c, first, .ImportNamespaceSpecifier) || import_commented(c, first) { return [] }
+    let from: Vec<MergedFrom> = []
+    let gone: Vec<u32> = []
+    for n in decls[1..] {
+        if import_has(c, n, .ImportNamespaceSpecifier) || import_commented(c, n) { continue }
+        let (open, close) = import_braces(c, n)
+        let empty = !import_has(c, n, .ImportSpecifier)
+        if close != 0 { from.push(MergedFrom { node: n, open, close, empty, types: c.n(n).flags & TYPE_ONLY != 0 }) } else if empty { gone.push(n) }
+    }
+    let add_default = default != "" && !import_has(c, first, .ImportDefaultSpecifier)
+    if !add_default && from.len() == 0 && gone.len() == 0 { return [] }
+    let (open, close) = import_braces(c, first)
+    let braces = close != 0
+    let first_empty = !import_has(c, first, .ImportSpecifier)
+    let first_types = x.flags & TYPE_ONLY != 0
+    let inline_types = inline || !first_types
+    for m in from { if !m.types { inline_types = true } }
+    let text = import_specifiers_text(c, from, open, close, first_empty, inline_types)
+    let keyword = x.start + 6
+    let parts: Vec<Fix> = []
+    if from.len() > 0 && inline_types && first_types {
+        let word = c.tok(c.first(first) + 1)
+        parts.push(Fix { start: word.start, end: if peek(c.t.src, word.end.to_u64()) == ' ' { word.end + 1 } else { word.end }, text: "" })
+        for s in c.list(x.a) { if c.kind(s) == .ImportSpecifier { parts.push(Fix { start: c.n(s).start, end: c.n(s).start, text: "type " }) } }
+    }
+    if add_default {
+        parts.push(Fix { start: keyword, end: keyword, text: if braces { " $default," } else if from.len() > 0 { " $default, {$text} from" } else { " $default from" } })
+        if braces && from.len() > 0 { parts.push(import_into_braces(c, open, close, text)) }
+    } else if braces { parts.push(import_into_braces(c, open, close, text)) } else if from.len() > 0 {
+        if c.len(x.a) == 0 { parts.push(Fix { start: keyword, end: keyword, text: " {$text} from" }) } else {
+            let end = c.n(c.item(x.a, 0)).end
+            parts.push(Fix { start: end, end, text: ", {$text}" })
+        }
+    }
+    for m in from { gone.push(m.node) }
+    for n in gone {
+        let d = c.n(n)
+        parts.push(Fix { start: d.start, end: if peek(c.t.src, d.end.to_u64()) == '\n' { d.end + 1 } else { d.end }, text: "" })
+    }
+    parts
+}
+
+/// Whether an import has a phase, `import source` or `import defer`.
+priv fn import_phase_of(c: Cx, decl: Node) -> bool {
+    let word = c.t.import_phase(decl)
+    decl.flags & TYPE_ONLY == 0 && (word.eq("source") || word.eq("defer"))
+}
+
+/// Joins the specifiers of other imports, leaving out those the first one has.
+priv fn import_specifiers_text(c: Cx, from: Vec<MergedFrom>, open: u32, close: u32, first_empty: bool, inline_types: bool) -> str {
+    let have: Map<Vec<u8>, bool> = []
+    let comma = !first_empty
+    if !first_empty {
+        for id in split_commas(c.src(open + 1, close)) { have.insert(to_vec(trim_wide(id)), true) }
+        if c.src(open + 1, import_last_end(c, open, close)).ends_with(",") { comma = false }
+    }
+    let out = std.bytes.Bytes.new()
+    for m in from {
+        let part = std.bytes.Bytes.new()
+        for id in split_commas(c.src(m.open + 1, m.close)) {
+            let word = trim_wide(id)
+            if word.len() == 0 { continue }
+            let known = have.contains(to_vec(word))
+            let line_comment = import_ends_in_comment(word)
+            if import_only_comments(word) {
+                if !known {
+                    part.push_bytes(word)
+                    if line_comment { part.push_byte('\n') }
+                }
+                have.insert(to_vec(word), true)
+                continue
+            }
+            if known { continue }
+            have.insert(to_vec(word), true)
+            if part.len() > 0 { part.push_byte(',') }
+            if inline_types && m.types { part.push_str("type ") }
+            if !(inline_types && m.types) && !line_comment && has_byte(id, '\n') { part.push_bytes(import_keep_lines(id)) } else {
+                part.push_bytes(word)
+                if line_comment { part.push_byte('\n') }
+            }
+        }
+        if comma && !m.empty && part.len() > 0 { out.push_byte(',') }
+        out.push_bytes(part.view_of())
+        if !m.empty { comma = true }
+    }
+    show(out.view_of())
+}
+
+priv fn split_commas(b: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let from: u64 = 0
+    for i in 0..b.len() + 1 {
+        if i < b.len() && b[i] != ',' { continue }
+        out.push(to_vec(b[from..i]))
+        from = i + 1
+    }
+    out
+}
+
+/// A specifier without the blanks after it and those before its first line break.
+priv fn import_keep_lines(b: [u8]) -> [u8] {
+    let i: u64 = 0
+    while i < b.len() && b[i] != '\n' {
+        let n = space_at(b, i)
+        if n == 0 { break }
+        i += n
+    }
+    let lead = b.len() - trim_wide_start(b)
+    b[i..lead]
+}
+
+/// How many bytes of blanks a text ends with.
+priv fn trim_wide_start(b: [u8]) -> u64 {
+    let t = trim_wide(b)
+    if t.len() == 0 { return b.len() }
+    let i: u64 = 0
+    loop {
+        let n = space_at(b, i)
+        if n == 0 { break }
+        i += n
+    }
+    b.len() - i - t.len()
+}
+
+/// Whether the last line has `//` in it.
+priv fn import_ends_in_comment(b: [u8]) -> bool {
+    let i = b.len()
+    while i > 0 && b[i - 1] != '\n' { i -= 1 }
+    has_text(b[i..], "//")
+}
+
+priv fn import_only_comments(b: [u8]) -> bool {
+    let i: u64 = 0
+    while i < b.len() {
+        let n = space_at(b, i)
+        if n > 0 {
+            i += n
+        } else if b[i..].starts_with("/*") {
+            i += 2
+            while i < b.len() && !b[i..].starts_with("*/") { i += 1 }
+            if i >= b.len() { return false }
+            i += 2
+        } else if b[i..].starts_with("//") {
+            while i < b.len() && b[i] != '\n' && b[i] != '\r' && !b[i..].starts_with("\u{2028}") && !b[i..].starts_with("\u{2029}") { i += 1 }
+        } else { return false }
+    }
+    true
+}
+
+/// Where the last token between braces ends, comments aside.
+priv fn import_last_end(c: Cx, open: u32, close: u32) -> u32 {
+    let at = c.tok_from(close)
+    if at == 0 || c.tok(at - 1).start <= open { open + 1 } else { c.tok(at - 1).end }
+}
+
+priv fn import_into_braces(c: Cx, open: u32, close: u32, text: str) -> Fix {
+    let content = c.src(open + 1, close)
+    if trim_wide(content).len() == 0 { return Fix { start: open + 1, end: close, text: text.clone() } }
+    let blank = trim_wide_start(content).to_u32()
+    if blank == 0 { return Fix { start: close, end: close, text: text.clone() } }
+    let end = close - blank
+    let (from, to) = c.comments(open + 1, close)
+    let line = to > from && c.src(c.comment(to - 1).start, c.comment(to - 1).end).starts_with("//") && c.comment(to - 1).end >= end
+    let gap = if line && text != "" && !text.starts_with("\n") { "\n" } else { "" }
+    Fix { start: end, end: close + 1, text: "$gap$text${show(c.src(end, close))}}" }
+}

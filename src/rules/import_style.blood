@@ -1,0 +1,96 @@
+/// `import/consistent-type-specifier-style`.
+namespace bloodlint
+
+pub fn import_consistent_type_specifier_style(c: Cx, o: Opts, mut out: Out) {
+    let mode = o.mode(0, "prefer-top-level")
+    let inline = mode == "prefer-inline"
+    let only_types = mode == "prefer-top-level-if-only-type-imports"
+    for n in c.all(.ImportDeclaration) {
+        let x = c.n(n)
+        let count = c.len(x.a)
+        if count == 0 || count == 1 && c.kind(c.item(x.a, 0)) != .ImportSpecifier { continue }
+        let attributes = c.has_attributes(x)
+        if x.flags & TYPE_ONLY != 0 {
+            if !inline || attributes || import_is_declaration_file(c.str_value(x.b)) { continue }
+            out.node(x, "Prefer using inline type specifiers instead of a top-level type-only import.")
+            out.help("Replace top\u{2010}level import type with an inline type specifier.")
+            let parts: Vec<Fix> = []
+            for s in c.list(x.a) { parts.push(Fix { start: c.n(s).start, end: c.n(s).start, text: "type " }) }
+            let word = c.tok(c.first(n) + 1)
+            parts.push(Fix { start: word.start, end: word.end, text: "" })
+            out.fixes(c, move parts)
+            continue
+        }
+        let types: Vec<u32> = []
+        let values: Vec<u32> = []
+        for s in c.list(x.a) {
+            if c.kind(s) == .ImportNamespaceSpecifier { continue }
+            if c.n(s).flags & TYPE_ONLY != 0 { types.push(s) } else { values.push(s) }
+        }
+        if types.len() == 0 { continue }
+        let declaration = import_is_declaration_file(c.str_value(x.b))
+        if !declaration && (inline || only_types && values.len() > 0) || values.len() == 0 && attributes { continue }
+        let fix = if attributes { "" } else {
+            let text = import_print(c, x, types, "import type")
+            if values.len() > 0 { "${import_print(c, x, values, "import")}\n$text" } else { text }
+        }
+        if only_types && !declaration {
+            out.node(x, "Prefer using a top-level type-only import instead of inline type specifiers when there are only type imports.")
+            out.help("Replace inline type specifiers with a top\u{2010}level import type statement.")
+            if !attributes { out.fix(x.start, x.end, fix) }
+            continue
+        }
+        for s in types {
+            if declaration {
+                out.node(c.n(s), "Type imports from declaration files must use top-level `import type` syntax.")
+                out.help("Replace inline type specifiers with a top-level import type statement.")
+            } else {
+                out.node(c.n(s), "Prefer using a top-level type-only import instead of inline type specifiers.")
+                out.help("Replace inline type specifiers with a top\u{2010}level import type statement.")
+            }
+            if !attributes { out.fix(x.start, x.end, fix) }
+        }
+    }
+}
+
+/// Whether an import has a `with` clause, even an empty one.
+pub fn Cx.has_attributes(c: Cx, decl: Node) -> bool {
+    let next = c.tok_from(c.n(decl.b).end)
+    c.tok(next).start < decl.end && c.tok(next).kind != .Semi
+}
+
+/// Whether a path names a TypeScript declaration file: `x.d.ts`, `x.d.mts`, `x.d.cts` or `x.d.css.ts`.
+priv fn import_is_declaration_file(path: [u8]) -> bool {
+    if path.ends_with(".ts") {
+        let i = path.len()
+        while i > 1 {
+            i -= 1
+            if path[i..].starts_with(".d.") { return true }
+        }
+        return false
+    }
+    path.len() > 6 && (path.ends_with(".d.mts") || path.ends_with(".d.cts"))
+}
+
+/// An import of some of a declaration's names, as oxc prints it.
+priv fn import_print(c: Cx, decl: Node, specs: Vec<u32>, start: str) -> str {
+    let out = "$start "
+    let open = false
+    for i in 0..specs.len() {
+        let x = c.n(specs[i])
+        if i > 0 { out.push(", ") }
+        if x.kind == .ImportSpecifier {
+            if !open { out.push("{ ") }
+            open = true
+            let name = c.show(x.a)
+            let local = c.show(x.b)
+            out.push(name)
+            if c.kind(x.a) == .StringLit || !c.same_name(x.a, x.b) { out.push(" as $local") }
+        } else { out.push(c.show(x.a)) }
+    }
+    if open { out.push(" }") }
+    let raw = c.src(c.n(decl.b).start + 1, c.n(decl.b).end - 1)
+    let quote = if has_byte(raw, '\'') && !has_byte(raw, '\\') { "\"" } else { "'" }
+    out.push(" from $quote${show(raw)}$quote;")
+    out
+}

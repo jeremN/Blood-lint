@@ -452,6 +452,10 @@ priv fn run_cli(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sy
         let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
         let src = to_vec(input.view_of())
         let messages: Vec<Message> = []
+        if jobs.len() > 0 && sets[jobs[0].set].needs_graph() {
+            let trees: Vec<Option<Parsed>> = []
+            l.graph = Graph.of([a.stdin.clone()], cwd, .Some(src.clone()), sets[jobs[0].set].jsx ?? false, mut trees)
+        }
         // Text from a file the configuration leaves out has nothing to report.
         if jobs.len() == 0 { if a.fix { std.sys.Stdio.write_out(src)? } } else if a.fix {
             let (text, left) = l.fix(move src, a.stdin, sets[jobs[0].set])
@@ -468,7 +472,24 @@ priv fn run_cli(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sy
         std.sys.Stdio.write_out(out.view_of())?
         return 0
     }
-    let done = std.tasks.par_map_dynamic(jobs.view_of(), 1, |j: Job| -> Checked { check_file(a, l, sets, j) })
+    let linked: Vec<str> = []
+    let jsx = false
+    for j in jobs {
+        if !sets[j.set].needs_graph() { continue }
+        linked.push(j.path.clone())
+        jsx = jsx || (sets[j.set].jsx ?? false)
+    }
+    let trees: Vec<Option<Parsed>> = []
+    l.graph = Graph.of(linked, cwd, .None, jsx, mut trees)
+    let kept = Vec.new_linear<std.sync.Mutex<Option<Parsed>>>()
+    for t in move trees { kept.push_linear(std.sync.Mutex.new(move t)) }
+    let locks = kept.view_linear()
+    let done = std.tasks.par_map_dynamic(jobs.view_of(), 1, |j: Job| -> Checked {
+        let at = l.graph.file(j.path).to_u64()
+        let tree: Option<Parsed> = if at < locks.len() { locks[at].with { mut t => std.mem.replace(mut t, .None) } } else { .None }
+        check_file(a, l, sets, j, move tree)
+    })
+    kept.drain_with { move m => { let _ = std.sync.Mutex.into_inner(move m) } }
     if a.merge != "" { add_merged(read_json(a.merge)?, cwd, mut done) }
     for f in move failed { done.push(move f) }
     report(a, l, done, cwd)?
@@ -544,7 +565,7 @@ priv fn Config.set_for(cfg: Config, source: u64, rel: str, l: Linter, mut sets: 
     .Some(at)
 }
 
-priv fn check_file(a: Args, l: Linter, sets: Vec<Ruleset>, j: Job) -> Checked needs { std.sys.Fs } {
+priv fn check_file(a: Args, l: Linter, sets: Vec<Ruleset>, j: Job, move tree: Option<Parsed>) -> Checked needs { std.sys.Fs } {
     let out = Checked { path: j.path.clone(), messages: [], fixed: false, failed: "" }
     let src = try { std.sys.Fs.read(j.path)? } catch {
         std.sys.IoError { .. } => {
@@ -560,7 +581,7 @@ priv fn check_file(a: Args, l: Linter, sets: Vec<Ruleset>, j: Job) -> Checked ne
             if !a.dry { try { std.sys.Fs.write(j.path, text)? } catch { std.sys.IoError { .. } => { out.failed = "can't write it" } } }
         }
         src = move text
-    } else { out.messages = l.lint(src, j.path, sets[j.set]) }
+    } else { out.messages = l.lint_parsed(src, j.path, sets[j.set], move tree) }
     if a.format == "json" {
         let units = Units.new(src)
         // Offsets start after a byte order mark; the mark itself is at -1.

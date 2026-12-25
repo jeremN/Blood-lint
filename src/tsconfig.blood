@@ -1,0 +1,549 @@
+/// The parts of a `tsconfig.json` that decide what an import names, and which tsconfig a file belongs to.
+namespace bloodlint
+
+pub struct Tsconfig {
+    pub path: str
+    pub dir: str
+    pub files: Option<Vec<str>> = .None
+    pub include: Option<Vec<str>> = .None
+    pub exclude: Option<Vec<str>> = .None
+    pub allow_js: Option<bool> = .None
+    pub base_url: Option<str> = .None
+    pub paths: Option<Vec<(str, Vec<str>)>> = .None
+    /// Where `paths` start from, and where they'd start without a `baseUrl`.
+    pub paths_base: str
+    pub paths_dir: str
+    pub root_dirs: Option<Vec<str>> = .None
+    /// The output directories, which are left out when nothing says what is.
+    pub out_dir: Option<str> = .None
+    pub declaration_dir: Option<str> = .None
+    pub conditions: Option<Vec<str>> = .None
+    pub suffixes: Option<Vec<str>> = .None
+    /// The settings that are `null` here, and those that are here or in a tsconfig it extends.
+    pub nulls: u32 = 0
+    pub cleared: u32 = 0
+    pub refs: Vec<str> = []
+    pub extends: Vec<str> = []
+    /// Whether it changes how anything resolves.
+    pub matters: bool = false
+}
+
+const TS_ALLOW_JS: u32 = 1
+const TS_BASE_URL: u32 = 2
+const TS_PATHS: u32 = 4
+const TS_ROOT_DIRS: u32 = 8
+const TS_OUT_DIR: u32 = 16
+const TS_DECLARATION_DIR: u32 = 32
+const TS_CONDITIONS: u32 = 64
+const TS_SUFFIXES: u32 = 128
+const TS_FILES: u32 = 256
+const TS_INCLUDE: u32 = 512
+const TS_EXCLUDE: u32 = 1024
+
+const CONFIG_DIR: str = "$${configDir}"
+
+/// A path seen from a directory, unless it starts with `$${configDir}`, which is filled in later.
+priv fn anchored(dir: str, path: str) -> str { if path.starts_with(CONFIG_DIR) || climbs_after_stars(path) { path.clone() } else { path_in(dir, path) } }
+
+priv fn filled(dir: str, path: str) -> str { if path.starts_with(CONFIG_DIR) { path_in(dir, ".${path[CONFIG_DIR.len()..]}") } else { path.clone() } }
+
+/// Whether a `..` comes after a `**`, which TypeScript rejects.
+priv fn climbs_after_stars(spec: str) -> bool {
+    let b: [u8] = spec
+    let stars = false
+    let i: u64 = 0
+    while i < b.len() {
+        let end = i
+        while end < b.len() && b[end] != '/' { end += 1 }
+        if b[i..end].eq("**") && end < b.len() { stars = true }
+        if stars && b[i..end].eq("..") { return true }
+        i = end + 1
+    }
+    false
+}
+
+priv fn json_strings(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..v.len() { if v.at_view(i) is .Some(x) { if x.as_str() is .Some(s) { out.push(s.clone()) } } }
+    out
+}
+
+/// Reads one tsconfig without the ones it extends; `.None` when it isn't JSON.
+priv fn read_tsconfig(text: [u8], path: str, real_dir: str) -> Option<Tsconfig> {
+    let t = Tsconfig { path: path.clone(), dir: path_dir(path), paths_base: real_dir.clone(), paths_dir: real_dir.clone() }
+    let blank = true
+    let plain = plain_json(text)
+    for b in plain { if !is_blank(b) { blank = false } }
+    let v = if blank { std.json.Value.Null } else { try { std.json.Value.parse_bytes(plain)? } catch { _ => { return .None } } }
+    if !blank && !v.is_object() { return .None }
+    let dir = t.dir.clone()
+    for (key, bit) in [("files", TS_FILES), ("include", TS_INCLUDE), ("exclude", TS_EXCLUDE)] {
+        let .Some(x) = v.get_view(key) else { continue }
+        if !x.is_array() {
+            if !(x is std.json.Value.Null) { return .None }
+            t.nulls |= bit
+            continue
+        }
+        let list: Vec<str> = []
+        for s in json_strings(x) { list.push(anchored(dir, s)) }
+        if bit == TS_FILES { t.files = .Some(move list) } else if bit == TS_INCLUDE { t.include = .Some(move list) } else { t.exclude = .Some(move list) }
+    }
+    if v.get_view("extends") is .Some(x) { t.extends = if x.as_str() is .Some(s) { [s.clone()] } else { json_strings(x) } }
+    if v.get_view("references") is .Some(x) {
+        for i in 0..x.len() { if x.at_view(i) is .Some(y) { if y.get_view("path") is .Some(p) { if p.as_str() is .Some(s) { t.refs.push(path_in(dir, s)) } } } }
+    }
+    if v.get_view("compilerOptions") is .Some(o) {
+        for (key, bit) in [("allowJs", TS_ALLOW_JS), ("baseUrl", TS_BASE_URL), ("paths", TS_PATHS), ("rootDirs", TS_ROOT_DIRS), ("outDir", TS_OUT_DIR), ("declarationDir", TS_DECLARATION_DIR), ("customConditions", TS_CONDITIONS), ("moduleSuffixes", TS_SUFFIXES)] {
+            let .Some(x) = o.get_view(key) else { continue }
+            if x is std.json.Value.Null {
+                t.nulls |= bit
+                continue
+            }
+            match bit {
+                TS_ALLOW_JS => { t.allow_js = x.as_bool() }
+                TS_BASE_URL => {
+                    let .Some(s) = x.as_str() else { return .None }
+                    t.base_url = .Some(s.clone())
+                    t.paths_base = anchored(real_dir, s)
+                }
+                TS_PATHS => {
+                    let std.json.Value.Object { keys, values } = x else { return .None }
+                    let list: Vec<(str, Vec<str>)> = []
+                    for i in 0..keys.len() { list.push((keys[i].clone(), json_strings(values[i]))) }
+                    t.paths = .Some(move list)
+                }
+                TS_ROOT_DIRS => {
+                    let list: Vec<str> = []
+                    for s in json_strings(x) { list.push(anchored(real_dir, s)) }
+                    t.root_dirs = .Some(move list)
+                }
+                TS_OUT_DIR => { if x.as_str() is .Some(s) { t.out_dir = .Some(anchored(dir, s)) } }
+                TS_DECLARATION_DIR => { if x.as_str() is .Some(s) { t.declaration_dir = .Some(anchored(dir, s)) } }
+                TS_CONDITIONS => { t.conditions = .Some(json_strings(x)) }
+                _ => { t.suffixes = .Some(json_strings(x)) }
+            }
+        }
+    }
+    t.cleared = t.nulls
+    if t.allow_js is .None && path.ends_with("/jsconfig.json") && !(t.cleared & TS_ALLOW_JS != 0 && t.extends.len() > 0) { t.allow_js = .Some(true) }
+    .Some(t)
+}
+
+/// Takes over what a tsconfig that it extends says and it doesn't.
+priv fn Tsconfig.inherit(mut t: Tsconfig, base: Tsconfig) {
+    if t.files is .None && t.nulls & TS_FILES == 0 { t.files = base.files.clone() }
+    if t.include is .None && t.nulls & TS_INCLUDE == 0 { t.include = base.include.clone() }
+    if t.exclude is .None && t.nulls & TS_EXCLUDE == 0 { t.exclude = base.exclude.clone() }
+    let was = t.cleared
+    t.cleared |= base.nulls & ~TS_PATHS & 255
+    let had_url = t.base_url is .Some(_)
+    if !had_url && was & TS_BASE_URL == 0 && base.base_url is .Some(_) {
+        t.base_url = base.base_url.clone()
+        t.paths_base = base.paths_base.clone()
+    }
+    if t.paths is .None && (was | base.nulls) & TS_PATHS == 0 && t.base_url is .None {
+        if base.base_url is .None { t.paths_base = base.paths_base.clone() } else if base.paths is .Some(_) { t.paths_base = base.paths_dir.clone() }
+    }
+    if t.paths is .None && was & TS_PATHS == 0 && base.paths is .Some(_) {
+        t.paths = base.paths.clone()
+        t.paths_dir = base.paths_dir.clone()
+    }
+    t.cleared |= base.nulls & TS_PATHS
+    if t.allow_js is .None && was & TS_ALLOW_JS == 0 { t.allow_js = base.allow_js }
+    if t.root_dirs is .None && was & TS_ROOT_DIRS == 0 { t.root_dirs = base.root_dirs.clone() }
+    if t.out_dir is .None && was & TS_OUT_DIR == 0 { t.out_dir = base.out_dir.clone() }
+    if t.declaration_dir is .None && was & TS_DECLARATION_DIR == 0 { t.declaration_dir = base.declaration_dir.clone() }
+    if t.conditions is .None && was & TS_CONDITIONS == 0 { t.conditions = base.conditions.clone() }
+    if t.suffixes is .None && was & TS_SUFFIXES == 0 { t.suffixes = base.suffixes.clone() }
+}
+
+priv fn all_filled(dir: str, list: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in list { out.push(filled(dir, s)) }
+    out
+}
+
+/// Fills in `$${configDir}` and what applies when nothing is said.
+priv fn Tsconfig.build(mut t: Tsconfig) {
+    let dir = t.dir.clone()
+    if t.include is .None { t.include = .Some(if t.files is .None { [path_in(dir, "**/*")] } else { [] }) }
+    if t.exclude is .None {
+        let list: Vec<str> = []
+        if t.out_dir is .Some(d) { list.push(d.clone()) }
+        if t.declaration_dir is .Some(d) { list.push(d.clone()) }
+        t.exclude = .Some(move list)
+    }
+    if t.files is .Some(x) { t.files = .Some(all_filled(dir, x)) }
+    if t.include is .Some(x) { t.include = .Some(all_filled(dir, x)) }
+    if t.exclude is .Some(x) { t.exclude = .Some(all_filled(dir, x)) }
+    if t.root_dirs is .Some(x) { t.root_dirs = .Some(all_filled(dir, x)) }
+    t.paths_base = filled(dir, t.paths_base)
+    if t.paths is .Some(list) {
+        let out: Vec<(str, Vec<str>)> = []
+        for (key, targets) in list {
+            let paths: Vec<str> = []
+            for p in targets { paths.push(if p.starts_with(CONFIG_DIR) { filled(dir, p) } else { path_in(t.paths_base, p) }) }
+            out.push((key.clone(), move paths))
+        }
+        t.paths = .Some(move out)
+    }
+    t.matters = t.paths is .Some(_) || t.base_url is .Some(_) || t.root_dirs is .Some(_) || t.conditions is .Some(_) || t.suffixes is .Some(_)
+}
+
+/// The file a tsconfig's path stands for: itself, `tsconfig.json` in it, or with `.json` after it.
+priv fn Resolver.config_file(mut r: Resolver, path: str) -> str needs { std.sys.Fs } {
+    if path == "/" { return "/tsconfig.json" }
+    if r.has_file(r.dir(path_dir(path)), path_name(path)) { return path.clone() }
+    if r.is_dir(path) { path_in(path, "tsconfig.json") } else { "$path.json" }
+}
+
+/// Loads a tsconfig with those it extends: its position, `NO` when it can't be read or `BROKEN`.
+priv fn Resolver.raw_config(mut r: Resolver, path: str, mut above: Vec<str>) -> u32 needs { std.sys.Fs } {
+    if r.raw_at.lookup(path) is .Some(id) { return id }
+    let text = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => { return NO } }
+    let bytes = if has_bom(text) { text[3..] } else { text[..] }
+    let .Some(t) = read_tsconfig(bytes, path, path_dir(r.real_path(path))) else {
+        r.raw_at.insert(path.clone(), BROKEN)
+        return BROKEN
+    }
+    let circular = false
+    if t.extends.len() > 0 {
+        above.push(path.clone())
+        let i = t.extends.len()
+        while i > 0 {
+            i -= 1
+            let base = r.extended_path(t.dir, t.extends[i])
+            if base == "" { continue }
+            base = r.config_file(base)
+            if one_of(base, above) {
+                circular = true
+                continue
+            }
+            let id = r.raw_config(base, mut above)
+            if id != NO && id != BROKEN { t.inherit(r.configs[id.to_u64()]) }
+        }
+        above.truncate(above.len() - 1)
+    }
+    let id = r.configs.len().to_u32()
+    r.configs.push(move t)
+    if !circular { r.raw_at.insert(path.clone(), id) }
+    id
+}
+
+/// Where an `extends` leads, or `""`.
+priv fn Resolver.extended_path(mut r: Resolver, dir: str, spec: str) -> str needs { std.sys.Fs } {
+    if spec == "" { return "" }
+    if spec.starts_with("/") || spec.starts_with(".") { return path_in(dir, spec) }
+    let conditions = r.conditions.clone()
+    let suffixes = r.suffixes.clone()
+    r.for_config = true
+    r.suffixes = []
+    let at = r.dir(dir)
+    let found = ""
+    for names in [["node", "import", ""], ["require", "types", "node"]] {
+        if found != "" { break }
+        r.conditions = [names[0].clone(), names[1].clone(), names[2].clone()]
+        found = try { if spec.starts_with("#") { r.by_imports(at, spec)? } else { r.by_package(at, spec)? } } catch { Unresolved {} => "" }
+    }
+    r.for_config = false
+    r.conditions = move conditions
+    r.suffixes = move suffixes
+    if found == "" { return "" }
+    if r.dirs[r.dir(path_dir(found)).to_u64()].vendored { r.real_path(found) } else { found }
+}
+
+/// Loads a tsconfig with those it extends and those it references.
+priv fn Resolver.config(mut r: Resolver, path: str) -> u32 needs { std.sys.Fs } {
+    let todo: Vec<str> = [path.clone()]
+    let next: u64 = 0
+    while next < todo.len() {
+        let at = todo[next].clone()
+        next += 1
+        if r.config_at.contains_str(at) { continue }
+        let above: Vec<str> = []
+        let id = r.raw_config(at, mut above)
+        if id != NO && id != BROKEN {
+            let t = r.configs[id.to_u64()].clone()
+            t.build()
+            for i in 0..t.refs.len() {
+                t.refs[i] = r.config_file(t.refs[i])
+                todo.push(t.refs[i].clone())
+            }
+            id = r.configs.len().to_u32()
+            r.configs.push(move t)
+        }
+        r.config_at.insert(at, id)
+    }
+    r.config_at.lookup(path) ?? NO
+}
+
+/// The `tsconfig.json` and `jsconfig.json` in a directory.
+priv fn Resolver.configs_in(mut r: Resolver, dir: u32) -> (u32, u32) needs { std.sys.Fs } {
+    let d = r.dirs[dir.to_u64()]
+    if d.configs.0 != UNREAD { return d.configs }
+    let path = d.path.clone()
+    let found: (u32, u32) = (NO, NO)
+    if r.has_file(dir, "tsconfig.json") { found.0 = r.config(path_in(path, "tsconfig.json")) }
+    if r.has_file(dir, "jsconfig.json") { found.1 = r.config(path_in(path, "jsconfig.json")) }
+    r.dirs[dir.to_u64()].configs = found
+    found
+}
+
+/// The search for the tsconfig a file belongs to.
+priv struct Owner {
+    path: str
+    /// Whether a tsconfig that covers the file but skips its kind will do.
+    relaxed: bool = true
+    searched: Map<u32, bool> = []
+    shared: u32 = NO
+    loose: u32 = NO
+    loose_shared: u32 = NO
+}
+
+/// The tsconfig a file belongs to, or `NO`.
+pub fn Resolver.config_for(mut r: Resolver, file: str) -> u32 needs { std.sys.Fs } fails { Unresolved } {
+    let dir = r.dir(path_dir(file))
+    if r.dirs[dir.to_u64()].vendored { return NO }
+    let s = Owner { path: file.clone() }
+    let nearest = NO
+    while dir != NO {
+        let (ts, js) = r.configs_in(dir)
+        dir = r.dirs[dir.to_u64()].parent
+        for id in [ts, js] {
+            if id == NO { continue }
+            if id == BROKEN {
+                if nearest != NO { break }
+                fail Unresolved {}
+            }
+            let owner = r.search(id, mut s)
+            if owner != NO { return owner }
+            if nearest == NO { nearest = id }
+        }
+    }
+    if s.shared != NO { s.shared } else if s.loose != NO { s.loose } else if s.loose_shared != NO { s.loose_shared } else { nearest }
+}
+
+/// Searches a tsconfig and those it references for the one that lists the file by itself.
+priv fn Resolver.search(r: Resolver, id: u32, mut s: Owner) -> u32 {
+    let queue: Vec<u32> = [id]
+    let next: u64 = 0
+    let shared = NO
+    while next < queue.len() {
+        let at = queue[next]
+        next += 1
+        if s.searched.contains(at) { continue }
+        s.searched.insert(at, true)
+        let t = r.configs[at.to_u64()]
+        let m = t.covers(s.path, s.relaxed)
+        if m == 2 {
+            if !r.shares(at, s.path, 2) { return at }
+            if shared == NO { shared = at }
+        } else if m == 1 && s.loose == NO {
+            if !r.shares(at, s.path, 1) { s.loose = at } else if s.loose_shared == NO { s.loose_shared = at }
+        }
+        for p in t.refs { if r.config_at.lookup(p) is .Some(x) { if x != NO && x != BROKEN { queue.push(x) } } }
+    }
+    if shared != NO { s.shared = shared }
+    s.relaxed = false
+    NO
+}
+
+/// Whether a tsconfig that this one references covers a file at least as well.
+priv fn Resolver.shares(r: Resolver, id: u32, path: str, least: u8) -> bool {
+    let queue: Vec<u32> = [id]
+    let seen: Map<u32, bool> = []
+    seen.insert(id, true)
+    let next: u64 = 0
+    while next < queue.len() {
+        let t = r.configs[queue[next].to_u64()]
+        next += 1
+        for p in t.refs {
+            let x = r.config_at.lookup(p) ?? NO
+            if x == NO || x == BROKEN || seen.contains(x) { continue }
+            seen.insert(x, true)
+            if r.configs[x.to_u64()].covers(path, least == 1) >= least { return true }
+            queue.push(x)
+        }
+    }
+    false
+}
+
+/// How a tsconfig lists a file: 2 when it does, 1 when it would if the file were of a kind it takes, else 0.
+priv fn Tsconfig.covers(t: Tsconfig, path: str, relaxed: bool) -> u8 {
+    if t.files is .Some(list) { for f in list { if f == path { return 2 } } }
+    let ext = ext_of(path)
+    if ext != "" && path_name(path).len() == ext.len() + 1 { ext = "" }
+    let compiled = match ext {
+        "ts" | "tsx" | "mts" | "cts" => true,
+        "js" | "jsx" | "mjs" | "cjs" => t.allow_js ?? false,
+        _ => false,
+    }
+    let other = match ext {
+        "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" | "" => false,
+        _ => true,
+    }
+    if !compiled && !other && !relaxed { return 0 }
+    let names = path_parts(path)
+    let found: u8 = 0
+    if t.include is .Some(list) {
+        for spec in list {
+            let parts = spec_parts(spec, false)
+            if parts.len() == 0 { continue }
+            let last = parts[parts.len() - 1].view_of()
+            if (compiled || other && !last.eq("**") && last[last.len() - 1] != '*' && last[last.len() - 1] != '?') && parts_match(parts, names, 0, 0, 0) {
+                found = 2
+                break
+            }
+            if relaxed && found == 0 && parts_match(parts, names, 0, 0, 1) { found = 1 }
+        }
+    }
+    if found == 0 { return 0 }
+    if t.exclude is .Some(list) { for spec in list { if parts_match(spec_parts(spec, true), names, 0, 0, 2) { return 0 } } }
+    found
+}
+
+priv fn path_parts(path: str) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let b: [u8] = path
+    let i: u64 = 0
+    while i < b.len() {
+        let end = i
+        while end < b.len() && b[end] != '/' { end += 1 }
+        if end > i { out.push(to_vec(b[i..end])) }
+        i = end + 1
+    }
+    out
+}
+
+/// A pattern's parts; none for one that TypeScript rejects.
+priv fn spec_parts(spec: str, exclude: bool) -> Vec<Vec<u8>> {
+    if climbs_after_stars(spec) { return [] }
+    let out: Vec<Vec<u8>> = []
+    for p in path_parts(spec) { if !(p.view_of().eq("**") && out.len() > 0 && out[out.len() - 1].view_of().eq("**")) { out.push(p.clone()) } }
+    if out.len() > 0 && out[out.len() - 1].view_of().eq("**") { return if exclude { out } else { [] } }
+    if out.len() == 0 || !(has_byte(out[out.len() - 1], '.') || has_byte(out[out.len() - 1], '*') || has_byte(out[out.len() - 1], '?')) {
+        out.push(to_vec("**"))
+        out.push(to_vec("*"))
+    }
+    out
+}
+
+/// Matches a path's parts with a pattern's. `use` is 0 for `include`, 1 for `include` without its exceptions, 2 for `exclude`.
+priv fn parts_match(spec: Vec<Vec<u8>>, path: Vec<Vec<u8>>, from: u64, at: u64, usage: u8) -> bool {
+    if spec.len() == 0 { return false }
+    let s = from
+    let i = at
+    while i < path.len() {
+        if s >= spec.len() { return usage == 2 }
+        let name = path[i].view_of()
+        let want = spec[s].view_of()
+        if want.eq("**") {
+            if parts_match(spec, path, s + 1, i, usage) { return true }
+            if usage == 0 && (name[0] == '.' || package_folder(name)) { return false }
+            i += 1
+            continue
+        }
+        if has_byte(want, '*') || has_byte(want, '?') {
+            if usage == 0 && (package_folder(name) || (want[0] == '*' || want[0] == '?') && name[0] == '.') { return false }
+            if !name_match(want, name) { return false }
+            if usage == 0 && name.ends_with(".min.js") && !has_text(want, ".min.") { return false }
+        } else if !same(want, name) { return false }
+        s += 1
+        i += 1
+    }
+    for k in s..std.num.max(spec.len(), s) { if !spec[k].view_of().eq("**") { return false } }
+    true
+}
+
+priv fn package_folder(name: [u8]) -> bool { name.eq("node_modules") || name.eq("bower_components") || name.eq("jspm_packages") }
+
+/// Matches a name with a pattern's `*` and `?`.
+priv fn name_match(pat: [u8], name: [u8]) -> bool {
+    let p: u64 = 0
+    let i: u64 = 0
+    let star = NO.to_u64()
+    let mark: u64 = 0
+    while i < name.len() {
+        if p < pat.len() && pat[p] == '*' {
+            star = p
+            mark = i
+            p += 1
+        } else if p < pat.len() && (pat[p] == '?' || pat[p] == name[i]) {
+            i += 1
+            if pat[p] == '?' { while i < name.len() && name[i] & 0xC0 == 0x80 { i += 1 } }
+            p += 1
+        } else if star != NO.to_u64() {
+            mark += 1
+            i = mark
+            p = star + 1
+        } else { return false }
+    }
+    while p < pat.len() && pat[p] == '*' { p += 1 }
+    p == pat.len()
+}
+
+/// Resolves an import through the `paths`, `baseUrl` or `rootDirs` of a tsconfig.
+pub fn Resolver.by_config(mut r: Resolver, dir: u32, spec: str, config: u32) -> Option<str> needs { std.sys.Fs } fails { Unresolved } {
+    let t = r.configs[config.to_u64()]
+    if spec == "." || spec == ".." || spec.starts_with("./") || spec.starts_with("../") {
+        let .Some(roots) = t.root_dirs else { return .None }
+        let list = roots.clone()
+        let at = path_in(r.dirs[dir.to_u64()].path, spec)
+        let root = root_above(list, at)
+        if root == "" {
+            at = path_in(r.real_dir(dir), spec)
+            root = root_above(list, at)
+        }
+        if root == "" { return .None }
+        if r.file_or_dir(at, ".")? is .Some(p) { return .Some(p) }
+        let rest = at[std.num.min(root.len(), at.len())..].clone()
+        if rest == "" { return .None }
+        for other in list { if other != root { if r.file_or_dir(path_in(other, ".$rest"), ".")? is .Some(p) { return .Some(p) } } }
+        return .None
+    }
+    let url = t.base_url is .Some(_)
+    let base = t.paths_base.clone()
+    for p in t.alias(spec) {
+        let at = path_in("/", p)
+        // `a/..` leads nowhere when there's no `a`.
+        let bare = if p.ends_with("/") { p[..p.len() - 1].clone() } else { p.clone() }
+        if bare.ends_with("/..") && !r.is_dir(path_in("/", bare[..bare.len() - 3])) { continue }
+        // A directory named as one gives its index, whatever its package.json says.
+        let found = if p.ends_with("/") || p.ends_with("/.") || p.ends_with("/..") { r.index_of_dir(at) } else { r.file_or_dir(at, ".")? }
+        if found is .Some(x) { return .Some(x) }
+    }
+    if !url { return .None }
+    r.file_or_dir(path_in(base, spec), ".")?
+}
+
+/// The longest root that a path is in, or `""`.
+priv fn root_above(roots: Vec<str>, path: str) -> str {
+    let best = ""
+    for x in roots { if x.len() > best.len() && path.starts_with(x) && (path.len() == x.len() || path.byte(x.len()) == '/') { best = x.clone() } }
+    best
+}
+
+/// Where a tsconfig's `paths` send an import.
+priv fn Tsconfig.alias(t: Tsconfig, spec: str) -> Vec<str> {
+    let .Some(paths) = t.paths else { return [] }
+    for p in paths { if p.0 == spec { return p.1.clone() } }
+    let best: Option<u64> = .None
+    let longest: u64 = 0
+    for i in 0..paths.len() {
+        let key = paths[i].0
+        let star = star_of(key)
+        if star == key.len() || spec.len() + 1 < key.len() || !spec.starts_with(key[..star]) || !spec.ends_with(key[star + 1..]) { continue }
+        if best is .None || star > longest {
+            best = .Some(i)
+            longest = star
+        }
+    }
+    let .Some(i) = best else { return [] }
+    let rest = spec[longest..spec.len() - (paths[i].0.len() - longest - 1)].clone()
+    let out: Vec<str> = []
+    for p in paths[i].1 {
+        let star = star_of(p)
+        out.push(if star == p.len() { p.clone() } else { "${p[..star]}$rest${p[star + 1..]}" })
+    }
+    out
+}

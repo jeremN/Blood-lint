@@ -535,15 +535,28 @@ pub fn oxc_no_async_await(c: Cx, _o: Opts, mut out: Out) {
     }
 }
 
-/// Counts what the file itself re-exports; the modules those load in turn aren't known here.
-pub fn oxc_no_barrel_file(c: Cx, o: Opts, mut out: Out) {
+/// Counts the modules that `export *` and re-exported namespaces load, directly or not.
+pub fn oxc_no_barrel_file(c: Cx, o: Opts, g: Graph, mut out: Out) {
+    if c.all(.ExportAllDeclaration).len() + c.all(.ImportNamespaceSpecifier).len() == 0 { return }
     let threshold = o.num("threshold", 100)
-    let total = c.all(.ExportAllDeclaration).len()
-    for n in c.all(.ExportSpecifier) {
-        let x = c.n(n)
-        if c.n(x.parent).c == 0 && c.kind(x.a) == .Identifier && c.kind(mixed_decl(c, x.a)) == .ImportNamespaceSpecifier { total += 1 }
+    let r = module_record(c.t)
+    let me = g.file(c.path)
+    let total: u64 = 0
+    let first: (u32, u32) = (0, 0)
+    let known: Map<u32, u64> = []
+    for list in [r.indirect, r.star] {
+        for e in list {
+            if e.kind != .All && e.kind != .Rest { continue }
+            total += 1
+            let to = g.load(me, e.spec.clone() ?? [])
+            if to == NO { continue }
+            let count = known.lookup(to) ?? g.reach(to)
+            known.insert(to, count)
+            if count > 0 && first.1 == 0 { first = (e.spec_at, e.spec_to) }
+            total += count
+        }
     }
     if total <= threshold { return }
-    out.span(0, 0, "Barrel file detected, $total modules are loaded which exceeds the threshold of $threshold.")
+    out.span(first.0, first.1, "Barrel file detected, $total modules are loaded which exceeds the threshold of $threshold.")
     out.help("Consider importing directly from the specific modules instead of using `export *` or `import *`.\nLoading $total modules may be slow for runtimes and bundlers.")
 }

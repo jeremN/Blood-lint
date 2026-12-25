@@ -2,16 +2,17 @@
 namespace bloodlint
 
 /// Reads one JSON case per line and answers each with a line of `[line, column, endLine, endColumn, message, fix]` arrays.
-pub fn conform(ox: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+pub fn conform(ox: bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
     let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
     let data = input.view_of()
     let out = std.bytes.Bytes.with_capacity(1 << 20)
     let l = Linter.new()
+    let fixtures = std.sys.Env.var("BLOODLINT_FIXTURES") ?? ""
     let at: u64 = 0
     while at < data.len() {
         let end = at
         while end < data.len() && data[end] != '\n' { end += 1 }
-        if end > at { if ox { run_ox(l, data[at..end], mut out) } else { run_case(data[at..end], mut out) } }
+        if end > at { if ox { run_ox(mut l, data[at..end], fixtures, mut out) } else { run_case(data[at..end], mut out) } }
         out.push_byte('\n')
         at = end + 1
     }
@@ -31,7 +32,7 @@ priv fn run_case(line: [u8], mut out: std.bytes.Bytes) {
             let (t2, s) = bind(move t, lang.opts)
             let c = Cx.new(move t2, move s, lang)
             let rep = Out {}
-            run_rule(r.to_u32(), c, Opts { v: v.get("options")? }, mut rep)
+            run_rule(r.to_u32(), c, Opts { v: v.get("options")? }, Graph {}, mut rep)
             write_reports(c, rep, mut out)
             return
         }
@@ -43,7 +44,8 @@ priv fn run_case(line: [u8], mut out: std.bytes.Bytes) {
 }
 
 /// Runs a case recorded from oxlint the way the command line would: `{"out": [[start, length, message, help]], "fixed": text}`.
-priv fn run_ox(l: Linter, line: [u8], mut out: std.bytes.Bytes) {
+/// A case with `fixtures` stands for a file in the directory `fixtures` names.
+priv fn run_ox(mut l: Linter, line: [u8], fixtures: str, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
     try {
         let v = std.json.Value.parse_bytes(line)?
         let .Some(rule) = l.index.lookup(v.get("rule")?.as_str() ?? "") else {
@@ -61,7 +63,16 @@ priv fn run_ox(l: Linter, line: [u8], mut out: std.bytes.Bytes) {
             for i in 0..keys.len() { for j in 0..ENVS.len() { if keys[i] == ENVS[j] && (values[i].as_bool() ?? false) { set.envs |= 1 << j } } }
         }
         let src = to_vec(v.get("code")?.as_str() ?? "")
-        let messages = l.lint(src, v.get("file")?.as_str() ?? "", set)
+        let file = v.get("file")?.as_str() ?? ""
+        l.graph = Graph {}
+        if truthy(v, "fixtures") && fixtures != "" {
+            file = path_in(fixtures, file)
+            if set.needs_graph() {
+                let trees: Vec<Option<Parsed>> = []
+                l.graph = Graph.build([file.clone()], .Some(src.clone()), true, mut trees)
+            }
+        }
+        let messages = l.lint(src, file, set)
         out.push_str("{\"out\":[")
         for i in 0..messages.len() {
             let m = messages[i]

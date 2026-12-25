@@ -1,0 +1,661 @@
+/// Finds the file an import names, the way oxlint does: Node's algorithm with the options bundlers use.
+namespace bloodlint
+
+/// Resolution stops with nothing found, whatever else could have been tried.
+pub struct Unresolved {}
+
+const RESOLVE_EXTS: [str; 8] = [".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx"]
+
+@derive(Copy, Eq)
+priv enum EntryKind { File, Dir, Link, Other }
+
+/// What's known of a directory. A missing one is remembered too.
+priv struct Dir {
+    path: str
+    there: bool
+    names: Map<str, EntryKind>
+    parent: u32
+    /// In `node_modules`, however deep.
+    vendored: bool
+    real: str = ""
+    /// The nearest `package.json`: a package's index, `NO` when there's none, `UNREAD` or `BROKEN`.
+    package: u32 = UNREAD
+    /// `tsconfig.json` and `jsconfig.json`, the same way.
+    configs: (u32, u32)
+}
+
+const UNREAD: u32 = 0xFFFFFFFE
+const BROKEN: u32 = 0xFFFFFFFD
+
+priv struct Package {
+    dir: u32
+    name: Option<str>
+    /// The files `module` and `main` name, or `tsconfig` and `main`.
+    fields: Vec<str>
+    config_fields: Vec<str>
+    exports: Option<std.json.Value>
+    imports: Option<std.json.Value>
+}
+
+/// Resolves imports, remembering directories, packages and tsconfigs.
+pub struct Resolver {
+    /// A file taken to exist, whose text isn't on disk.
+    pub extra: str = ""
+    /// The directories `NODE_PATH` names, looked in last.
+    pub globals: Vec<str> = []
+    pub dirs: Vec<Dir> = []
+    pub dir_at: Map<str, u32> = []
+    pub packages: Vec<Package> = []
+    pub configs: Vec<Tsconfig> = []
+    /// Loaded tsconfigs by path: as they are, and as other ones extend them.
+    pub config_at: Map<str, u32> = []
+    pub raw_at: Map<str, u32> = []
+    pub done: Map<Vec<u8>, Option<str>> = []
+    pub conditions: Vec<str> = []
+    pub suffixes: Vec<str> = []
+    /// Looking for a tsconfig that another one extends.
+    pub for_config: bool = false
+}
+
+pub fn path_dir(path: str) -> str {
+    let i = path.len()
+    while i > 1 {
+        i -= 1
+        if path.byte(i) == '/' { return path[..i].clone() }
+    }
+    "/"
+}
+
+pub fn path_name(path: str) -> str {
+    let i = path.len()
+    while i > 0 && path.byte(i - 1) != '/' { i -= 1 }
+    path[i..].clone()
+}
+
+/// A path seen from a directory, without `.`, `..` or doubled slashes.
+pub fn path_in(base: str, sub: str) -> str {
+    let out: Vec<u8> = if sub.starts_with("/") || base == "/" { [] } else { to_vec(base) }
+    let b: [u8] = sub
+    let i: u64 = 0
+    while i < b.len() {
+        let end = i
+        while end < b.len() && b[end] != '/' { end += 1 }
+        let part = b[i..end]
+        i = end + 1
+        if part.len() == 0 || part.eq(".") { continue }
+        if part.eq("..") {
+            while out.len() > 0 && out[out.len() - 1] != '/' { out.truncate(out.len() - 1) }
+            if out.len() > 0 { out.truncate(out.len() - 1) }
+            continue
+        }
+        out.push('/')
+        out.push_bytes(part)
+    }
+    if out.len() == 0 { "/" } else { show(out) }
+}
+
+priv fn join_name(dir: str, name: str) -> str { if dir == "/" { "/$name" } else { "$dir/$name" } }
+
+/// The path in a specifier, without its `?query` and `#fragment`.
+priv fn spec_path(spec: str) -> (str, bool, bool) {
+    let b: [u8] = spec
+    let i: u64 = if b.len() > 0 && (b[0] == '/' || b[0] == '.' || b[0] == '#') { 1 } else { 0 }
+    let end = NO.to_u64()
+    let escaped = false
+    while i < b.len() {
+        if b[i] == '?' && end == NO.to_u64() { end = i }
+        if b[i] == '#' {
+            if i > 0 && b[i - 1] == 0 { escaped = true } else { return (spec_text(b[..std.num.min(end, i)], escaped), end < i, true) }
+        }
+        i += 1
+    }
+    (spec_text(b[..std.num.min(end, b.len())], escaped), end < b.len(), false)
+}
+
+priv fn spec_text(b: [u8], escaped: bool) -> str {
+    if !escaped { return show(b) }
+    let out: Vec<u8> = []
+    for i in 0..b.len() { if !(b[i] == 0 && i + 1 < b.len() && b[i + 1] == '#') { out.push(b[i]) } }
+    show(out)
+}
+
+/// Splits `@scope/name/rest` before `/rest`.
+priv fn split_package(spec: str) -> (str, str) {
+    let i: u64 = 0
+    let left: u32 = if spec.starts_with("@") { 2 } else { 1 }
+    while i < spec.len() {
+        if spec.byte(i) == '/' {
+            left -= 1
+            if left == 0 { return (spec[..i].clone(), spec[i..].clone()) }
+        }
+        i += 1
+    }
+    (spec.clone(), "")
+}
+
+priv fn list_dir(path: str) -> (bool, Map<str, EntryKind>) needs { std.sys.Fs } {
+    let names: Map<str, EntryKind> = []
+    try {
+        for e in std.sys.Fs.list(path)? {
+            names.insert(e.name.clone(), match e.kind {
+                .File => .File,
+                .Dir => .Dir,
+                .Symlink => .Link,
+                _ => .Other,
+            })
+        }
+        (true, move names)
+    } catch { std.sys.IoError { .. } => (false, move names) }
+}
+
+/// What a path is once links are followed.
+priv fn kind_behind(path: str) -> EntryKind needs { std.sys.Fs } {
+    try {
+        match std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?.kind {
+            .File => .File,
+            .Dir => .Dir,
+            _ => .Other,
+        }
+    } catch { std.sys.IoError { .. } => .Other }
+}
+
+pub fn Resolver.dir(mut r: Resolver, path: str) -> u32 needs { std.sys.Fs } {
+    if r.dir_at.lookup(path) is .Some(id) { return id }
+    let name = path_name(path)
+    let parent = if path == "/" { NO } else { r.dir(path_dir(path)) }
+    let vendored = name == "node_modules"
+    let there = true
+    if parent != NO {
+        let up = r.dirs[parent.to_u64()]
+        vendored = vendored || up.vendored
+        // A directory that can't be listed may still have others in it.
+        if !up.there && up.names.len() == 0 { there = false } else if up.names.len() > 0 {
+            there = match up.names.lookup(name) {
+                .Some(.Dir) | .Some(.Link) => true,
+                _ => false,
+            }
+        }
+    }
+    let names: Map<str, EntryKind> = []
+    if there {
+        let (ok, found) = list_dir(path)
+        there = ok || kind_behind(path) == .Dir
+        names = move found
+    }
+    let id = r.dirs.len().to_u32()
+    r.dirs.push(Dir { path: path.clone(), there, names: move names, parent, vendored, configs: (UNREAD, UNREAD) })
+    r.dir_at.insert(path.clone(), id)
+    id
+}
+
+pub fn Resolver.is_dir(mut r: Resolver, path: str) -> bool needs { std.sys.Fs } { r.dirs[r.dir(path).to_u64()].there }
+
+pub fn Resolver.has_file(mut r: Resolver, dir: u32, name: str) -> bool needs { std.sys.Fs } {
+    let d = r.dirs[dir.to_u64()]
+    if r.extra != "" && r.extra.ends_with(name) && r.extra == join_name(d.path, name) { return true }
+    let .Some(kind) = d.names.lookup(name) else { return false }
+    if kind == .Link {
+        kind = kind_behind(join_name(d.path, name))
+        if kind != .File { return false }
+    }
+    kind == .File
+}
+
+/// A directory's path without links.
+pub fn Resolver.real_dir(mut r: Resolver, dir: u32) -> str needs { std.sys.Fs } {
+    let d = r.dirs[dir.to_u64()]
+    if d.real != "" { return d.real.clone() }
+    let path = d.path.clone()
+    let real = if d.parent == NO { "/" } else {
+        let parent = d.parent
+        let base = r.real_dir(parent)
+        let at = join_name(base, path_name(path))
+        let link = match r.dirs[parent.to_u64()].names.lookup(path_name(path)) {
+            .Some(k) => k == .Link,
+            .None => true,
+        }
+        if link { try { std.sys.Fs.resolve(at)? } catch { std.sys.IoError { .. } => at } } else { at }
+    }
+    r.dirs[dir.to_u64()].real = real.clone()
+    real
+}
+
+pub fn Resolver.real_path(mut r: Resolver, path: str) -> str needs { std.sys.Fs } {
+    let name = path_name(path)
+    let dir = r.dir(path_dir(path))
+    let at = join_name(r.real_dir(dir), name)
+    if !(r.dirs[dir.to_u64()].names.lookup(name) is .Some(.Link)) { return at }
+    try { std.sys.Fs.resolve(at)? } catch { std.sys.IoError { .. } => at }
+}
+
+/// The nearest `package.json` at or above a directory, or `NO`.
+priv fn Resolver.package_of(mut r: Resolver, dir: u32) -> u32 needs { std.sys.Fs } fails { Unresolved } {
+    let d = r.dirs[dir.to_u64()]
+    let found = d.package
+    if found == UNREAD {
+        let parent = d.parent
+        let path = join_name(d.path, "package.json")
+        found = if r.has_file(dir, "package.json") { r.read_package(dir, path) } else { UNREAD }
+        if found == UNREAD { found = if parent == NO { NO } else { try { r.package_of(parent)? } catch { Unresolved {} => BROKEN } } }
+        r.dirs[dir.to_u64()].package = found
+    }
+    if found == BROKEN { fail Unresolved {} }
+    found
+}
+
+priv fn json_word(v: std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(x) { if x.as_str() is .Some(s) { .Some(s.clone()) } else { .None } } else { .None }
+}
+
+priv fn Resolver.read_package(mut r: Resolver, dir: u32, path: str) -> u32 needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => { return UNREAD } }
+    let v = try { std.json.Value.parse_bytes(if has_bom(text) { text[3..] } else { text[..] })? } catch { _ => { return BROKEN } }
+    let fields: Vec<str> = []
+    let config_fields: Vec<str> = []
+    if json_word(v, "module") is .Some(s) { fields.push(s) }
+    if json_word(v, "tsconfig") is .Some(s) { config_fields.push(s) }
+    if json_word(v, "main") is .Some(s) {
+        fields.push(s.clone())
+        config_fields.push(s)
+    }
+    r.packages.push(Package {
+        dir, name: json_word(v, "name"), fields: move fields, config_fields: move config_fields,
+        exports: if v.get_view("exports") is .Some(x) { .Some(x.to_owned()) } else { .None },
+        imports: if v.get_view("imports") is .Some(x) { .Some(x.to_owned()) } else { .None },
+    })
+    (r.packages.len() - 1).to_u32()
+}
+
+/// The `package.json` in a directory itself, or `NO`.
+priv fn Resolver.own_package(mut r: Resolver, dir: u32) -> u32 needs { std.sys.Fs } fails { Unresolved } {
+    let p = r.package_of(dir)?
+    if p != NO && r.packages[p.to_u64()].dir == dir { p } else { NO }
+}
+
+/// The real path of the file that a file's import of `spec` names.
+pub fn Resolver.resolve(mut r: Resolver, file: str, spec: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let dir = r.dir(path_dir(file))
+        let config = r.config_for(file)?
+        if config != NO && !r.configs[config.to_u64()].matters { config = NO }
+        let key: Vec<u8> = []
+        push_u32(mut key, dir)
+        push_u32(mut key, config)
+        key.push_bytes(spec)
+        if r.done.lookup(key) is .Some(known) { return known }
+        r.conditions = ["module", "import"]
+        r.suffixes = []
+        if config != NO {
+            let t = r.configs[config.to_u64()]
+            if t.conditions is .Some(list) { for c in list { r.conditions.push(c.clone()) } }
+            if t.suffixes is .Some(list) { r.suffixes = list.clone() }
+        }
+        let found = try { r.find(dir, spec, config)? } catch { Unresolved {} => .None }
+        r.done.insert(move key, found.clone())
+        found
+    } catch { Unresolved {} => .None }
+}
+
+priv fn push_u32(mut v: Vec<u8>, x: u32) {
+    v.push((x & 255).to_u8())
+    v.push((x >> 8 & 255).to_u8())
+    v.push((x >> 16 & 255).to_u8())
+    v.push((x >> 24).to_u8())
+}
+
+priv fn Resolver.find(mut r: Resolver, dir: u32, spec: str, config: u32) -> Option<str> needs { std.sys.Fs } fails { Unresolved } {
+    let (path, query, fragment) = spec_path(spec)
+    if path == "" { return .None }
+    let found: Option<str> = .None
+    // `a#b` may be a file's name, or a file and a fragment.
+    if fragment && !query {
+        found = try { .Some(r.require(dir, spec, spec, config)?) } catch { Unresolved {} => .None }
+    }
+    if found is .None { found = .Some(r.require(dir, path, spec, config)?) }
+    let .Some(at) = found else { return .None }
+    let own = r.dir(path_dir(at))
+    if !r.dirs[own.to_u64()].vendored { let _ = r.package_of(own)? }
+    .Some(r.real_path(at))
+}
+
+/// `whole` is the import with its query and fragment, which may be part of a key in `imports`.
+priv fn Resolver.require(mut r: Resolver, dir: u32, spec: str, whole: str, config: u32) -> str needs { std.sys.Fs } fails { Unresolved } {
+    if config != NO && !r.dirs[dir.to_u64()].vendored { if r.by_config(dir, spec, config)? is .Some(p) { return p } }
+    let here = r.dirs[dir.to_u64()].path.clone()
+    if spec.starts_with("file://") {
+        let path = file_url_path(spec)
+        if path == "" { fail Unresolved {} }
+        return r.at_path(path_in("/", path), path)?
+    }
+    if spec.starts_with("/") { return r.at_path(path_in("/", spec), spec)? }
+    if spec == "." || spec == ".." || spec.starts_with("./") || spec.starts_with("../") {
+        return r.at_path(path_in(here, spec), if spec == "." { "./" } else { spec })?
+    }
+    if spec.starts_with("#") { return r.by_imports(dir, if has_byte(whole, 0) { spec } else { whole })? }
+    r.by_package(dir, spec)?
+}
+
+/// The path in `file:///path`, or `""` when it names another machine.
+priv fn file_url_path(url: str) -> str {
+    let rest = url[7..].clone()
+    if rest.starts_with("localhost/") { rest = rest[9..].clone() }
+    if !rest.starts_with("/") { return "" }
+    let out: Vec<u8> = []
+    let b: [u8] = rest
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '%' && i + 2 < b.len() && url_hex(b[i + 1]) < 16 && url_hex(b[i + 2]) < 16 {
+            out.push(url_hex(b[i + 1]) * 16 + url_hex(b[i + 2]))
+            i += 3
+        } else {
+            out.push(b[i])
+            i += 1
+        }
+    }
+    show(out)
+}
+
+priv fn url_hex(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { return b - '0' }
+    let x = b | 32
+    if x >= 'a' && x <= 'f' { x - 'a' + 10 } else { 16 }
+}
+
+priv fn Resolver.at_path(mut r: Resolver, path: str, spec: str) -> str needs { std.sys.Fs } fails { Unresolved } {
+    if r.file_or_dir(path, spec)? is .Some(p) { p } else { fail Unresolved {} }
+}
+
+pub fn Resolver.file_or_dir(mut r: Resolver, path: str, spec: str) -> Option<str> needs { std.sys.Fs } fails { Unresolved } {
+    if !spec.ends_with("/") { if r.as_file(path) is .Some(p) { return .Some(p) } }
+    if r.is_dir(path) { r.as_dir(path)? } else { .None }
+}
+
+/// A file by its exact name, or by a name with one of the `moduleSuffixes`.
+priv fn Resolver.exact(mut r: Resolver, dir: u32, name: str) -> Option<str> needs { std.sys.Fs } {
+    if r.suffixes.len() > 0 {
+        for e in [".d.ts", ".d.mts", ".d.cts", ".mjs", ".mts", ".cjs", ".cts", ".ts", ".js", ".tsx", ".jsx", ".json"] {
+            if !name.ends_with(e) { continue }
+            for s in r.suffixes.clone() {
+                let other = "${name[..name.len() - e.len()]}$s$e"
+                if r.has_file(dir, other) { return .Some(join_name(r.dirs[dir.to_u64()].path, other)) }
+            }
+            return .None
+        }
+    }
+    if r.has_file(dir, name) { .Some(join_name(r.dirs[dir.to_u64()].path, name)) } else { .None }
+}
+
+priv fn Resolver.as_file(mut r: Resolver, path: str) -> Option<str> needs { std.sys.Fs } {
+    if path == "/" { return .None }
+    let dir = r.dir(path_dir(path))
+    let name = path_name(path)
+    if r.for_config {
+        if r.exact(dir, name) is .Some(p) { return .Some(p) }
+        return r.exact(dir, "$name.json")
+    }
+    let ext = ext_of(name)
+    if ext == "js" || ext == "mjs" || ext == "cjs" {
+        if r.exact(dir, name) is .Some(p) { return .Some(p) }
+        let ts = "${name[..name.len() - ext.len()]}${if ext == "js" { "ts" } else if ext == "mjs" { "mts" } else { "cts" }}"
+        if r.exact(dir, ts) is .Some(p) { return .Some(p) }
+    } else if r.exact(dir, name) is .Some(p) { return .Some(p) }
+    for e in RESOLVE_EXTS { if r.exact(dir, "$name$e") is .Some(p) { return .Some(p) } }
+    .None
+}
+
+priv fn Resolver.as_dir(mut r: Resolver, path: str) -> Option<str> needs { std.sys.Fs } fails { Unresolved } {
+    let p = r.own_package(r.dir(path))?
+    if p != NO {
+        let fields = if r.for_config { r.packages[p.to_u64()].config_fields.clone() } else { r.packages[p.to_u64()].fields.clone() }
+        for f in fields {
+            let main = path_in(path, if f.starts_with("/") { ".$f" } else { f })
+            if r.as_file(main) is .Some(x) { return .Some(x) }
+            if r.index_of_dir(main) is .Some(x) { return .Some(x) }
+        }
+    }
+    r.index_of_dir(path)
+}
+
+pub fn Resolver.index_of_dir(mut r: Resolver, path: str) -> Option<str> needs { std.sys.Fs } {
+    let dir = r.dir(path)
+    if !r.dirs[dir.to_u64()].there && r.extra == "" { return .None }
+    if r.for_config { return r.exact(dir, "tsconfig.json") }
+    for e in RESOLVE_EXTS { if r.exact(dir, "index$e") is .Some(p) { return .Some(p) } }
+    .None
+}
+
+/// What an `exports` or `imports` entry leads to, in the order to try.
+priv enum Goal { At(str), Package(str), Fail }
+
+pub fn Resolver.by_imports(mut r: Resolver, dir: u32, spec: str) -> str needs { std.sys.Fs } fails { Unresolved } {
+    let p = r.package_of(dir)?
+    if p == NO || spec == "#" { fail Unresolved {} }
+    let .Some(imports) = r.packages[p.to_u64()].imports else { fail Unresolved {} }
+    let home = r.packages[p.to_u64()].dir
+    let end = spec.len()
+    // A key without the query or fragment does when the whole has none.
+    loop {
+        let key = spec[..end].clone()
+        let goals: Vec<Goal> = []
+        if match_entry(key, imports) is .Some(m) { goals_of(imports.at_value(m.0), m.1, m.2, true, r.conditions, mut goals) }
+        if goals.len() > 0 { return r.reach(home, goals)? }
+        if imports.get_view(key) is .Some(_) || end <= 2 { fail Unresolved {} }
+        end -= 1
+        while end >= 2 && spec.byte(end) != '?' && spec.byte(end) != '#' { end -= 1 }
+        if end < 2 { fail Unresolved {} }
+    }
+}
+
+/// Follows the first goal that leads anywhere.
+priv fn Resolver.reach(mut r: Resolver, home: u32, goals: Vec<Goal>) -> str needs { std.sys.Fs } fails { Unresolved } {
+    for g in goals {
+        match g {
+            .At(path) => {
+                let at = path_in(r.dirs[home.to_u64()].path, path)
+                return r.at_path(at, "")?
+            }
+            .Package(spec) => {
+                let found: Option<str> = try { .Some(r.from_package(home, spec)?) } catch { Unresolved {} => .None }
+                if found is .Some(p) { return p }
+            }
+            .Fail => fail Unresolved {},
+        }
+    }
+    fail Unresolved {}
+}
+
+/// A package that another one's `imports` name.
+priv fn Resolver.from_package(mut r: Resolver, home: u32, spec: str) -> str needs { std.sys.Fs } fails { Unresolved } {
+    let (name, rest) = split_package(spec)
+    let at = home
+    while at != NO {
+        let modules = r.modules_in(at)
+        at = r.dirs[at.to_u64()].parent
+        if modules == "" { continue }
+        let path = path_in(modules, name)
+        let dir = r.dir(path)
+        if !r.dirs[dir.to_u64()].there { continue }
+        let p = r.own_package(dir)?
+        if p != NO && r.packages[p.to_u64()].exports is .Some(_) { return r.by_exports(p, if rest == "" { "." } else { ".$rest" })? }
+        return r.at_path(path_in(path, ".$rest"), if rest == "" { "./" } else { rest })?
+    }
+    fail Unresolved {}
+}
+
+/// The `node_modules` directory in a directory, or `""`.
+priv fn Resolver.modules_in(mut r: Resolver, dir: u32) -> str needs { std.sys.Fs } {
+    let d = r.dirs[dir.to_u64()]
+    if d.names.len() > 0 && !d.names.contains_str("node_modules") { return "" }
+    let path = join_name(d.path, "node_modules")
+    if r.is_dir(path) { path } else { "" }
+}
+
+/// Looks for a package in a directory of packages.
+priv fn Resolver.in_modules(mut r: Resolver, modules: str, name: str, rest: str, spec: str) -> Option<str> needs { std.sys.Fs } fails { Unresolved } {
+    let home = r.dir(path_in(modules, name))
+    if r.dirs[home.to_u64()].there {
+        let p = r.own_package(home)?
+        if p != NO && r.packages[p.to_u64()].exports is .Some(_) { return .Some(r.by_exports(p, if rest == "" { "." } else { ".$rest" })?) }
+    } else if rest != "" { return .None }
+    let path = path_in(modules, spec)
+    if rest != "" && !spec.ends_with("/") { if r.as_file(path) is .Some(x) { return .Some(x) } }
+    if r.is_dir(path) { r.as_dir(path)? } else { r.as_file(path) }
+}
+
+pub fn Resolver.by_package(mut r: Resolver, dir: u32, spec: str) -> str needs { std.sys.Fs } fails { Unresolved } {
+    let (name, rest) = split_package(spec)
+    let own = r.package_of(dir)?
+    if own != NO {
+        let p = r.packages[own.to_u64()]
+        if p.exports is .Some(_) && p.name is .Some(n) {
+            if spec.starts_with(n) && (spec.len() == n.len() || spec.byte(n.len()) == '/') {
+                return r.by_exports(own, if spec.len() == n.len() { "." } else { ".${spec[n.len()..]}" })?
+            }
+        }
+    }
+    let at = dir
+    while at != NO {
+        let modules = r.modules_in(at)
+        at = r.dirs[at.to_u64()].parent
+        if modules != "" { if r.in_modules(modules, name, rest, spec)? is .Some(x) { return x } }
+    }
+    for i in 0..r.globals.len() {
+        let modules = r.globals[i].clone()
+        if r.is_dir(modules) { if r.in_modules(modules, name, rest, spec)? is .Some(x) { return x } }
+    }
+    fail Unresolved {}
+}
+
+priv fn Resolver.by_exports(mut r: Resolver, p: u32, sub: str) -> str needs { std.sys.Fs } fails { Unresolved } {
+    let .Some(v) = r.packages[p.to_u64()].exports else { fail Unresolved {} }
+    let goals: Vec<Goal> = []
+    let subpaths = false
+    if v is std.json.Value.Object { keys, .. } {
+        for i in 0..keys.len() {
+            let dot = keys[i].starts_with(".") || keys[i].starts_with("#")
+            if i == 0 { subpaths = dot } else if dot != subpaths { fail Unresolved {} }
+        }
+    }
+    if sub == "." {
+        if !subpaths { goals_of(v, "", .None, false, r.conditions, mut goals) } else if v.get_view(".") is .Some(x) { goals_of(x, ".", .None, false, r.conditions, mut goals) }
+    }
+    if goals.len() == 0 && subpaths { if match_entry(sub, v) is .Some(m) { goals_of(v.at_value(m.0), m.1, m.2, false, r.conditions, mut goals) } }
+    let home = r.packages[p.to_u64()].dir
+    r.reach(home, goals)?
+}
+
+/// The value at a position in an object.
+priv fn std.json.Value.at_value(v: std.json.Value, i: u64) -> std.json.Value {
+    if v is std.json.Value.Object { values, .. } { if i < values.len() { return values[i].clone() } }
+    std.json.Value.Null
+}
+
+/// The entry of an `exports` or `imports` object for a subpath: its position, its key and what its `*` stands for.
+priv fn match_entry(want: str, v: std.json.Value) -> Option<(u64, str, Option<str>)> {
+    if want.ends_with("/") { return .None }
+    let std.json.Value.Object { keys, .. } = v else { return .None }
+    if !has_byte(want, '*') { for i in 0..keys.len() { if keys[i] == want { return .Some((i, want.clone(), .None)) } } }
+    let best: Option<(u64, str, Option<str>)> = .None
+    let best_key = ""
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if !(k.starts_with("./") || k.starts_with("#")) { continue }
+        let star = star_of(k)
+        let rest = ""
+        if star < k.len() {
+            let tail = k[star + 1..].clone()
+            if !want.starts_with(k[..star]) || has_byte(tail, '*') { continue }
+            if tail != "" && !(want.len() >= k.len() && want.ends_with(tail)) { continue }
+            rest = want[star..want.len() - tail.len()].clone()
+        } else if k.ends_with("/") && want.starts_with(k) { rest = want[k.len()..].clone() } else { continue }
+        if !key_beats(best_key, k) { continue }
+        best = .Some((i, k.clone(), .Some(rest)))
+        best_key = k.clone()
+    }
+    best
+}
+
+pub fn star_of(k: str) -> u64 {
+    let i: u64 = 0
+    while i < k.len() && k.byte(i) != '*' { i += 1 }
+    i
+}
+
+/// Whether a key is more specific than the best one so far.
+priv fn key_beats(best: str, key: str) -> bool {
+    if best == "" { return true }
+    let a = star_of(best)
+    let b = star_of(key)
+    let base_a = if a < best.len() { a + 1 } else { a }
+    let base_b = if b < key.len() { b + 1 } else { b }
+    if base_a != base_b { return base_b > base_a }
+    if a == best.len() { return true }
+    if b == key.len() { return false }
+    key.len() > best.len()
+}
+
+priv fn goals_of(v: std.json.Value, key: str, star: Option<str>, imports: bool, conditions: Vec<str>, mut out: Vec<Goal>) {
+    if v.as_str() is .Some(s) {
+        let (path, _, _) = spec_path(s)
+        let bare = !path.starts_with("./")
+        if path == "" || bare && (!imports || path.starts_with("../") || path.starts_with("/")) {
+            out.push(.Fail)
+            return
+        }
+        if star is .Some(m) {
+            if !has_byte(key, '*') && !has_byte(path, '*') {
+                if !(key.ends_with("/") && path.ends_with("/")) {
+                    out.push(.Fail)
+                    return
+                }
+                path = "$path$m"
+            } else { path = path.replace("*", m) }
+            if imports && (has_byte(m, '?') || has_byte(m, '#')) {
+                let (file, _, _) = spec_path(path)
+                path = file
+            }
+        }
+        if bare { out.push(.Package(path)) } else { out.push(if bad_target(path) { .Fail } else { .At(path) }) }
+        return
+    }
+    match v {
+        std.json.Value.Object { keys, values } => {
+            for i in 0..keys.len() {
+                let on = keys[i] == "default"
+                for c in conditions { if c == keys[i] { on = true } }
+                if !on { continue }
+                let was = out.len()
+                goals_of(values[i], key, star, imports, conditions, mut out)
+                if out.len() > was { return }
+            }
+        }
+        std.json.Value.List { items } => {
+            if items.len() == 0 { out.push(.Fail) }
+            for i in 0..items.len() {
+                let part: Vec<Goal> = []
+                goals_of(items[i], key, star, imports, conditions, mut part)
+                for g in move part {
+                    if g is .Fail && i + 1 < items.len() { continue }
+                    let end = g is .At(_)
+                    out.push(move g)
+                    if end { return }
+                }
+            }
+        }
+        _ => {},
+    }
+}
+
+/// Whether a target leaves its package or goes into `node_modules`.
+priv fn bad_target(path: str) -> bool {
+    let b: [u8] = path
+    let i: u64 = 0
+    while i < b.len() {
+        let end = i
+        while end < b.len() && b[end] != '/' { end += 1 }
+        let part = show(b[i..end])
+        i = end + 1
+        if part == ".." || part.lower() == "node_modules" { return true }
+    }
+    false
+}

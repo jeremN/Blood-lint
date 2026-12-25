@@ -47,6 +47,39 @@ id-denylist id_denylist
 id-length id_length
 id-match id_match
 implicit-arrow-linebreak implicit_arrow_linebreak
+import/consistent-type-specifier-style import_consistent_type_specifier_style
+import/default import_default graph
+import/export import_export graph
+import/exports-last import_exports_last
+import/extensions import_extensions graph
+import/first import_first
+import/group-exports import_group_exports
+import/max-dependencies import_max_dependencies
+import/named import_named graph
+import/namespace import_namespace graph
+import/newline-after-import import_newline_after_import
+import/no-absolute-path import_no_absolute_path
+import/no-amd import_no_amd
+import/no-anonymous-default-export import_no_anonymous_default_export
+import/no-commonjs import_no_commonjs
+import/no-cycle import_no_cycle graph
+import/no-default-export import_no_default_export
+import/no-duplicates import_no_duplicates graph
+import/no-dynamic-require import_no_dynamic_require
+import/no-empty-named-blocks import_no_empty_named_blocks
+import/no-mutable-exports import_no_mutable_exports
+import/no-named-as-default import_no_named_as_default graph
+import/no-named-as-default-member import_no_named_as_default_member graph
+import/no-named-default import_no_named_default
+import/no-named-export import_no_named_export
+import/no-namespace import_no_namespace
+import/no-nodejs-modules import_no_nodejs_modules
+import/no-relative-parent-imports import_no_relative_parent_imports
+import/no-self-import import_no_self_import graph
+import/no-unassigned-import import_no_unassigned_import
+import/no-webpack-loader-syntax import_no_webpack_loader_syntax
+import/prefer-default-export import_prefer_default_export
+import/unambiguous import_unambiguous
 indent indent
 indent-legacy indent_legacy
 init-declarations init_declarations
@@ -419,7 +452,7 @@ oxc/missing-throw oxc_missing_throw
 oxc/no-accumulating-spread oxc_no_accumulating_spread
 oxc/no-async-await oxc_no_async_await
 oxc/no-async-endpoint-handlers oxc_no_async_endpoint_handlers
-oxc/no-barrel-file oxc_no_barrel_file
+oxc/no-barrel-file oxc_no_barrel_file graph
 oxc/no-const-enum oxc_no_const_enum
 oxc/no-map-spread oxc_no_map_spread
 oxc/no-optional-chaining oxc_no_optional_chaining

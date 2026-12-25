@@ -852,6 +852,7 @@ priv fn Parser.import(mut p: Parser) -> u32 fails { SyntaxError } {
     let flags: u32 = 0
     let deferred = false
     let specs: Vec<u32> = []
+    if p.w == .Source { p.skip_phase()? }
     if p.w == .Type || p.w == .Defer {
         let (t, w) = p.peek()?
         let from_next = w == .From

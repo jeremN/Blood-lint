@@ -1,0 +1,302 @@
+/// The graph of modules the linted files make up with all they import, for the rules that look beyond one file.
+namespace bloodlint
+
+/// One module that a file loads, under the name it uses for it.
+pub struct Load {
+    pub spec: Vec<u8>
+    pub to: u32
+    /// The file takes nothing but types from it.
+    pub types: bool = false
+    /// The first thing passed on from it has a name of its own.
+    pub named: bool = false
+}
+
+pub struct Module {
+    pub path: str
+    /// A component's record is its last script's; a file that can't be parsed has none.
+    pub record: Option<Record> = .None
+    /// Sorted by name.
+    pub loads: Vec<Load> = []
+    /// What only a component's other scripts load.
+    pub others: Vec<Load> = []
+    /// Somewhere in `node_modules`.
+    pub vendored: bool = false
+}
+
+/// Empty when no rule that's on needs it.
+pub struct Graph {
+    pub files: Vec<Module> = []
+    pub at: Map<str, u32> = []
+    /// The ring of imports each file is in, as a number: leaving out imports of types alone, and with them.
+    pub rings: Vec<u32> = []
+    pub typed_rings: Vec<u32> = []
+}
+
+/// A file read and parsed, with the paths of what it imports.
+priv struct Reached { records: Vec<Record>, found: Vec<(Vec<u8>, str)>, tree: Option<Parsed> }
+
+/// How much source text may have its trees kept until it's linted; a tree takes about ten times that.
+const KEEP_BYTES: u64 = 32 << 20
+
+const SHARDS: u64 = 8
+
+priv fn shard_of(dir: str) -> u64 {
+    let h: u64 = 0
+    for i in 0..dir.len() { h = h.wrapping_mul(31).wrapping_add(dir.byte(i).to_u64()) }
+    (h ^ h >> 7) % SHARDS
+}
+
+priv fn split_paths(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..s.len() + 1 {
+        if i < s.len() && s.byte(i) != ':' { continue }
+        out.push(s[from..i].clone())
+        from = i + 1
+    }
+    out
+}
+
+/// Reads files, all given as absolute paths, and everything they lead to. `text` stands for the first file's contents.
+/// `trees` gets the trees of the given files, in their order.
+pub fn Graph.build(files: Vec<str>, text: Option<Vec<u8>>, jsx: bool, mut trees: Vec<Option<Parsed>>) -> Graph needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    let g = Graph {}
+    let shards = Vec.new_linear<std.sync.Mutex<Resolver>>()
+    let extra = if text is .Some(_) && files.len() > 0 { files[0].clone() } else { "" }
+    let globals: Vec<str> = []
+    for p in split_paths(std.sys.Env.var("NODE_PATH") ?? "") { if p.starts_with("/") { globals.push(p.clone()) } }
+    for _ in 0..SHARDS { shards.push_linear(std.sync.Mutex.new(Resolver { extra: extra.clone(), globals: globals.clone() })) }
+    for f in files { g.add(f) }
+    let room = std.sync.Mutex.new(KEEP_BYTES)
+    let given = g.files.len()
+    let from: u64 = 0
+    while from < g.files.len() {
+        let first = from == 0
+        let wave: Vec<str> = []
+        for i in from..g.files.len() { wave.push(g.files[i].path.clone()) }
+        let locks = shards.view_linear()
+        let done = std.tasks.par_map_dynamic(wave.view_of(), 1, |path: str| -> Reached {
+            let src = if path == extra { text.clone() ?? [] } else { try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => { return Reached { records: [], found: [], tree: .None } } } }
+            let keep = first && room.with { mut left =>
+                let fits = left >= src.len()
+                if fits { left -= src.len() }
+                fits
+            }
+            let (records, tree) = records_of(src, path, jsx, keep)
+            let found: Vec<(Vec<u8>, str)> = []
+            // Import and export declarations are errors in CommonJS files.
+            if path.ends_with(".cjs") { for r in records { if r.syntax { return Reached { records: [], found: [], tree: .None } } } }
+            let specs = specs_of(records)
+            if specs.len() > 0 {
+                locks[shard_of(path_dir(path))].with { mut r =>
+                    for s in specs { if r.resolve(path, show(s)) is .Some(p) { if can_lint(p) { found.push((s.clone(), p)) } } }
+                }
+            }
+            Reached { records: move records, found: move found, tree: move tree }
+        })
+        let at = from
+        from = g.files.len()
+        for d in move done {
+            if at < given { trees.push(std.mem.replace(mut d.tree, .None)) }
+            g.link(at, move d)
+            at += 1
+        }
+    }
+    let _ = std.sync.Mutex.into_inner(move room)
+    shards.drain_with { move m => { let _ = std.sync.Mutex.into_inner(move m) } }
+    g.rings = g.components(true)
+    g.typed_rings = g.components(false)
+    g
+}
+
+/// The graph for the files that need one, which rules find under the paths as given.
+pub fn Graph.of(paths: Vec<str>, cwd: str, text: Option<Vec<u8>>, jsx: bool, mut trees: Vec<Option<Parsed>>) -> Graph needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    if paths.len() == 0 { return Graph {} }
+    let full: Vec<str> = []
+    for p in paths { full.push(path_in(cwd, p)) }
+    let g = Graph.build(full, text, jsx, mut trees)
+    for i in 0..paths.len() { g.at.insert(paths[i].clone(), g.file(full[i])) }
+    g
+}
+
+/// Every name the scripts of a file load something under, once.
+priv fn specs_of(records: Vec<Record>) -> Vec<Vec<u8>> {
+    let seen: Map<Vec<u8>, bool> = []
+    let out: Vec<Vec<u8>> = []
+    for r in records {
+        for q in r.requests {
+            if seen.contains(q.spec) { continue }
+            seen.insert(q.spec.clone(), true)
+            out.push(q.spec.clone())
+        }
+    }
+    out
+}
+
+/// A file's number, adding it when it's new.
+priv fn Graph.add(mut g: Graph, path: str) -> u32 {
+    if g.at.lookup(path) is .Some(id) { return id }
+    let id = g.files.len().to_u32()
+    g.files.push(Module { path: path.clone(), vendored: has_text(path, "/node_modules/") })
+    g.at.insert(path.clone(), id)
+    id
+}
+
+priv fn Graph.link(mut g: Graph, at: u64, move d: Reached) {
+    if d.records.len() == 0 { return }
+    let ids: Map<Vec<u8>, u32> = []
+    for f in d.found { ids.insert(f.0.clone(), g.add(f.1)) }
+    let last = d.records.len() - 1
+    let loads = d.records[last].loads(ids)
+    if last > 0 {
+        let known: Map<Vec<u8>, bool> = []
+        for l in loads { known.insert(l.spec.clone(), true) }
+        for i in 0..last { for l in d.records[i].loads(ids) { if !known.contains(l.spec) {
+            known.insert(l.spec.clone(), true)
+            g.files[at].others.push(l.clone())
+        } } }
+    }
+    g.files[at].loads = move loads
+    d.records.truncate(last + 1)
+    g.files[at].record = (try d.records.pop()).ok()
+}
+
+/// The modules a record loads, given where each name leads, sorted by name.
+pub fn Record.loads(r: Record, ids: Map<Vec<u8>, u32>) -> Vec<Load> {
+    let out: Vec<Load> = []
+    let at: Map<Vec<u8>, u64> = []
+    for q in r.requests {
+        if at.contains(q.spec) { continue }
+        let .Some(to) = ids.lookup(q.spec) else { continue }
+        at.insert(q.spec.clone(), out.len())
+        out.push(Load { spec: q.spec.clone(), to })
+    }
+    // Only names count: a bare `import type {} from "x"` is no import of types alone.
+    let values: Vec<bool> = Vec.filled<bool>(out.len(), false)
+    for i in r.imports {
+        if at.lookup(i.spec) is .Some(k) { if i.type_only { out[k].types = true } else { values[k] = true } }
+    }
+    let first: Vec<bool> = Vec.filled<bool>(out.len(), true)
+    for e in r.indirect {
+        let .Some(spec) = e.spec else { continue }
+        let .Some(k) = at.lookup(spec) else { continue }
+        if e.type_only { out[k].types = true } else { values[k] = true }
+        if first[k] { out[k].named = e.named == .Name }
+        first[k] = false
+    }
+    for k in 0..out.len() { if values[k] { out[k].types = false } }
+    out.sort_by { a, b => a.spec.cmp(b.spec) }
+    out
+}
+
+/// A file's number, or `NO`.
+pub fn Graph.file(g: Graph, path: str) -> u32 { g.at.lookup(path) ?? NO }
+
+/// The module a file loads under a name, or `NO`; one that can't be parsed counts as none.
+pub fn Graph.load(g: Graph, file: u32, spec: [u8]) -> u32 {
+    if file == NO { return NO }
+    let m = g.files[file.to_u64()]
+    let lo: u64 = 0
+    let hi = m.loads.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if m.loads[mid].spec.view_of().cmp(spec) is .Less { lo = mid + 1 } else { hi = mid }
+    }
+    let to = NO
+    if lo < m.loads.len() && same(m.loads[lo].spec, spec) { to = m.loads[lo].to } else {
+        for l in m.others { if same(l.spec, spec) { to = l.to } }
+    }
+    if to != NO && g.files[to.to_u64()].record is .Some(_) { to } else { NO }
+}
+
+/// Whether a file exports a name by itself.
+pub fn Graph.exports(g: Graph, file: u32, name: [u8]) -> bool {
+    let .Some(r) = g.files[file.to_u64()].record else { return false }
+    r.bindings.index_of_slice_opt(name) is .Some(_)
+}
+
+/// Whether a file's `export *` declarations pass on a name, however far away it comes from.
+pub fn Graph.passes(g: Graph, file: u32, name: [u8]) -> bool {
+    let seen: Map<u32, bool> = []
+    seen.insert(file, true)
+    let stack: Vec<u32> = [file]
+    while (try stack.pop()).ok() is .Some(f) {
+        let .Some(r) = g.files[f.to_u64()].record else { continue }
+        for e in r.star {
+            let .Some(spec) = e.spec else { continue }
+            let to = g.load(f, spec)
+            if to == NO || seen.contains(to) { continue }
+            seen.insert(to, true)
+            if g.exports(to, name) { return true }
+            stack.push(to)
+        }
+    }
+    false
+}
+
+/// Whether an import takes part in rings: not one of a package, of types alone, or of the file itself by name.
+pub fn Graph.follows(g: Graph, from: u32, l: Load, skip_types: bool) -> bool {
+    let to = g.files[l.to.to_u64()]
+    !to.vendored && !(skip_types && l.types) && !(l.to == from && l.named) && to.record is .Some(_)
+}
+
+/// Numbers the strongly connected parts of the graph.
+priv fn Graph.components(g: Graph, skip_types: bool) -> Vec<u32> {
+    let n = g.files.len()
+    let ring: Vec<u32> = Vec.filled<u32>(n, NO)
+    let index: Vec<u32> = Vec.filled<u32>(n, NO)
+    let low: Vec<u32> = Vec.filled<u32>(n, 0)
+    let open: Vec<u32> = []
+    let path: Vec<(u32, u32)> = []
+    let count: u32 = 0
+    for root in 0..n {
+        if index[root] != NO { continue }
+        path.push((root.to_u32(), 0))
+        while path.len() > 0 {
+            let top = path.len() - 1
+            let (v, k) = path[top]
+            let i = v.to_u64()
+            if index[i] == NO {
+                index[i] = count
+                low[i] = count
+                count += 1
+                open.push(v)
+            }
+            let loads = g.files[i].loads
+            if k.to_u64() < loads.len() {
+                path[top].1 = k + 1
+                let l = loads[k.to_u64()]
+                if !g.follows(v, l, skip_types) { continue }
+                let w = l.to.to_u64()
+                if index[w] == NO { path.push((l.to, 0)) } else if ring[w] == NO { low[i] = std.num.min(low[i], index[w]) }
+                continue
+            }
+            if low[i] == index[i] {
+                while (try open.pop()).ok() is .Some(w) {
+                    ring[w.to_u64()] = v
+                    if w == v { break }
+                }
+            }
+            path.truncate(top)
+            if top > 0 {
+                let up = path[top - 1].0.to_u64()
+                low[up] = std.num.min(low[up], low[i])
+            }
+        }
+    }
+    ring
+}
+
+/// How many files a module loads, directly or not.
+pub fn Graph.reach(g: Graph, file: u32) -> u64 {
+    let seen: Map<u32, bool> = []
+    let stack: Vec<u32> = [file]
+    while (try stack.pop()).ok() is .Some(f) {
+        for l in g.files[f.to_u64()].loads {
+            if seen.contains(l.to) || g.files[l.to.to_u64()].record is .None { continue }
+            seen.insert(l.to, true)
+            stack.push(l.to)
+        }
+    }
+    seen.len()
+}

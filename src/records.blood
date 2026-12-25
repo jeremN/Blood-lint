@@ -1,0 +1,328 @@
+/// What a file imports and exports, read from its tree: ECMAScript's module record.
+namespace bloodlint
+
+/// What a binding stands for in the module it comes from or goes to.
+@derive(Copy, Eq)
+pub enum Bound {
+    /// Nothing: a plain local export has no import name.
+    None,
+    Name,
+    /// The namespace object, `* as ns`.
+    All,
+    /// Everything but the default, `export *`.
+    Rest,
+    Default,
+    /// `import source x from "m"`.
+    Source,
+}
+
+/// One imported binding. `start` and `end` span the statement, `at` and `to` the module's name.
+pub struct Import {
+    pub node: u32
+    pub start: u32
+    pub end: u32
+    pub spec: Vec<u8>
+    pub at: u32
+    pub to: u32
+    pub kind: Bound
+    pub name: Vec<u8> = []
+    /// The imported name's span; a default import's is the binding's.
+    pub name_at: u32
+    pub name_to: u32
+    pub local: Vec<u8>
+    pub local_at: u32
+    pub local_to: u32
+    pub type_only: bool
+}
+
+/// One exported binding. `start` and `end` span the statement, `at` and `to` what's exported.
+pub struct Export {
+    pub start: u32
+    pub end: u32
+    pub at: u32
+    pub to: u32
+    /// The module it comes from, when it does.
+    pub spec: Option<Vec<u8>> = .None
+    pub spec_at: u32 = 0
+    pub spec_to: u32 = 0
+    /// What it's called there.
+    pub kind: Bound = .None
+    pub from: Vec<u8> = []
+    pub from_at: u32 = 0
+    pub from_to: u32 = 0
+    /// `.Default` for `export default`, `.None` for `export *`.
+    pub named: Bound = .None
+    pub name: Vec<u8> = []
+    pub name_at: u32 = 0
+    pub name_to: u32 = 0
+    /// The local binding, if it has one by name.
+    pub local: Option<Vec<u8>> = .None
+    pub type_only: bool = false
+    /// Part of an `export {..}` list.
+    pub listed: bool = false
+}
+
+/// One statement that loads a module.
+pub struct Request {
+    pub spec: Vec<u8>
+    pub start: u32
+    pub end: u32
+    pub at: u32
+    pub to: u32
+    pub type_only: bool
+    pub import: bool
+}
+
+pub struct Record {
+    /// The file has an import, an export or `import.meta`.
+    pub syntax: bool = false
+    pub imports: Vec<Import> = []
+    /// In source order.
+    pub requests: Vec<Request> = []
+    pub local: Vec<Export> = []
+    pub indirect: Vec<Export> = []
+    pub star: Vec<Export> = []
+    /// The names exported by name.
+    pub bindings: Map<Vec<u8>, bool> = []
+    pub default: Option<(u32, u32)> = .None
+    /// A name is exported twice, which only TypeScript allows.
+    pub repeated: bool = false
+}
+
+/// The text of a string literal, or the name an identifier spells.
+pub fn Ast.word(t: Ast, n: u32) -> Vec<u8> {
+    let x = t.nodes[n.to_u64()]
+    let raw = t.name_raw(n)
+    if x.kind == .StringLit { return if has_byte(raw, '\\') { cook(raw, false) ?? [] } else { to_vec(raw) } }
+    if x.flags & ESCAPED != 0 { decode_name(raw) } else { to_vec(raw) }
+}
+
+/// Whether a string has half of a surrogate pair, which no path or exported name can have.
+pub fn has_lone_surrogate(b: [u8]) -> bool {
+    for i in 1..std.num.max(b.len(), 1) { if b[i] >= 0xA0 && b[i - 1] == 0xED { return true } }
+    false
+}
+
+/// The token starting at or after an offset, as an index.
+priv fn Ast.tok_index(t: Ast, at: u32) -> u64 {
+    let lo: u64 = 0
+    let hi = t.toks.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if t.toks[mid].start < at { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// The word between `import` and the bindings, such as `type`, `source` or `defer`.
+pub fn Ast.import_phase(t: Ast, decl: Node) -> [u8] {
+    let i = t.tok_index(decl.start) + 1
+    if i + 1 >= t.toks.len() || t.toks[i].kind != .Name { return [] }
+    let first = if decl.a != 0 && t.len_of(decl.a) > 0 { t.item(decl.a, 0) } else { 0 }
+    let x = t.nodes[first.to_u64()]
+    if first == 0 || x.kind == .ImportDefaultSpecifier && x.start == t.toks[i].start { return [] }
+    t.src[t.toks[i].start.to_u64()..t.toks[i].end.to_u64()]
+}
+
+pub fn module_record(t: Ast) -> Record {
+    let r = Record {}
+    let exports: Vec<Export> = []
+    let body = t.nodes[t.root.to_u64()].a
+    for i in 0..t.len_of(body) {
+        let n = t.item(body, i)
+        let x = t.nodes[n.to_u64()]
+        match x.kind {
+            .ImportDeclaration => r.add_imports(t, n),
+            .ExportAllDeclaration => {
+                r.syntax = true
+                let e = Export { start: x.start, end: x.end, at: x.start, to: x.end, kind: .Rest, type_only: x.flags & TYPE_ONLY != 0 }
+                if x.a != 0 {
+                    e.kind = .All
+                    r.set_name(t, x.a, mut e)
+                }
+                if r.add_request(t, x, x.b, false) {
+                    e.set_source(t, x.b)
+                    exports.push(move e)
+                }
+            }
+            .ExportDefaultDeclaration => {
+                r.syntax = true
+                let word = t.toks[t.tok_index(x.start) + 1]
+                let d = t.nodes[x.a.to_u64()]
+                let e = Export { start: x.start, end: x.end, at: d.start, to: d.end, named: .Default, name_at: word.start, name_to: word.end }
+                match d.kind {
+                    .FunctionDeclaration | .TSDeclareFunction | .ClassDeclaration | .TSInterfaceDeclaration => {
+                        if d.a != 0 { e.local = .Some(t.word(d.a)) }
+                        e.type_only = d.flags & DECLARE != 0 || d.kind == .TSInterfaceDeclaration
+                    }
+                    _ => {},
+                }
+                exports.push(move e)
+            }
+            .ExportNamedDeclaration => {
+                r.syntax = true
+                if x.a != 0 { r.add_declared(t, x, mut exports) } else { r.add_specifiers(t, x, mut exports) }
+            }
+            .TSExportAssignment | .TSNamespaceExportDeclaration => { r.syntax = true }
+            _ => {},
+        }
+    }
+    r.sort_exports(move exports)
+    if !r.syntax { for x in t.nodes { if x.kind == .MetaProperty && t.name_raw(x.a).eq("import") { r.syntax = true } } }
+    r
+}
+
+priv fn Record.add_imports(mut r: Record, t: Ast, n: u32) {
+    let x = t.nodes[n.to_u64()]
+    r.syntax = true
+    if !r.add_request(t, x, x.b, true) { return }
+    let source = t.nodes[x.b.to_u64()]
+    let spec = t.word(x.b)
+    for j in 0..(if x.a == 0 { 0 } else { t.len_of(x.a) }) {
+        let s = t.nodes[t.item(x.a, j).to_u64()]
+        let named = s.kind == .ImportSpecifier
+        let local = if named && s.b != 0 { s.b } else { s.a }
+        let l = t.nodes[local.to_u64()]
+        let name = t.nodes[s.a.to_u64()]
+        let kind: Bound = match s.kind {
+            .ImportSpecifier => .Name,
+            .ImportNamespaceSpecifier => .All,
+            _ => if t.import_phase(x).eq("source") { .Source } else { .Default },
+        }
+        r.imports.push(Import {
+            node: n, start: x.start, end: x.end, spec: spec.clone(), at: source.start, to: source.end, kind,
+            name: if named { t.word(s.a) } else { [] }, name_at: name.start, name_to: name.end,
+            local: t.word(local), local_at: l.start, local_to: l.end, type_only: (x.flags | s.flags) & TYPE_ONLY != 0,
+        })
+    }
+}
+
+/// Notes that a statement loads a module; false when its name can't be one.
+priv fn Record.add_request(mut r: Record, t: Ast, x: Node, source: u32, import: bool) -> bool {
+    let s = t.nodes[source.to_u64()]
+    let spec = t.word(source)
+    if has_lone_surrogate(spec) { return false }
+    r.requests.push(Request { spec: move spec, start: x.start, end: x.end, at: s.start, to: s.end, type_only: x.flags & TYPE_ONLY != 0, import })
+    true
+}
+
+priv fn Export.set_source(mut e: Export, t: Ast, source: u32) {
+    let s = t.nodes[source.to_u64()]
+    e.spec = .Some(t.word(source))
+    e.spec_at = s.start
+    e.spec_to = s.end
+}
+
+/// Names an export and adds the name to those the file has.
+priv fn Record.set_name(mut r: Record, t: Ast, n: u32, mut e: Export) {
+    let x = t.nodes[n.to_u64()]
+    let name = t.word(n)
+    if r.bindings.index_of_slice_opt(name) is .Some(_) { r.repeated = true } else { r.bindings.insert(name.clone(), true) }
+    e.named = .Name
+    e.name = move name
+    e.name_at = x.start
+    e.name_to = x.start + t.name_raw(n).len().to_u32() + (if x.kind == .StringLit { 2 } else { 0 })
+}
+
+priv fn Record.add_specifiers(mut r: Record, t: Ast, x: Node, mut out: Vec<Export>) {
+    let known = x.c == 0 || r.add_request(t, x, x.c, false)
+    for j in 0..(if x.b == 0 { 0 } else { t.len_of(x.b) }) {
+        let s = t.nodes[t.item(x.b, j).to_u64()]
+        let e = Export { start: x.start, end: x.end, at: s.start, to: s.end, type_only: (x.flags | s.flags) & TYPE_ONLY != 0, listed: true }
+        r.set_name(t, if s.b != 0 { s.b } else { s.a }, mut e)
+        if x.c == 0 { e.local = .Some(t.word(s.a)) } else {
+            let from = t.nodes[s.a.to_u64()]
+            e.set_source(t, x.c)
+            e.kind = .Name
+            e.from = t.word(s.a)
+            e.from_at = from.start
+            e.from_to = from.end
+        }
+        if known { out.push(move e) }
+    }
+}
+
+/// Adds what `export` before a declaration exports.
+priv fn Record.add_declared(mut r: Record, t: Ast, x: Node, mut out: Vec<Export>) {
+    let d = t.nodes[x.a.to_u64()]
+    let names: Vec<u32> = []
+    if d.kind == .VariableDeclaration {
+        for i in 0..t.len_of(d.a) { t.bound_names(t.nodes[t.item(d.a, i).to_u64()].a, mut names) }
+    } else if d.a != 0 && d.flags & GLOBAL == 0 {
+        let id = d.a
+        while t.nodes[id.to_u64()].kind == .TSQualifiedName { id = t.nodes[id.to_u64()].a }
+        if t.nodes[id.to_u64()].kind == .Identifier { names.push(id) }
+    }
+    let type_only = d.flags & DECLARE != 0 || d.kind is .TSInterfaceDeclaration | .TSTypeAliasDeclaration
+    for n in names {
+        let e = Export { start: x.start, end: x.end, at: d.start, to: d.end, type_only, local: .Some(t.word(n)) }
+        r.set_name(t, n, mut e)
+        out.push(move e)
+    }
+}
+
+/// The identifiers a binding pattern declares.
+priv fn Ast.bound_names(t: Ast, pattern: u32, mut out: Vec<u32>) {
+    let stack: Vec<u32> = [pattern]
+    while (try stack.pop()).ok() is .Some(n) {
+        if n == 0 { continue }
+        let x = t.nodes[n.to_u64()]
+        match x.kind {
+            .Identifier => out.push(n),
+            .ObjectPattern | .ArrayPattern => {
+                let i = t.len_of(x.a)
+                while i > 0 {
+                    i -= 1
+                    stack.push(t.item(x.a, i))
+                }
+            }
+            .Property => stack.push(x.b),
+            .RestElement | .AssignmentPattern => stack.push(x.a),
+            _ => {},
+        }
+    }
+}
+
+/// Splits the exports into the file's own, those that pass an import on and `export *`.
+priv fn Record.sort_exports(mut r: Record, move exports: Vec<Export>) {
+    let locals: Map<Vec<u8>, u64> = []
+    if r.imports.len() > 0 && exports.len() > 0 {
+        for i in 0..r.imports.len() { if locals.index_of_slice_opt(r.imports[i].local) is .None { locals.insert(r.imports[i].local.clone(), i) } }
+    }
+    let first_default: Option<(u32, u32)> = .None
+    for e in move exports {
+        let is_default = e.named == .Default || e.named == .Name && e.name.view_of().eq("default")
+        if e.spec is .None && e.local is .Some(name) && locals.lookup(name) is .Some(at) {
+            let i = r.imports[at]
+            e.start = i.start
+            e.end = i.end
+            e.spec = .Some(i.spec.clone())
+            e.spec_at = i.at
+            e.spec_to = i.to
+            e.kind = if i.kind == .Default { .Name } else { i.kind }
+            e.from = if i.kind == .Default { to_vec("default") } else { i.name.clone() }
+            e.from_at = i.name_at
+            e.from_to = i.name_to
+            e.local = .None
+            e.type_only = e.type_only || i.type_only
+        }
+        if e.spec is .None {
+            if is_default && r.default is .None { r.default = .Some((e.name_at, e.name_to)) }
+            r.local.push(move e)
+        } else if e.kind == .Rest { r.star.push(move e) } else {
+            if is_default && first_default is .None { first_default = .Some((e.name_at, e.name_to)) }
+            r.indirect.push(move e)
+        }
+    }
+    if r.default is .None { r.default = first_default }
+}
+
+test "a record sorts what a file exports" {
+    let opts = Options { ts: true, jsx: false, module: true, commonjs: false }
+    let t = parse(to_vec("import d, {a as b, type T} from './x'; import * as ns from 'y'; import 'z'; export {b, ns, d as default}; export * from 'w'; export const {p, q: [r]} = 1; export type U = 1; export default 3"), opts)?
+    let r = module_record(t)
+    assert r.syntax && r.imports.len() == 4 && r.requests.len() == 4 && r.star.len() == 1
+    assert r.indirect.len() == 3 && r.indirect[0].from.view_of().eq("a") && r.indirect[1].kind == .All && r.indirect[2].from.view_of().eq("default")
+    assert r.local.len() == 4 && r.local[1].name.view_of().eq("r") && r.local[2].type_only && r.default is .Some(_)
+    assert r.bindings.len() == 6 && r.imports[2].type_only && !r.imports[1].type_only
+}

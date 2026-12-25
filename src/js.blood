@@ -901,10 +901,22 @@ pub fn Parser.js_module_name(mut p: Parser) -> u32 fails { SyntaxError } {
     n
 }
 
+/// Skips the `source` or `defer` of an import that has one.
+pub fn Parser.skip_phase(mut p: Parser) fails { SyntaxError } {
+    if !p.opts.phases || !(p.w == .Source || p.w == .Defer) { return }
+    let m = p.mark()
+    let source = p.w == .Source
+    p.advance()?
+    // `import source from "x"` imports a `source`.
+    if source && p.at(.Name) && (p.w != .From || p.peek()?.1 == .From) || !source && p.at(.Star) { return }
+    p.reset(m)
+}
+
 pub fn Parser.js_import(mut p: Parser) -> u32 fails { SyntaxError } {
     let s = p.tok.start
     p.advance()?
     let specs: Vec<u32> = []
+    p.skip_phase()?
     let bare = p.at(.Str)
     if !bare {
         let more = true
