@@ -108,6 +108,27 @@ test('reports what ESLint reports for its own rules', withEslint, async () => {
 	assert.deepEqual(plain(got.messages), plain(want.messages));
 });
 
+test('each file uses the configuration nearest to it', withEslint, async () => {
+	const native = (rule) => ({ categories: { correctness: 'off' }, rules: { [rule]: 'error' } });
+	const code = 'var a = foo;\ndebugger;\n';
+	const files = { 'a.js': code, 'p/a.js': code, 'p/q/a.js': code, 'r/a.js': code, 'gen/a.js': code };
+	const all = async (dir, paths = '.') => Object.fromEntries((await lintFiles(paths, { cwd: dir })).map((r) => [r.filePath.slice(dir.length + 1), r.messages.map((m) => m.ruleId).join()]));
+
+	const json = project({ ...files, '.oxlintrc.json': { ...native('no-var'), ignorePatterns: ['gen'] }, 'p/.oxlintrc.json': native('no-debugger'), 'gen/.oxlintrc.json': native('no-debugger') });
+	assert.deepEqual(await all(json), { 'a.js': 'no-var', 'p/a.js': 'no-debugger', 'p/q/a.js': 'no-debugger', 'r/a.js': 'no-var' });
+	assert.deepEqual(await all(json, 'p/q'), { 'p/q/a.js': 'no-debugger' });
+	assert.equal(messages(await lintText(code, { cwd: json, filePath: 'p/x.js' })).join(), '2:1 no-debugger');
+	assert.equal(JSON.parse(cli(join(json, 'r'), ['-f', 'json', '../p/a.js']).out)[0].messages[0].ruleId, 'no-debugger');
+
+	const flat = project({
+		...files, 'eslint.config.mjs': `export default [{ ignores: ['gen/'] }, { rules: { 'no-var': 'error' } }];`, 'gen/eslint.config.mjs': `throw new Error('not read')`,
+		'p/eslint.config.mjs': `${local}export default [{ plugins: { local }, rules: { 'local/no-foo': 'error', 'no-debugger': 'error' } }];`,
+	});
+	assert.deepEqual(await all(flat, ['a.js', 'p', 'r']), { 'a.js': 'no-var', 'p/eslint.config.mjs': '', 'p/a.js': 'local/no-foo,no-debugger', 'p/q/a.js': 'local/no-foo,no-debugger', 'r/a.js': 'no-var' });
+	const bare = project({ 'p/a.js': code, 'p/eslint.config.mjs': `export default [{ rules: { 'no-debugger': 'error' } }];` });
+	assert.deepEqual(await all(bare, 'p/a.js'), { 'p/a.js': 'no-debugger' });
+});
+
 test('a mistake in the setup ends with exit code 2 and says why', () => {
 	const dir = project({ 'eslint.config.mjs': 'export default [{ files: [() => true] }];', 'a.js': '' });
 	const r = cli(dir, ['a.js']);

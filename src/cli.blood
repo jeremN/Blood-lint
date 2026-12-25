@@ -10,6 +10,8 @@ Lints JavaScript and TypeScript, and the scripts in .svelte, .vue and .astro fil
 Configuration
   -c, --config FILE      use this file; otherwise the nearest .bloodlintrc.json, .oxlintrc.json or .eslintrc.json
       --no-config        don't look for a configuration file
+      --disable-nested-config
+                         use one configuration for everything, not the nearest one above each file
       --env NAME         define an environment's globals (browser, node, vitest, ...); can be repeated
       --ignore-pattern P leave out what the pattern matches; can be repeated
       --no-ignore        lint ignored files too
@@ -33,6 +35,7 @@ Output
       --rules            list the rules
       --stdin-filename F lint standard input as if it were this file
       --list-files       print the files that would be linted
+      --find-configs     print the eslint.config files that apply below this directory's own
       --merge FILE       add problems from a JSON file: [{path, messages: [ESLint messages]}]
   -h, --help
   -V, --version
@@ -64,6 +67,9 @@ struct Args {
     stdin: str = ""
     /// Print the files that would be linted, and stop.
     files_only: bool = false
+    /// Print the `eslint.config.*` files that are the nearest to some file, and stop.
+    find: bool = false
+    nested: bool = true
     /// A JSON file of problems found elsewhere, to report with ours.
     merge: str = ""
 }
@@ -140,6 +146,8 @@ priv fn parse_args(words: Vec<str>) -> Args fails { Stop } {
             "--no-color" => { a.color = "never" },
             "--rules" => { a.list = true },
             "--stdin-filename" => { a.stdin = value },
+            "--find-configs" => { a.find = true },
+            "--disable-nested-config" => { a.nested = false },
             "--list-files" => { a.files_only = true },
             "--merge" => { a.merge = value },
             _ => fail Stop { msg: "unknown option '$word'; see --help" },
@@ -163,6 +171,23 @@ priv fn dir_of(path: str) -> str {
 }
 
 const CONFIGS: [str; 4] = [".bloodlintrc.json", ".oxlintrc.json", ".oxlintrc.jsonc", ".eslintrc.json"]
+
+const FLAT_CONFIGS: [str; 6] = ["eslint.config.js", "eslint.config.mjs", "eslint.config.cjs", "eslint.config.ts", "eslint.config.mts", "eslint.config.cts"]
+
+/// A configuration and the directory its patterns start from.
+struct Source { dir: str, cfg: Config }
+
+/// Keeps a directory's most important configuration file.
+priv fn note_config(mut found: Map<str, str>, names: [str], dir: str, name: str) {
+    let was = found.lookup(dir)
+    for n in names {
+        if was is .Some(w) { if w.ends_with("/$n") { return } }
+        if n == name {
+            found.insert(dir.clone(), "$dir/$name")
+            return
+        }
+    }
+}
 
 priv fn exists(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.stat(path)?.kind is .File } catch { std.sys.IoError { .. } => false } }
 
@@ -197,6 +222,22 @@ priv fn load(mut cfg: Config, path: str, l: Linter, depth: u64) needs { std.sys.
     cfg.add_rc(v, l.index, eslintrc)
 }
 
+/// Reads the launcher's `{"base": DIR, "entries": [..], "known": [..]}`.
+priv fn flat_source(v: std.json.Value, cwd: str, l: Linter) -> Source {
+    let cfg = Config { flat: true }
+    let dir = if v.get_view("base") is .Some(b) { b.as_str() ?? cwd } else { cwd.clone() }
+    if v.get_view("known") is .Some(list) { for n in strings(list) { cfg.known.insert(n.clone(), true) } }
+    if v.get_view("entries") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(x) { cfg.add(x, l.index, false) } } }
+    Source { dir, cfg: move cfg }
+}
+
+/// Adds what the command line says to a configuration, and names the rules nobody can run.
+priv fn Config.finish(mut cfg: Config, a: Args, last: Entry, mut unknown: Vec<str>) {
+    cfg.entries.push(last.clone())
+    for p in a.ignores { cfg.ignores.push(parse_glob(p, true)) }
+    for n in cfg.unknown { if !has(unknown, n) { unknown.push(n.clone()) } }
+}
+
 /// One file to lint, the path its configuration sees, and its ruleset's index.
 struct Job { path: str, set: u64 }
 
@@ -226,18 +267,20 @@ priv fn run_cli(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sy
     let l = Linter.new()
     if a.list { return list_rules(l)? }
     let cwd = std.sys.cwd()?
-    let cfg = Config { flat: a.flat }
-    let base = cwd.clone()
+    let sources: Vec<Source> = []
     let path = if a.config != "" { a.config.clone() } else if a.no_config { "" } else { find_config(cwd) }
-    if path == "" { cfg.add_rc(std.json.Value.Null, l.index, false) } else if a.flat {
-        // The launcher's file: `{"base": DIR, "entries": [..]}`.
+    if path == "" {
+        let cfg = Config {}
+        cfg.add_rc(std.json.Value.Null, l.index, false)
+        sources.push(Source { dir: cwd.clone(), cfg: move cfg })
+    } else if a.flat {
         let v = read_json(path)?
-        if v.get_view("base") is .Some(b) { base = b.as_str() ?? base }
-        if v.get_view("known") is .Some(list) { for i in 0..list.len() { cfg.known.insert((list.at(i) ?? std.json.Value.Null).as_str() ?? "", true) } }
-        if v.get_view("entries") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(x) { cfg.add(x, l.index, false) } } }
+        for i in 0..v.len() { if v.at_view(i) is .Some(x) { sources.push(flat_source(x, cwd, l)) } }
+        if sources.len() == 0 { fail Stop { msg: "$path holds no configuration" } }
     } else {
-        base = dir_of(full_path(cwd, path))
+        let cfg = Config {}
         load(mut cfg, full_path(cwd, path), l, 0)?
+        sources.push(Source { dir: dir_of(full_path(cwd, path)), cfg: move cfg })
     }
     let last = Entry {}
     for e in a.envs {
@@ -264,44 +307,53 @@ priv fn run_cli(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sy
         } else { fail Stop { msg: "unknown rule or category '${x.1}'" } }
     }
     if a.unused { last.report_unused = .Some(WARN) }
-    cfg.entries.push(move last)
-    for p in a.ignores { cfg.ignores.push(parse_glob(p, true)) }
-    if cfg.unknown.len() > 0 {
-        let names: Vec<str> = []
-        for n in cfg.unknown { if !has(names, n) { names.push(n.clone()) } }
-        std.sys.Stdio.write_err_bytes("bloodlint: not checked, no such rule here: ${std.text.join(names, ", ")}\n")?
-    }
+    let unknown: Vec<str> = []
+    for x in mut sources { x.cfg.finish(a, last, mut unknown) }
 
     let sets: Vec<Ruleset> = []
     let seen: Map<Vec<u8>, u64> = []
-    if a.stdin != "" {
-        let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
-        let set = cfg.set_for(rel_path(base, cwd, a.stdin), l, true, mut sets, mut seen) ?? 0
-        let src = to_vec(input.view_of())
-        let messages: Vec<Message> = []
-        if a.fix {
-            let (text, left) = l.fix(move src, a.stdin, sets[set])
-            messages = move left
-            std.sys.Stdio.write_out(text)?
-        } else { messages = l.lint(src, a.stdin, sets[set]) }
-        let done: Vec<Checked> = [Checked { path: a.stdin.clone(), messages: move messages, fixed: false, failed: "" }]
-        if a.merge != "" { add_merged(read_json(a.merge)?, cwd, mut done) }
-        return report(a, l, done, cwd)?
-    }
-    let jobs: Vec<Job> = []
+    // The source for each directory; the rest inherit from the directory above.
+    let near: Map<str, u64> = []
+    for i in 0..sources.len() { near.insert(sources[i].dir.clone(), i) }
+    let root = sources[0].dir.clone()
+    let names: [str] = if a.find { FLAT_CONFIGS } else { CONFIGS }
+    let nested = a.find || a.nested && a.config == "" && !a.no_config
+    let found: Map<str, str> = []
+
+    // First the files and the configurations among them, then which of those each file uses.
+    let files: Vec<(str, bool)> = []
     let failed: Vec<Checked> = []
     let roots: Vec<str> = []
-    let paths = a.paths.clone()
-    if paths.len() == 0 { paths.push(".") }
-    for p in paths {
-        let root = p.clone()
-        while root.len() > 1 && root.ends_with("/") { root = root[..root.len() - 1].clone() }
-        while root.starts_with("./") && root.len() > 2 { root = root[2..].clone() }
-        let kind = try { std.sys.Fs.stat(root)?.kind } catch { std.sys.IoError { .. } => fail Stop { msg: "no such file or directory: $p" } }
-        if kind is .Dir { roots.push(root) } else {
-            let rel = rel_path(base, cwd, root)
-            if !a.no_ignore && ignored_by(cfg.ignores, rel) { continue }
-            if cfg.set_for(rel, l, true, mut sets, mut seen) is .Some(set) { jobs.push(Job { path: root, set }) }
+    if a.stdin != "" { files.push((a.stdin.clone(), true)) } else {
+        let paths = a.paths.clone()
+        if paths.len() == 0 { paths.push(".") }
+        for p in paths {
+            let top = p.clone()
+            while top.len() > 1 && top.ends_with("/") { top = top[..top.len() - 1].clone() }
+            while top.starts_with("./") && top.len() > 2 { top = top[2..].clone() }
+            let kind = try { std.sys.Fs.stat(top)?.kind } catch { std.sys.IoError { .. } => fail Stop { msg: "no such file or directory: $p" } }
+            if kind is .Dir { roots.push(top) } else { files.push((top, true)) }
+        }
+    }
+    if nested {
+        // Directories between the root configuration and what the command line names aren't walked.
+        let looked: Map<str, bool> = []
+        let from: Vec<str> = []
+        for r in roots { from.push(dir_of(full_path(cwd, r))) }
+        for f in files { from.push(dir_of(full_path(cwd, f.0))) }
+        for f in from {
+            let dir = f.clone()
+            while !(looked.lookup(dir) ?? false) && near.lookup(dir) is .None {
+                looked.insert(dir.clone(), true)
+                for n in names {
+                    if exists("$dir/$n") {
+                        found.insert(dir.clone(), "$dir/$n")
+                        break
+                    }
+                }
+                if dir == "/" { break }
+                dir = dir_of(dir)
+            }
         }
     }
     if roots.len() > 0 {
@@ -311,13 +363,76 @@ priv fn run_cli(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sy
         o.hidden = true
         let w = walk.Walk.new(o)
         while w.next() is .Some(e) {
-            if !(e.kind is .File) || !can_lint(e.name) { continue }
+            if !(e.kind is .File) { continue }
             let path = if e.path.starts_with("./") { e.path[2..].clone() } else { e.path.clone() }
-            let rel = rel_path(base, cwd, path)
-            if has_text("/$rel", "/node_modules/") || !a.no_ignore && ignored_by(cfg.ignores, rel) { continue }
-            if cfg.set_for(rel, l, false, mut sets, mut seen) is .Some(set) { jobs.push(Job { path, set }) }
+            if nested && one_of(e.name, names) {
+                let dir = dir_of(full_path(cwd, path))
+                if near.lookup(dir) is .None && !has_text("$dir/", "/node_modules/") { note_config(mut found, names, dir, e.name) }
+            }
+            if !can_lint(e.name) { continue }
+            files.push((move path, false))
         }
         for e in w.all_errors() { failed.push(Checked { path: e.clone(), messages: [], fixed: false, failed: "can't read it" }) }
+    }
+
+    let jobs: Vec<Job> = []
+    let used: Vec<str> = []
+    for f in files {
+        let full = full_path(cwd, f.0)
+        let dir = dir_of(full)
+        let passed: Vec<str> = []
+        let at: u64 = 0
+        loop {
+            if near.lookup(dir) is .Some(i) {
+                at = i
+                break
+            }
+            if found.lookup(dir) is .Some(config) {
+                // Nothing below a directory the root configuration ignores.
+                if !a.no_ignore && ignored_by(sources[0].cfg.ignores, rel_path(root, cwd, "$dir/x")) { passed.push(dir.clone()) } else {
+                    at = sources.len()
+                    let cfg = Config { flat: a.flat }
+                    if a.find { used.push(config) } else {
+                        load(mut cfg, config, l, 0)?
+                        cfg.finish(a, last, mut unknown)
+                    }
+                    sources.push(Source { dir: dir.clone(), cfg: move cfg })
+                    near.insert(dir.clone(), at)
+                    break
+                }
+            }
+            passed.push(dir.clone())
+            if dir == "/" || dir == "." { break }
+            dir = dir_of(dir)
+        }
+        for d in move passed { near.insert(move d, at) }
+        let rel = rel_path(sources[at].dir, cwd, full)
+        if a.stdin == "" && !a.no_ignore {
+            if !f.1 && has_text("/$rel", "/node_modules/") || ignored_by(sources[at].cfg.ignores, rel) { continue }
+            if at != 0 && !a.flat && ignored_by(sources[0].cfg.ignores, rel_path(root, cwd, full)) { continue }
+        }
+        if sources[at].cfg.set_for(at, rel, l, mut sets, mut seen) is .Some(set) { jobs.push(Job { path: f.0.clone(), set }) }
+    }
+    if a.find {
+        for u in used { std.sys.Stdio.write_out("$u\n")? }
+        return 0
+    }
+    if unknown.len() > 0 && !a.files_only {
+        std.sys.Stdio.write_err_bytes("bloodlint: not checked, no such rule here: ${std.text.join(unknown, ", ")}\n")?
+    }
+    if a.stdin != "" {
+        let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+        let src = to_vec(input.view_of())
+        let messages: Vec<Message> = []
+        // Text from a file the configuration leaves out has nothing to report.
+        if jobs.len() == 0 { if a.fix { std.sys.Stdio.write_out(src)? } } else if a.fix {
+            let (text, left) = l.fix(move src, a.stdin, sets[jobs[0].set])
+            messages = move left
+            std.sys.Stdio.write_out(text)?
+        } else { messages = l.lint(src, a.stdin, sets[jobs[0].set]) }
+        let done: Vec<Checked> = [Checked { path: a.stdin.clone(), messages: move messages, fixed: false, failed: "" }]
+        if a.merge != "" { add_merged(read_json(a.merge)?, cwd, mut done) }
+        return report(a, l, done, cwd)?
     }
     if a.files_only {
         let out = std.bytes.Bytes.new()
@@ -378,9 +493,9 @@ priv fn rel_path(base: str, cwd: str, path: str) -> str {
 }
 
 /// The ruleset for a path, sharing it between files the same entries apply to; `.None` when nothing covers the file.
-priv fn Config.set_for(cfg: Config, rel: str, l: Linter, named: bool, mut sets: Vec<Ruleset>, mut seen: Map<Vec<u8>, u64>) -> Option<u64> {
+priv fn Config.set_for(cfg: Config, source: u64, rel: str, l: Linter, mut sets: Vec<Ruleset>, mut seen: Map<Vec<u8>, u64>) -> Option<u64> {
     let hit: Vec<bool> = []
-    let key: Vec<u8> = []
+    let key: Vec<u8> = to_vec("$source:")
     let covered = !cfg.flat
     for e in cfg.entries {
         let x = e.applies(rel)

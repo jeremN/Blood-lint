@@ -1,4 +1,5 @@
 import { existsSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -16,6 +17,15 @@ export function findConfig(from) {
 
 export const isFlat = (path) => /\.[cm]?[jt]s$/.test(path);
 
+/** Whether a project's ESLint uses the configuration nearest to each file: from version 10, which is also assumed without one. */
+export function readsNested(base) {
+	try {
+		return Number.parseInt(createRequire(join(base, 'x.js'))('eslint/package.json').version, 10) >= 10;
+	} catch {
+		return true;
+	}
+}
+
 /** Loads an `eslint.config.*` as a list of plain entries. */
 export async function loadFlat(path) {
 	let mod;
@@ -24,7 +34,6 @@ export async function loadFlat(path) {
 	} catch (e) {
 		if (!/\.[cm]?ts$/.test(path)) throw e;
 		// Node before 22.18 doesn't read TypeScript; ESLint uses jiti for it too.
-		const { createRequire } = await import('node:module');
 		const { createJiti } = await import(pathToFileURL(createRequire(path).resolve('jiti')));
 		mod = await createJiti(path).import(path);
 	}

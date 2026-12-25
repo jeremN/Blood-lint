@@ -1,9 +1,38 @@
 import { createRequire } from 'node:module';
-import { join } from 'node:path';
+import { join, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-/** Opens the project's own ESLint with just the rules bloodlint doesn't have. */
-export async function openEslint({ entries, rules, base }) {
+/** Opens the projects' own ESLint with just the rules bloodlint doesn't have; takes the results of `split`. */
+export async function openEslint(parts) {
+	const sides = [];
+	for (const { node, rules, native } of parts) sides.push({ base: native.base, run: node && (await openOne(node, rules, native.base)) });
+	// The configuration nearest to a file is the one with the longest directory.
+	sides.sort((a, b) => b.base.length - a.base.length);
+	const root = parts[0].native.base;
+	const side = (file) => sides.find((s) => s.base === '/' || file.startsWith(s.base + sep)) ?? sides.find((s) => s.base === root);
+	const groups = (files) => {
+		const by = new Map();
+		for (const f of files) {
+			const { run } = side(f);
+			if (run) by.set(run, [...(by.get(run) ?? []), f]);
+		}
+		return [...by];
+	};
+	return {
+		files: async (files) => {
+			const out = [];
+			for (const [run, list] of groups(files)) out.push(...(await run.files(list)));
+			return out;
+		},
+		fixFiles: async (files) => {
+			for (const [run, list] of groups(files)) await run.fixFiles(list);
+		},
+		text: async (code, path) => (await side(path).run?.text(code, path)) ?? [],
+		fixText: async (code, path) => (await side(path).run?.fixText(code, path)) ?? code,
+	};
+}
+
+async function openOne(entries, rules, base) {
 	let ESLint;
 	try {
 		({ ESLint } = await import(pathToFileURL(createRequire(join(base, 'x.js')).resolve('eslint'))));
@@ -16,11 +45,9 @@ export async function openEslint({ entries, rules, base }) {
 	const eslint = open(false);
 	const problems = (results) => results.map((r) => ({ path: r.filePath, messages: r.messages.filter((m) => ours(m, mine)) }));
 	return {
-		files: async (files) => (files.length ? problems(await eslint.lintFiles(files)) : []),
+		files: async (files) => problems(await eslint.lintFiles(files)),
 		text: async (code, filePath) => problems(await eslint.lintText(code, { filePath })),
-		fixFiles: async (files) => {
-			if (files.length) await ESLint.outputFixes(await open(true).lintFiles(files));
-		},
+		fixFiles: async (files) => ESLint.outputFixes(await open(true).lintFiles(files)),
 		fixText: async (code, filePath) => (await open(true).lintText(code, { filePath }))[0]?.output ?? code,
 	};
 }

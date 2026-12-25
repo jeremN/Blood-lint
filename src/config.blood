@@ -227,6 +227,26 @@ pub fn edition(v: std.json.Value) -> u32 {
     if v.as_u64() is .Some(n) { if n >= 6 && n < 1000 { n.to_u32() + 2009 } else { n.to_u32() } } else { 2026 }
 }
 
+/// Two JSON values with the second winning, key by key through objects.
+priv fn merged(a: std.json.Value, b: std.json.Value) -> std.json.Value {
+    if !(a is std.json.Value.Object { .. } && b is std.json.Value.Object { .. }) { return b.clone() }
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    if a is std.json.Value.Object { keys: old, values: was } {
+        for i in 0..old.len() {
+            keys.push(old[i].clone())
+            values.push(if b.get_view(old[i]) is .Some(x) { merged(was[i], x) } else { was[i].clone() })
+        }
+    }
+    if b is std.json.Value.Object { keys: new, values: now } {
+        for i in 0..new.len() { if a.get_view(new[i]) is .None {
+            keys.push(new[i].clone())
+            values.push(now[i].clone())
+        } }
+    }
+    std.json.Value.Object { keys: move keys, values: move values }
+}
+
 /// What a set of matching entries adds up to.
 pub fn Config.resolve(cfg: Config, hit: Vec<bool>, rule_count: u64) -> Ruleset {
     let level: Vec<u8> = Vec.filled<u8>(rule_count, OFF)
@@ -251,7 +271,7 @@ pub fn Config.resolve(cfg: Config, hit: Vec<bool>, rule_count: u64) -> Ruleset {
         if e.global_return is .Some(x) { out.global_return = x }
         if e.source_type is .Some(x) { out.source_type = .Some(x.clone()) }
         if e.jsx is .Some(x) { out.jsx = .Some(x) }
-        if e.settings is .Some(x) { out.settings = x.clone() }
+        if e.settings is .Some(x) { out.settings = merged(out.settings, x) }
         if e.report_unused is .Some(x) { out.report_unused = x }
     }
     for i in 0..rule_count {

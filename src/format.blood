@@ -43,7 +43,10 @@ pub fn write_format(kind: str, files: Vec<Checked>, cwd: str, color: bool, mut o
     }
 }
 
-pub fn full_path(cwd: str, path: str) -> str { if path.starts_with("/") { path.clone() } else { "$cwd/$path" } }
+pub fn full_path(cwd: str, path: str) -> str {
+    let full = if path.starts_with("/") { path.clone() } else { "$cwd/$path" }
+    if full.contains("/.") || full.contains("//") { std.path.normalize(full) } else { full }
+}
 
 priv fn plural(n: u64, word: str) -> str { if n == 1 { "$n $word" } else { "$n ${word}s" } }
 
