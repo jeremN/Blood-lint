@@ -132,6 +132,8 @@ pub struct Cx {
     pub jest: Jest
     /// Every reachable node, grouped by kind and in source order within one; `kind_at[k]` starts kind `k`.
     priv by_kind: Vec<u32>
+    /// The first token that starts in each block of source, or after it.
+    priv tok_at: Vec<u32>
     priv kind_at: Vec<u32>
     /// The scope each node opens, plus one. A node opening two keeps the outer in `outer_scope`.
     priv inner_scope: Vec<u32>
@@ -155,7 +157,15 @@ pub fn show(b: [u8]) -> str { std.text.from_utf8_lossy(b) }
 pub fn same(a: [u8], b: [u8]) -> bool { a.eq(b) }
 
 pub fn has_byte(b: [u8], x: u8) -> bool {
-    for y in b { if y == x { return true } }
+    let i: u64 = 0
+    while i + 32 <= b.len() {
+        if (std.simd.u8x32.load_slice(b, i) == x).bitmask() != 0 { return true }
+        i += 32
+    }
+    while i < b.len() {
+        if b[i] == x { return true }
+        i += 1
+    }
     false
 }
 
@@ -187,17 +197,30 @@ pub fn builtin_since(name: [u8]) -> u32 {
     else { 0 }
 }
 
+/// `Cx.tok_at` has an entry for every so many bytes of source.
+const TOK_BLOCK: u64 = 32
+
 pub fn Cx.new(move t: Ast, move s: Scopes, lang: Lang) -> Cx {
     let n = t.nodes.len()
     let kind_at: Vec<u32> = Vec.filled<u32>(KINDS + 1, 0)
-    for x in t.order { kind_at[t.nodes[x.to_u64()].kind.index() + 1] += 1 }
+    let kinds: Vec<u8> = Vec.with_capacity(t.order.len())
+    for x in t.order {
+        let k = t.nodes[x.to_u64()].kind.index()
+        kinds.push(k.to_u8())
+        kind_at[k + 1] += 1
+    }
     for k in 0..KINDS { kind_at[k + 1] += kind_at[k] }
     let fill = kind_at.clone()
     let by_kind: Vec<u32> = Vec.filled<u32>(t.order.len(), 0)
-    for x in t.order {
-        let k = t.nodes[x.to_u64()].kind.index()
-        by_kind[fill[k].to_u64()] = x
+    for i in 0..kinds.len() {
+        let k = kinds[i].to_u64()
+        by_kind[fill[k].to_u64()] = t.order[i]
         fill[k] += 1
+    }
+    let tok_at: Vec<u32> = Vec.with_capacity(t.src.len() / TOK_BLOCK + 1)
+    for i in 0..t.toks.len() {
+        let block = t.toks[i].start.to_u64() / TOK_BLOCK
+        while tok_at.len() <= block { tok_at.push(i.to_u32()) }
     }
     let inner_scope: Vec<u32> = Vec.filled<u32>(n, 0)
     for i in 0..s.scopes.len() {
@@ -234,12 +257,12 @@ pub fn Cx.new(move t: Ast, move s: Scopes, lang: Lang) -> Cx {
     for g in inline_globals { globals.insert(g.name.clone(), g.mode) }
     let lines = line_starts(t.src)
     // Only long lines make counting from their start slow.
-    let units = if t.src.len() > lines.len() * 256 { Units.new(t.src) } else { Units.few() }
+    let units = if t.src.len() > lines.len() * 256 { Units.new(t.src) } else { Units.short(t.src) }
     Cx {
         t: move t, s: move s, ecma: lang.ecma, opts, dts: lang.dts, globals: move globals,
         envs: lang.envs, svelte: lang.svelte, oxlint: lang.oxlint, settings: lang.settings.clone(), path: lang.path.clone(), first: lang.first,
         setup: lang.setup, has_setup: lang.has_setup, default_options: lang.default_options.clone(), inline_globals: move inline_globals, bad_globals: move bad_globals,
-        exported: move exported, used: lang.used.clone(), lines: move lines, units: move units, by_kind: move by_kind,
+        exported: move exported, used: lang.used.clone(), lines: move lines, units: move units, by_kind: move by_kind, tok_at: move tok_at,
         kind_at: move kind_at, inner_scope: move inner_scope, ref_head: move ref_head, next_ref: move next_ref,
         def_head: move def_head, next_def: move next_def, jest: Jest {},
     }
@@ -308,13 +331,11 @@ pub fn Cx.same_name(c: Cx, a: u32, b: u32) -> bool {
 
 /// The first token starting at or after an offset; `toks.len()` when none does.
 pub fn Cx.tok_from(c: Cx, at: u32) -> u32 {
-    let lo: u64 = 0
-    let hi = c.t.toks.len()
-    while lo < hi {
-        let mid = (lo + hi) / 2
-        if c.t.toks[mid].start < at { lo = mid + 1 } else { hi = mid }
-    }
-    lo.to_u32()
+    let block = at.to_u64() / TOK_BLOCK
+    if block >= c.tok_at.len() { return c.t.toks.len().to_u32() }
+    let i = c.tok_at[block].to_u64()
+    while i < c.t.toks.len() && c.t.toks[i].start < at { i += 1 }
+    i.to_u32()
 }
 
 @inline

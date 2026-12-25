@@ -103,6 +103,13 @@ pub fn Lexer.trivia(mut lx: Lexer, src: [u8]) -> bool fails { SyntaxError } {
         } else if c == '\n' || c == '\r' {
             nl = true
             i += 1
+            // Indentation, 16 bytes at a time.
+            while i + 16 <= n {
+                let v = std.simd.u8x16.load_slice(src, i)
+                let k = (~((v == 32u8) | (v == 9u8)).bitmask()).trailing_zeros()
+                i += k.to_u64()
+                if k < 16 { break }
+            }
         } else if c == '/' && peek(src, i + 1) == '/' {
             let end = line_end(src, i)
             lx.comments.push(Comment { start: i.to_u32(), end: end.to_u32(), block: false })
@@ -134,6 +141,15 @@ pub fn Lexer.trivia(mut lx: Lexer, src: [u8]) -> bool fails { SyntaxError } {
 pub fn line_end(src: [u8], from: u64) -> u64 {
     let i = from
     while i < src.len() {
+        if i + 32 <= src.len() {
+            let v = std.simd.u8x32.load_slice(src, i)
+            let hits = ((v == 10u8) | (v == 13u8) | (v == 0xE2u8)).bitmask()
+            if hits == 0 {
+                i += 32
+                continue
+            }
+            i += hits.trailing_zeros().to_u64()
+        }
         let c = src[i]
         if c == '\n' || c == '\r' { break }
         if c == 0xE2 && wide_space(src, i).1 { break }
@@ -188,6 +204,13 @@ priv fn code_point(src: [u8], from: u64) -> (u32, u64) fails { SyntaxError } {
 /// End of the identifier at `from`, and whether it holds a `\u` escape.
 priv fn ident_end(src: [u8], from: u64) -> (u64, bool) fails { SyntaxError } {
     let i = from
+    while i + 16 <= src.len() {
+        let v = std.simd.u8x16.load_slice(src, i)
+        let low = v | 32u8
+        let k = (~((low >= 97u8) & (low <= 122u8) | (v >= 48u8) & (v <= 57u8) | (v == '_') | (v == '$')).bitmask()).trailing_zeros()
+        i += k.to_u64()
+        if k < 16 { break }
+    }
     while i < src.len() && src[i] < 128 && is_id_part(src[i]) { i += 1 }
     if i < src.len() && (src[i] == '\\' || src[i] >= 128) { return wide_ident_end(src, from, i)? }
     (i, false)
@@ -363,7 +386,11 @@ priv fn stray(src: [u8], at: u64) -> SyntaxError {
 }
 
 /// Reads the next token. `/` always reads as division and `}` as a brace; the parser rescans.
-pub fn Lexer.next(mut lx: Lexer, src: [u8]) -> Tok fails { SyntaxError } {
+pub fn Lexer.next(mut lx: Lexer, src: [u8]) -> Tok fails { SyntaxError } { lx.scan(src)? }
+
+/// `next`, inside the function that calls it: a token returned through memory costs more than reading it.
+@inline(always)
+pub fn Lexer.scan(mut lx: Lexer, src: [u8]) -> Tok fails { SyntaxError } {
     let nl = lx.trivia(src)?
     let s = lx.at
     if s >= src.len() {

@@ -851,14 +851,24 @@ pub fn bind(move t: Ast, opts: Options) -> (Ast, Scopes) {
 
 priv fn Binder.resolve(mut b: Binder) {
     let nrefs = b.s.refs.len()
+    // Most names have one variable or none: `only` has it plus 1, or `NO_VAR` for several.
+    let only: Vec<u32> = Vec.filled<u32>(b.s.names.len(), 0)
+    for i in 0..b.s.vars.len() {
+        let k = b.s.vars[i].sym.to_u64()
+        only[k] = if only[k] == 0 { i.to_u32() + 1 } else { NO_VAR }
+    }
     for i in 0..nrefs {
         let r = b.s.refs[i]
         let sym = b.s.sym_of[r.ident.to_u64()].to_u64()
         let at = b.node(r.ident).start
         let s = r.scope
         let found = NO_VAR
+        let one = only[sym]
+        if one == 0 { continue }
+        let home = if one == NO_VAR { NO_VAR } else { b.s.vars[one.to_u64() - 1].scope }
         loop {
-            if b.s.index.lookup(s.to_u64() << 32 | sym) is .Some(v) {
+            let here: Option<u32> = if home == NO_VAR { b.s.index.lookup(s.to_u64() << 32 | sym) } else if s == home { .Some(one - 1) } else { .None }
+            if here is .Some(v) {
                 if b.reaches(r, at, s, v) {
                     found = v
                     break

@@ -34,6 +34,13 @@ pub fn Cx.setting(c: Cx, plugin: str, key: str) -> std.json.Value {
 /// a node for each pair, so a check like "is an identifier" on `(a)` is only true once they are looked through.
 pub fn Cx.parens(c: Cx, n: u32) -> u32 {
     let x = c.n(n)
+    // Nearly always, what follows says that there are none.
+    let i = x.end.to_u64()
+    while is_blank(peek(c.t.src, i)) { i += 1 }
+    let next = peek(c.t.src, i)
+    let after = peek(c.t.src, i + 1)
+    // A comment may still be in the way, even one of HTML's.
+    if next != ')' && next != '/' && next < 128 && !(next == '<' && after == '!') && !(next == '-' && after == '-') && i < c.t.src.len() { return 0 }
     let p = c.n(x.parent)
     let left = c.before(n)
     let right = c.after(n)

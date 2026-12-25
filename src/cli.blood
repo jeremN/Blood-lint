@@ -251,7 +251,7 @@ priv fn Config.finish(mut cfg: Config, a: Args, last: Entry, mut unknown: Vec<st
 }
 
 /// One file to lint, the path its configuration sees, and its ruleset's index.
-struct Job { path: str, set: u64 }
+struct Job { path: str, set: u64, size: u64 = 0 }
 
 pub fn cli(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
     for w in words {
@@ -448,6 +448,7 @@ priv fn run_cli(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sy
     if unknown.len() > 0 && !a.files_only && a.merge == "" {
         std.sys.Stdio.write_err_bytes("bloodlint: not checked, no such rule here: ${std.text.join(unknown, ", ")}\n")?
     }
+    let color = if a.color == "auto" { std.sys.ColorMode.Auto.is_enabled(1) } else { a.color == "always" }
     if a.stdin != "" {
         let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
         let src = to_vec(input.view_of())
@@ -464,13 +465,20 @@ priv fn run_cli(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sy
         } else { messages = l.lint(src, a.stdin, sets[jobs[0].set]) }
         let done: Vec<Checked> = [Checked { path: a.stdin.clone(), messages: move messages, fixed: false, failed: "" }]
         if a.merge != "" { add_merged(read_json(a.merge)?, cwd, mut done) }
-        return report(a, l, done, cwd)?
+        for f in mut done { a.shape(mut f, cwd, color) }
+        return report(a, move done, color)?
     }
     if a.files_only {
         let out = std.bytes.Bytes.new()
         for j in jobs { out.push_str("${full_path(cwd, j.path)}\n") }
         std.sys.Stdio.write_out(out.view_of())?
         return 0
+    }
+    // The biggest files first, so that no thread is left alone with one at the end.
+    if jobs.len() > 8 {
+        let sizes = std.tasks.par_map_dynamic(jobs.view_of(), 64, |j: Job| -> u64 { try { std.sys.Fs.stat(j.path)?.len } catch { std.sys.IoError { .. } => 0 } })
+        for i in 0..jobs.len() { jobs[i].size = sizes[i] }
+        jobs.sort_by { x, y => y.size.cmp(x.size) }
     }
     let linked: Vec<str> = []
     let jsx = false
@@ -487,12 +495,17 @@ priv fn run_cli(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sy
     let done = std.tasks.par_map_dynamic(jobs.view_of(), 1, |j: Job| -> Checked {
         let at = l.graph.file(j.path).to_u64()
         let tree: Option<Parsed> = if at < locks.len() { locks[at].with { mut t => std.mem.replace(mut t, .None) } } else { .None }
-        check_file(a, l, sets, j, move tree)
+        let f = check_file(a, l, sets, j, move tree)
+        if a.merge == "" { a.shape(mut f, cwd, color) }
+        f
     })
     kept.drain_with { move m => { let _ = std.sync.Mutex.into_inner(move m) } }
-    if a.merge != "" { add_merged(read_json(a.merge)?, cwd, mut done) }
+    if a.merge != "" {
+        add_merged(read_json(a.merge)?, cwd, mut done)
+        for f in mut done { a.shape(mut f, cwd, color) }
+    }
     for f in move failed { done.push(move f) }
-    report(a, l, done, cwd)?
+    report(a, move done, color)?
 }
 
 /// Adds the problems of another run to the files they belong to.
@@ -593,34 +606,53 @@ priv fn check_file(a: Args, l: Linter, sets: Vec<Ruleset>, j: Job, move tree: Op
     out
 }
 
-priv fn report(a: Args, l: Linter, move files: Vec<Checked>, cwd: str) -> u8 needs { std.sys.Stdio, std.sys.Env, std.os.Libc } fails { std.sys.IoError } {
+/// Keeps what's to be shown of a file, in the format it's shown in.
+priv fn Args.shape(a: Args, mut f: Checked, cwd: str, color: bool) {
+    if f.failed != "" { return }
+    if a.quiet {
+        let left: Vec<Message> = []
+        for m in std.mem.replace(mut f.messages, []) { if m.level == ERROR { left.push(m.clone()) } }
+        f.messages = move left
+    }
+    f.shape(a.format, cwd, color)
+}
+
+/// Prints files that have their shape, by path.
+priv fn report(a: Args, move files: Vec<Checked>, color: bool) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     files.sort_by { x, y => x.path.cmp(y.path) }
-    let errors: u64 = 0
-    let warnings: u64 = 0
+    let sum = Totals {}
     let broken = false
-    let shown: Vec<Checked> = []
-    for f in move files {
+    let first = true
+    let out = std.bytes.Bytes.with_capacity(1 << 16)
+    out.push_str(format_start(a.format))
+    for f in files {
         if f.failed != "" {
             broken = true
             std.sys.Stdio.write_err_bytes("bloodlint: ${f.path}: ${f.failed}\n")?
             continue
         }
-        let t = totals(f.messages)
-        errors += t.errors
-        warnings += t.warnings
-        if a.quiet && t.warnings > 0 {
-            let left: Vec<Message> = []
-            for m in f.messages { if m.level == ERROR { left.push(m.clone()) } }
-            shown.push(Checked { path: f.path.clone(), messages: move left, fixed: f.fixed, failed: "" })
-        } else { shown.push(f.clone()) }
+        sum.errors += f.sum.errors
+        sum.warnings += f.sum.warnings
+        sum.fix_errors += f.sum.fix_errors
+        sum.fix_warnings += f.sum.fix_warnings
+        if !first && a.format == "json" { out.push_byte(',') }
+        first = false
+        if out.len() + f.text.len() > 1 << 16 {
+            a.print(out.view_of())?
+            out.clear()
+        }
+        if f.text.len() > 1 << 16 { a.print(f.text.view_of())? } else { out.push_bytes(f.text.view_of()) }
     }
-    let color = if a.color == "auto" { std.sys.ColorMode.Auto.is_enabled(1) } else { a.color == "always" }
-    let out = std.bytes.Bytes.with_capacity(1 << 16)
-    write_format(a.format, shown, cwd, color, mut out)
-    if a.stdin != "" && a.fix { std.sys.Stdio.write_err_bytes(out.view_of())? } else { std.sys.Stdio.write_out(out.view_of())? }
-    let too_many = if a.max_warnings is .Some(n) { warnings > n } else { false }
-    if too_many && errors == 0 { std.sys.Stdio.write_err_bytes("bloodlint: too many warnings ($warnings)\n")? }
-    if broken { 2 } else if errors > 0 || too_many { 1 } else { 0 }
+    format_end(a.format, sum, color, mut out)
+    a.print(out.view_of())?
+    let too_many = if a.max_warnings is .Some(n) { sum.warnings > n } else { false }
+    if too_many && sum.errors == 0 { std.sys.Stdio.write_err_bytes("bloodlint: too many warnings (${sum.warnings})\n")? }
+    if broken { 2 } else if sum.errors > 0 || too_many { 1 } else { 0 }
+}
+
+/// With fixed text on the standard output, the report goes to the other one.
+priv fn Args.print(a: Args, text: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if a.stdin != "" && a.fix { std.sys.Stdio.write_err_bytes(text)? } else { std.sys.Stdio.write_out(text)? }
 }
 
 priv fn list_rules(l: Linter) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {

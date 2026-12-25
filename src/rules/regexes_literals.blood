@@ -112,6 +112,13 @@ pub fn no_irregular_whitespace(c: Cx, o: Opts, mut out: Out) {
     // A byte order mark isn't part of the text.
     let i: u64 = if src.starts_with(b"\xEF\xBB\xBF") { 3 } else { 0 }
     while i < src.len() {
+        if i + 32 <= src.len() {
+            let v = std.simd.u8x32.load_slice(src, i)
+            if ((v == 0x0Bu8) | (v == 0x0Cu8) | (v >= 0xC2u8)).bitmask() == 0 {
+                i += 32
+                continue
+            }
+        }
         let b = src[i]
         if b >= 0x20 && b < 0xC2 || b < 0x0B || b == 0x0D {
             i += 1

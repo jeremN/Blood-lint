@@ -126,7 +126,7 @@ pub fn Parser.take(mut p: Parser) {
 }
 
 pub fn Parser.load(mut p: Parser) fails { SyntaxError } {
-    p.tok = p.lx.next(p.src)?
+    p.tok = p.lx.scan(p.src)?
     p.classify()
 }
 

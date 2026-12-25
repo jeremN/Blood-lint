@@ -206,7 +206,21 @@ priv fn Options.same_as(a: Options, b: Options) -> bool {
 
 pub fn has_text(b: [u8], text: [u8]) -> bool {
     if text.len() > b.len() { return false }
-    for i in 0..b.len() - text.len() + 1 { if b[i] == text[0] && b[i..].starts_with(text) { return true } }
+    let last = text.len() - 1
+    let i: u64 = 0
+    // Where both the first and the last byte fit, 32 places at a time.
+    while i + last + 32 <= b.len() {
+        let hits = ((std.simd.u8x32.load_slice(b, i) == text[0]) & (std.simd.u8x32.load_slice(b, i + last) == text[last])).bitmask()
+        while hits != 0 {
+            if b[i + hits.trailing_zeros().to_u64()..].starts_with(text) { return true }
+            hits = hits & (hits - 1)
+        }
+        i += 32
+    }
+    while i + last < b.len() {
+        if b[i] == text[0] && b[i..].starts_with(text) { return true }
+        i += 1
+    }
     false
 }
 

@@ -104,6 +104,7 @@ pub enum K {
     TSModuleDeclaration, // id, body
     TSImportEqualsDeclaration, // id, reference
     TSExternalModuleReference, TSExportAssignment, TSNamespaceExportDeclaration, // expr
+    // The last one, which `all_list_slots` counts on.
     TSParameterProperty, // param, -, -, [decorators]
 }
 
@@ -172,7 +173,7 @@ pub struct Ast {
 }
 
 /// Which of a kind's four slots hold lists, as bits 0 to 3; the rest hold nodes.
-pub fn list_slots(k: K) -> u32 {
+priv fn find_list_slots(k: K) -> u32 {
     match k {
         .Program | .BlockStatement | .StaticBlock | .VariableDeclaration | .ClassBody | .ArrayExpression
         | .ObjectExpression | .SequenceExpression | .TSTypeParameterInstantiation | .TSTypeParameterDeclaration
@@ -194,6 +195,17 @@ pub fn list_slots(k: K) -> u32 {
         _ => 0,
     }
 }
+
+priv fn all_list_slots() -> [u32; 160] {
+    let out: [u32; 160] = [0; 160]
+    for i in 0..K.TSParameterProperty.index() + 1 { out[i] = find_list_slots(K.of(i)) }
+    out
+}
+
+const LIST_SLOTS: [u32; 160] = all_list_slots()
+
+@inline(always)
+pub fn list_slots(k: K) -> u32 { LIST_SLOTS[k.index()] }
 
 @inline
 pub fn Ast.len_of(t: Ast, list: u32) -> u32 { t.lists[list.to_u64()] }
