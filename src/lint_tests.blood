@@ -18,6 +18,21 @@ test "oxlint's names mean typescript-eslint's rules in TypeScript, and either na
     assert lint_found(both, false, "a.ts", code) == "2:no-unused-vars"
     assert lint_found(both, false, "a.ts", "// eslint-disable-next-line typescript/no-unused-vars\nconst x = 1") == ""
     assert lint_found(both, false, "a.ts", "// eslint-disable-next-line no-unused-vars\nconst x = 1") == ""
-    assert lint_found(both, false, "a.ts", "/* eslint typescript/no-unused-vars: 0 */ const x = 1") == ""
+    assert lint_found(both, false, "a.ts", "/* eslint typescript/no-unused-vars: 0 */ const x = 1") == "1:no-unused-vars"
     assert lint_found(both, true, "a.ts", code) == "1:no-unused-vars 1:no-unused-vars 1:no-undef 2:no-unused-vars 2:@typescript-eslint/no-unused-vars"
+}
+
+test "disable comments follow the tool whose configuration it is" {
+    let rules = r#"{"categories": {}, "rules": {"no-debugger": 2, "no-var": 2}}"#
+    let line = "// eslint-disable no-debugger no-var\ndebugger; var a"
+    assert lint_found(rules, false, "a.js", line) == ""
+    assert lint_found(rules, true, "a.js", line) == "2:no-debugger 2:no-var"
+    let partly = "/* eslint-disable */\ndebugger\n/* eslint-enable no-debugger */\ndebugger; var a"
+    assert lint_found(rules, false, "a.js", partly) == ""
+    assert lint_found(rules, true, "a.js", partly) == "4:no-debugger"
+}
+
+test "a file that isn't a module is read as a script, as oxlint does" {
+    let rules = r#"{"categories": {}, "rules": {"no-with": 2}}"#
+    assert lint_found(rules, false, "a.js", "with (a) b()") == "1:no-with"
 }

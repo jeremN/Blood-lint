@@ -1,0 +1,379 @@
+/// Rules from eslint-plugin-unicorn as oxlint has them, the second third: `no-new-buffer` to `no-unreadable-iife`.
+namespace bloodlint
+
+const U2_TYPED_ARRAYS: [str; 12] = ["BigInt64Array", "BigUint64Array", "Float16Array", "Float32Array", "Float64Array", "Int16Array",
+    "Int32Array", "Int8Array", "Uint16Array", "Uint32Array", "Uint8Array", "Uint8ClampedArray"]
+const U2_COLLECTIONS: [str; 4] = ["Map", "Set", "WeakMap", "WeakSet"]
+
+/// The name a call's callee ends in as a range, or the whole call when the callee isn't a plain member.
+fn u2_method_span(c: Cx, call: u32) -> (u32, u32) {
+    let x = c.n(call)
+    if c.is_plain_member(x.a) {
+        let m = c.n(x.a)
+        let named = if m.flags & COMPUTED == 0 { c.kind(m.b) == .Identifier } else { c.bare(m.b) && (c.kind(m.b) == .StringLit || c.is_static_template(m.b)) }
+        if named { return (c.n(m.b).start, c.n(m.b).end) }
+    }
+    (x.start, x.end)
+}
+
+/// The source of an expression with the parentheses around it.
+fn u2_text(c: Cx, n: u32) -> str {
+    let (from, to) = c.with_parens(n)
+    show(c.src(from, to))
+}
+
+pub fn unicorn_no_new_buffer(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.NewExpression) {
+        let callee = c.n(n).a
+        if !c.is_id(callee, "Buffer") || !c.is_free(callee) { continue }
+        out.node(c.n(callee), "Use `Buffer.alloc()` or `Buffer.from()` instead of the deprecated `new Buffer()` constructor.")
+        out.help("`new Buffer()` is deprecated, use `Buffer.alloc()` or `Buffer.from()` instead.")
+    }
+}
+
+pub fn unicorn_no_null(c: Cx, o: Opts, mut out: Out) {
+    let strict = o.flag("checkStrictEquality", false)
+    let arguments = o.flag("checkArguments", true)
+    for n in c.all(.NullLit) {
+        let up = c.outer(n)
+        let p = c.n(up)
+        let help = "Replace `null` with `undefined`."
+        if p.kind == .CallExpression {
+            if u2_takes_null(c, up, n) || !arguments && c.inner(p.a) != n { continue }
+        } else if p.kind == .NewExpression {
+            if !arguments && c.inner(p.a) != n { continue }
+        } else if p.kind == .BinaryExpression {
+            if !strict && p.op is .EqEqEq | .NotEqEq { continue }
+        } else if p.kind == .ReturnStatement || p.kind == .VariableDeclarator && p.b == n && c.bare(n) && c.n(p.parent).flags & CONST == 0 {
+            help = "Delete this code."
+        } else if p.kind == .SwitchCase {
+            for other in c.list(c.n(p.parent).b) { if c.is_name(c.n(other).a, "undefined") { help = "" } }
+        }
+        out.node(c.n(n), "Do not use `null` literals")
+        if help != "" { out.help(help) }
+    }
+}
+
+/// Whether a call is one of the few that need `null` where it stands.
+priv fn u2_takes_null(c: Cx, call: u32, n: u32) -> bool {
+    let x = c.n(call)
+    if x.flags & OPTIONAL != 0 { return false }
+    if c.len(x.b) == 1 && c.is_id(x.a, "useRef") && c.bare(x.a) || c.method_call(call, ["React"], ["useRef"], 1, 1) != 0 { return true }
+    if c.is_plain_member(x.a) && c.n(x.a).flags & COMPUTED != 0 { return false }
+    if c.method_call(call, ["Object"], ["create"], 1, 2) != 0 && c.inner(c.item(x.b, 0)) == n { return true }
+    c.method_call(call, [], ["insertBefore"], 2, 2) != 0 && !c.spreads(x.b, 2) && c.inner(c.item(x.b, 1)) == n
+}
+
+pub fn unicorn_no_object_as_default_parameter(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.AssignmentPattern) {
+        let x = c.n(n)
+        let value = c.inner(x.b)
+        if c.kind(value) != .ObjectExpression || c.len(c.n(value).a) == 0 { continue }
+        let owner = if c.kind(x.parent) == .TSParameterProperty { c.up(x.parent) } else { x.parent }
+        if !is_function(c.kind(owner)) && !(c.kind(owner) is .TSDeclareFunction | .TSEmptyBodyFunctionExpression) { continue }
+        out.node(c.n(value), if c.kind(x.a) == .Identifier { "Do not use an object literal as default for parameter `${show(c.name(x.a))}`." } else { "Do not use an object literal as default" })
+    }
+}
+
+pub fn unicorn_no_process_exit(c: Cx, _o: Opts, mut out: Out) {
+    if c.t.src.view_of().starts_with("#!") { return }
+    let asked = false
+    for n in c.all(.CallExpression) {
+        if c.method_call(n, ["process"], ["exit"], 0, NO) == 0 { continue }
+        if !asked {
+            asked = true
+            for i in c.all(.ImportDeclaration) { if c.len(c.n(i).a) > 0 && one_of(c.str_value(c.n(i).b), ["worker_threads", "node:worker_threads"]) { return } }
+        }
+        let at = c.up(n)
+        while at != 0 && c.method_call(at, ["process"], ["on", "once"], 1, NO) == 0 { at = c.up(at) }
+        if at != 0 { continue }
+        out.node(c.n(n), "Don't use `process.exit()`")
+        out.help("Throw an error instead.")
+    }
+}
+
+pub fn unicorn_no_single_promise_in_promise_methods(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.CallExpression) {
+        let x = c.n(n)
+        if x.flags & OPTIONAL != 0 { continue }
+        let m = c.method_call(n, ["Promise"], ["all", "any", "race"], 1, 1)
+        if m == 0 || !c.is_dot(m) || c.n(m).flags & OPTIONAL != 0 { continue }
+        let array = c.inner(c.item(x.b, 0))
+        if c.kind(array) != .ArrayExpression || c.len(c.n(array).a) != 1 { continue }
+        let item = c.item(c.n(array).a, 0)
+        if item == 0 || c.kind(item) == .SpreadElement { continue }
+        let name = show(c.name(c.n(m).b))
+        out.node(c.prop_node(m), "Wrapping single-element array with `Promise.$name()` is unnecessary.")
+        out.help("Either use the value directly, or switch to `Promise.resolve(…)`.")
+        let wait = c.outer(n)
+        let awaits = c.kind(wait) == .AwaitExpression
+        if !awaits && name == "all" { continue }
+        let at = wait
+        while c.kind(at) == .AwaitExpression { at = c.outer(at) }
+        if c.kind(at) is .CallExpression | .VariableDeclarator | .AssignmentExpression | .ReturnStatement { continue }
+        let text = u2_text(c, item)
+        if !awaits { out.fix(x.start, x.end, "Promise.resolve($text)") } else if name == "all" && c.kind(at) != .ExpressionStatement {
+            out.fix(c.n(wait).start, c.n(wait).end, "[await $text]")
+        } else { out.fix(x.start, x.end, text) }
+    }
+}
+
+pub fn unicorn_no_static_only_class(c: Cx, _o: Opts, mut out: Out) {
+    for k in [K.ClassDeclaration, .ClassExpression] {
+        for n in c.all(k) {
+            let x = c.n(n)
+            if x.b != 0 || c.len(c.n(x.c).a) == 0 { continue }
+            let only = true
+            for m in c.list(c.n(x.c).a) {
+                let y = c.n(m)
+                let plain = y.kind == .MethodDefinition && y.flags & (PUBLIC | PRIVATE | PROTECTED) == 0
+                    || y.kind == .PropertyDefinition && y.flags & (PUBLIC | PRIVATE | PROTECTED | READONLY | DECLARE) == 0
+                if !plain || y.flags & STATIC == 0 || c.kind(y.a) == .PrivateIdentifier {
+                    only = false
+                    break
+                }
+            }
+            for d in c.list(x.d) { if d != 0 && c.kind(d) == .Decorator { only = false } }
+            if !only { continue }
+            out.node(x, "Use an object instead of a `class` with only `static` members.")
+            out.help("Convert to an object instead of a class with only static members.")
+        }
+    }
+}
+
+const THENABLE: str = "If an object is defined as 'thenable', once it's accidentally used in an await expression, it may cause problems"
+
+priv fn u2_thenable(x: Node, msg: str, mut out: Out) {
+    if x.kind == .None { return }
+    out.node(x, msg)
+    out.help(THENABLE)
+}
+
+/// The `then` an expression spells, or a variable's initial value does; or 0.
+priv fn u2_then(c: Cx, n: u32) -> u32 {
+    if c.parens(n) != 0 { return 0 }
+    let at = n
+    if c.kind(n) == .Identifier {
+        let d = c.declared_by(n)
+        if d == 0 || c.kind(d) != .VariableDeclarator || !c.is_bare(c.n(d).b, .StringLit) { return 0 }
+        at = c.n(d).b
+    }
+    let known = c.kind(at) == .StringLit || c.is_static_template(at)
+    if known && c.static_str(at) is .Some(s) && same(s, "then") { at } else { 0 }
+}
+
+/// The `then` a property's or class member's key spells, or 0.
+priv fn u2_then_key(c: Cx, n: u32) -> u32 {
+    let x = c.n(n)
+    if x.flags & COMPUTED != 0 { return u2_then(c, x.a) }
+    if c.is_id(x.a, "then") || c.kind(x.a) == .StringLit && same(c.str_value(x.a), "then") { x.a } else { 0 }
+}
+
+pub fn unicorn_no_thenable(c: Cx, _o: Opts, mut out: Out) {
+    // A `then` that isn't written out can only be escaped.
+    if !has_text(c.t.src, "then") && !has_byte(c.t.src, '\\') { return }
+    for n in c.all(.Property) { if c.kind(c.up(n)) == .ObjectExpression { u2_thenable(c.n(u2_then_key(c, n)), "Do not add `then` to an object.", mut out) } }
+    for k in [K.PropertyDefinition, .MethodDefinition] {
+        for n in c.all(k) { u2_thenable(c.n(u2_then_key(c, n)), "Do not add `then` to a class.", mut out) }
+    }
+    for n in c.all(.ExportNamedDeclaration) {
+        let x = c.n(n)
+        for s in c.list(x.b) {
+            let name = c.n(s).b
+            if c.is_id(name, "then") || c.kind(name) == .StringLit && same(c.str_value(name), "then") { u2_thenable(c.n(name), "Do not export `then`.", mut out) }
+        }
+        let d = c.n(x.a)
+        if d.kind == .VariableDeclaration {
+            for one in c.list(d.a) { u2_then_names(c, c.n(one).a, mut out) }
+        } else if d.kind is .FunctionDeclaration | .TSDeclareFunction | .ClassDeclaration { u2_then_names(c, d.a, mut out) }
+    }
+    for n in c.all(.CallExpression) {
+        let x = c.n(n)
+        if x.flags & OPTIONAL != 0 || !c.is_plain_member(x.a) || c.n(x.a).flags & OPTIONAL != 0 { continue }
+        if c.method_call(n, ["Reflect", "Object"], ["defineProperty"], 3, NO) != 0 {
+            if c.kind(c.item(x.b, 0)) != .SpreadElement { u2_thenable(c.n(u2_then(c, c.item(x.b, 1))), "Do not add `then` to an object.", mut out) }
+        } else if c.method_call(n, ["Object"], ["fromEntries"], 1, 1) != 0 && c.is_bare(c.item(x.b, 0), .ArrayExpression) {
+            for pair in c.list(c.n(c.item(x.b, 0)).a) {
+                if !c.is_bare(pair, .ArrayExpression) || c.len(c.n(pair).a) == 0 || c.item(c.n(pair).a, 0) == 0 { continue }
+                u2_thenable(c.n(u2_then(c, c.item(c.n(pair).a, 0))), "Do not add `then` to an object.", mut out)
+            }
+        }
+    }
+    for n in c.all(.AssignmentExpression) {
+        let left = c.n(n).a
+        let m = c.n(left)
+        if m.kind != .MemberExpression { continue }
+        if m.flags & COMPUTED != 0 { u2_thenable(c.n(u2_then(c, m.b)), "Do not add `then` to a class.", mut out) }
+        else if c.is_id(m.b, "then") { u2_thenable(m, "Do not add `then` to a class.", mut out) }
+    }
+}
+
+/// Reports the names called `then` in a declaration's pattern.
+priv fn u2_then_names(c: Cx, n: u32, mut out: Out) {
+    let x = c.n(n)
+    match x.kind {
+        .Identifier => {
+            if !c.is_id(n, "then") { return }
+            out.span(x.start, c.name_end(n), "Do not export `then`.")
+            out.help(THENABLE)
+        },
+        .ArrayPattern | .ObjectPattern => { for i in c.list(x.a) { u2_then_names(c, i, mut out) } },
+        .Property => u2_then_names(c, x.b, mut out),
+        .AssignmentPattern | .RestElement => u2_then_names(c, x.a, mut out),
+        _ => {},
+    }
+}
+
+pub fn unicorn_no_this_assignment(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.ThisExpression) {
+        let x = c.n(c.up(n))
+        let assigns = x.kind == .VariableDeclarator || x.kind == .AssignmentExpression
+        if !assigns || x.b != n || c.kind(x.a) != .Identifier { continue }
+        out.node(x, "Do not assign `this` to `${show(c.name(x.a))}`")
+        out.help("Reference `this` directly instead of assigning it to a variable.")
+    }
+}
+
+pub fn unicorn_no_typeof_undefined(c: Cx, o: Opts, mut out: Out) {
+    let globals = o.flag("checkGlobalVariables", false)
+    for n in c.all(.UnaryExpression) {
+        let y = c.n(n)
+        if y.op != .Typeof { continue }
+        let x = c.n(y.parent)
+        if x.kind != .BinaryExpression || x.a != n || !(x.op is .EqEq | .EqEqEq | .NotEq | .NotEqEq) { continue }
+        if !c.is_bare(x.b, .StringLit) || !same(c.str_value(x.b), "undefined") || !c.bare(n) { continue }
+        let unknown = c.is_bare(y.a, .Identifier) && c.declared_by(y.a) == 0
+        if unknown && !globals { continue }
+        let text = "${u2_text(c, y.a)} ${if x.op is .EqEq | .EqEqEq { "===" } else { "!==" }} undefined"
+        out.node(x, "Compare with `undefined` directly instead of using `typeof`.")
+        if unknown { out.replace_help(c, x.start, x.end, text) } else { out.replace(c, x.start, x.end, text) }
+    }
+}
+
+pub fn unicorn_no_unnecessary_array_flat_depth(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.CallExpression) {
+        let x = c.n(n)
+        if x.flags & OPTIONAL != 0 || c.method_call(n, [], ["flat"], 1, 1) == 0 { continue }
+        let arg = c.inner(c.item(x.b, 0))
+        if c.kind(arg) != .NumberLit || !c.same_number(arg, 1.0) { continue }
+        let (from, to) = u2_method_span(c, n)
+        out.span(from, to, "Passing `1` as the `depth` argument is unnecessary.")
+        out.help("Remove the argument")
+    }
+}
+
+/// How a call's second argument says "up to the end": as `Infinity` or the length of what the method is called on;
+/// or nothing.
+priv fn u2_needless_end(c: Cx, n: u32, methods: [str]) -> str {
+    let x = c.n(n)
+    if x.flags & OPTIONAL != 0 || c.method_call(n, [], methods, 2, 2) == 0 || !c.is_plain_member(x.a) || !c.is_dot(x.a) { return "" }
+    let object = c.n(x.a).a
+    if c.is_bare(object, .CallExpression) || c.spreads(x.b, 2) { return "" }
+    let end = c.item(x.b, 1)
+    if c.is_id(end, "Infinity") { return "Infinity" }
+    let m = c.skip_chain(end)
+    if !c.is_dot(m) { return "" }
+    if same(c.text(m), "Number.POSITIVE_INFINITY") { return "Number.POSITIVE_INFINITY" }
+    if !c.is_id(c.n(m).b, "length") || !c.same_expr(object, c.n(m).a) { return "" }
+    if c.is_bare(object, .Identifier) { c.show(m) } else if m == end { "….length" } else { "…?.length" }
+}
+
+/// Deletes a call's second argument.
+priv fn u2_drop_end(c: Cx, n: u32, mut out: Out) {
+    let args = c.n(n).b
+    out.fix(c.with_parens(c.item(args, 0)).1, c.with_parens(c.item(args, 1)).1, "")
+}
+
+pub fn unicorn_no_unnecessary_array_splice_count(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.CallExpression) {
+        let end = u2_needless_end(c, n, ["splice", "toSpliced"])
+        if end == "" { continue }
+        let (from, to) = c.with_parens(c.item(c.n(n).b, 1))
+        out.span(from, to, "Passing `$end` as the `deleteCount` argument is unnecessary.")
+        out.help("Omit the argument to delete all elements after the start index.")
+        u2_drop_end(c, n, mut out)
+    }
+}
+
+pub fn unicorn_no_unnecessary_slice_end(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.CallExpression) {
+        let end = u2_needless_end(c, n, ["slice"])
+        if end == "" { continue }
+        let (from, to) = c.with_parens(c.item(c.n(n).b, 1))
+        out.span(from, to, "Passing `$end` as the `end` argument is unnecessary.")
+        out.help("Consider omitting the unnecessary end argument.")
+        u2_drop_end(c, n, mut out)
+    }
+}
+
+/// Whether an expression surely gives no promise.
+priv fn u2_not_promise(c: Cx, n: u32) -> bool {
+    let at = n
+    while c.kind(at) == .SequenceExpression && c.len(c.n(at).a) > 0 { at = c.item(c.n(at).a, c.len(c.n(at).a) - 1) }
+    let k = c.kind(at)
+    is_literal(k) || k is .ArrayExpression | .ArrowFunctionExpression | .AwaitExpression | .ClassExpression | .FunctionExpression | .JSXElement
+        | .JSXFragment | .TemplateLiteral | .UnaryExpression | .UpdateExpression || k == .BinaryExpression && c.kind(c.n(at).a) != .PrivateIdentifier
+}
+
+pub fn unicorn_no_unnecessary_await(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.AwaitExpression) {
+        let x = c.n(n)
+        if !u2_not_promise(c, x.a) { continue }
+        out.span(x.start, x.start + 5, "Unexpected `await` on a non-Promise value")
+        out.help("Consider removing the `await`")
+        if c.bare(x.a) {
+            let y = c.n(x.a)
+            if y.kind is .FunctionExpression | .ClassExpression { continue }
+            let p = c.n(x.parent)
+            if p.kind == .UnaryExpression && c.bare(n) {
+                // `+await +1` can't become `++1`.
+                if y.kind == .UnaryExpression && y.op == p.op { continue }
+                if y.kind == .UpdateExpression && y.flags & PREFIX != 0 && (p.op == .Plus && y.op == .PlusPlus || p.op == .Minus && y.op == .MinusMinus) { continue }
+            }
+        }
+        out.fix(x.start, x.end, u2_text(c, x.a))
+    }
+}
+
+pub fn unicorn_no_unreadable_array_destructuring(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.ArrayPattern) {
+        let x = c.n(n)
+        let items = c.list(x.a)
+        let count = items.len()
+        let rest = count > 0 && c.kind(items[count - 1]) == .RestElement
+        if rest { count -= 1 }
+        let holes = false
+        for i in 1..std.num.max(count, 1) { if items[i] == 0 && items[i - 1] == 0 { holes = true } }
+        if holes && (count >= 3 || rest) {
+            let end = if x.b == 0 { x.end } else { c.tok(c.find_back(c.before(x.b), .RBrack)).end }
+            out.span(x.start, end, "Array destructuring may not contain consecutive ignored values.")
+        }
+        for i in items {
+            let target = if c.kind(i) is .AssignmentPattern | .RestElement { c.inner(c.n(i).a) } else { c.inner(i) }
+            if c.kind(target) == .MemberExpression { out.node(c.n(target), "Do not assign destructured values to object properties.") }
+        }
+    }
+}
+
+pub fn unicorn_no_unreadable_iife(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.ArrowFunctionExpression) {
+        let x = c.n(n)
+        if x.flags & EXPR_BODY == 0 || c.kind(x.parent) != .CallExpression || c.n(x.parent).a != n || c.parens(x.c) == 0 { continue }
+        let (from, to) = c.with_parens(x.c)
+        out.span(from, to, "IIFE with parenthesized arrow function body is considered unreadable.")
+        out.help("Rewrite the IIFE to avoid having a parenthesized arrow function body.")
+    }
+}
+
+/// Whether a pattern declares names or is a parameter, rather than something to assign to.
+fn u2_is_binding(c: Cx, pattern: u32) -> bool {
+    let at = c.up(pattern)
+    while c.kind(at) is .AssignmentPattern | .ArrayPattern | .ObjectPattern | .RestElement | .Property { at = c.up(at) }
+    !(c.kind(at) is .AssignmentExpression | .ForInStatement | .ForOfStatement)
+}
+
+/// The initial value of a variable whose declaration starts with `const`, taken for the names in a pattern too; or 0.
+fn u2_const_value(c: Cx, ident: u32) -> u32 {
+    let d = c.declared_by(ident)
+    if d == 0 || c.kind(d) != .VariableDeclarator || c.n(c.up(d)).flags & CONST == 0 { 0 } else { c.inner(c.n(d).b) }
+}

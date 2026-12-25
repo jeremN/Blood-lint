@@ -1,0 +1,772 @@
+/// JSDoc comments as oxlint's jsdoc rules see them: which ones there are, what they sit on, and their tags and parts.
+namespace bloodlint
+
+@derive(Copy)
+pub struct DocTag {
+    /// The tag's name, with its `@`.
+    pub start: u32
+    pub end: u32
+    /// Everything after the name, up to the next tag or the comment's end.
+    pub to: u32
+}
+
+@derive(Copy)
+pub struct JsDoc {
+    /// The comment's text, without `/**` and `*/`.
+    pub start: u32
+    pub end: u32
+    /// Where the description before the first tag ends.
+    pub text_end: u32
+    /// Its tags in `Docs.tags`.
+    pub from: u64
+    pub to: u64
+    /// The first of the comments in front of the same token.
+    pub first: u64
+    /// The node it is on, for the last comment of a node.
+    pub node: u32 = 0
+}
+
+/// A file's JSDoc comments. Comments that follow code on their line aren't among them.
+pub struct Docs {
+    pub all: Vec<JsDoc> = []
+    /// Those left out of `all`.
+    pub trailing: Vec<JsDoc> = []
+    pub tags: Vec<DocTag> = []
+    /// The last comment on each node that has some, as its index plus one.
+    pub on: Map<u32, u32> = []
+    /// The same for the parentheses around a node.
+    pub on_parens: Map<u32, u32> = []
+}
+
+/// The parts of a tag's body; a part that isn't there is empty.
+@derive(Copy)
+pub struct DocParts {
+    /// The type, with its braces.
+    pub type_start: u32 = 0
+    pub type_end: u32 = 0
+    /// The name, with the brackets that make it optional.
+    pub name_start: u32 = 0
+    pub name_end: u32 = 0
+    pub rest: u32 = 0
+    pub end: u32 = 0
+}
+
+pub fn DocParts.has_type(p: DocParts) -> bool { p.type_end > p.type_start }
+pub fn DocParts.has_name(p: DocParts) -> bool { p.name_end > p.name_start }
+
+/// The length of the line break at an offset, or 0; `\r\n` counts as one.
+pub fn doc_break(b: [u8], i: u64) -> u64 {
+    let x = peek(b, i)
+    if x == '\n' { return 1 }
+    if x == '\r' { return if peek(b, i + 1) == '\n' { 2 } else { 1 } }
+    if x == 0xE2 {
+        let (n, line) = wide_space(b, i)
+        if line { return n }
+    }
+    0
+}
+
+/// Where the line around an offset ends.
+pub fn doc_line_end(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() && doc_break(b, i) == 0 { i += 1 }
+    i
+}
+
+/// Whether text after a `*` makes it Markdown emphasis instead of the decoration of a line.
+pub fn is_doc_emphasis(rest: [u8]) -> bool {
+    let x = peek(rest, 0)
+    if x < 128 { is_id_part(x) && x != '$' } else { std.text.is_alphanumeric(std.text.Char(std.text.scalar_at(show(rest), 0))) }
+}
+
+/// A line without the `*` that decorates it.
+pub fn doc_line(line: [u8]) -> [u8] {
+    let t = trim_wide(line)
+    if t.starts_with("*") && !is_doc_emphasis(t[1..]) { trim_wide(t[1..]) } else { t }
+}
+
+/// A part's text without the lines' decoration and without empty lines.
+pub fn doc_text(b: [u8]) -> Vec<u8> {
+    let at = doc_line_end(b, 0)
+    if at == b.len() { return to_vec(trim_wide(b)) }
+    let out = std.bytes.Bytes.new()
+    let from: u64 = 0
+    loop {
+        let line = doc_line(b[from..at])
+        if line.len() > 0 {
+            if out.len() > 0 { out.push_byte('\n') }
+            out.push_bytes(line)
+        }
+        if at >= b.len() { break }
+        from = at + doc_break(b, at)
+        at = doc_line_end(b, from)
+    }
+    out.into_vec()
+}
+
+/// Whether `doc_text` has nothing left.
+pub fn is_doc_blank(b: [u8]) -> bool {
+    let at = doc_line_end(b, 0)
+    if at == b.len() { return trim_wide(b).len() == 0 }
+    let from: u64 = 0
+    loop {
+        if doc_line(b[from..at]).len() > 0 { return false }
+        if at >= b.len() { return true }
+        from = at + doc_break(b, at)
+        at = doc_line_end(b, from)
+    }
+}
+
+/// Whether `doc_text` gives exactly some text without line breaks.
+pub fn doc_text_is(b: [u8], text: str) -> bool { has_text(b, text) && same(doc_text(b), text) }
+
+/// The part of a tag's body that a report points at: its first line that isn't blank.
+pub fn Cx.doc_first_line(c: Cx, start: u32, end: u32) -> (u32, u32) {
+    let b = c.src(start, end)
+    let text = trim_wide(b)
+    if text.len() == 0 { return (start, start) }
+    let lead: u64 = 0
+    while lead < b.len() {
+        let n = space_at(b, lead)
+        if n == 0 { break }
+        lead += n
+    }
+    let first = doc_line_end(b, 0)
+    if first == b.len() || first + doc_break(b, first) == b.len() { return (start + lead.to_u32(), start + (lead + text.len()).to_u32()) }
+    // Without a line break after the text, nothing is left to point at.
+    let to = doc_line_end(b, lead)
+    (start + lead.to_u32(), start + (if to == b.len() { lead } else { to }).to_u32())
+}
+
+/// Where a type in braces starts and ends, when that is what text starts with.
+pub fn doc_type_range(b: [u8]) -> Option<(u64, u64)> {
+    let i: u64 = 0
+    while i < b.len() {
+        let n = space_at(b, i)
+        if n == 0 { break }
+        i += n
+    }
+    if peek(b, i) != '{' { return .None }
+    let from = i
+    let depth: u32 = 0
+    while i < b.len() {
+        if b[i] == '{' { depth += 1 }
+        if b[i] == '}' {
+            depth -= 1
+            if depth == 0 { return .Some((from, i + 1)) }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// The first word of a text; a `{` ends one too.
+priv fn doc_token(b: [u8]) -> Option<(u64, u64)> {
+    let i: u64 = 0
+    let from = b.len()
+    while i < b.len() {
+        let n = if b[i] == '{' { 1u64 } else { space_at(b, i) }
+        if n > 0 {
+            if from < b.len() { return .Some((from, i)) }
+            i += n
+        } else {
+            if from == b.len() { from = i }
+            i += 1
+        }
+    }
+    if from < b.len() { .Some((from, b.len())) } else { .None }
+}
+
+/// The name a text starts with; brackets around it may hold white space.
+priv fn doc_name_range(b: [u8]) -> Option<(u64, u64)> {
+    let i: u64 = 0
+    while i < b.len() {
+        let n = space_at(b, i)
+        if n == 0 { break }
+        i += n
+    }
+    if peek(b, i) != '[' { return doc_token(b) }
+    let from = i
+    let depth: i64 = 0
+    while i < b.len() {
+        let n = space_at(b, i)
+        if n > 0 {
+            if depth == 0 { return .Some((from, i)) }
+            i += n
+            continue
+        }
+        if b[i] == '[' { depth += 1 }
+        if b[i] == ']' { depth -= 1 }
+        i += 1
+    }
+    if depth == 0 { .Some((from, b.len())) } else { .None }
+}
+
+/// How much white space and decoration of lines a text starts with.
+priv fn doc_leaders(b: [u8]) -> u64 {
+    let i: u64 = 0
+    loop {
+        let from = i
+        let line = false
+        while i < b.len() {
+            let n = space_at(b, i)
+            if n == 0 { break }
+            if doc_break(b, i) > 0 { line = true }
+            i += n
+        }
+        if i == from || !line || peek(b, i) != '*' { return i }
+        while peek(b, i) == '*' { i += 1 }
+    }
+}
+
+pub fn Cx.doc_tag(c: Cx, t: DocTag) -> [u8] { c.src(t.start + 1, t.end) }
+
+/// A tag's type and what follows it.
+pub fn Cx.doc_type(c: Cx, t: DocTag) -> DocParts {
+    let p = DocParts { rest: t.end, end: t.to }
+    if doc_type_range(c.src(t.end, t.to)) is .Some((from, to)) {
+        p.type_start = t.end + from.to_u32()
+        p.type_end = t.end + to.to_u32()
+        p.rest = p.type_end
+    }
+    p
+}
+
+/// A tag's type, name and what follows them.
+pub fn Cx.doc_parts(c: Cx, t: DocTag) -> DocParts {
+    let p = c.doc_type(t)
+    let b = c.src(p.rest, p.end)
+    let lead = doc_leaders(b)
+    if doc_name_range(b[lead..]) is .Some((from, to)) {
+        let base = p.rest + lead.to_u32()
+        p.name_start = base + from.to_u32()
+        p.name_end = base + to.to_u32()
+        p.rest = p.name_end
+    }
+    p
+}
+
+/// Whether a name is in brackets.
+pub fn is_doc_optional(name: [u8]) -> bool { name.starts_with("[") && name.ends_with("]") }
+
+/// A name without the brackets and the default value of an optional one.
+pub fn doc_bare_name(name: [u8]) -> [u8] {
+    if !is_doc_optional(name) { return name }
+    let from: u64 = 0
+    let to = name.len()
+    while from < to && name[from] == '[' { from += 1 }
+    while to > from && name[to - 1] == ']' { to -= 1 }
+    let inner = trim_wide(name[from..to])
+    for i in 0..inner.len() { if inner[i] == '=' { return trim_wide(inner[..i]) } }
+    inner
+}
+
+/// Reads the tags of a comment's text into `tags`, and returns where the description before them ends.
+priv fn read_tags(src: [u8], start: u64, end: u64, mut tags: Vec<DocTag>) -> u64 {
+    let b = src[start..end]
+    let curly: u32 = 0
+    let round: u32 = 0
+    let square: u32 = 0
+    let ticks: u32 = 0
+    let double = false
+    let single = false
+    let importing = false
+    let line_start = true
+    let star = false
+    let spaces: u32 = 0
+    let text_end = end
+    let first = tags.len()
+    let i: u64 = 0
+    while i < b.len() {
+        let x = b[i]
+        let quoted = double || single
+        let line = doc_break(b, i)
+        if line > 0 {
+            double = false
+            single = false
+            curly = 0
+            round = 0
+            square = 0
+            if ticks < 3 { ticks = 0 }
+            line_start = true
+            star = false
+            spaces = 0
+            i += line
+            continue
+        }
+        if x == '`' && (!quoted || curly == 0 && square == 0 && round == 0 && !importing) {
+            let n: u32 = 1
+            while peek(b, i + 1) == '`' {
+                n += 1
+                i += 1
+            }
+            if ticks == 0 { ticks = n } else if ticks == n { ticks = 0 }
+        } else if ticks == 0 {
+            match x {
+                '"' if !single => { double = !double },
+                '\'' if !double => { single = !single },
+                '{' if !quoted => { curly += 1 },
+                '}' if !quoted && curly > 0 => { curly -= 1 },
+                '(' if !quoted => { round += 1 },
+                ')' if !quoted && round > 0 => { round -= 1 },
+                '[' if !quoted => { square += 1 },
+                ']' if !quoted && square > 0 => { square -= 1 },
+                '@' if line_start && !(star && spaces >= 5) => {
+                    let name = i
+                    while name < b.len() && b[name] != '{' && space_at(b, name) == 0 { name += 1 }
+                    if !has_byte(b[i..name], '/') {
+                        let at = start + i
+                        if tags.len() == first { text_end = at } else { tags[tags.len() - 1].to = at.to_u32() }
+                        tags.push(DocTag { start: at.to_u32(), end: (start + name).to_u32(), to: end.to_u32() })
+                        importing = b[i..name].eq("@import") && space_at(b, name) > 0
+                    }
+                },
+                _ => {},
+            }
+        }
+        if line_start {
+            if x == '*' {
+                star = true
+                spaces = 0
+            } else if x == ' ' || x == '\t' {
+                if star { spaces += 1 }
+            } else { line_start = false }
+        }
+        i += 1
+    }
+    text_end
+}
+
+/// Whether a block comment is a JSDoc comment: it starts with `/**` and holds more than asterisks.
+pub fn Cx.is_doc_comment(c: Cx, x: Comment) -> bool {
+    if !x.block || peek(c.t.src, x.start.to_u64() + 2) != '*' { return false }
+    for b in c.src(x.start + 2, x.end - 2) { if b != '*' { return true } }
+    false
+}
+
+/// Whether oxc keeps a comment for the code after it, wherever it stands.
+priv fn Cx.leads_code(c: Cx, x: Comment) -> bool {
+    let b = c.src(x.start + 2, if x.block { x.end - 2 } else { x.end })
+    if b.starts_with("!") { return true }
+    if !has_byte(b, '@') && !has_byte(b, '#') { return false }
+    if has_text(b, "@license") || has_text(b, "@preserve") { return true }
+    if b.starts_with("*") { return false }
+    let t = trim_wide(b)
+    if !(t.starts_with("@") || t.starts_with("#")) { return false }
+    t[1..].starts_with("__PURE__") || t[1..].starts_with("__NO_SIDE_EFFECTS__") || one_of(t[1..], ["__KEY__", "__NOINLINE__"])
+}
+
+priv fn Cx.breaks_line(c: Cx, start: u32, end: u32) -> bool {
+    let b = c.src(start, end)
+    for i in 0..b.len() { if doc_break(b, i) > 0 { return true } }
+    false
+}
+
+/// Whether the token before a comment ends an expression that the token after it goes on with.
+priv fn Cx.splits_expression(c: Cx, before: Tok, after: Tok) -> bool {
+    if after.kind == .Eof { return true }
+    let ends = match before.kind {
+        .Private | .Num | .BigInt | .Str | .Regex | .RParen | .RBrack | .RBrace | .Gt | .PlusPlus | .MinusMinus | .JsxText => true,
+        .Template => before.flag,
+        .Name => !one_of(c.src(before.start, before.end), ["await", "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do", "else", "enum", "export", "extends", "finally", "for", "function", "if", "import", "in", "instanceof", "new", "return", "switch", "throw", "try", "typeof", "var", "void", "while", "with"]),
+        _ => false,
+    }
+    if !ends { return false }
+    match after.kind {
+        .Lt | .Gt | .Le | .Ge | .EqEq | .NotEq | .EqEqEq | .NotEqEq | .Plus | .Minus | .Star | .Slash | .Percent | .StarStar
+        | .Shl | .Shr | .UShr | .Amp | .Pipe | .Caret | .AmpAmp | .PipePipe | .QQ | .Eq | .PlusEq | .MinusEq | .StarEq
+        | .SlashEq | .PercentEq | .StarStarEq | .ShlEq | .ShrEq | .UShrEq | .AmpEq | .PipeEq | .CaretEq | .AndAndEq
+        | .OrOrEq | .QQEq => true,
+        .Name => one_of(c.src(after.start, after.end), ["in", "instanceof"]),
+        _ => false,
+    }
+}
+
+/// Reads the file's JSDoc comments and finds the node each one is on.
+pub fn Cx.read_docs(c: Cx) -> Docs {
+    let docs = Docs {}
+    if !has_text(c.t.src, "/**") { return docs }
+    let list = c.t.comments
+    // The comments in front of each token that has some: the last one, plus one.
+    let ahead: Map<u32, u32> = []
+    let i: u64 = 0
+    while i < list.len() {
+        let next = c.tok_from(list[i].start)
+        let to = i + 1
+        let limit = c.tok(next).start
+        while to < list.len() && list[to].start < limit { to += 1 }
+        let some = false
+        for k in i..to { if c.is_doc_comment(list[k]) { some = true } }
+        if some { c.read_group(i, to, next, mut docs, mut ahead) }
+        i = to
+    }
+    if ahead.len() == 0 { return docs }
+    let left = ahead.len()
+    for n in c.t.order {
+        let x = c.n(n)
+        if !c.takes_docs(n, x) { continue }
+        if ahead.lookup(x.start) is .Some(last) && last != 0 {
+            docs.on.insert(n, last)
+            docs.all[last.to_u64() - 1].node = n
+            ahead.insert(x.start, 0)
+            left -= 1
+            if left == 0 { return docs }
+        }
+    }
+    // What is left may be in front of parentheses, which aren't nodes here.
+    let parens = false
+    for (at, last) in ahead.entries() { if last != 0 && peek(c.t.src, at.to_u64()) == '(' { parens = true } }
+    if !parens { return docs }
+    for n in c.t.order {
+        if c.parens(n) == 0 { continue }
+        let t = c.before(n)
+        let (start, _) = c.with_parens(n)
+        while c.tok_is(t, .LParen) && c.tok(t).start >= start {
+            let at = c.tok(t).start
+            if ahead.lookup(at) is .Some(last) && last != 0 {
+                docs.on_parens.insert(n, last)
+                ahead.insert(at, 0)
+            }
+            if t == 0 { break }
+            t -= 1
+        }
+    }
+    docs
+}
+
+/// Reads the JSDoc comments among those between two tokens, unless they belong to the first of them.
+priv fn Cx.read_group(c: Cx, from: u64, to: u64, next: u32, mut docs: Docs, mut ahead: Map<u32, u32>) {
+    let list = c.t.comments
+    let after = c.tok(next)
+    let saw = next == 0
+    let before = if next == 0 { after } else { c.tok(next - 1) }
+    let pos = if next == 0 { 0u32 } else { before.end }
+    // The comments from here on don't belong to either token yet.
+    let open = from
+    let fresh = saw
+    let mine: Vec<u64> = []
+    for k in from..to + 1 {
+        let x = if k < to { list[k] } else { Comment { start: after.start, end: after.start, block: true } }
+        if x.start > pos && c.breaks_line(pos, x.start) {
+            if open < k && !saw && !c.leads_code(list[k - 1]) {
+                open = k
+                mine.clear()
+            }
+            saw = true
+            fresh = true
+        }
+        if k == to { break }
+        if x.block {
+            if c.is_doc_comment(x) && (fresh || next == 0 || !c.splits_expression(before, after) || c.leads_code(x)) { mine.push(k) }
+            fresh = false
+        } else {
+            if !saw && !(before.kind is .Eq | .LParen | .Colon) && !c.leads_code(x) {
+                open = k + 1
+                mine.clear()
+            }
+            saw = true
+            fresh = true
+        }
+        pos = x.end
+    }
+    let first = docs.all.len()
+    let own: u64 = 0
+    for k in from..to {
+        let x = list[k]
+        if !c.is_doc_comment(x) { continue }
+        let tags = docs.tags.len()
+        let text_end = read_tags(c.t.src, x.start.to_u64() + 3, x.end.to_u64() - 2, mut docs.tags)
+        let d = JsDoc { start: x.start + 3, end: x.end - 2, text_end: text_end.to_u32(), from: tags, to: docs.tags.len(), first }
+        if own < mine.len() && mine[own] == k {
+            docs.all.push(d)
+            own += 1
+        } else { docs.trailing.push(d) }
+    }
+    if mine.len() > 0 { ahead.insert(after.start, docs.all.len().to_u32()) }
+}
+
+/// Whether oxc looks for a JSDoc comment in front of a node.
+priv fn Cx.takes_docs(c: Cx, n: u32, x: Node) -> bool {
+    let up = c.kind(x.parent)
+    if is_function(up) || up is .TSDeclareFunction | .TSEmptyBodyFunctionExpression {
+        // The body isn't a block statement, and the parameters are nodes of their own.
+        if x.kind == .BlockStatement { return false }
+        if has_u32(c.list(c.n(x.parent).b), n) { return x.kind != .RestElement && !(x.kind == .Identifier && c.is_id(n, "this")) }
+    }
+    match x.kind {
+        .ExpressionStatement => x.flags & DIRECTIVE == 0,
+        .Property => up != .ObjectPattern,
+        .BlockStatement | .BreakStatement | .ContinueStatement | .DebuggerStatement | .DoWhileStatement | .EmptyStatement
+        | .ForInStatement | .ForOfStatement | .ForStatement | .IfStatement | .LabeledStatement | .ReturnStatement
+        | .SwitchStatement | .ThrowStatement | .TryStatement | .WhileStatement | .WithStatement | .SwitchCase
+        | .CatchClause | .VariableDeclaration | .VariableDeclarator | .ArrowFunctionExpression | .ObjectExpression
+        | .FunctionDeclaration | .FunctionExpression | .TSDeclareFunction | .TSEmptyBodyFunctionExpression
+        | .ClassDeclaration | .ClassExpression | .MethodDefinition | .PropertyDefinition | .StaticBlock | .Decorator
+        | .ExportAllDeclaration | .ExportDefaultDeclaration | .ExportNamedDeclaration | .ImportDeclaration => true,
+        _ => false,
+    }
+}
+
+/// The last JSDoc comment on the node that documents a function: itself, or what holds it. Its index in `docs.all`, or `NO`.
+pub fn Cx.doc_of(c: Cx, f: u32) -> u32 {
+    if c.docs.on.len() + c.docs.on_parens.len() == 0 { return NO }
+    let n = f
+    while n != 0 {
+        let kind = c.kind(n)
+        if n != f && (is_function(kind) || kind is .TSDeclareFunction | .TSEmptyBodyFunctionExpression) { return NO }
+        if c.docs.on.lookup(n) is .Some(last) { return last - 1 }
+        match kind {
+            .ObjectExpression | .Program => return NO,
+            .VariableDeclaration | .MethodDefinition | .PropertyDefinition | .CallExpression | .NewExpression | .ReturnStatement => {
+                let up = c.up(n)
+                if c.parens(n) != 0 || !(c.kind(up) is .ExportNamedDeclaration | .ExportDefaultDeclaration) { return NO }
+                return if c.docs.on.lookup(up) is .Some(last) { last - 1 } else { NO }
+            },
+            _ => {},
+        }
+        if c.docs.on_parens.lookup(n) is .Some(last) { return last - 1 }
+        n = c.up(n)
+    }
+    NO
+}
+
+/// The tags of a comment.
+pub fn Cx.doc_tags(c: Cx, d: JsDoc) -> [DocTag] { c.docs.tags[d.from..d.to] }
+
+/// Whether a comment has a tag of some name.
+pub fn Cx.doc_has(c: Cx, d: JsDoc, name: str) -> bool {
+    for t in c.doc_tags(d) { if c.doc_tag(t).eq(name) { return true } }
+    false
+}
+
+pub fn Cx.doc_flag(c: Cx, key: str, default: bool) -> bool {
+    let .Some(s) = c.settings.get_view("jsdoc") else { return default }
+    let .Some(v) = s.get_view(key) else { return default }
+    v.as_bool() ?? default
+}
+
+/// What the settings prefer to a tag name: another name, a message, or neither when the tag is not to be used at all.
+pub struct DocPreference {
+    pub name: Option<str>
+    pub message: Option<str>
+}
+
+pub fn Cx.doc_preference(c: Cx, name: [u8]) -> Option<DocPreference> {
+    let .Some(s) = c.settings.get_view("jsdoc") else { return .None }
+    let .Some(all) = s.get_view("tagNamePreference") else { return .None }
+    let .Some(v) = all.get_view(show(name)) else { return .None }
+    if v.as_str() is .Some(other) { return .Some(DocPreference { name: .Some(other), message: .None }) }
+    let other: Option<str> = if v.get_view("replacement") is .Some(r) { r.as_str() } else { .None }
+    let message: Option<str> = if v.get_view("message") is .Some(m) { m.as_str() } else { .None }
+    .Some(DocPreference { name: other, message })
+}
+
+/// The name the settings give a tag.
+pub fn Cx.doc_name(c: Cx, name: str) -> str {
+    if c.doc_preference(name) is .Some(p) && p.name is .Some(other) { other } else { name }
+}
+
+/// The names the settings put in place of others.
+pub fn Cx.doc_replacements(c: Cx) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(s) = c.settings.get_view("jsdoc") else { return out }
+    if s.get_view("tagNamePreference") is .Some(std.json.Value.Object { keys, values }) {
+        for i in 0..values.len() { if c.doc_preference(keys[i]) is .Some(p) && p.name is .Some(other) { out.push(other) } }
+    }
+    out
+}
+
+/// The name JSDoc itself prefers for a tag.
+pub fn doc_alias(name: [u8]) -> str {
+    match show(name) {
+        "virtual" => "abstract",
+        "extends" => "augments",
+        "constructor" => "class",
+        "const" => "constant",
+        "defaultvalue" => "default",
+        "desc" => "description",
+        "host" => "external",
+        "fileoverview" | "overview" => "file",
+        "emits" => "fires",
+        "func" | "method" => "function",
+        "var" => "member",
+        "arg" | "argument" => "param",
+        "prop" => "property",
+        "return" => "returns",
+        "exception" => "throws",
+        "yield" => "yields",
+        other => other.clone(),
+    }
+}
+
+/// Which comments the settings leave out of the rules.
+pub struct DocFilter {
+    internal: Option<str>
+    private: Option<str>
+    access: str
+}
+
+pub fn Cx.doc_filter(c: Cx) -> DocFilter {
+    DocFilter {
+        internal: if c.doc_flag("ignoreInternal", false) { .Some(c.doc_name("internal")) } else { .None },
+        private: if c.doc_flag("ignorePrivate", false) { .Some(c.doc_name("private")) } else { .None },
+        access: c.doc_name("access"),
+    }
+}
+
+/// Whether the settings leave a comment out as internal, or as private too.
+pub fn Cx.skips_doc(c: Cx, f: DocFilter, d: JsDoc, private: bool) -> bool {
+    if f.internal is .Some(name) && c.doc_has(d, name) { return true }
+    if private && f.private is .Some(name) {
+        for t in c.doc_tags(d) {
+            if c.doc_tag(t).eq(name) || c.doc_tag(t).eq(f.access) && doc_text_is(c.src(t.end, t.to), "private") { return true }
+        }
+    }
+    false
+}
+
+/// The tags that say a function's documentation is somewhere else, or not wanted.
+pub fn Cx.doc_exempting(c: Cx, more: Vec<str>) -> Vec<str> {
+    let out = more.clone()
+    if c.doc_flag("ignoreReplacesDocs", true) { out.push(c.doc_name("ignore")) }
+    if c.doc_flag("overrideReplacesDocs", true) { out.push(c.doc_name("override")) }
+    if c.doc_flag("augmentsExtendsReplacesDocs", false) {
+        out.push(c.doc_name("augments"))
+        out.push(c.doc_name("extends"))
+    }
+    if c.doc_flag("implementsReplacesDocs", false) { out.push(c.doc_name("implements")) }
+    out
+}
+
+/// Whether a comment has one of some tags.
+pub fn Cx.doc_has_any(c: Cx, d: JsDoc, names: [str]) -> bool {
+    for t in c.doc_tags(d) { if one_of(c.doc_tag(t), names) { return true } }
+    false
+}
+
+/// Whether a tag of a comment says a function's signature isn't the usual one.
+pub fn Cx.is_custom_doc(c: Cx, d: JsDoc) -> bool { c.doc_has_any(d, ["abstract", "class", "constructor", "interface", "type", "virtual"]) }
+
+/// A parameter, or a name a pattern in its place declares.
+pub struct DocParam {
+    pub start: u32
+    pub end: u32
+    pub name: Vec<u8>
+    /// The name is what is left of an object: `...rest`.
+    pub rest: bool = false
+    /// The names inside the parameter, when it is a pattern.
+    pub nested: bool = false
+    pub inner: Vec<DocParam> = []
+}
+
+priv fn Cx.doc_param(c: Cx, p: u32, rest: bool, defaults: bool) -> DocParam {
+    let x = c.n(p)
+    let out = DocParam { start: x.start, end: c.pattern_end(p), name: [], nested: true }
+    match x.kind {
+        .Identifier => return DocParam { start: x.start, end: c.name_end(p), name: to_vec(c.name(p)), rest },
+        .ObjectPattern => {
+            for m in c.list(x.a) {
+                let y = c.n(m)
+                if y.kind == .RestElement {
+                    let q = c.doc_param(y.a, true, defaults)
+                    if q.nested { for z in move q.inner { out.inner.push(z) } } else { out.inner.push(q) }
+                    continue
+                }
+                let .Some(name) = c.prop_key(m) else { continue }
+                let q = c.doc_param(y.b, false, defaults)
+                if !q.nested {
+                    q.name = move name
+                    out.inner.push(q)
+                    continue
+                }
+                out.inner.push(DocParam { start: y.start, end: y.end, name: name.clone() })
+                for z in move q.inner {
+                    let full = name.clone()
+                    full.push('.')
+                    for b in z.name { full.push(b) }
+                    z.name = move full
+                    out.inner.push(z)
+                }
+            }
+        },
+        .ArrayPattern => {
+            let list = c.list(x.a)
+            for i in 0..list.len() {
+                if list[i] == 0 { continue }
+                let y = c.n(list[i])
+                let q = c.doc_param(if y.kind == .RestElement { y.a } else { list[i] }, false, defaults)
+                if q.nested { for z in move q.inner { out.inner.push(z) } } else {
+                    q.name = to_vec("\"$i\"")
+                    out.inner.push(q)
+                }
+            }
+        },
+        .AssignmentPattern => {
+            let q = c.doc_param(x.a, false, defaults)
+            if !defaults || !c.is_bare(x.b, .ObjectExpression) { return q }
+            if q.nested { out.inner = move q.inner } else { out.inner.push(q) }
+            for m in c.list(c.n(x.b).a) {
+                let y = c.n(m)
+                if y.kind != .Property || y.flags & COMPUTED != 0 || c.kind(y.a) != .Identifier { continue }
+                let k = c.n(y.a)
+                out.inner.push(DocParam { start: k.start, end: k.end, name: to_vec(c.name(y.a)) })
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+/// A function's parameters as the tags that describe them would name them. With `defaults`, the properties of an object
+/// that a name inside a pattern defaults to count as its own.
+pub fn Cx.doc_params(c: Cx, f: u32, defaults: bool) -> Vec<DocParam> {
+    let out: Vec<DocParam> = []
+    for p in c.params(f) {
+        let x = c.n(p)
+        if x.kind == .Identifier && c.is_id(p, "this") { continue }
+        let at = if x.kind is .RestElement | .TSParameterProperty { x.a } else { p }
+        if c.kind(at) == .AssignmentPattern { at = c.n(at).a }
+        out.push(c.doc_param(at, false, defaults))
+    }
+    out
+}
+
+/// The length of the JavaScript white space or line break at an offset, or 0.
+pub fn doc_space_at(b: [u8], i: u64) -> u64 {
+    let x = peek(b, i)
+    if x == ' ' || x >= 9 && x <= 13 { 1 } else if x < 128 { 0 } else { wide_space(b, i).0 }
+}
+
+/// A text without the JavaScript white space in front.
+pub fn trim_js_start(b: [u8]) -> [u8] {
+    let i: u64 = 0
+    while i < b.len() {
+        let n = doc_space_at(b, i)
+        if n == 0 { break }
+        i += n
+    }
+    b[i..]
+}
+
+/// The text up to the first JavaScript white space.
+pub fn js_word(b: [u8]) -> [u8] {
+    let i: u64 = 0
+    while i < b.len() && doc_space_at(b, i) == 0 { i += 1 }
+    b[..i]
+}
+
+/// Whether a line opens or closes a fenced block of code: it has an odd number of "```".
+pub fn flips_fence(line: [u8]) -> bool {
+    let odd = false
+    let i: u64 = 0
+    while i + 2 < line.len() {
+        if line[i] == '`' && line[i + 1] == '`' && line[i + 2] == '`' {
+            odd = !odd
+            i += 3
+        } else { i += 1 }
+    }
+    odd
+}
+
+/// A comment and those before it in front of the same token.
+pub fn Cx.docs_before(c: Cx, last: u32) -> [JsDoc] { c.docs.all[c.docs.all[last.to_u64()].first..last.to_u64() + 1] }

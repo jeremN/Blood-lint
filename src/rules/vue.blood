@@ -1,0 +1,465 @@
+/// Rules from oxlint's vue plugin: how components and their macros are declared.
+namespace bloodlint
+
+pub fn vue_component_definition_name_casing(c: Cx, o: Opts, mut out: Out) {
+    let kebab = o.mode(0, "PascalCase") == "kebab-case"
+    for n in c.all(.CallExpression) {
+        if c.setup && c.calls(n, "defineOptions") {
+            let object = c.object_arg(n, 0)
+            if object != 0 {
+                definition_name(c, c.option_value(object, "name"), kebab, mut out)
+                continue
+            }
+        }
+        let m = c.inner(c.n(n).a)
+        if c.kind(m) == .MemberExpression && c.len(c.n(n).b) == 2 && c.prop_is(m, "component") { definition_name(c, c.arg(n, 0), kebab, mut out) }
+    }
+    for n in c.all(.ObjectExpression) { if c.vue_object(n) != .None { definition_name(c, c.option_value(n, "name"), kebab, mut out) } }
+}
+
+priv fn definition_name(c: Cx, value: u32, kebab: bool, mut out: Out) {
+    if value == 0 { return }
+    let n = c.inner(value)
+    let .Some(name) = c.plain_text(n) else { return }
+    if if kebab { is_kebab_case(name) } else { is_pascal_case(name) } { return }
+    out.node(c.n(n), "Property name \"${show_js(name)}\" is not ${if kebab { "kebab-case" } else { "PascalCase" }}.")
+    if has_lone_surrogate(name) { return }
+    let now = if kebab { to_kebab_case(show(name)) } else { to_pascal_case(show(name)) }
+    if if kebab { is_kebab_case(now) } else { is_pascal_case(now) } { out.replace(c, c.n(n).start + 1, c.n(n).end - 1, now) }
+}
+
+pub fn vue_define_emits_declaration(c: Cx, o: Opts, mut out: Out) {
+    if !c.setup || !c.opts.ts { return }
+    let mode = o.mode(0, "type-based")
+    for n in c.macro_calls("defineEmits") {
+        let x = c.n(n)
+        if mode == "runtime" {
+            if c.type_arg(n) != 0 { out.node(x, "Use runtime declaration instead of type based declaration") }
+            continue
+        }
+        if c.len(x.b) > 0 {
+            out.node(x, "Use type based declaration instead of runtime declaration")
+            continue
+        }
+        if mode != "type-literal" || x.c == 0 { continue }
+        for t in c.list(c.n(x.c).a) {
+            if c.parens(t) != 0 { continue }
+            if c.kind(t) == .TSFunctionType { emits_signature(c, t, mut out) }
+            if c.kind(t) == .TSTypeLiteral { for m in c.list(c.n(t).a) { if c.kind(m) != .TSPropertySignature { emits_signature(c, m, mut out) } } }
+        }
+    }
+}
+
+priv fn emits_signature(c: Cx, n: u32, mut out: Out) { out.span(c.n(n).start, c.member_end(n), "Use new type literal declaration instead of the old call signature declaration") }
+
+pub fn vue_define_props_declaration(c: Cx, o: Opts, mut out: Out) {
+    if !c.setup || !c.opts.ts { return }
+    let runtime = o.mode(0, "type-based") == "runtime"
+    for n in c.macro_calls("defineProps") {
+        let x = c.n(n)
+        if runtime && x.c != 0 { out.node(x, "Use runtime declaration instead of type-based declaration") }
+        if !runtime && c.len(x.b) > 0 { out.node(x, "Use type-based declaration instead of runtime declaration") }
+    }
+}
+
+pub fn vue_define_props_destructuring(c: Cx, o: Opts, mut out: Out) {
+    if !c.setup { return }
+    let mode = o.text("destructure", "only-when-assigned")
+    for n in c.macro_calls("defineProps") {
+        let x = c.n(n)
+        if c.len(x.b) == 0 && x.c == 0 { continue }
+        let d = c.declarator_around(n)
+        let destructured = d != 0 && c.kind(c.n(d).a) == .ObjectPattern
+        if mode == "never" {
+            if destructured { out.node(x, "Avoid destructuring from `defineProps`.") }
+        } else if !destructured && (mode == "always" || d != 0) {
+            out.node(x, "Prefer destructuring from `defineProps` directly.")
+        } else if c.kind(x.parent) == .CallExpression && c.parens(n) == 0 && c.calls(x.parent, "withDefaults") {
+            out.node(c.n(c.inner(c.n(x.parent).a)), "Avoid using `withDefaults` with destructuring.")
+        }
+    }
+}
+
+pub fn vue_max_props(c: Cx, o: Opts, mut out: Out) {
+    if !c.is_vue() { return }
+    let max = o.num("maxProps", 1)
+    if c.setup {
+        for n in c.macro_calls("defineProps") {
+            let x = c.n(n)
+            let count: u64 = 0
+            if c.len(x.b) > 0 {
+                let arg = c.item(x.b, 0)
+                if !(c.kind(arg) is .ObjectExpression | .ArrayExpression) || c.parens(arg) != 0 { continue }
+                count = c.len(c.n(arg).a).to_u64()
+            } else {
+                let names: Map<Vec<u8>, bool> = []
+                for m in c.props_members(n) { if c.prop_key(m) is .Some(name) { names.insert(name, true) } }
+                count = names.len()
+            }
+            if count > max { too_many_props(c, n, count, max, mut out) }
+        }
+        return
+    }
+    for n in c.all(.ExportDefaultDeclaration) {
+        let object = c.exported_object(n)
+        if object == 0 { continue }
+        let props = c.inner(c.option_value(object, "props"))
+        if c.kind(props) != .ObjectExpression { continue }
+        let count = c.len(c.n(props).a).to_u64()
+        if count > max { too_many_props(c, props, count, max, mut out) }
+    }
+}
+
+priv fn too_many_props(c: Cx, n: u32, count: u64, max: u64, mut out: Out) {
+    out.node(c.n(n), "This component has too many props ($count). Maximum allowed is $max.")
+    out.help("Consider refactoring the component to reduce the number of props that are needed.")
+}
+
+pub fn vue_next_tick_style(c: Cx, o: Opts, mut out: Out) {
+    if !c.is_vue() { return }
+    let callback = o.mode(0, "promise") == "callback"
+    for (n, start, end) in c.next_ticks() {
+        let call = c.up(n)
+        let x = c.n(call)
+        if x.kind != .CallExpression || x.a != n || c.parens(n) != 0 { continue }
+        let up = c.n(x.parent)
+        let awaited = c.parens(call) == 0 && (up.kind == .AwaitExpression || up.kind == .MemberExpression && c.is_dot(x.parent) && c.is_id(up.b, "then"))
+        if callback {
+            if c.len(x.b) != 1 || awaited { out.span(start, end, "Pass a callback function to `nextTick` instead of using the returned Promise.") }
+        } else if c.len(x.b) > 0 || !awaited {
+            out.span(start, end, "Use the Promise returned by `nextTick` instead of passing a callback function.")
+            out.help("Insert `().then`")
+            out.fix(end, end, "().then")
+        }
+    }
+}
+
+pub fn vue_valid_next_tick(c: Cx, _o: Opts, mut out: Out) {
+    if !c.is_vue() { return }
+    for (n, start, end) in c.next_ticks() {
+        if !c.in_instance_method(n) { continue }
+        let up = if c.parens(n) != 0 { 0 } else { c.up(n) }
+        if c.kind(up) == .ConditionalExpression { up = if c.parens(up) != 0 { 0 } else { c.up(up) } }
+        let x = c.n(up)
+        if x.kind is .VariableDeclarator | .AssignmentExpression { continue }
+        if x.kind != .CallExpression {
+            out.span(start, end, "`nextTick` is a function.")
+            let at = if c.kind(n) == .Identifier { end } else { c.n(n).end }
+            out.help("Insert `()`")
+            out.fix(at, at, "()")
+            continue
+        }
+        if x.a != n { continue }
+        let awaited = tick_is_awaited(c, up)
+        let args = c.len(x.b)
+        if args == 0 {
+            if !awaited { out.span(start, end, "Await the Promise returned by `nextTick` or pass a callback function.") }
+        } else if args > 1 {
+            out.span(start, end, "`nextTick` expects zero or one parameters.")
+        } else if awaited {
+            out.span(start, end, "Either await the Promise or pass a callback function to `nextTick`.")
+        }
+    }
+}
+
+/// Whether something can use the promise a call to `nextTick` gives.
+priv fn tick_is_awaited(c: Cx, call: u32) -> bool {
+    if c.parens(call) != 0 { return false }
+    let up = c.up(call)
+    let x = c.n(up)
+    match x.kind {
+        .AwaitExpression | .ReturnStatement | .VariableDeclarator | .AssignmentExpression => true,
+        .ArrowFunctionExpression => x.c == call,
+        .MemberExpression => c.is_dot(up) && c.is_id(x.b, "then"),
+        .ArrayExpression => {
+            let outer = c.up(up)
+            if c.kind(outer) != .CallExpression || c.parens(up) != 0 { return false }
+            let m = c.member(c.n(outer).a)
+            m != 0 && c.is_id(c.inner(c.n(m).a), "Promise")
+        },
+        _ => false,
+    }
+}
+
+pub fn vue_no_arrow_functions_in_watch(c: Cx, _o: Opts, mut out: Out) {
+    if c.setup { return }
+    for n in c.all(.ExportDefaultDeclaration) {
+        let object = c.exported_object(n)
+        if object == 0 { continue }
+        let watch = c.inner(c.option_value(object, "watch"))
+        if c.kind(watch) != .ObjectExpression { continue }
+        for p in c.list(c.n(watch).a) { if c.is_value_prop(p) { arrow_watcher(c, c.n(p).b, mut out) } }
+    }
+    for n in c.macro_calls("defineComponent") {
+        let object = c.object_arg(n, 0)
+        if object == 0 || c.len(c.n(n).b) != 1 { continue }
+        let watch = c.inner(c.option_value(object, "watch"))
+        if c.kind(watch) == .ObjectExpression { arrow_handlers(c, watch, mut out) }
+    }
+}
+
+const ARROW_WATCHER: str = "You should not use an arrow function to define a watcher."
+const ARROW_WATCHER_HELP: str = "Use a regular function or method shorthand instead of an arrow function."
+
+priv fn arrow_watcher(c: Cx, value: u32, mut out: Out) {
+    let n = c.inner(value)
+    match c.kind(n) {
+        .ArrowFunctionExpression => {
+            out.node(c.n(n), ARROW_WATCHER)
+            out.help(ARROW_WATCHER_HELP)
+        },
+        .ObjectExpression => arrow_handlers(c, n, mut out),
+        .ArrayExpression => { for x in c.list(c.n(n).a) { if x != 0 && c.kind(x) != .SpreadElement { arrow_watcher(c, x, mut out) } } },
+        _ => {},
+    }
+}
+
+priv fn arrow_handlers(c: Cx, object: u32, mut out: Out) {
+    for p in c.list(c.n(object).a) {
+        if !c.is_value_prop(p) || !c.key_is(p, "handler") || c.kind(c.inner(c.n(p).b)) != .ArrowFunctionExpression { continue }
+        let (start, end) = c.with_parens(c.n(p).b)
+        out.span(start, end, ARROW_WATCHER)
+        out.help(ARROW_WATCHER_HELP)
+    }
+}
+
+pub fn vue_no_async_in_computed_properties(c: Cx, o: Opts, mut out: Out) {
+    if !c.is_vue() { return }
+    let ignored = o.names("ignoredObjectNames")
+    for k in [K.FunctionDeclaration, .FunctionExpression, .ArrowFunctionExpression] {
+        for n in c.all(k) { if c.n(n).flags & ASYNC != 0 { async_in_getter(c, n, c.getter(n), "async function declaration", mut out) } }
+    }
+    for n in c.all(.AwaitExpression) { async_in_getter(c, n, c.getter_around(n), "await operator", mut out) }
+    for n in c.all(.NewExpression) { if c.calls(n, "Promise") { async_in_getter(c, n, c.getter_around(n), "Promise object", mut out) } }
+    for n in c.all(.CallExpression) {
+        let what = async_call(c, n, ignored)
+        if what != "" { async_in_getter(c, n, c.getter_around(n), what, mut out) }
+    }
+}
+
+priv fn async_in_getter(c: Cx, n: u32, getter: Option<VueGetter>, what: str, mut out: Out) {
+    if getter is .Some(g) { out.node(c.n(n), if g.setup { "Unexpected $what in computed function." } else { "Unexpected $what in \"${g.key}\" computed property." }) }
+}
+
+/// What makes a call asynchronous, or an empty text.
+priv fn async_call(c: Cx, n: u32, ignored: [str]) -> str {
+    let timed: [str; 4] = ["setTimeout", "setInterval", "setImmediate", "requestAnimationFrame"]
+    let x = c.n(n)
+    let f = c.inner(x.a)
+    if c.kind(f) == .Identifier { return if c.len(x.b) > 0 && c.id_in(f, timed) { "timed function" } else { "" } }
+    let m = c.member(f)
+    if m == 0 || !c.is_dot(m) { return "" }
+    let name = c.n(m).b
+    let object = c.inner(c.n(m).a)
+    if c.id_in(name, ["then", "catch", "finally"]) || c.is_id(object, "Promise") && c.id_in(name, ["all", "allSettled", "any", "race", "reject", "resolve", "try", "withResolvers"]) {
+        let root = c.n(m).a
+        loop {
+            root = c.skip_chain(c.inner(root))
+            if !(c.kind(root) is .MemberExpression | .CallExpression) { break }
+            root = c.n(root).a
+        }
+        if c.kind(root) != .Identifier || !c.id_in(root, ignored) { return "asynchronous action" }
+    }
+    if c.len(x.b) > 0 && c.is_id(object, "window") && c.id_in(name, timed) { return "timed function" }
+    if c.is_id(name, "$$nextTick") && c.is_this(object) || c.is_id(name, "nextTick") && c.is_id(object, "Vue") { "asynchronous action" } else { "" }
+}
+
+pub fn vue_no_computed_properties_in_data(c: Cx, _o: Opts, mut out: Out) {
+    if !c.is_vue() { return }
+    // The latest function looked at, and the names that are computed when it's a component's `data`.
+    let last: u32 = 0
+    let names: Map<Vec<u8>, bool> = []
+    for n in c.all(.MemberExpression) {
+        let x = c.n(n)
+        if !c.is_dot(n) || !c.is_this(x.a) { continue }
+        let f = c.fn_around(n)
+        if f == 0 { continue }
+        if f != last {
+            last = f
+            names = computed_names(c, f)
+        }
+        if names.len() > 0 && names.contains(c.name(x.b)) {
+            out.node(x, "The computed property cannot be used in `data()` because it is before initialization.")
+        }
+    }
+}
+
+/// The computed properties of the component a function is the `data` of.
+priv fn computed_names(c: Cx, f: u32) -> Map<Vec<u8>, bool> {
+    let out: Map<Vec<u8>, bool> = []
+    let p = c.prop_around(f)
+    if p == 0 || !c.key_is(p, "data") || c.vue_object(c.up(p)) == .None { return out }
+    for q in c.list(c.n(c.up(p)).a) {
+        if !c.is_value_prop(q) || !c.key_is(q, "computed") { continue }
+        let object = c.inner(c.n(q).b)
+        if c.kind(object) != .ObjectExpression { continue }
+        for r in c.list(c.n(object).a) {
+            if c.kind(r) != .Property || c.n(r).flags & COMPUTED != 0 || !(c.kind(c.n(r).a) is .Identifier | .StringLit | .BigIntLit) { continue }
+            if c.prop_key(r) is .Some(name) { out.insert(name, true) }
+        }
+        break
+    }
+    out
+}
+
+pub fn vue_no_deprecated_data_object_declaration(c: Cx, _o: Opts, mut out: Out) {
+    if !c.is_vue() { return }
+    for n in c.all(.ObjectExpression) {
+        if c.vue_object(n) == .None { continue }
+        for p in c.list(c.n(n).a) {
+            if !c.is_value_prop(p) || !c.key_is(p, "data") || c.kind(c.inner(c.n(p).b)) != .ObjectExpression { continue }
+            out.node(c.n(p), "Object declaration on `data` property is deprecated.")
+            out.help("Use a function declaration instead.")
+        }
+    }
+}
+
+pub fn vue_no_shared_component_data(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.ObjectExpression) {
+        if !c.is_component_object(n) { continue }
+        for p in c.list(c.n(n).a) {
+            if !c.is_value_prop(p) || !c.key_is(p, "data") || c.kind(c.inner(c.n(p).b)) != .ObjectExpression { continue }
+            out.node(c.n(p), "`data` property in component must be a function.")
+            out.help("Wrap `data` in a function that returns the object")
+        }
+    }
+}
+
+pub fn vue_no_deprecated_delete_set(c: Cx, _o: Opts, mut out: Out) {
+    if !c.is_vue() { return }
+    for n in c.all(.CallExpression) {
+        let f = c.inner(c.n(n).a)
+        let at: u32 = 0
+        if c.kind(f) == .Identifier {
+            if c.vue_import(f, ["set", "del"]) != "" { at = f }
+        } else {
+            let m = c.member(f)
+            if m == 0 || !c.is_dot(m) { continue }
+            let object = c.inner(c.n(m).a)
+            let name = c.n(m).b
+            if c.id_in(name, ["set", "delete"]) && c.is_id(object, "Vue") && is_vue_itself(c, object) { at = name }
+            if c.id_in(name, ["$$set", "$$delete"]) && c.is_this(object) && is_in_component(c, n) { at = name }
+        }
+        if at != 0 { out.node(c.n(at), "`$$delete` and `$$set` are deprecated.") }
+    }
+}
+
+priv fn is_vue_itself(c: Cx, ident: u32) -> bool {
+    if c.var_of(ident) == NO { return true }
+    let d = c.declared_by(ident)
+    c.kind(d) is .ImportDefaultSpecifier | .ImportNamespaceSpecifier && same(c.str_value(c.n(c.up(d)).b), "vue")
+}
+
+priv fn is_in_component(c: Cx, n: u32) -> bool {
+    let at = c.up(n)
+    while at != 0 {
+        if c.kind(at) == .ExportDefaultDeclaration { return true }
+        if c.kind(at) == .CallExpression {
+            let f = c.inner(c.n(at).a)
+            if c.kind(f) == .Identifier && c.vue_import(f, ["defineComponent"]) != "" { return true }
+        }
+        at = c.up(at)
+    }
+    false
+}
+
+pub fn vue_no_deprecated_destroyed_lifecycle(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.ExportDefaultDeclaration) {
+        let d = c.n(n).a
+        if c.is_bare(d, .CallExpression) && c.calls(d, "defineComponent") { d = c.object_arg(d, 0) }
+        if !c.is_bare(d, .ObjectExpression) { continue }
+        let taken = [c.option(d, "beforeUnmount") != 0, c.option(d, "unmounted") != 0]
+        for p in c.list(c.n(d).a) {
+            let key = c.key_of(p)
+            if !(c.kind(key) is .Identifier | .StringLit | .TemplateLiteral) { continue }
+            let i: u64 = if c.key_is(p, "beforeDestroy") { 0 } else if c.key_is(p, "destroyed") { 1 } else { continue }
+            let was = ["beforeDestroy", "destroyed"][i]
+            let now = ["beforeUnmount", "unmounted"][i]
+            let (start, end) = c.key_span(p)
+            out.span(start, end, "The `$was` lifecycle hook is deprecated. Use `$now` instead.")
+            out.help("Replace `$was` with `$now`.")
+            if taken[i] { continue }
+            taken[i] = true
+            out.fix(start, end, match c.kind(key) {
+                .StringLit => "'$now'",
+                .TemplateLiteral => "`$now`",
+                _ => if c.n(p).flags & SHORTHAND != 0 { "$now:$was" } else { now },
+            })
+        }
+    }
+}
+
+pub fn vue_no_deprecated_events_api(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.CallExpression) {
+        let x = c.n(n)
+        if x.flags & OPTIONAL != 0 { continue }
+        let m = c.member(x.a)
+        if m == 0 || !c.is_dot(m) || !c.id_in(c.n(m).b, ["$$on", "$$off", "$$once"]) || !c.is_this(c.n(m).a) || !c.in_instance_method(n) { continue }
+        out.node(c.prop_node(m), "The Events api `$$on`, `$$off`, `$$once` is deprecated.")
+        out.help("Using external library instead, for example mitt.")
+    }
+}
+
+pub fn vue_no_deprecated_model_definition(c: Cx, o: Opts, mut out: Out) {
+    if !c.is_vue() { return }
+    let compat = o.flag("allowVue3Compat", false)
+    for n in c.all(.ObjectExpression) {
+        if c.vue_object(n) == .None { continue }
+        for p in c.list(c.n(n).a) {
+            if !c.is_value_prop(p) || !c.key_is(p, "model") { continue }
+            let model = c.inner(c.n(p).b)
+            if c.kind(model) != .ObjectExpression { continue }
+            if !compat {
+                out.node(c.n(p), "`model` definition is deprecated.")
+                continue
+            }
+            let prop = model_text(c, model, "prop")
+            let event = model_text(c, model, "event")
+            if same(prop, "modelValue") && same(event, "update:modelValue") || same(prop, "model-value") && same(event, "update:model-value") { continue }
+            out.node(c.n(p), "`model` definition is deprecated. You may use the Vue 3-compatible `modelValue`/`update:modelValue` though.")
+        }
+    }
+}
+
+priv fn model_text(c: Cx, model: u32, name: str) -> Vec<u8> {
+    for p in c.list(c.n(model).a) { if c.is_value_prop(p) && c.key_is(p, name) { return c.plain_text(c.inner(c.n(p).b)) ?? [] } }
+    []
+}
+
+pub fn vue_no_deprecated_props_default_this(c: Cx, _o: Opts, mut out: Out) {
+    if !c.is_vue() { return }
+    for n in c.all(.ThisExpression) {
+        let f = c.climb(n)
+        while f != 0 && !(c.kind(f) is .FunctionDeclaration | .FunctionExpression) { f = c.climb(f) }
+        if f == 0 { continue }
+        let p = c.prop_around(f)
+        if p == 0 || !c.key_is(p, "default") { continue }
+        let options = c.up(p)
+        if c.kind(options) != .ObjectExpression { continue }
+        let prop = c.prop_around(options)
+        if prop == 0 || !c.is_value_prop(prop) || !c.is_group(c.up(prop), "props") || takes_function(c, options) { continue }
+        out.node(c.n(n), "Props default value factory functions no longer have access to `this`.")
+    }
+}
+
+/// Whether a prop's `type` is `Function`, or a list with it.
+priv fn takes_function(c: Cx, options: u32) -> bool {
+    for p in c.list(c.n(options).a) {
+        if !c.is_value_prop(p) || !c.key_is(p, "type") { continue }
+        let t = c.inner(c.n(p).b)
+        if c.is_id(t, "Function") { return true }
+        if c.kind(t) != .ArrayExpression { continue }
+        for x in c.list(c.n(t).a) { if x != 0 && c.is_id(c.inner(x), "Function") { return true } }
+        return false
+    }
+    false
+}
+
+pub fn vue_no_deprecated_vue_config_keycodes(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.MemberExpression) {
+        let x = c.n(n)
+        if !c.is_id(x.b, "keyCodes") || !c.is_dot(n) { continue }
+        let m = c.member(x.a)
+        if m != 0 && c.prop_is(m, "config") && c.is_id(c.inner(c.n(m).a), "Vue") { out.node(x, "`Vue.config.keyCodes` are deprecated.") }
+    }
+}

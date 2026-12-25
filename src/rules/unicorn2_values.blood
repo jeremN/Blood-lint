@@ -1,0 +1,580 @@
+/// Rules from eslint-plugin-unicorn as oxlint has them: useless spreads and `undefined`, and how numbers are written.
+namespace bloodlint
+
+pub fn unicorn_no_useless_spread(c: Cx, _o: Opts, mut out: Out) {
+    // The last object with a fix that writes it anew: no fix inside it could be applied as well.
+    let fixed = c.n(0)
+    for n in c.all(.SpreadElement) {
+        let x = c.n(n)
+        let outer = c.n(x.parent)
+        if !(outer.kind is .ObjectExpression | .ArrayExpression | .CallExpression | .NewExpression) { continue }
+        if u2_only_spreads(c, x.parent) {
+            if outer.kind == .ObjectExpression || !u2_spread_iterable(c, n, mut out) { u2_spread_clone(c, n, mut out) }
+        }
+        if c.kind(x.a) is .ObjectExpression | .ArrayExpression { u2_spread_literal(c, n, mut fixed, mut out) }
+    }
+}
+
+/// Whether a literal is just `[...x]` or `{...x}`. One that is itself spread for nothing has its report already.
+priv fn u2_only_spreads(c: Cx, literal: u32) -> bool {
+    let x = c.n(literal)
+    if !(x.kind is .ArrayExpression | .ObjectExpression) || c.len(x.a) != 1 { return false }
+    if c.kind(x.parent) != .SpreadElement { return true }
+    let around = c.kind(c.up(x.parent))
+    around != x.kind && !(x.kind == .ArrayExpression && around is .CallExpression | .NewExpression)
+}
+
+/// Reports `{...{a}}`, `[...[a]]` and `f(...[a])`.
+priv fn u2_spread_literal(c: Cx, n: u32, mut fixed: Node, mut out: Out) {
+    let x = c.n(n)
+    let value = c.n(x.a)
+    let outer = c.n(x.parent)
+    if value.kind == .ObjectExpression {
+        if outer.kind != .ObjectExpression { return }
+        out.span(x.start, x.start + 3, "Using a spread operator here creates a new object unnecessarily.")
+        out.help("Consider removing the spread operator.")
+        if outer.start >= fixed.start && outer.start < fixed.end { return }
+        fixed = outer
+        let props: Vec<u32> = []
+        for p in c.list(outer.a) { if p == n { for q in c.list(value.a) { props.push(q) } } else { props.push(p) } }
+        out.fix(outer.start, outer.end, c.codegen_object(props))
+        return
+    }
+    if outer.kind == .ObjectExpression { return }
+    out.span(x.start, x.start + 3, "Using a spread operator here creates a new array unnecessarily.")
+    if outer.kind != .ArrayExpression {
+        out.help("Pass arguments directly instead of spreading an array.")
+        out.fix(x.start, x.end, u2_items_text(c, x.a))
+        return
+    }
+    out.help("Consider removing the spread operator.")
+    if c.len(outer.a) == 1 {
+        let holes = false
+        for i in c.list(value.a) { if i == 0 { holes = true } }
+        out.fix(outer.start, outer.end, if holes { "[${u2_items_text(c, x.a)}]" } else { c.show(x.a) })
+        return
+    }
+    // Every spread of the array has the same fix, so only the first one needs it.
+    if c.item(outer.a, 0) != n { return }
+    for i in c.list(outer.a) { if i == 0 || c.kind(i) != .SpreadElement || !c.is_bare(c.n(i).a, .ArrayExpression) { return } }
+    let new = std.bytes.Bytes.with_capacity(64)
+    let undefined = u2_undefined(c, x.a)
+    for i in c.list(outer.a) {
+        for item in c.list(c.n(c.n(i).a).a) {
+            new.push_str(if new.len() == 0 { "[" } else { ", " })
+            if item == 0 { new.push_str(undefined) } else if c.kind(item) == .SpreadElement {
+                new.push_str("...")
+                new.push_str(c.codegen(c.n(item).a))
+            } else { new.push_str(c.codegen(item)) }
+        }
+    }
+    out.fix(outer.start, outer.end, if new.len() == 0 { "[]" } else { "${show(new.view_of())}]" })
+}
+
+priv fn u2_undefined(c: Cx, n: u32) -> str { if c.lookup(n, "undefined") == NO { "undefined" } else { "void 0" } }
+
+/// What stands between an array's brackets, with holes written out as `undefined`.
+priv fn u2_items_text(c: Cx, array: u32) -> str {
+    let items = c.list(c.n(array).a)
+    if items.len() == 0 { return "" }
+    let new = std.bytes.Bytes.with_capacity(c.text(array).len())
+    let t = c.first(array) + 1
+    let at = if items[0] == 0 { c.tok(t).start } else { c.with_parens(items[0]).0 }
+    let end = at
+    for i in items {
+        if i == 0 {
+            end = c.tok(t).start
+            new.push_bytes(c.src(at, end))
+            new.push_str(u2_undefined(c, array))
+            at = end
+        } else {
+            end = c.with_parens(i).1
+            t = c.tok_from(end)
+        }
+        t += 1
+    }
+    new.push_bytes(c.src(at, end))
+    show(new.view_of())
+}
+
+/// Reports `[...x]` where any iterable would do.
+priv fn u2_spread_iterable(c: Cx, n: u32, mut out: Out) -> bool {
+    let x = c.n(n)
+    let array = x.parent
+    let up = c.up(array)
+    let p = c.n(up)
+    let message = "Using a spread operator here creates a new array unnecessarily."
+    if p.kind == .ForOfStatement && p.b == array {
+        out.span(x.start, x.start + 3, message)
+        out.help("`for…of` can iterate over iterable, it's unnecessary to convert to an array.")
+        return true
+    }
+    if p.kind == .YieldExpression && p.flags & GENERATOR != 0 && c.bare(array) {
+        out.span(x.start, x.start + 3, message)
+        out.help("`yield*` can delegate to another iterable, so it's unnecessary to convert the iterable to an array.")
+        return true
+    }
+    if !(p.kind is .NewExpression | .CallExpression) || c.item(p.b, 0) != array || p.a == array { return false }
+    let name = ""
+    if p.kind == .NewExpression {
+        if !c.is_new_of(up, U2_COLLECTIONS, 1, 1) && !c.is_new_of(up, U2_TYPED_ARRAYS, 1, NO) { return false }
+        name = show(c.name(p.a))
+    } else {
+        let m = c.method_call(up, ["Promise"], ["all", "allSettled", "any", "race"], 1, 1)
+        if m == 0 { m = c.method_call(up, ["Array"], ["from"], 1, 1) }
+        if m == 0 { m = c.method_call(up, U2_TYPED_ARRAYS, ["from"], 1, 1) }
+        if m == 0 { m = c.method_call(up, ["Object"], ["fromEntries"], 1, 1) }
+        let .Some(method) = c.prop_name(m) else { return false }
+        let object = c.n(m).a
+        name = "${if c.is_bare(object, .Identifier) { show(c.name(object)) } else { "unknown" }}.${show(method)}"
+    }
+    out.span(x.start, x.start + 3, "`$name` accepts an iterable, so it's unnecessary to convert the iterable to an array.")
+    out.help("Consider removing the spread operator.")
+    let (from, to) = if p.kind == .NewExpression { c.with_parens(array) } else { (c.n(array).start, c.n(array).end) }
+    out.fix(from, to, u2_text(c, x.a))
+    true
+}
+
+/// What an expression surely makes anew.
+priv enum Made { Object, Array, Iterable, TypedArray, PromiseOfArray, Unknown }
+
+priv fn u2_made(c: Cx, n: u32) -> Made {
+    let at = c.inner(n)
+    let x = c.n(at)
+    match x.kind {
+        .ArrayExpression => .Array,
+        .ObjectExpression => .Object,
+        .AwaitExpression => {
+            let made = u2_made(c, x.a)
+            if made is .PromiseOfArray { .Array } else { made }
+        },
+        .SequenceExpression => if c.len(x.a) == 0 { .Unknown } else { u2_made(c, c.item(x.a, c.len(x.a) - 1)) },
+        .ConditionalExpression => match (u2_made(c, x.b), u2_made(c, x.c)) {
+            (.Array, .Array) => .Array,
+            (.Object, .Object) => .Object,
+            (.TypedArray, .TypedArray) => .TypedArray,
+            _ => .Unknown,
+        },
+        .NewExpression => {
+            if c.is_new_of(at, ["Array"], 0, NO) { .Array } else if c.is_new_of(at, U2_TYPED_ARRAYS, 1, NO) { .TypedArray }
+            else if c.is_new_of(at, U2_COLLECTIONS, 0, 1) { .Iterable } else if c.is_new_of(at, ["Object"], 0, NO) { .Object } else { .Unknown }
+        },
+        .CallExpression => {
+            if c.method_call(at, U2_TYPED_ARRAYS, ["from"], 1, 1) != 0 { return .TypedArray }
+            let copy = c.method_call(at, [], ["concat", "copyWithin", "filter", "flat", "flatMap", "map", "slice", "splice", "toReversed", "toSorted", "toSpliced", "with"], 0, NO)
+            if copy != 0 { return if u2_made(c, c.n(copy).a) is .TypedArray { .TypedArray } else { .Array } }
+            if c.method_call(at, [], ["split"], 0, NO) != 0 || c.method_call(at, ["Array"], ["from", "of"], 0, NO) != 0
+                || c.method_call(at, ["Object"], ["keys", "values", "entries"], 0, NO) != 0 { return .Array }
+            if c.method_call(at, [], ["reduce"], 2, 2) != 0 {
+                let start = c.item(x.b, 1)
+                return u2_made(c, if c.kind(start) == .SpreadElement { c.n(start).a } else { start })
+            }
+            if c.method_call(at, ["Promise"], ["all", "allSettled"], 1, 1) != 0 { return .PromiseOfArray }
+            if c.method_call(at, ["Object"], ["fromEntries", "create"], 1, 1) != 0 { .Object } else { .Unknown }
+        },
+        _ => .Unknown,
+    }
+}
+
+/// Reports `[...x]` and `{...x}` where `x` is new already.
+priv fn u2_spread_clone(c: Cx, n: u32, mut out: Out) {
+    let x = c.n(n)
+    let value = c.inner(x.a)
+    if c.kind(value) is .ArrayExpression | .ObjectExpression { return }
+    let outer = c.n(x.parent)
+    let array = outer.kind == .ArrayExpression
+    let made = u2_made(c, value)
+    if !(if array { made is .Array } else { made is .Object }) { return }
+    let noun = if array { "array" } else { "object" }
+    // Calls go by what they call, and `await` by what it waits for.
+    let named = value
+    while (named == value || c.bare(named)) && c.kind(named) is .CallExpression | .AwaitExpression { named = c.n(named).a }
+    let (from, to) = if named == value { (c.n(value).start, c.n(value).end) } else { c.with_parens(named) }
+    let name = c.src(from, to)
+    out.span(x.start, x.start + 3, "Using a spread operator here creates a new $noun unnecessarily.")
+    out.help("${if name.len() > 50 || has_byte(name, '\n') { "This expression" } else { "`${show(name)}`" }} returns a new $noun. Spreading it into an $noun expression to create a new $noun is redundant.")
+    let sized = c.is_new_of(value, ["Array"], 1, 1)
+    out.fix(outer.start, outer.end, if sized { "${u2_text(c, x.a)}.fill()" } else { u2_text(c, x.a) })
+}
+
+const KEEPS_UNDEFINED: [str; 27] = ["add", "createContext", "equal", "has", "include", "includes", "is", "not", "notEqual", "notPropertyVal",
+    "notSame", "notStrictEqual", "property", "propertyVal", "push", "ref", "same", "strictEqual", "strictNotSame", "strictSame", "toBe",
+    "toContain", "toContainEqual", "toEqual", "toHaveBeenCalledWith", "unshift", "useRef"]
+
+priv fn u2_report_undefined(start: u32, end: u32, mut out: Out) {
+    out.span(start, end, "Do not use useless `undefined`.")
+    out.help("Consider removing `undefined` or using `null` instead.")
+}
+
+pub fn unicorn_no_useless_undefined(c: Cx, o: Opts, mut out: Out) {
+    // An `undefined` that isn't written out can only be escaped.
+    if !has_text(c.t.src, "undefined") && !has_byte(c.t.src, '\\') { return }
+    let arguments = o.flag("checkArguments", true)
+    let bodies = o.flag("checkArrowFunctionBody", true)
+    for n in c.all(.Identifier) {
+        if !c.is_id(n, "undefined") || !c.is_free(n) { continue }
+        let x = c.n(n)
+        let p = c.n(x.parent)
+        let (_, end) = c.with_parens(n)
+        match p.kind {
+            .ReturnStatement => {
+                let f = x.parent
+                while f != 0 && !is_function(c.kind(f)) { f = c.up(f) }
+                if f != 0 && u2_returns_value(c, f) { continue }
+                u2_report_undefined(x.start, x.end, mut out)
+                let (lo, hi) = c.comments(p.start, c.with_parens(n).0)
+                let start = if hi > lo { c.comment(hi - 1).end } else { p.start + 6 }
+                if !c.has_comment(start, end) { out.fix(start, end, "") }
+            },
+            .YieldExpression => {
+                if p.flags & GENERATOR != 0 { continue }
+                u2_report_undefined(x.start, x.end, mut out)
+                if !c.has_comment(p.start, p.end) { out.fix(p.start, p.end, "yield") }
+            },
+            .ArrowFunctionExpression => {
+                if p.c != n || !bodies || u2_return_type(c, x.parent) != 0 { continue }
+                u2_report_undefined(x.start, x.end, mut out)
+                let start = c.with_parens(n).0
+                if !c.has_comment(start, end) { out.fix(start, end, "{}") }
+            },
+            .VariableDeclarator => {
+                if c.n(p.parent).flags & LET == 0 || c.kind(p.a) != .Identifier { continue }
+                u2_report_undefined(x.start, x.end, mut out)
+                u2_delete_default(c, p.a, end, mut out)
+            },
+            .AssignmentPattern => {
+                if p.b != n || !u2_is_binding(c, x.parent) { continue }
+                let owner = c.kind(p.parent)
+                if owner == .TSParameterProperty || is_function(owner) {
+                    let f = if owner == .TSParameterProperty { c.up(p.parent) } else { p.parent }
+                    u2_default_parameter(c, n, f, owner == .TSParameterProperty, mut out)
+                    continue
+                }
+                u2_report_undefined(x.start, x.end, mut out)
+                if !c.opts.ts { u2_delete_default(c, p.a, end, mut out) }
+            },
+            .CallExpression => { if arguments && c.bare(n) && p.a != n && c.item(p.b, c.len(p.b) - 1) == n { u2_undefined_arguments(c, x.parent, mut out) } },
+            .ConditionalExpression => { if p.a != n { u2_undefined_branch(c, n, mut out) } },
+            _ => {},
+        }
+    }
+}
+
+/// Deletes the value from the end of what it's given to, unless a comment would go with it.
+priv fn u2_delete_default(c: Cx, target: u32, end: u32, mut out: Out) {
+    let start = c.n(target).end
+    if !c.has_comment(start, end) { out.fix(start, end, "") }
+}
+
+/// The type a function says it returns, or 0.
+priv fn u2_return_type(c: Cx, f: u32) -> u32 {
+    let d = c.n(f).d
+    if d == 0 || c.len(d) < 2 { 0 } else { c.item(d, 1) }
+}
+
+/// Whether a function's return type is anything but `void` or `undefined`.
+priv fn u2_returns_value(c: Cx, f: u32) -> bool {
+    let t = u2_return_type(c, f)
+    if t == 0 { return false }
+    let kind = if c.kind(t) == .TSTypeAnnotation { c.n(t).a } else { t }
+    !(c.kind(kind) == .TSKeywordType && one_of(c.text(kind), ["void", "undefined"]))
+}
+
+priv fn u2_is_optional(c: Cx, p: u32) -> bool {
+    let at = if c.kind(p) == .TSParameterProperty { c.n(p).a } else { p }
+    c.n(if c.kind(at) == .AssignmentPattern { c.n(at).a } else { at }).flags & OPTIONAL != 0
+}
+
+/// Reports `undefined` as a parameter's default.
+priv fn u2_default_parameter(c: Cx, n: u32, f: u32, modified: bool, mut out: Out) {
+    let pattern = c.up(n)
+    let all = c.params(f)
+    let seen = false
+    // Whether the parameters after this one can be left out.
+    let optional = true
+    for p in all {
+        if p == pattern || p == c.up(pattern) { seen = true } else if seen {
+            if c.kind(p) == .RestElement { continue }
+            let at = if c.kind(p) == .TSParameterProperty { c.n(p).a } else { p }
+            if c.kind(at) != .AssignmentPattern && !u2_is_optional(c, p) { optional = false }
+        } else if u2_is_optional(c, p) { return }
+    }
+    let x = c.n(n)
+    let left = c.n(c.n(pattern).a)
+    u2_report_undefined(x.start, x.end, mut out)
+    if c.opts.ts && (left.kind != .Identifier || left.a == 0 || modified) { return }
+    let end = c.with_parens(n).1
+    if c.has_comment(left.end, end) { return }
+    let delete = Fix { start: left.end, end: end, text: "" }
+    if c.opts.ts && left.flags & OPTIONAL == 0 && optional {
+        let name = c.name_end(c.n(pattern).a)
+        out.fixes(c, [Fix { start: name, end: name, text: "?" }, move delete])
+    } else { out.fix(delete.start, delete.end, "") }
+}
+
+/// Reports the `undefined`s a call's arguments end with.
+priv fn u2_undefined_arguments(c: Cx, call: u32, mut out: Out) {
+    let x = c.n(call)
+    if c.is_bare(x.a, .Identifier) && u2_keeps_undefined(c, x.a) || c.is_plain_member(x.a) && c.is_dot(x.a) && u2_keeps_undefined(c, c.n(x.a).b) { return }
+    let count = c.len(x.b)
+    if count != 1 && x.flags & OPTIONAL == 0 && c.method_call(call, [], ["bind"], 0, NO) != 0 { return }
+    while count > 0 {
+        let arg = c.item(x.b, count - 1)
+        if !c.is_id(arg, "undefined") || !c.bare(arg) || !c.is_free(arg) { break }
+        count -= 1
+    }
+    let first = c.n(c.item(x.b, count))
+    u2_report_undefined(first.start, first.end, mut out)
+}
+
+priv fn u2_keeps_undefined(c: Cx, name: u32) -> bool {
+    let text = c.name(name)
+    text[..].starts_with("set") || in_sorted(KEEPS_UNDEFINED, text)
+}
+
+/// Reports `i < a.length ? a[i] : undefined`.
+priv fn u2_undefined_branch(c: Cx, n: u32, mut out: Out) {
+    let x = c.n(c.up(n))
+    let branch = if x.b == n { x.c } else { x.b }
+    let access = c.n(c.inner(branch))
+    if access.kind != .MemberExpression || access.flags & COMPUTED == 0 || access.flags & OPTIONAL != 0 { return }
+    let .Some(exists) = u2_checks_bounds(c, x.a, access) else { return }
+    if exists != (x.c == n) || !u2_is_pure(c, access.a) || !u2_is_pure(c, access.b) { return }
+    let (from, to) = c.with_parens(n)
+    out.span(from, to, "Do not use useless `undefined`.")
+    out.help("Use the indexed access directly.")
+}
+
+/// The value of a number with any signs before it.
+priv fn u2_static_number(c: Cx, n: u32) -> Option<f64> {
+    let at = c.inner(n)
+    let x = c.n(at)
+    if x.kind == .NumberLit { return .Some(c.num_value(at)) }
+    if x.kind != .UnaryExpression || !(x.op is .Plus | .Minus) { return .None }
+    let .Some(v) = u2_static_number(c, x.a) else { return .None }
+    .Some(if x.op == .Minus { -v } else { v })
+}
+
+priv fn u2_is_safe_integer(v: f64) -> bool { v.abs() <= 9007199254740991.0 && v.floor() == v }
+
+priv fn u2_same_reference(c: Cx, l: u32, r: u32) -> bool {
+    let a = c.inner(l)
+    let b = c.inner(r)
+    let k = c.kind(a)
+    if k == .NumberLit && c.kind(b) == .NumberLit { return c.num_value(a) == c.num_value(b) }
+    if k == .BigIntLit && c.kind(b) == .BigIntLit { return c.bigint_value(a).eq(c.bigint_value(b)) }
+    (is_literal(k) || k is .Identifier | .ThisExpression | .Super || c.is_static_template(a)) && c.same_unwrapped(a, b)
+}
+
+/// Whether a condition holds just when an index exists, or just when it doesn't.
+priv fn u2_checks_bounds(c: Cx, condition: u32, access: Node) -> Option<bool> {
+    let x = c.n(c.inner(condition))
+    if x.kind != .BinaryExpression || !(x.op is .Lt | .Le | .Gt | .Ge) { return .None }
+    let index = c.inner(access.b)
+    let offset = 0.0
+    let y = c.n(index)
+    if y.kind == .BinaryExpression && y.op == .Minus && u2_static_number(c, y.b) is .Some(v) && u2_is_safe_integer(v) && v > 0.0 {
+        index = c.inner(y.a)
+        offset = v
+    }
+    let op = x.op
+    let bound = c.inner(x.b)
+    if !u2_same_reference(c, x.a, index) {
+        if !u2_same_reference(c, x.b, index) { return .None }
+        bound = c.inner(x.a)
+        op = match op { .Lt => .Gt, .Le => .Ge, .Gt => .Lt, _ => .Le }
+    }
+    if u2_static_number(c, bound) is .Some(v) && u2_is_safe_integer(v) {
+        return if op == .Ge && v == offset || op == .Gt && v == offset - 1.0 { .Some(true) }
+            else if op == .Lt && v == offset || op == .Le && v == offset - 1.0 { .Some(false) } else { .None }
+    }
+    if offset != 0.0 { return .None }
+    let less = false
+    let b = c.n(bound)
+    if b.kind == .BinaryExpression && b.op == .Minus && u2_static_number(c, b.b) is .Some(v) && v == 1.0 {
+        bound = c.inner(b.a)
+        less = true
+    }
+    if !c.is_dot(bound) || c.n(bound).flags & OPTIONAL != 0 || !c.is_id(c.n(bound).b, "length") || !u2_same_reference(c, c.n(bound).a, access.a) { return .None }
+    if op == .Lt && !less || op == .Le && less { .Some(true) } else if op == .Ge && !less || op == .Gt && less { .Some(false) } else { .None }
+}
+
+/// Whether evaluating an expression surely does nothing else.
+priv fn u2_is_pure(c: Cx, n: u32) -> bool {
+    let stack: Vec<u32> = [n]
+    // Functions are only looked through for optional chains.
+    let functions = c.t.nodes.len().to_u32()
+    let kids: Vec<u32> = []
+    while (try stack.pop()).ok() is .Some(at) {
+        let within = at >= functions
+        let i = if within { at - functions } else { at }
+        let x = c.n(i)
+        if x.kind == .ChainExpression { return false }
+        if !within && (x.kind is .CallExpression | .ImportExpression | .NewExpression | .TaggedTemplateExpression | .AssignmentExpression | .UpdateExpression
+            | .AwaitExpression | .YieldExpression | .MemberExpression | .ClassExpression | .JSXElement | .JSXFragment | .SpreadElement
+            || x.kind == .UnaryExpression && x.op == .Delete) { return false }
+        kids.clear()
+        c.t.children(i, mut kids)
+        for k in kids { stack.push(if within || is_function(x.kind) { k + functions } else { k }) }
+    }
+    true
+}
+
+pub fn unicorn_no_zero_fractions(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.NumberLit) {
+        let raw = c.text(n)
+        let dot: u64 = 0
+        while dot < raw.len() && raw[dot] != '.' { dot += 1 }
+        if dot == raw.len() { continue }
+        let after = dot + 1
+        while after < raw.len() && (is_digit(raw[after]) || raw[after] == '_') { after += 1 }
+        let end = after
+        while end > dot + 1 && (raw[end - 1] == '0' || raw[end - 1] == '_') { end -= 1 }
+        let digits = raw[dot + 1..end]
+        if digits.len() > 0 && end == after { continue }
+        let text = "${if dot == 0 && digits.len() == 0 { "0" } else { show(raw[..dot]) }}${if digits.len() == 0 { "" } else { "." }}${show(digits)}${show(raw[after..])}"
+        out.node(c.n(n), if after == dot + 1 { "Don't use a dangling dot in the number." } else { "Don't use a zero fraction in the number." })
+        out.help("Replace the number literal with `$text`")
+        let whole = true
+        let bytes: [u8] = text
+        for b in bytes { if !is_digit(b) && b != '_' { whole = false } }
+        if whole && c.bare(n) && c.kind(c.up(n)) == .MemberExpression { text = "($text)" }
+        let start = c.n(n).start
+        if start > 0 {
+            let before = c.t.src[start.to_u64() - 1]
+            if before < 0x80 && is_id_part(before) { text = " $text" }
+        }
+        out.fix(start, c.n(n).end, text)
+    }
+}
+
+pub fn unicorn_number_literal_case(c: Cx, _o: Opts, mut out: Out) {
+    for k in [K.NumberLit, .BigIntLit] {
+        for n in c.all(k) {
+            let raw = c.text(n)
+            let x = c.n(n)
+            let kind = if raw.len() > 1 && raw[0] == '0' { raw[1] } else { 0 }
+            if kind == 'B' || kind == 'O' {
+                out.span(x.start + 1, x.start + 2, "Unexpected number literal prefix in uppercase.")
+                out.help("Use lowercase for the number literal prefix `0${if kind == 'B' { "b" } else { "o" }}`.")
+                out.fix(x.start, x.end, std.text.lower(show(raw)))
+            } else if kind == 'X' || kind == 'x' {
+                let digits = raw[2..]
+                let lower = false
+                for b in digits { if b >= 'a' && b <= 'f' { lower = true } }
+                if kind == 'x' && !lower { continue }
+                if !lower {
+                    out.span(x.start + 1, x.start + 2, "Unexpected number literal prefix in uppercase.")
+                    out.help("Use lowercase for the number literal prefix `0x`.")
+                } else if kind == 'X' {
+                    out.node(x, "Unexpected number literal prefix in uppercase and hexadecimal digits in lowercase.")
+                    out.help("Use lowercase for the number literal prefix `0x` and uppercase for hexadecimal digits.")
+                } else {
+                    out.span(x.start + 2, x.end, "Unexpected hexadecimal digits in lowercase.")
+                    out.help("Use uppercase for hexadecimal digits.")
+                }
+                let big = digits.len() > 0 && digits[digits.len() - 1] == 'n'
+                let text = std.text.upper(show(if big { digits[..digits.len() - 1] } else { digits }))
+                out.fix(x.start, x.end, "0x$text${if big { "n" } else { "" }}")
+            } else {
+                let i: u32 = 0
+                for b in raw {
+                    if b == 'E' {
+                        out.span(x.start + i, x.start + i + 1, "Unexpected exponential notation in uppercase.")
+                        out.help("Use lowercase for `e` in exponential notations.")
+                        out.fix(x.start, x.end, std.text.lower(show(raw)))
+                        break
+                    }
+                    i += 1
+                }
+            }
+        }
+    }
+}
+
+/// How one kind of number is grouped: digits in a group, the fewest digits to group, and whether to leave numbers without groups alone.
+priv struct Groups { size: u64, least: u64, only: bool }
+
+priv fn u2_groups(o: Opts, key: str, size: u64, least: u64) -> Groups {
+    let g = Groups { size: size, least: least, only: o.flag("onlyIfContainsSeparator", false) }
+    if o.get(key) is .Some(v) {
+        if v.get_view("groupLength") is .Some(x) && x.as_u64() is .Some(n) { g.size = n }
+        if v.get_view("minimumDigits") is .Some(x) && x.as_u64() is .Some(n) { g.least = n }
+        if v.get_view("onlyIfContainsSeparator") is .Some(x) && x.as_bool() is .Some(b) { g.only = b }
+    }
+    g
+}
+
+/// Writes digits in groups of `size`, counted from the start or from the end.
+priv fn u2_group(digits: [u8], size: u64, least: u64, from_end: bool, mut new: std.bytes.Bytes) {
+    let count: u64 = 0
+    for b in digits { if b != '_' { count += 1 } }
+    let whole = size == 0 || count < least || count <= size
+    let i: u64 = 0
+    for b in digits {
+        if b == '_' { continue }
+        if !whole && i > 0 && (if from_end { (count - i) % size } else { i % size }) == 0 { new.push_byte('_') }
+        new.push_byte(b)
+        i += 1
+    }
+}
+
+pub fn unicorn_numeric_separators_style(c: Cx, o: Opts, mut out: Out) {
+    let decimal = u2_groups(o, "number", 3, 5)
+    let hex = u2_groups(o, "hexadecimal", 2, 0)
+    let octal = u2_groups(o, "octal", 4, 0)
+    let binary = u2_groups(o, "binary", 4, 0)
+    let fraction: u64 = 0
+    if o.get("number") is .Some(v) && v.get_view("fractionGroupLength") is .Some(x) && x.as_u64() is .Some(n) { fraction = n }
+    for k in [K.NumberLit, .BigIntLit] {
+        for n in c.all(k) {
+            let raw = c.text(n)
+            if k == .BigIntLit { raw = raw[..raw.len() - 1] }
+            if raw.len() == 0 { continue }
+            let plain = true
+            let old = true
+            for b in raw {
+                if !is_digit(b) { plain = false }
+                if b < '0' || b > '7' { old = false }
+            }
+            if plain && (raw.len() < decimal.least || raw.len() <= decimal.size) { continue }
+            let mark = if raw.len() > 1 && raw[0] == '0' { raw[1] | 32 } else { 0 }
+            // Old octal numbers can't have separators.
+            if old && raw.len() > 1 && raw[0] == '0' { continue }
+            let new = std.bytes.Bytes.with_capacity(raw.len() * 2)
+            if mark == 'x' || mark == 'o' || mark == 'b' {
+                let g = if mark == 'x' { hex } else if mark == 'o' { octal } else { binary }
+                if g.only && !has_byte(raw, '_') { continue }
+                new.push_bytes(raw[..2])
+                u2_group(raw[2..], g.size, g.least, true, mut new)
+            } else {
+                if decimal.only && !has_byte(raw, '_') { continue }
+                let i: u64 = 0
+                while i < raw.len() && (is_digit(raw[i]) || raw[i] == '_') { i += 1 }
+                u2_group(raw[..i], decimal.size, decimal.least, true, mut new)
+                if i < raw.len() && raw[i] == '.' {
+                    let from = i + 1
+                    i = from
+                    // `1.e3` loses its dot, `1.` keeps it.
+                    if i == raw.len() || is_digit(raw[i]) { new.push_byte('.') }
+                    while i < raw.len() && (is_digit(raw[i]) || raw[i] == '_') { i += 1 }
+                    u2_group(raw[from..i], fraction, decimal.least, false, mut new)
+                }
+                if i < raw.len() {
+                    new.push_byte(raw[i])
+                    i += 1
+                    if i < raw.len() && (raw[i] == '+' || raw[i] == '-') {
+                        new.push_byte(raw[i])
+                        i += 1
+                    }
+                    u2_group(raw[i..], decimal.size, decimal.least, true, mut new)
+                }
+            }
+            if same(new.view_of(), raw) { continue }
+            out.node(c.n(n), "Invalid group length in numeric value.")
+            out.help("Group digits with numeric separators (_) so longer numbers are easier to read.")
+            if k == .BigIntLit { new.push_byte('n') }
+            out.fix(c.n(n).start, c.n(n).end, show(new.view_of()))
+        }
+    }
+}

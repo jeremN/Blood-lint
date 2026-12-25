@@ -1,0 +1,292 @@
+/// Rules from oxlint's vue plugin: computed properties, `render`, slots, refs and what a component exports.
+namespace bloodlint
+
+pub fn vue_no_side_effects_in_computed_properties(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.MemberExpression) {
+        let x = c.n(n)
+        if c.is_dot(n) {
+            let calls = c.kind(x.parent) == .CallExpression
+            if c.is_id(x.b, "$$set") && calls && c.is_this(x.a) {
+                if c.getter_around(n) is .Some(g) && !g.setup { out.node(c.n(x.b), side_effect(g)) }
+                continue
+            }
+            if c.is_id(x.b, "set") && c.parens(x.a) == 0 && c.is_id(x.a, "Vue") {
+                if calls && c.parens(n) == 0 && c.getter_around(n) is .Some(g) && !g.setup { out.node(c.n(x.b), side_effect(g)) }
+                continue
+            }
+        }
+        if c.kind(x.b) == .PrivateIdentifier || !(c.kind(x.a) is .ThisExpression | .Identifier) || c.parens(x.a) != 0 { continue }
+        let change = mutation_of(c, n, true)
+        if change == 0 { continue }
+        let .Some(g) = c.getter_around(n) else { continue }
+        if g.setup {
+            if c.kind(x.a) != .Identifier || !is_setup_variable(c, x.a, g.fn_node) { continue }
+        } else {
+            if !c.is_this(x.a) { continue }
+            change = mutation_of(c, n, false)
+            if change == 0 { continue }
+        }
+        out.node(c.n(change), side_effect(g))
+    }
+}
+
+priv fn side_effect(g: VueGetter) -> str { if g.setup { "Unexpected side effect in computed function." } else { "Unexpected side effect in \"${g.key}\" computed property." } }
+
+/// The expression that changes what a member expression, or a member of it, holds; or 0. `own` says a method the member
+/// expression itself names counts too.
+priv fn mutation_of(c: Cx, member: u32, own: bool) -> u32 {
+    let at = member
+    let last = if own { member } else { 0 }
+    loop {
+        let up = c.up(at)
+        let x = c.n(up)
+        match x.kind {
+            .MemberExpression if x.a == at && c.kind(x.b) != .PrivateIdentifier => { last = up },
+            .ChainExpression => {},
+            .AssignmentExpression if x.a == at => return up,
+            .UpdateExpression => return up,
+            .UnaryExpression if x.op == .Delete => return up,
+            .CallExpression if x.a == at => return if last != 0 && c.prop_in(last, ["push", "pop", "shift", "unshift", "reverse", "splice", "sort", "copyWithin", "fill"]) { up } else { 0 },
+            .CallExpression if c.item(x.b, 0) == at => {
+                let f = c.inner(x.a)
+                return if c.kind(f) == .MemberExpression && c.is_dot(f) && c.is_id(c.n(f).b, "assign") && c.is_id(c.inner(c.n(f).a), "Object") { up } else { 0 }
+            },
+            _ => return 0,
+        }
+        at = up
+    }
+}
+
+/// Whether a name used in a getter is one `setup` declares outside of it.
+priv fn is_setup_variable(c: Cx, ident: u32, getter: u32) -> bool {
+    let v = c.var_of(ident)
+    if v == NO { return false }
+    let d = c.declaration_of(v)
+    let x = c.n(d)
+    let g = c.n(getter)
+    if d == 0 || x.start >= g.start && x.end <= g.end { return false }
+    if c.setup { return !(x.kind is .ImportSpecifier | .ImportDefaultSpecifier | .ImportNamespaceSpecifier) }
+    let f = c.fn_around(d)
+    while f != 0 {
+        let p = c.prop_around(f)
+        let body = c.n(c.n(f).c)
+        if p != 0 && body.start <= x.start && body.end >= x.end && c.key_is(p, "setup") && c.vue_object(c.up(p)) != .None { return true }
+        f = c.fn_around(f)
+    }
+    false
+}
+
+pub fn vue_no_this_in_before_route_enter(c: Cx, _o: Opts, mut out: Out) {
+    if !c.is_vue() || c.all(.ThisExpression).len() == 0 { return }
+    for n in c.all(.ExportDefaultDeclaration) {
+        let object = c.exported_object(n)
+        if object == 0 { continue }
+        let p = c.option(object, "beforeRouteEnter")
+        if p == 0 || !c.is_bare(c.n(p).b, .FunctionExpression) { continue }
+        let stack: Vec<u32> = [c.n(c.n(p).b).c]
+        while (try stack.pop()).ok() is .Some(at) {
+            let k = c.kind(at)
+            if k is .FunctionExpression | .FunctionDeclaration { continue }
+            if k == .ThisExpression {
+                out.node(c.n(at), "`beforeRouteEnter` does NOT have access to `this` component instance.")
+                out.help("Use the callback's `vm` parameter instead of `this` in `beforeRouteEnter`.")
+            }
+            c.t.children(at, mut stack)
+        }
+    }
+}
+
+/// The `return`s of a function itself, reachable or not, without those of functions in it.
+pub fn Cx.own_returns(c: Cx, f: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let body = c.n(f).c
+    if c.kind(body) != .BlockStatement { return out }
+    let stack: Vec<u32> = [body]
+    while (try stack.pop()).ok() is .Some(at) {
+        let k = c.kind(at)
+        if k == .ReturnStatement { out.push(at) }
+        if !is_function(k) { c.t.children(at, mut stack) }
+    }
+    out
+}
+
+pub fn vue_require_direct_export(c: Cx, o: Opts, mut out: Out) {
+    if !c.is_vue() || c.setup { return }
+    let strict = o.flag("disallowFunctionalComponentFunction", false)
+    for n in c.all(.ExportDefaultDeclaration) {
+        let d = c.inner(c.n(n).a)
+        let bad = match c.kind(d) {
+            .FunctionDeclaration | .FunctionExpression | .ArrowFunctionExpression => strict || !gives_value(c, d),
+            .CallExpression => !(c.calls(d, "defineComponent") || c.method_call(d, ["Vue"], ["extend"], 0, NO) != 0) || c.object_arg(d, 0) == 0,
+            .Identifier => true,
+            .ClassDeclaration | .TSInterfaceDeclaration | .TSDeclareFunction | .TSEnumDeclaration | .TSTypeAliasDeclaration => true,
+            _ => false,
+        }
+        if !bad { continue }
+        out.node(c.n(n), "Expected the component literal to be directly exported.")
+        out.help("Export the component object directly instead of assigning it to a variable first.")
+    }
+}
+
+priv fn gives_value(c: Cx, f: u32) -> bool {
+    let body = c.n(f).c
+    if body != 0 && c.kind(body) != .BlockStatement { return true }
+    for r in c.own_returns(f) { if c.n(r).a != 0 { return true } }
+    false
+}
+
+/// Whether functions return a value whatever way they're run through; the ways through the file are worked out once.
+struct VueReturns {
+    /// A bare `return` doesn't count.
+    strict: bool
+    graph: Option<MixedGraph> = .None
+    seen: Vec<bool> = []
+}
+
+priv fn VueReturns.always(mut r: VueReturns, c: Cx, f: u32) -> bool {
+    let body = c.n(f).c
+    if c.kind(body) != .BlockStatement { return body != 0 }
+    let simple = true
+    for s in c.list(c.n(body).a) {
+        if !simple { break }
+        if c.kind(s) == .ReturnStatement && c.n(s).a != 0 { return true }
+        simple = c.kind(s) is .VariableDeclaration | .ExpressionStatement
+    }
+    if simple { return false }
+    if r.graph is .None {
+        r.graph = .Some(mixed_graph(c))
+        if r.graph is .Some(g) { r.seen = Vec.filled(g.blocks.len(), false) }
+    }
+    let .Some(g) = r.graph else { return true }
+    let start = g.block_of[f.to_u64()]
+    let stack: Vec<u32> = [start]
+    r.seen[start.to_u64()] = true
+    while (try stack.pop()).ok() is .Some(b) {
+        if block_returns(c, g, b, r.strict) { continue }
+        let goes_on = false
+        let e = g.blocks[b.to_u64()].out
+        while e != 0 {
+            let x = g.edges[(e - 1).to_u64()]
+            e = x.next_out
+            if x.kind is .Normal | .Jump | .Throws | .Backedge { goes_on = true }
+            if !(x.kind is .Normal | .Jump | .Throws) || r.seen[x.to.to_u64()] { continue }
+            r.seen[x.to.to_u64()] = true
+            stack.push(x.to)
+        }
+        if !goes_on { return false }
+    }
+    true
+}
+
+/// Whether a block ends by returning or throwing.
+priv fn block_returns(c: Cx, g: MixedGraph, b: u32, strict: bool) -> bool {
+    let s = g.blocks[b.to_u64()].first
+    while s != 0 {
+        let x = g.steps[(s - 1).to_u64()]
+        if x.kind is .Return | .Throw { return !(strict && x.kind == .Return && c.kind(x.node) == .ReturnStatement && c.n(x.node).a == 0) }
+        s = x.next
+    }
+    false
+}
+
+pub fn vue_require_render_return(c: Cx, _o: Opts, mut out: Out) {
+    if c.sym("render") == 0 && !has_text(c.t.src, "render") { return }
+    let r = VueReturns { strict: true }
+    for k in [K.FunctionExpression, .ArrowFunctionExpression] {
+        for f in c.all(k) {
+            let p = c.prop_around(f)
+            if p == 0 || !c.key_is(p, "render") || c.vue_object(c.up(p)) == .None || r.always(c, f) { continue }
+            let (start, end) = c.key_span(p)
+            out.span(start, end, "Expected to return a value in render function.")
+            out.help("All code paths inside a render function must return a value.")
+        }
+    }
+}
+
+pub fn vue_return_in_computed_property(c: Cx, o: Opts, mut out: Out) {
+    if !c.is_vue() { return }
+    let r = VueReturns { strict: o.flag("treatUndefinedAsUnspecified", true) }
+    for k in [K.FunctionDeclaration, .FunctionExpression, .ArrowFunctionExpression] {
+        for f in c.all(k) {
+            if !(c.getter(f) is .Some(_)) || r.always(c, f) { continue }
+            out.node(c.n(f), "Expected to return a value in computed property.")
+            out.help("All code paths inside a computed getter must return a value.")
+        }
+    }
+}
+
+pub fn vue_require_slots_as_functions(c: Cx, _o: Opts, mut out: Out) {
+    if !c.is_vue() { return }
+    for n in c.all(.MemberExpression) {
+        let x = c.n(n)
+        if !c.is_id(x.b, "$$slots") || !c.is_dot(n) || !c.is_this(x.a) { continue }
+        // The member of `$slots` that's used, with whatever is around `$slots` itself.
+        let slot = c.up(n)
+        let from = n
+        while is_ts_wrapper(c.kind(slot)) || c.kind(slot) == .ChainExpression {
+            from = slot
+            slot = c.up(slot)
+        }
+        if c.kind(slot) != .MemberExpression || c.n(slot).a != from || !c.is_dot(slot) { continue }
+        let at = n
+        while at != 0 && c.vue_object(at) == .None { at = c.up(at) }
+        if at == 0 { continue }
+        let open: Vec<u32> = []
+        let left: u32 = 10000
+        slot_use(c, slot, c.n(slot).b, mut open, mut left, mut out)
+    }
+}
+
+/// Reports a slot when an expression that holds it isn't called. `open` holds the variables being followed, `left` how many
+/// more uses may be.
+priv fn slot_use(c: Cx, n: u32, slot: u32, mut open: Vec<u32>, mut left: u32, mut out: Out) {
+    if left == 0 { return }
+    left -= 1
+    let up = c.up(n)
+    let x = c.n(up)
+    let v = NO
+    match x.kind {
+        .ChainExpression | .TSAsExpression | .TSNonNullExpression | .TSSatisfiesExpression => return slot_use(c, up, slot, mut open, mut left, mut out),
+        .VariableDeclarator if x.b == n => {
+            if c.kind(x.a) != .Identifier { return }
+            v = c.var_of(x.a)
+        },
+        .AssignmentExpression if x.b == n => {
+            if c.kind(x.a) != .Identifier { return }
+            v = c.var_of(x.a)
+        },
+        .MemberExpression | .SpreadElement | .ArrayExpression | .VariableDeclarator => {
+            out.node(c.n(slot), "Property in `$$slots` should be used as function.")
+            return
+        },
+        _ => return,
+    }
+    if v == NO || has_u32(open, v) { return }
+    open.push(v)
+    for i in c.refs(v) {
+        let r = c.ref_at(i)
+        if r.flags & READ != 0 { slot_use(c, r.ident, slot, mut open, mut left, mut out) }
+    }
+    open.truncate(open.len() - 1)
+}
+
+pub fn vue_require_typed_ref(c: Cx, _o: Opts, mut out: Out) {
+    if !c.opts.ts { return }
+    for name in ["ref", "shallowRef"] {
+        for n in c.macro_calls(name) {
+            let x = c.n(n)
+            if x.c != 0 { continue }
+            if c.len(x.b) > 0 {
+                let arg = c.item(x.b, 0)
+                if c.parens(arg) != 0 || !(c.kind(arg) == .NullLit || c.is_id(arg, "undefined")) { continue }
+            }
+            let d = c.declarator_around(n)
+            if d != 0 {
+                let id = c.n(c.n(d).a)
+                if if id.kind == .Identifier { id.a != 0 } else { id.b != 0 } { continue }
+            }
+            out.node(x, "Specify type parameter for `$name` function, otherwise created variable will not be typechecked.")
+            out.help("Provide an explicit type parameter or an initial value.")
+        }
+    }
+}

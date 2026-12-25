@@ -1,0 +1,312 @@
+/// Rules from oxlint's jsdoc plugin about comments and tags in general.
+namespace bloodlint
+
+const ACCESS_LEVELS: [str; 4] = ["package", "private", "protected", "public"]
+
+pub fn jsdoc_check_access(c: Cx, _o: Opts, mut out: Out) {
+    if c.docs.all.len() == 0 { return }
+    let skip = c.doc_filter()
+    let access = c.doc_name("access")
+    let names: Vec<str> = [access.clone()]
+    for level in ACCESS_LEVELS { names.push(c.doc_name(level)) }
+    for d in c.docs.all {
+        if c.skips_doc(skip, d, false) { continue }
+        let count: u32 = 0
+        for t in c.doc_tags(d) {
+            let name = c.doc_tag(t)
+            if one_of(name, names) { count += 1 }
+            if name.eq(access) && !one_of(doc_text(c.src(t.end, t.to)), ACCESS_LEVELS) {
+                let (start, end) = c.doc_first_line(t.end, t.to)
+                out.span(start, end, "Invalid access level is specified or missing.")
+                out.help("Valid access levels are `package`, `private`, `protected`, and `public`.")
+            }
+        }
+        if count > 1 {
+            out.span(d.start - 3, d.end + 2, "Mixing of `@access` with `@public`, `@private`, `@protected`, or `@package` on the same doc block.")
+            out.help("There should be only one instance of access tag in a JSDoc comment.")
+        }
+    }
+}
+
+/// A property a comment describes: its first name, and whether another one was the same.
+@derive(Copy)
+priv struct DocProperty {
+    start: u32
+    end: u32
+    repeated: bool
+}
+
+pub fn jsdoc_check_property_names(c: Cx, _o: Opts, mut out: Out) {
+    if c.docs.all.len() == 0 { return }
+    let skip = c.doc_filter()
+    let property = c.doc_name("property")
+    let typedef = c.doc_name("typedef")
+    for d in c.docs.all {
+        if !c.doc_has(d, property) || c.skips_doc(skip, d, true) { continue }
+        let types: u32 = 0
+        for t in c.doc_tags(d) { if c.doc_tag(t).eq(typedef) { types += 1 } }
+        let roots: Map<Vec<u8>, bool> = []
+        let group: Map<Vec<u8>, DocProperty> = []
+        let in_group = types < 2
+        for t in c.doc_tags(d) {
+            if types > 1 && c.doc_tag(t).eq(typedef) {
+                report_doubles(group, mut out)
+                group = []
+                in_group = true
+                continue
+            }
+            if !c.doc_tag(t).eq(property) { continue }
+            let p = c.doc_parts(t)
+            if !p.has_name() { continue }
+            let name = to_vec(doc_bare_name(c.src(p.name_start, p.name_end)))
+            let dot = name.len()
+            while dot > 0 && name[dot - 1] != '.' { dot -= 1 }
+            if dot > 0 {
+                let root = name[..dot - 1]
+                while root.ends_with("[]") { root = root[..root.len() - 2] }
+                if !(if types > 1 { roots.lookup(to_vec(root)) is .Some(_) } else { group.lookup(to_vec(root)) is .Some(_) }) {
+                    out.span(p.name_start, p.name_end, "No root defined for `@property` path.")
+                    out.help("`@property` path declaration `${show(name)}` appears before any real property.")
+                }
+            }
+            if types > 1 { roots.insert(name.clone(), true) }
+            if !in_group { continue }
+            let entry = if group.lookup(name) is .Some(was) { DocProperty { start: was.start, end: was.end, repeated: true } } else { DocProperty { start: p.name_start, end: p.name_end, repeated: false } }
+            group.insert(name.clone(), entry)
+        }
+        report_doubles(group, mut out)
+    }
+}
+
+priv fn report_doubles(group: Map<Vec<u8>, DocProperty>, mut out: Out) {
+    for (name, p) in group.entries() {
+        if !p.repeated { continue }
+        out.span(p.start, p.end, "Duplicate @property found.")
+        out.help("@property `${show(name)}` is duplicated on the same block.")
+    }
+}
+
+const DOC_TAGS: [str; 73] = ["abstract", "access", "alias", "async", "augments", "author", "borrows", "callback", "class",
+    "classdesc", "constant", "constructs", "copyright", "default", "deprecated", "description", "enum", "event",
+    "example", "exports", "external", "file", "fires", "function", "generator", "global", "hideconstructor", "ignore",
+    "implements", "inheritdoc", "inner", "instance", "interface", "kind", "lends", "license", "listens", "member",
+    "memberof", "memberof!", "mixes", "mixin", "modifies", "module", "name", "namespace", "override", "package", "param",
+    "private", "property", "protected", "public", "readonly", "requires", "returns", "see", "since", "static",
+    "summary", "this", "throws", "todo", "tutorial", "type", "typedef", "variation", "version", "yields", "import",
+    "internal", "overload", "satisfies"]
+const TYPED_DOC_TAGS: [str; 13] = ["augments", "callback", "class", "enum", "implements", "private", "property",
+    "protected", "public", "readonly", "this", "type", "typedef"]
+const DECLARED_DOC_TAGS: [str; 26] = ["abstract", "access", "class", "constant", "constructs", "enum", "export",
+    "exports", "function", "global", "inherits", "instance", "interface", "member", "memberOf", "memberof", "method",
+    "mixes", "mixin", "module", "name", "namespace", "override", "property", "requires", "static"]
+
+pub fn jsdoc_check_tag_names(c: Cx, o: Opts, mut out: Out) {
+    if c.docs.all.len() == 0 { return }
+    let skip = c.doc_filter()
+    let allowed = c.doc_replacements()
+    for x in o.names("definedTags") { allowed.push(show(x)) }
+    let jsx = o.flag("jsxTags", false)
+    let typed = o.flag("typed", false)
+    for d in c.docs.all {
+        if d.from == d.to || c.skips_doc(skip, d, true) { continue }
+        for t in c.doc_tags(d) {
+            let name = c.doc_tag(t)
+            if one_of(name, allowed) { continue }
+            let help = c.wrong_tag(t, name, typed) ?? (if jsx && one_of(name, ["jsx", "jsxFrag", "jsxImportSource", "jsxRuntime"]) || one_of(name, DOC_TAGS) || name.eq("template") { "" } else { "`@${show(name)}` is invalid tag name." })
+            if help == "" { continue }
+            out.span(t.start, t.end, "Invalid tag name found.")
+            out.help(help)
+        }
+    }
+}
+
+/// Why a known tag shouldn't be used.
+priv fn Cx.wrong_tag(c: Cx, t: DocTag, name: [u8], typed: bool) -> Option<str> {
+    let better = doc_alias(name)
+    if c.doc_preference(name) is .Some(p) {
+        if p.message is .Some(message) { return .Some(message) }
+        if p.name is .Some(other) { better = other } else { return .Some("Unexpected tag `@${show(name)}`.") }
+        return .Some("Replace tag `@${show(name)}` with `@$better`.")
+    }
+    if !name.eq(better) { return .Some("Replace tag `@${show(name)}` with `@$better`.") }
+    if !typed { return .None }
+    if one_of(name, TYPED_DOC_TAGS) { return .Some("`@${show(name)}` is redundant when using a type system.") }
+    if name.eq("template") && is_doc_blank(c.src(t.end, t.to)) { return .Some("`@template` without a name is redundant when using a type system.") }
+    if !c.path.ends_with(".d.ts") && one_of(name, DECLARED_DOC_TAGS) { return .Some("`@${show(name)}` is redundant outside of ambient(`declare` or `.d.ts`) contexts when using a type system.") }
+    .None
+}
+
+const EMPTY_DOC_TAGS: [str; 18] = ["abstract", "async", "generator", "global", "hideconstructor", "ignore", "inheritDoc",
+    "inner", "instance", "internal", "override", "overload", "package", "private", "protected", "public", "readonly", "static"]
+
+pub fn jsdoc_empty_tags(c: Cx, o: Opts, mut out: Out) {
+    if c.docs.all.len() == 0 { return }
+    let more: Vec<str> = []
+    for x in o.names("tags") { more.push(show(x)) }
+    for d in c.docs.all {
+        let left: u32 = 0
+        for t in c.doc_tags(d) { if one_of(c.doc_tag(t), EMPTY_DOC_TAGS) || one_of(c.doc_tag(t), more) { left += 1 } }
+        if left == 0 { continue }
+        for t in c.doc_tags(d) {
+            let name = c.doc_tag(t)
+            if !one_of(name, EMPTY_DOC_TAGS) && !one_of(name, more) { continue }
+            left -= 1
+            let text = c.src(t.end, t.to)
+            if is_doc_blank(text) { continue }
+            // The last tag may be followed by the asterisks of a comment that ends in `**/`.
+            if left == 0 && is_all_stars(doc_text(text)) { continue }
+            let (start, end) = c.doc_first_line(t.end, t.to)
+            out.span(start, end, "Expects the void tags to be empty of any content.")
+            out.help("`@${show(name)}` tag should not have body.")
+        }
+    }
+}
+
+priv fn is_all_stars(b: [u8]) -> bool {
+    for x in b { if x != '*' { return false } }
+    true
+}
+
+pub fn jsdoc_implements_on_classes(c: Cx, _o: Opts, mut out: Out) {
+    if c.docs.all.len() == 0 { return }
+    let skip = c.doc_filter()
+    let implements = c.doc_name("implements")
+    let class = c.doc_name("class")
+    let ctor = c.doc_name("constructor")
+    for kind in DOC_FUNCTIONS {
+        for f in c.all(kind) {
+            if c.kind(c.up(f)) is .MethodDefinition | .PropertyDefinition { continue }
+            let last = c.doc_of(f)
+            if last == NO { continue }
+            let found: Option<DocTag> = .None
+            let is_class = false
+            for d in c.docs_before(last) {
+                if c.skips_doc(skip, d, true) { continue }
+                for t in c.doc_tags(d) {
+                    let name = c.doc_tag(t)
+                    if name.eq(implements) { found = .Some(t) }
+                    if name.eq(class) || name.eq(ctor) { is_class = true }
+                }
+            }
+            if !is_class && found is .Some(t) {
+                out.span(t.start, t.end, "`@implements` used on a non-constructor function")
+                out.help("Add `@class` tag or use class syntax.")
+            }
+        }
+    }
+}
+
+/// The functions whose comments the rules read.
+pub const DOC_FUNCTIONS: [K; 4] = [K.FunctionDeclaration, K.FunctionExpression, K.ArrowFunctionExpression, K.TSEmptyBodyFunctionExpression]
+
+const NOT_DOC_TAGS: [str; 12] = ["ts-check", "ts-expect-error", "ts-ignore", "ts-nocheck", "license", "license-end",
+    "licstart", "licend", "source", "__PURE__", "__NO_SIDE_EFFECTS__", "vite-ignore"]
+
+pub fn jsdoc_no_bad_blocks(c: Cx, o: Opts, mut out: Out) {
+    let all = o.flag("preventAllMultiAsteriskBlocks", false)
+    let ignored: Vec<str> = []
+    if o.has("ignore") { for x in o.names("ignore") { ignored.push(show(x)) } } else { for x in NOT_DOC_TAGS { ignored.push(x.clone()) } }
+    for x in c.t.comments {
+        if !x.block { continue }
+        let text = c.src(x.start, x.end)
+        let opener: u64 = 1
+        while peek(text, opener) == '*' { opener += 1 }
+        if opener == 3 { continue }
+        if opener == 2 || !all {
+            if opener + 2 > text.len() { continue }
+            let body = text[opener..text.len() - 2]
+            if opener == 2 && trim_js_start(body).starts_with("eslint") || !has_doc_tag(body, ignored) { continue }
+        }
+        out.span(x.start, x.start + opener.to_u32(), "Expected JSDoc-like comment to begin with two asterisks.")
+        out.replace(c, x.start, x.start + opener.to_u32(), "/**")
+    }
+}
+
+/// Whether a line of a comment starts with a tag, and no line with one that isn't JSDoc's.
+priv fn has_doc_tag(body: [u8], ignored: [str]) -> bool {
+    if !has_byte(body, '@') { return false }
+    let found = false
+    let fenced = false
+    let from: u64 = 0
+    loop {
+        let to = doc_line_end(body, from)
+        let line = trim_js_start(body[from..to])
+        if from > 0 && line.starts_with("*") { line = trim_js_start(line[1..]) }
+        if !fenced && line.starts_with("@") {
+            let tag = js_word(line[1..])
+            if tag.len() > 0 && !has_byte(tag, '/') {
+                if one_of(tag, ignored) { return false }
+                found = true
+            }
+        }
+        if flips_fence(line) { fenced = !fenced }
+        if to >= body.len() { return found }
+        from = to + doc_break(body, to)
+    }
+}
+
+pub fn jsdoc_no_blank_blocks(c: Cx, o: Opts, mut out: Out) {
+    let fixes = o.flag("enableFixer", false)
+    for d in c.docs.all { c.check_blank_doc(d, fixes, mut out) }
+    for d in c.docs.trailing { c.check_blank_doc(d, fixes, mut out) }
+}
+
+priv fn Cx.check_blank_doc(c: Cx, d: JsDoc, fixes: bool, mut out: Out) {
+    if !is_blank_doc(c.src(d.start, d.end)) { return }
+    out.span(d.start, d.end, "No empty blocks")
+    if fixes && whole_lines(c.t.src, d.start - 3, d.end + 2) is .Some((start, end)) {
+        out.fix(start, end, "")
+        out.help("Delete this code.")
+    }
+}
+
+priv fn is_blank_doc(b: [u8]) -> bool {
+    let from: u64 = 0
+    for i in 0..b.len() + 1 {
+        if i < b.len() && b[i] != '\n' { continue }
+        let line = trim_wide(b[from..i])
+        if line.len() > 0 && !(from > 0 && line.eq("*")) { return false }
+        from = i + 1
+    }
+    true
+}
+
+/// The lines a comment is on, with their last line break, when nothing else is on them.
+priv fn whole_lines(src: [u8], start: u32, end: u32) -> Option<(u32, u32)> {
+    let from = start.to_u64()
+    while from > 0 && src[from - 1] != '\n' {
+        if src[from - 1] != ' ' && src[from - 1] != '\t' { return .None }
+        from -= 1
+    }
+    let to = end.to_u64()
+    while to < src.len() && src[to] != '\n' && src[to] != '\r' {
+        if src[to] != ' ' && src[to] != '\t' { return .None }
+        to += 1
+    }
+    if to < src.len() { to += if src[to] == '\r' && peek(src, to + 1) == '\n' { 2 } else { 1 } }
+    .Some((from.to_u32(), to.to_u32()))
+}
+
+pub fn jsdoc_no_defaults(c: Cx, o: Opts, mut out: Out) {
+    if c.docs.all.len() == 0 { return }
+    let skip = c.doc_filter()
+    let param = c.doc_name("param")
+    let strict = o.flag("noOptionalParamNames", false)
+    for kind in DOC_FUNCTIONS {
+        for f in c.all(kind) {
+            let last = c.doc_of(f)
+            if last == NO { continue }
+            for d in c.docs_before(last) {
+                if c.skips_doc(skip, d, true) { continue }
+                for t in c.doc_tags(d) {
+                    if !c.doc_tag(t).eq(param) { continue }
+                    let p = c.doc_parts(t)
+                    let name = c.src(p.name_start, p.name_end)
+                    if !is_doc_optional(name) || !strict && !has_byte(name, '=') { continue }
+                    out.span(p.name_start, p.name_end, "Defaults are not permitted.")
+                    out.help(if strict { "Optional param names are not permitted on `@$param` tag." } else { "Defaults are not permitted on `@$param` tag." })
+                }
+            }
+        }
+    }
+}

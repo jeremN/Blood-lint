@@ -1,0 +1,420 @@
+/// Rules from eslint-plugin-unicorn as oxlint has them: code that does nothing, `no-useless-collection-argument` to `no-useless-switch-case`.
+namespace bloodlint
+
+pub fn unicorn_no_useless_collection_argument(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.NewExpression) {
+        if !c.is_new_of(n, U2_COLLECTIONS, 1, 1) { continue }
+        let arg = c.item(c.n(n).b, 0)
+        let value = c.inner(arg)
+        let either = c.n(value)
+        let falls = either.kind == .LogicalExpression && either.op == .QQ
+        if falls { value = c.inner(either.b) }
+        let k = c.kind(value)
+        let what = if k == .ArrayExpression && c.len(c.n(value).a) == 0 { "empty array" } else if k == .StringLit && c.str_value(value).len() == 0 { "empty string" }
+            else if k == .NullLit { "null" } else if c.is_id(value, "undefined") { "undefined" } else { continue }
+        out.node(c.n(value), "The $what is useless")
+        let (from, to) = c.with_parens(arg)
+        if !falls || from >= either.start && to <= either.end {
+            out.help("Delete this code.")
+            continue
+        }
+        let before = c.src(from, either.start)
+        let after = c.src(either.end, to)
+        while before.len() > 0 && before[0] == '(' { before = before[1..] }
+        while after.len() > 0 && after[after.len() - 1] == ')' { after = after[..after.len() - 1] }
+        out.replace_help(c, from, to, "${show(before)}${u2_text(c, either.a)}${show(after)}")
+    }
+}
+
+pub fn unicorn_no_useless_error_capture_stack_trace(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.CallExpression) {
+        let x = c.n(n)
+        if c.method_call(n, ["Error"], ["captureStackTrace"], 0, NO) == 0 || c.len(x.b) < 2 { continue }
+        if c.is_plain_member(x.a) {
+            let object = c.n(x.a).a
+            if c.is_bare(object, .Identifier) && !c.is_free(object) { continue }
+        }
+        let class = u2_error_class(c, n)
+        if class == 0 { continue }
+        let arg = c.inner(c.item(x.b, 1))
+        let y = c.n(arg)
+        let own = match y.kind {
+            .Identifier => c.n(class).a != 0 && c.declared_by(arg) == class,
+            .MetaProperty => c.src(y.start, y.end).starts_with("new"),
+            .MemberExpression => c.kind(c.inner(y.a)) == .ThisExpression && c.prop_is(arg, "constructor"),
+            _ => false,
+        }
+        if !own { continue }
+        out.node(x, "Do not use `Error.captureStackTrace(…)` in the constructor of an Error subclass")
+        out.help("The Error constructor already calls `captureStackTrace` internally, so calling it again is unnecessary.")
+    }
+}
+
+/// The class whose constructor a node is in, when it extends a builtin error; or 0.
+priv fn u2_error_class(c: Cx, n: u32) -> u32 {
+    let ctor = false
+    let at = c.climb(n)
+    while at != 0 {
+        let x = c.n(at)
+        match x.kind {
+            .StaticBlock => return 0,
+            .FunctionDeclaration | .FunctionExpression => { if x.a != 0 { return 0 } },
+            .MethodDefinition => { if x.flags & CTOR != 0 { ctor = true } },
+            .ClassDeclaration | .ClassExpression => {
+                let base = if x.b == 0 { 0 } else { c.inner(x.b) }
+                return if ctor && base != 0 && c.id_in(base, BUILT_IN_ERRORS) && c.is_free(base) { at } else { 0 }
+            },
+            _ => {},
+        }
+        at = c.climb(at)
+    }
+    0
+}
+
+pub fn unicorn_no_useless_fallback_in_spread(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.SpreadElement) {
+        let x = c.n(n)
+        let y = c.n(x.a)
+        if y.kind != .LogicalExpression || y.op == .AmpAmp || c.kind(x.parent) != .ObjectExpression { continue }
+        if c.kind(y.b) != .ObjectExpression || c.len(c.n(y.b).a) != 0 { continue }
+        out.node(x, "Empty fallbacks in spreads are unnecessary")
+        out.help("Spreading falsy values in object literals won't add any unexpected properties, so it's unnecessary to add an empty object as fallback.")
+        let first = y.a
+        while c.kind(first) == .LogicalExpression { first = c.n(first).a }
+        let k = c.kind(first)
+        let fixable = k == .Identifier && !c.id_in(first, ["undefined", "NaN", "Infinity"]) || k is .ObjectExpression | .ChainExpression | .CallExpression
+            || k == .MemberExpression && c.kind(c.n(first).b) != .PrivateIdentifier
+        if fixable { out.fix(x.start, x.end, "...${u2_text(c, y.a)}") }
+    }
+}
+
+/// The member expression of a plain `x.toArray()`, or 0.
+priv fn u2_to_array(c: Cx, n: u32) -> u32 {
+    let call = c.inner(n)
+    if c.kind(call) != .CallExpression || c.n(call).flags & OPTIONAL != 0 { return 0 }
+    let m = c.method_call(call, [], ["toArray"], 0, 0)
+    if m != 0 && c.is_dot(m) && c.n(m).flags & OPTIONAL == 0 { m } else { 0 }
+}
+
+priv fn u2_report_to_array(c: Cx, value: u32, m: u32, msg: str, fix: bool, mut out: Out) {
+    out.node(c.prop_node(m), msg)
+    out.help("Remove `.toArray()`.")
+    if !fix { return }
+    let call = c.n(c.inner(value))
+    out.fixes(c, [Fix { start: c.with_parens(c.n(m).a).1, end: c.n(m).end, text: "" }, Fix { start: c.with_parens(call.a).1, end: call.end, text: "" }])
+}
+
+pub fn unicorn_no_useless_iterator_to_array(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.CallExpression) {
+        let m = u2_to_array(c, n)
+        if m == 0 { continue }
+        let at = c.wrapped_ts(n)
+        let up = c.up(at)
+        let p = c.n(up)
+        match p.kind {
+            .NewExpression => {
+                if c.item(p.b, 0) != at || !c.is_new_of(up, U2_COLLECTIONS, 1, 1) && !c.is_new_of(up, U2_TYPED_ARRAYS, 1, NO) { continue }
+                u2_report_to_array(c, n, m, "`new ${show(c.name(p.a))}(…)` accepts an iterable, `.toArray()` is unnecessary.", true, mut out)
+            },
+            .CallExpression => {
+                if p.a == at || c.item(p.b, 0) != at || p.flags & OPTIONAL != 0 { continue }
+                let safe = true
+                let to = c.method_call(up, ["Array"], ["from"], 1, NO)
+                if to == 0 { to = c.method_call(up, U2_TYPED_ARRAYS, ["from"], 1, NO) }
+                if to == 0 { to = c.method_call(up, ["Object"], ["fromEntries"], 1, NO) }
+                if to == 0 {
+                    to = c.method_call(up, ["Promise"], ["all", "allSettled", "any", "race"], 1, 1)
+                    safe = false
+                }
+                if to == 0 || !c.is_dot(to) || c.n(to).flags & OPTIONAL != 0 { continue }
+                let name = "${show(c.name(c.inner(c.n(to).a)))}.${show(c.name(c.n(to).b))}"
+                u2_report_to_array(c, n, m, "`$name(…)` accepts an iterable, `.toArray()` is unnecessary.", safe, mut out)
+            },
+            .ForOfStatement => { if p.b == at { u2_report_to_array(c, n, m, "`for…of` can iterate over an iterable, `.toArray()` is unnecessary.", true, mut out) } },
+            .YieldExpression => { if p.flags & GENERATOR != 0 { u2_report_to_array(c, n, m, "`yield*` can delegate to an iterable, `.toArray()` is unnecessary.", true, mut out) } },
+            .SpreadElement => {
+                if !(c.kind(p.parent) is .ArrayExpression | .CallExpression | .NewExpression) { continue }
+                u2_report_to_array(c, n, m, "Spread works on iterables, `.toArray()` is unnecessary.", true, mut out)
+            },
+            .MemberExpression => {
+                if p.a != at || !c.is_dot(up) || p.flags & OPTIONAL != 0 { continue }
+                let call = c.outer(up)
+                if c.kind(call) == .ChainExpression { call = c.outer(call) }
+                let x = c.n(call)
+                if x.kind != .CallExpression || x.flags & OPTIONAL != 0 || c.member(x.a) != up { continue }
+                let reduces = c.method_call(call, [], ["reduce"], 2, 2) != 0
+                if !reduces && c.method_call(call, [], ["every", "find", "forEach", "some"], 0, 1) == 0 { continue }
+                let f = if c.len(x.b) == 0 { 0 } else { c.inner(c.item(x.b, 0)) }
+                if c.kind(f) is .ArrowFunctionExpression | .FunctionExpression && c.params(f).len() > (if reduces { 3 } else { 2 }) { continue }
+                u2_report_to_array(c, n, m, "`Iterator` has a `.${show(c.name(p.b))}()` method, `.toArray()` is unnecessary.", false, mut out)
+            },
+            _ => {},
+        }
+    }
+}
+
+const SOME_HELP: str = "The non-empty check is useless as `Array#some()` returns `false` for an empty array."
+const EVERY_HELP: str = "The empty check is useless as `Array#every()` returns `true` for an empty array."
+
+pub fn unicorn_no_useless_length_check(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.LogicalExpression) {
+        let x = c.n(n)
+        if x.op == .QQ { continue }
+        // The two conditions this operator stands between.
+        let left = x.a
+        while c.kind(left) == .LogicalExpression && c.n(left).op == x.op { left = c.n(left).b }
+        let right = x.b
+        while c.kind(right) == .LogicalExpression && c.n(right).op == x.op { right = c.n(right).a }
+        let every = x.op == .PipePipe
+        let check = if u2_length_check(c, left, right, every) { left } else if u2_length_check(c, right, left, every) { right } else { continue }
+        // oxlint looks at every part of a chain of conditions again, which only makes sense to follow so far.
+        let at = n
+        for _ in 0..20 {
+            if c.kind(at) != .LogicalExpression || c.n(at).op != x.op { break }
+            out.node(c.n(check), "Found a useless array length check")
+            out.help(if every { EVERY_HELP } else { SOME_HELP })
+            at = c.up(at)
+        }
+    }
+    for n in c.all(.ForOfStatement) { u2_check_loop_guard(c, n, mut out) }
+}
+
+/// Whether a comparison of an array's length with 0 says nothing new next to a call of `every` or `some`.
+priv fn u2_length_check(c: Cx, check: u32, call: u32, every: bool) -> bool {
+    let x = c.n(check)
+    let y = c.n(call)
+    if x.kind != .BinaryExpression || y.kind != .CallExpression || y.flags & OPTIONAL != 0 { return false }
+    if if every { x.op != .EqEqEq } else { !(x.op is .NotEqEq | .Gt) } { return false }
+    if !c.is_bare(x.b, .NumberLit) || !same(c.text(x.b), "0") { return false }
+    let length = c.inner(x.a)
+    let m = c.member(y.a)
+    if c.kind(length) != .MemberExpression || m == 0 || !c.prop_is(length, "length") || !c.prop_is(m, if every { "every" } else { "some" }) { return false }
+    let a = c.inner(c.n(length).a)
+    let b = c.inner(c.n(m).a)
+    c.kind(a) == .Identifier && c.kind(b) == .Identifier && c.same_name(a, b)
+}
+
+/// Whether text has a line break in it.
+priv fn u2_breaks(b: [u8]) -> bool {
+    for i in 0..b.len() { if b[i] == '\n' || b[i] == '\r' || b[i] == 0xE2 && wide_space(b, i).1 { return true } }
+    false
+}
+
+/// The white space a line starts with when nothing else stands before an offset.
+priv fn u2_line_indent(c: Cx, at: u32) -> Option<str> {
+    let from = c.lines[c.line_of(at).to_u64()]
+    let b = c.src(from, at)
+    if from == 0 && has_bom(b) { b = b[3..] }
+    if u2_is_space(b) { .Some(show(b)) } else { .None }
+}
+
+priv fn u2_is_space(b: [u8]) -> bool {
+    let i: u64 = 0
+    while i < b.len() {
+        let n = if b[i] == 0xEF { wide_space(b, i).0 } else { space_at(b, i) }
+        if n == 0 { return false }
+        i += n
+    }
+    true
+}
+
+/// Reports `if (a.length > 0) for (const x of a) ..`.
+priv fn u2_check_loop_guard(c: Cx, n: u32, mut out: Out) {
+    let x = c.n(n)
+    if x.flags & ASYNC != 0 { return }
+    let body = x.parent
+    let block = c.kind(body) == .BlockStatement
+    if block && c.len(c.n(body).a) != 1 { return }
+    let guard = if block { c.up(body) } else { body }
+    let g = c.n(guard)
+    if g.kind != .IfStatement || g.c != 0 || g.b != (if block { body } else { n }) { return }
+    let check = c.n(c.inner(g.a))
+    if check.kind != .BinaryExpression || !(check.op is .Gt | .NotEqEq) { return }
+    let zero = c.inner(check.b)
+    if c.kind(zero) != .NumberLit || !same(c.text(zero), "0") { return }
+    let length = c.inner(check.a)
+    let m = c.n(length)
+    if !c.is_dot(length) || m.flags & OPTIONAL != 0 || !c.is_id(m.b, "length") || !c.same_unwrapped(m.a, x.b) { return }
+    let right = c.with_parens(x.b)
+    if c.kind(x.a) == .VariableDeclaration && c.n(x.a).flags & (LET | CONST | USING) != 0 {
+        for v in c.declared(x.a) {
+            for r in c.refs(v) {
+                let i = c.n(c.ref_at(r).ident)
+                if i.start >= right.0 && i.end <= right.1 { return }
+            }
+        }
+    }
+    if c.is_not_indexed(x.b) { return }
+    out.node(check, "Found a useless array length check")
+    out.help("The non-empty check is useless as `for...of` does not iterate over an empty array.")
+    if c.has_comment(g.start, x.start) || c.has_comment(x.end, g.end) { return }
+    let text = c.text(n)
+    let new = std.bytes.Bytes.with_capacity(text.len() + 1)
+    if u2_breaks(text) {
+        let i = c.first(n)
+        while c.tok(i).start < x.end {
+            if c.tok(i).kind is .Str | .Template | .JsxText && u2_breaks(c.tok_text(i)) { return }
+            i += 1
+        }
+        let .Some(old) = u2_line_indent(c, x.start) else { return }
+        let .Some(indent) = u2_line_indent(c, g.start) else { return }
+        let line = c.line_of(x.start).to_u64() + 1
+        let at = x.start
+        while at < x.end {
+            let end = if line < c.lines.len() { std.num.min(c.lines[line], x.end) } else { x.end }
+            let part = c.src(at, end)
+            if at != x.start && part.starts_with(old) && !u2_is_space(part) {
+                new.push_str(indent)
+                part = part[old.len()..]
+            } else if at != x.start && u2_is_space(part) { part = u2_line_end(part) }
+            new.push_bytes(part)
+            at = end
+            line += 1
+        }
+    } else { new.push_bytes(text) }
+    if block && u2_lacks_semicolon(c, x.c) { new.push_byte(';') }
+    out.fix(g.start, g.end, show(new.view_of()))
+}
+
+/// What a blank line ends with.
+priv fn u2_line_end(b: [u8]) -> [u8] {
+    if b.ends_with("\r\n") { return b[b.len() - 2..] }
+    if b.len() > 0 && (b[b.len() - 1] == '\n' || b[b.len() - 1] == '\r') { return b[b.len() - 1..] }
+    if b.len() >= 3 && wide_space(b, b.len() - 3).1 { b[b.len() - 3..] } else { b[b.len()..] }
+}
+
+/// Whether a statement needs a semicolon that the end of its line or block stands in for.
+priv fn u2_lacks_semicolon(c: Cx, n: u32) -> bool {
+    let at = n
+    loop {
+        let x = c.n(at)
+        if c.text(at).ends_with(";") { return false }
+        match x.kind {
+            .ExpressionStatement | .VariableDeclaration | .ReturnStatement | .ThrowStatement | .BreakStatement | .ContinueStatement | .DebuggerStatement => return true,
+            .IfStatement => { at = if x.c != 0 { x.c } else { x.b } },
+            .LabeledStatement | .WhileStatement | .WithStatement => { at = x.b },
+            .ForStatement => { at = x.d },
+            .ForInStatement | .ForOfStatement => { at = x.c },
+            _ => return false,
+        }
+    }
+}
+
+pub fn unicorn_no_useless_promise_resolve_reject(c: Cx, o: Opts, mut out: Out) {
+    let allow = o.flag("allowReject", false)
+    for n in c.all(.CallExpression) {
+        let x = c.n(n)
+        let m = c.member(x.a)
+        if m == 0 || !c.is_dot(m) || !c.id_in(c.n(m).b, ["resolve", "reject"]) || !c.is_name(c.n(m).a, "Promise") { continue }
+        let rejects = c.is_id(c.n(m).b, "reject")
+        if rejects && allow { continue }
+        let up = c.up(n)
+        let p = c.n(up)
+        let yields = p.kind == .YieldExpression
+        if p.kind == .ExpressionStatement {
+            let f = c.up(p.parent)
+            if c.kind(p.parent) != .BlockStatement || !is_function(c.kind(f)) || c.body_of(f).len() != 1 { continue }
+        } else if !(yields && p.flags & GENERATOR == 0 || p.kind is .ArrowFunctionExpression | .ReturnStatement) { continue }
+        let f = up
+        let tries = false
+        while f != 0 && !is_function(c.kind(f)) {
+            if c.kind(f) == .TryStatement { tries = true }
+            f = c.up(f)
+        }
+        if f == 0 || c.n(f).flags & ASYNC == 0 && !u2_is_promise_callback(c, f) { continue }
+        let preferred = if yields { "yield" } else { "return" }
+        if rejects {
+            out.node(x, "Prefer `throw error` over `$preferred Promise.reject(error)`.")
+            out.help("Wrapping the error in `Promise.reject` is needlessly verbose. All errors thrown in async functions are already wrapped in a `Promise`.")
+        } else {
+            out.node(x, "Prefer `$preferred value` over `$preferred Promise.resolve(value)`.")
+            out.help("Wrapping the return value in `Promise.resolve` is needlessly verbose. All return values in async functions are already wrapped in a `Promise`.")
+        }
+        let args = c.len(x.b)
+        if args > 1 || c.spreads(x.b, 1) { continue }
+        let arg = if args == 0 { 0 } else { c.item(x.b, 0) }
+        let text = if arg == 0 { "" } else { u2_text(c, arg) }
+        let arrow = p.kind == .ArrowFunctionExpression
+        if rejects {
+            if tries { continue }
+            let throws = "throw ${if text == "" { "undefined" } else { text }}"
+            if yields {
+                // oxlint counts each pair of parentheses as a node around the call.
+                let own = c.parens(n)
+                if own == 1 || own == 0 && c.parens(up) == 0 && c.kind(p.parent) != .ExpressionStatement { continue }
+                let (from, to) = c.with_parens(up)
+                out.fix(from, to, throws)
+            } else if arrow {
+                let (from, to) = c.with_parens(n)
+                out.fix(from, to, "{ $throws; }")
+            } else { out.fix(p.start, p.end, "$throws;") }
+            continue
+        }
+        if text == "" {
+            let from = if p.kind == .ReturnStatement { p.start + 6 } else if yields { p.start + 5 } else { x.start }
+            if arrow { out.fix(x.start, x.end, "{}") } else { out.fix(from, x.end, "") }
+            continue
+        }
+        let wrap = arrow && (text.starts_with("{") || c.is_bare(arg, .AssignmentExpression) || u2_has_in(c, arg) && u2_in_loop_head(c, up))
+        out.fix(x.start, x.end, if wrap { "($text)" } else { text })
+    }
+}
+
+/// Whether a function is passed to `then`, `catch` or `finally`, perhaps bound first.
+priv fn u2_is_promise_callback(c: Cx, f: u32) -> bool {
+    let at = f
+    loop {
+        let bind = c.up(at)
+        if c.kind(bind) != .MemberExpression || !c.prop_is(bind, "bind") || c.kind(c.up(bind)) != .CallExpression { break }
+        at = c.up(bind)
+    }
+    let up = c.up(at)
+    let x = c.n(up)
+    if x.kind != .CallExpression { return false }
+    let m = c.member(x.a)
+    if m == 0 || !c.is_dot(m) { return false }
+    let args = c.len(x.b)
+    args == 1 && c.id_in(c.n(m).b, ["then", "catch", "finally"]) || args == 2 && c.is_id(c.n(m).b, "then") && c.kind(c.item(x.b, 0)) != .SpreadElement
+}
+
+/// Whether a node is part of what a `for` loop starts with, where a bare `in` can't stand.
+priv fn u2_in_loop_head(c: Cx, n: u32) -> bool {
+    let at = n
+    while at != 0 && c.parens(at) == 0 {
+        let up = c.up(at)
+        if c.kind(up) is .Program | .BlockStatement { return false }
+        if c.kind(up) == .ForStatement { return c.n(up).a == at }
+        at = up
+    }
+    false
+}
+
+/// Whether an expression has an `in` outside parentheses and function bodies.
+priv fn u2_has_in(c: Cx, n: u32) -> bool {
+    let stack: Vec<u32> = [n]
+    while (try stack.pop()).ok() is .Some(at) {
+        let x = c.n(at)
+        if x.kind == .BlockStatement || c.parens(at) != 0 { continue }
+        if x.kind == .BinaryExpression && x.op == .In && c.kind(x.a) != .PrivateIdentifier { return true }
+        c.t.children(at, mut stack)
+    }
+    false
+}
+
+pub fn unicorn_no_useless_switch_case(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.SwitchStatement) {
+        let cases = c.list(c.n(n).b)
+        let defaults: u32 = 0
+        for s in cases { if c.n(s).a == 0 { defaults += 1 } }
+        if defaults != 1 || c.n(cases[cases.len() - 1]).a != 0 { continue }
+        let i = cases.len() - 1
+        while i > 0 {
+            i -= 1
+            let empty = true
+            for s in c.list(c.n(cases[i]).b) { if !c.is_empty_statement(s) { empty = false } }
+            if !empty { break }
+            out.node(c.n(cases[i]), "Useless case in switch statement.")
+            out.help("Consider removing this case or removing the `default` case.")
+        }
+    }
+}

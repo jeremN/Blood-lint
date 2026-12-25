@@ -36,7 +36,7 @@ Your existing configuration works as it is. Each file uses the nearest of these 
 
 With ESLint 9 installed, one `eslint.config` file applies to the whole run, as it does there.
 
-`// eslint-disable-next-line` and `// oxlint-disable-next-line` comments work too.
+`eslint-disable` and `oxlint-disable` comments work too. They follow the rules of the tool whose configuration format you use. In oxlint's format, for example, `// eslint-disable` works as a line comment, and `/* eslint no-var: 0 */` does nothing.
 
 `.eslintrc.json` files can extend `eslint:recommended`, `eslint:all` and other JSON files, but not packages.
 

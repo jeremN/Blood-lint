@@ -1,0 +1,473 @@
+/// Questions the Vue rules share: component option objects, computed getters, compiler macros and name casings.
+namespace bloodlint
+
+/// Whether the file is a Vue component.
+pub fn Cx.is_vue(c: Cx) -> bool { c.path.ends_with(".vue") }
+
+// Object literals
+
+/// The name of an object's, pattern's or type literal's property when the source spells it out: oxc's `static_name`.
+/// Unlike `static_name`, `[true]` has none.
+pub fn Cx.prop_key(c: Cx, p: u32) -> Option<Vec<u8>> {
+    let key = c.key_of(p)
+    if key == 0 { return .None }
+    let k = c.kind(key)
+    if c.n(p).flags & COMPUTED == 0 { return if k == .Identifier { .Some(c.name(key)) } else if k == .PrivateIdentifier { .None } else { c.static_str(key) } }
+    if k is .Identifier | .BoolLit | .PrivateIdentifier || c.parens(key) != 0 { return .None }
+    c.static_str(key)
+}
+
+/// Whether a property has a name, by `prop_key`.
+pub fn Cx.key_is(c: Cx, p: u32, name: [u8]) -> bool {
+    let key = c.key_of(p)
+    if key == 0 { return false }
+    if c.kind(key) == .Identifier { return c.n(p).flags & COMPUTED == 0 && c.is_id(key, name) }
+    c.prop_key(p) is .Some(s) && same(s, name)
+}
+
+/// Whether a node is a `key: value` or shorthand property, not a method or accessor.
+pub fn Cx.is_value_prop(c: Cx, p: u32) -> bool { c.kind(p) == .Property && c.n(p).flags & (METHOD | GET | SET) == 0 }
+
+/// The value of an object literal's first property with a name, if it isn't a method; or 0.
+pub fn Cx.option_value(c: Cx, object: u32, name: [u8]) -> u32 {
+    let p = c.option(object, name)
+    if p != 0 && c.is_value_prop(p) { c.n(p).b } else { 0 }
+}
+
+/// An object literal's first property with a name, or 0.
+pub fn Cx.option(c: Cx, object: u32, name: [u8]) -> u32 {
+    for p in c.list(c.n(object).a) { if c.key_is(p, name) { return p } }
+    0
+}
+
+/// Where a property's key starts and ends; brackets around a computed one don't count.
+pub fn Cx.key_span(c: Cx, p: u32) -> (u32, u32) {
+    let key = c.key_of(p)
+    if c.kind(key) == .Identifier { (c.n(key).start, c.name_end(key)) } else { c.with_parens(key) }
+}
+
+/// The value of a string or of a template without `${}`.
+pub fn Cx.plain_text(c: Cx, n: u32) -> Option<Vec<u8>> {
+    if c.kind(n) is .StringLit | .TemplateLiteral { c.static_str(n) } else { .None }
+}
+
+/// Whether text holds half of a surrogate pair, which oxlint can't handle as text.
+pub fn has_lone_surrogate(b: [u8]) -> bool {
+    for i in 1..b.len() { if b[i - 1] == 0xED && b[i] >= 0xA0 { return true } }
+    false
+}
+
+// Components
+
+@derive(Copy, Eq)
+pub enum VueObject { None, Export, Definition, Instance }
+
+/// How an object literal comes to be a Vue component's options, if it is.
+pub fn Cx.vue_object(c: Cx, object: u32) -> VueObject {
+    if c.kind(object) != .ObjectExpression { return .None }
+    let up = c.up(object)
+    let x = c.n(up)
+    if !(x.kind is .ExportDefaultDeclaration | .CallExpression | .NewExpression) || c.parens(object) != 0 { return .None }
+    if x.kind == .ExportDefaultDeclaration { return if c.is_vue() && !c.setup { .Export } else { .None } }
+    if x.kind == .NewExpression { return if c.len(x.b) > 0 && c.item(x.b, 0) == object && c.calls(up, "Vue") { .Instance } else { .None } }
+    let args = c.len(x.b)
+    if args > 0 && c.item(x.b, args - 1) == object && c.defines_component(up) { .Definition } else { .None }
+}
+
+/// Whether an object literal is the options of a component, not of a `new Vue()`.
+pub fn Cx.is_component_object(c: Cx, object: u32) -> bool { c.vue_object(object) is .Export | .Definition }
+
+/// Whether a call or `new` is to a plain name.
+pub fn Cx.calls(c: Cx, call: u32, name: [u8]) -> bool { c.is_id(c.inner(c.n(call).a), name) }
+
+/// Whether a call takes a component's options last: `defineComponent(..)`, `app.component(..)` and the like.
+priv fn Cx.defines_component(c: Cx, call: u32) -> bool {
+    let callee = c.inner(c.n(call).a)
+    if c.kind(callee) == .Identifier { return c.id_in(callee, ["createApp", "defineComponent", "defineNuxtComponent", "component"]) }
+    let m = c.member(callee)
+    if m == 0 { return false }
+    c.prop_in(m, ["component", "mixin"]) || c.prop_is(m, "extend") && c.is_id(c.inner(c.n(m).a), "Vue")
+}
+
+/// The object literal `export default` exports as it stands, or 0.
+pub fn Cx.exported_object(c: Cx, export: u32) -> u32 {
+    let d = c.n(export).a
+    if c.is_bare(d, .ObjectExpression) { d } else { 0 }
+}
+
+/// The component objects a rule finds by `export default {..}` and `defineComponent({..})` alone.
+pub fn Cx.plain_components(c: Cx) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for n in c.all(.ExportDefaultDeclaration) {
+        let o = c.exported_object(n)
+        if o != 0 { out.push(o) }
+    }
+    for n in c.all(.CallExpression) {
+        if !c.calls(n, "defineComponent") { continue }
+        let o = c.object_arg(n, 0)
+        if o != 0 { out.push(o) }
+    }
+    out
+}
+
+/// Whether a node's parent, with no parentheses between them, is a property.
+pub fn Cx.prop_around(c: Cx, n: u32) -> u32 {
+    let up = c.up(n)
+    if c.kind(up) == .Property && c.parens(n) == 0 { up } else { 0 }
+}
+
+/// Whether an object literal is the value of a property with a name on a component's options.
+pub fn Cx.is_group(c: Cx, object: u32, name: [u8]) -> bool {
+    let p = c.prop_around(object)
+    p != 0 && c.is_value_prop(p) && c.key_is(p, name) && c.vue_object(c.up(p)) != .None
+}
+
+/// Whether the closest `function` around a node is a component's method, hook, computed property or watcher.
+pub fn Cx.in_instance_method(c: Cx, n: u32) -> bool {
+    let f = c.climb(n)
+    while f != 0 && !(c.kind(f) is .FunctionDeclaration | .FunctionExpression) { f = c.climb(f) }
+    if f == 0 { return false }
+    let p = c.prop_around(f)
+    if p == 0 { return false }
+    let object = c.up(p)
+    if c.vue_object(object) != .None { return true }
+    let group = c.prop_around(object)
+    if group == 0 || !c.is_value_prop(group) || c.n(group).flags & COMPUTED != 0 { return false }
+    (c.key_is(group, "computed") || c.key_is(group, "methods") || c.key_is(group, "watch")) && c.vue_object(c.up(group)) != .None
+}
+
+/// Whether an expression is `this`, or a `const` that was set to it.
+pub fn Cx.is_this(c: Cx, n: u32) -> bool {
+    let x = c.inner(n)
+    if c.kind(x) == .ThisExpression { return true }
+    if c.kind(x) != .Identifier { return false }
+    let init = c.const_init(x)
+    init != 0 && c.kind(c.inner(init)) == .ThisExpression
+}
+
+/// Which of some names of Vue an identifier was imported as, or an empty text.
+pub fn Cx.vue_import(c: Cx, ident: u32, names: [str]) -> str {
+    let d = c.declared_by(ident)
+    if c.kind(d) != .ImportSpecifier || !same(c.str_value(c.n(c.up(d)).b), "vue") { return "" }
+    let from = c.n(d).a
+    let name = if c.kind(from) == .StringLit { c.str_value(from) } else { c.name(from) }
+    for x in names { if same(name, x) { return x.clone() } }
+    ""
+}
+
+/// The expression a call to `nextTick` calls, for `this.$nextTick`, `Vue.nextTick` and an imported `nextTick`, each with
+/// where its name starts and ends.
+pub fn Cx.next_ticks(c: Cx) -> Vec<(u32, u32, u32)> {
+    let out: Vec<(u32, u32, u32)> = []
+    for n in c.all(.MemberExpression) {
+        let x = c.n(n)
+        if !c.is_dot(n) || !(c.is_id(x.b, "$$nextTick") && c.is_this(x.a) || c.is_id(x.b, "nextTick") && c.is_id(c.inner(x.a), "Vue")) { continue }
+        out.push((n, c.n(x.b).start, c.n(x.b).end))
+    }
+    for n in c.all(.ImportSpecifier) {
+        let imported = c.n(n).a
+        if !same(if c.kind(imported) == .StringLit { c.str_value(imported) } else { c.name(imported) }, "nextTick") || !same(c.str_value(c.n(c.up(n)).b), "vue") { continue }
+        for v in c.declared(n) { for r in c.refs(v) {
+            let id = c.ref_at(r).ident
+            if c.kind(id) == .Identifier && c.def(c.defs(v)[0]).name != id { out.push((id, c.n(id).start, c.name_end(id))) }
+        } }
+    }
+    out
+}
+
+// Computed properties
+
+/// A function that computes a property: under `computed` in a component's options, or given to `computed()`.
+pub struct VueGetter {
+    pub fn_node: u32
+    /// It was given to `computed()`.
+    pub setup: bool
+    pub key: str = "Unknown"
+}
+
+/// The getter the closest function around a node is, if it is one.
+pub fn Cx.getter_around(c: Cx, n: u32) -> Option<VueGetter> {
+    let f = c.fn_around(n)
+    if f == 0 { .None } else { c.getter(f) }
+}
+
+/// What a function computes, if it's the getter of a computed property.
+pub fn Cx.getter(c: Cx, f: u32) -> Option<VueGetter> {
+    let up = c.up(f)
+    let k = c.kind(up)
+    if !(k is .CallExpression | .Property) || c.parens(f) != 0 { return .None }
+    if k == .CallExpression { return if c.is_computed_call(up) { .Some(VueGetter { fn_node: f, setup: true }) } else { .None } }
+    let object = c.up(up)
+    if c.kind(object) != .ObjectExpression || c.parens(object) != 0 { return .None }
+    let plain = c.kind(f) != .ArrowFunctionExpression
+    let outer = c.up(object)
+    if c.is_value_prop(outer) && plain && c.key_is(outer, "computed") {
+        if c.vue_object(c.up(outer)) == .None { return .None }
+        return .Some(VueGetter { fn_node: f, setup: false, key: c.key_shown(up) })
+    }
+    if !c.key_is(up, "get") { return .None }
+    if c.is_value_prop(outer) && plain {
+        if !c.is_group(c.up(outer), "computed") { return .None }
+        return .Some(VueGetter { fn_node: f, setup: false, key: c.key_shown(outer) })
+    }
+    if c.kind(outer) == .CallExpression && c.is_computed_call(outer) { .Some(VueGetter { fn_node: f, setup: true }) } else { .None }
+}
+
+fn Cx.key_shown(c: Cx, p: u32) -> str { if c.prop_key(p) is .Some(name) { show_js(name) } else { "Unknown" } }
+
+/// Whether a call is to Vue's `computed`.
+pub fn Cx.is_computed_call(c: Cx, call: u32) -> bool {
+    let f = c.inner(c.n(call).a)
+    if c.kind(f) != .Identifier { return false }
+    c.is_import_of(f, "vue", "computed") || c.is_import_of(f, "@vue/composition-api", "computed") || c.is_import_of(f, "#imports", "computed")
+}
+
+// Compiler macros
+
+/// The calls to one of `<script setup>`'s macros.
+pub fn Cx.macro_calls(c: Cx, name: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if c.sym(name) == 0 { return out }
+    for n in c.all(.CallExpression) { if c.calls(n, name) { out.push(n) } }
+    out
+}
+
+/// A call's argument when it's an expression, or 0.
+pub fn Cx.arg(c: Cx, call: u32, at: u32) -> u32 {
+    let args = c.n(call).b
+    if c.len(args) <= at || c.kind(c.item(args, at)) == .SpreadElement { 0 } else { c.item(args, at) }
+}
+
+/// The first type between a call's `<>`, or 0.
+pub fn Cx.type_arg(c: Cx, call: u32) -> u32 {
+    let t = c.n(call).c
+    if t == 0 || c.len(c.n(t).a) == 0 { 0 } else { c.item(c.n(t).a, 0) }
+}
+
+/// The members of the props type a `defineProps<T>()` takes, going through unions, intersections and the file's own
+/// types.
+pub fn Cx.props_members(c: Cx, call: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let open: Vec<u32> = []
+    let left: u32 = 10000
+    let t = c.type_arg(call)
+    if t != 0 { c.add_members(t, mut out, mut open, mut left) }
+    out
+}
+
+/// `open` holds the type aliases being looked into, `left` how many more types may be.
+priv fn Cx.add_members(c: Cx, t: u32, mut out: Vec<u32>, mut open: Vec<u32>, mut left: u32) {
+    if left == 0 || c.parens(t) != 0 { return }
+    left -= 1
+    let x = c.n(t)
+    match x.kind {
+        .TSTypeLiteral => { for m in c.list(x.a) { out.push(m) } },
+        .TSUnionType | .TSIntersectionType => { for m in c.list(x.a) { c.add_members(m, mut out, mut open, mut left) } },
+        .TSTypeReference => {
+            if c.kind(x.a) != .Identifier { return }
+            let d = c.declared_by(x.a)
+            if c.kind(d) == .TSInterfaceDeclaration {
+                for m in c.list(c.n(c.n(d).b).a) { out.push(m) }
+            } else if c.kind(d) == .TSTypeAliasDeclaration && !has_u32(open, d) {
+                open.push(d)
+                c.add_members(c.n(d).c, mut out, mut open, mut left)
+                open.truncate(open.len() - 1)
+            }
+        },
+        _ => {},
+    }
+}
+
+/// The closest declarator around a node, or 0.
+pub fn Cx.declarator_around(c: Cx, n: u32) -> u32 {
+    let at = c.climb(n)
+    while at != 0 && c.kind(at) != .VariableDeclarator { at = c.climb(at) }
+    at
+}
+
+/// The names a declarator's object pattern gives a default to.
+pub fn Cx.destructured_defaults(c: Cx, declarator: u32) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let pattern = c.n(c.n(declarator).a)
+    if pattern.kind != .ObjectPattern { return out }
+    for p in c.list(pattern.a) {
+        if c.kind(p) != .Property || c.kind(c.n(p).b) != .AssignmentPattern { continue }
+        if c.prop_key(p) is .Some(name) { out.push(name) }
+    }
+    out
+}
+
+pub fn in_names(list: [Vec<u8>], name: [u8]) -> bool {
+    for x in list { if same(x, name) { return true } }
+    false
+}
+
+/// What's wrong with a `defineProps` or `defineEmits` call.
+@derive(Copy, Eq)
+pub enum MacroProblem { None, InBoth, TypeAndArguments, NotDefined, Local }
+
+/// Checks a macro's arguments; `exported` says the component's other script defines the same.
+pub fn Cx.macro_problem(c: Cx, call: u32, exported: bool) -> MacroProblem {
+    let x = c.n(call)
+    if x.c != 0 { return if exported { .InBoth } else if c.len(x.b) > 0 { .TypeAndArguments } else { .None } }
+    let arg = c.arg(call, 0)
+    if arg == 0 { return if exported { .None } else { .NotDefined } }
+    if exported { return .InBoth }
+    if c.parens(arg) != 0 { return .NotDefined }
+    match c.kind(arg) {
+        .ArrayExpression | .ObjectExpression => .None,
+        .Identifier => {
+            let v = c.root_var(c.name(arg))
+            if v == NO || c.kind(c.declaration_of(v)) == .ImportSpecifier { .None } else { .Local }
+        },
+        _ => .NotDefined,
+    }
+}
+
+/// The variable of a name at the top of the file, or `NO`.
+pub fn Cx.root_var(c: Cx, name: [u8]) -> u32 {
+    let sym = c.sym(name)
+    if sym == 0 { return NO }
+    for s in 0..std.num.min(c.s.scopes.len(), 2) {
+        if !(c.s.scopes[s].kind is .Global | .Module) { continue }
+        let v = c.var_in(s.to_u32(), sym)
+        if v != NO && c.var(v).defs > 0 { return v }
+    }
+    NO
+}
+
+// Code after an `await`
+
+/// The function a component's `setup` option is, or 0.
+pub fn Cx.setup_function(c: Cx, object: u32) -> u32 {
+    let p = c.option(object, "setup")
+    if p == 0 { return 0 }
+    let f = c.n(p).b
+    if c.kind(f) is .FunctionExpression | .ArrowFunctionExpression && c.parens(f) == 0 { f } else { 0 }
+}
+
+/// The nodes of a kind a function comes to after its first `await`, leaving out those in nested functions and in the
+/// awaited expressions.
+pub fn Cx.after_await(c: Cx, f: u32, kind: K) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let stack: Vec<u32> = []
+    if c.n(f).c != 0 { stack.push(c.n(f).c) }
+    let found = false
+    let kids: Vec<u32> = []
+    while (try stack.pop()).ok() is .Some(n) {
+        let k = c.kind(n)
+        if k == .AwaitExpression {
+            found = true
+            continue
+        }
+        if is_function(k) || k is .TSEmptyBodyFunctionExpression | .TSDeclareFunction { continue }
+        if found && k == kind { out.push(n) }
+        kids.clear()
+        c.t.children(n, mut kids)
+        let i = kids.len()
+        while i > 0 {
+            i -= 1
+            stack.push(kids[i])
+        }
+    }
+    out
+}
+
+/// Whether a function or statement waits for something itself, not in a nested function.
+pub fn Cx.has_await(c: Cx, n: u32) -> bool {
+    let stack: Vec<u32> = [n]
+    while (try stack.pop()).ok() is .Some(at) {
+        let k = c.kind(at)
+        if k == .AwaitExpression { return true }
+        if !is_function(k) { c.t.children(at, mut stack) }
+    }
+    false
+}
+
+// Casings
+
+/// Whether text has a character that no casing allows.
+pub fn has_symbols(s: [u8]) -> bool {
+    for b in s { if has_byte("!\"#%&'()*+,./:;<=>?@[\\]^`{|}", b) { return true } }
+    false
+}
+
+priv fn has_ascii_upper(s: [u8]) -> bool {
+    for b in s { if b >= 'A' && b <= 'Z' { return true } }
+    false
+}
+
+fn has_space(s: [u8]) -> bool {
+    for i in 0..s.len() { if space_at(s, i) > 0 { return true } }
+    false
+}
+
+pub fn is_pascal_case(s: [u8]) -> bool {
+    !has_symbols(s) && !(s.len() > 0 && s[0] >= 'a' && s[0] <= 'z') && !has_byte(s, '-') && !has_byte(s, '_') && !has_space(s)
+}
+
+pub fn is_camel_case(s: [u8]) -> bool {
+    !has_symbols(s) && !(s.len() > 0 && s[0] >= 'A' && s[0] <= 'Z') && !has_byte(s, '-') && !has_byte(s, '_') && !has_space(s)
+}
+
+pub fn is_kebab_case(s: [u8]) -> bool {
+    !has_ascii_upper(s) && !has_symbols(s) && !(s.len() > 0 && s[0] == '-') && !has_byte(s, '_') && !has_text(s, "--") && !has_space(s)
+}
+
+pub fn is_snake_case(s: [u8]) -> bool {
+    !has_ascii_upper(s) && !has_symbols(s) && !has_byte(s, '-') && !has_text(s, "__") && !has_space(s)
+}
+
+/// Text with its first character in upper case.
+fn with_first_upper(s: str) -> str {
+    if s.is_empty() { return "" }
+    let out = ""
+    out.push_char(std.text.upper_char(std.text.Char(std.text.scalar_at(s, 0))))
+    let at: u64 = 1
+    let b: [u8] = s
+    while at < b.len() && b[at] & 0xC0 == 0x80 { at += 1 }
+    out.push(show(b[at..]))
+    out
+}
+
+/// `foo-bar` and `fooBar` as `FooBar`.
+pub fn to_pascal_case(s: str) -> str {
+    let b: [u8] = s
+    if is_pascal_case(b) { return with_first_upper(s) }
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        if (b[i] == '-' || b[i] == '_') && i + 1 < b.len() && b[i + 1] < 128 && is_id_part(b[i + 1]) && b[i + 1] != '$' {
+            let next = b[i + 1]
+            out.push_byte(if next >= 'a' && next <= 'z' { next - 32 } else { next })
+            i += 2
+        } else {
+            out.push_byte(b[i])
+            i += 1
+        }
+    }
+    with_first_upper(show(out.view_of()))
+}
+
+/// `FooBar` as `foo-bar`.
+pub fn to_kebab_case(s: str) -> str {
+    let b: [u8] = s
+    let out = ""
+    let i: u64 = 0
+    while i < b.len() {
+        let x = b[i]
+        if x == '_' {
+            if !out.is_empty() && i + 1 < b.len() && b[i + 1] != '_' { out.push("-") }
+            i += 1
+            continue
+        }
+        if i > 0 && x >= 'A' && x <= 'Z' && b[i - 1] < 128 && is_id_part(b[i - 1]) && b[i - 1] != '$' && b[i - 1] != '_' { out.push("-") }
+        out.push_char(std.text.lower_char(std.text.Char(std.text.scalar_at(s, i))))
+        i += 1
+        while i < b.len() && b[i] & 0xC0 == 0x80 { i += 1 }
+    }
+    out
+}
+
+/// Where a type literal's member ends; oxc leaves out the `;` or `,` after it.
+pub fn Cx.member_end(c: Cx, m: u32) -> u32 { c.n(m).end }

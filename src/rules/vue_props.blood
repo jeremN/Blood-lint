@@ -1,0 +1,644 @@
+/// Rules from oxlint's vue plugin: names and declarations of components, props and emits.
+namespace bloodlint
+
+/// The values given as props: component options' `props` and `defineProps`'s argument.
+priv fn Cx.props_values(c: Cx) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for n in c.all(.ObjectExpression) {
+        if !c.is_component_object(n) { continue }
+        let value = c.option_value(n, "props")
+        if value != 0 { out.push(value) }
+    }
+    if !c.setup { return out }
+    for n in c.macro_calls("defineProps") {
+        let value = c.arg(n, 0)
+        if value != 0 { out.push(value) }
+    }
+    out
+}
+
+/// The `defineProps<T>()` calls of a `<script setup>`.
+priv fn Cx.typed_props(c: Cx) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if !c.setup { return out }
+    for n in c.macro_calls("defineProps") { if c.n(n).c != 0 && c.arg(n, 0) == 0 { out.push(n) } }
+    out
+}
+
+pub fn vue_no_required_prop_with_default(c: Cx, _o: Opts, mut out: Out) {
+    if c.is_vue() && !c.setup { for n in c.all(.ExportDefaultDeclaration) { required_options(c, c.exported_object(n), mut out) } }
+    for n in c.macro_calls("defineComponent") {
+        if c.len(c.n(n).b) == 1 && c.is_bare(c.item(c.n(n).b, 0), .ObjectExpression) { required_options(c, c.item(c.n(n).b, 0), mut out) }
+    }
+    if !c.setup { return }
+    for n in c.macro_calls("defineProps") {
+        let d = c.declarator_around(n)
+        let names = if d == 0 { [] } else { c.destructured_defaults(d) }
+        if c.len(c.n(n).b) == 0 {
+            if names.len() > 0 { required_members(c, n, names, mut out) }
+        } else if c.is_bare(c.item(c.n(n).b, 0), .ObjectExpression) { required_props(c, c.item(c.n(n).b, 0), names, mut out) }
+    }
+    for n in c.macro_calls("withDefaults") {
+        if c.len(c.n(n).b) != 2 || c.arg(n, 0) == 0 { continue }
+        let defaults = c.object_arg(n, 1)
+        let call = c.inner(c.arg(n, 0))
+        if defaults == 0 || c.kind(call) != .CallExpression || !c.is_bare(c.n(call).a, .Identifier) || !c.calls(call, "defineProps") { continue }
+        let names: Vec<Vec<u8>> = []
+        for p in c.list(c.n(defaults).a) { if c.prop_key(p) is .Some(name) { names.push(name) } }
+        required_members(c, call, names, mut out)
+    }
+}
+
+priv fn required_options(c: Cx, object: u32, mut out: Out) {
+    if object == 0 { return }
+    let props = c.inner(c.option_value(object, "props"))
+    if c.kind(props) == .ObjectExpression { required_props(c, props, [], mut out) }
+}
+
+priv fn required_props(c: Cx, props: u32, names: [Vec<u8>], mut out: Out) {
+    for p in c.list(c.n(props).a) {
+        if !c.is_value_prop(p) { continue }
+        let options = c.inner(c.n(p).b)
+        if c.kind(options) != .ObjectExpression { continue }
+        let .Some(name) = c.prop_key(p) else { continue }
+        let has_default = in_names(names, name)
+        let required = false
+        for q in c.list(c.n(options).a) {
+            if c.key_is(q, "default") { has_default = true }
+            if c.key_is(q, "required") {
+                if !c.is_value_prop(q) || !c.is_bare(c.n(q).b, .BoolLit) { continue }
+                if !same(c.text(c.n(q).b), "true") { break }
+                required = true
+            }
+            if has_default && required && c.prop_key(q) is .Some(_) {
+                out.node(c.n(p), required_message(name))
+                out.help(REQUIRED_HELP)
+                break
+            }
+        }
+    }
+}
+
+priv fn required_members(c: Cx, call: u32, names: [Vec<u8>], mut out: Out) {
+    for m in c.props_members(call) {
+        if !(c.kind(m) is .TSPropertySignature | .TSMethodSignature) || c.n(m).flags & (OPTIONAL | GET | SET) != 0 { continue }
+        let .Some(name) = c.prop_key(m) else { continue }
+        if !in_names(names, name) { continue }
+        out.span(c.n(m).start, c.member_end(m), required_message(name))
+        out.help(REQUIRED_HELP)
+    }
+}
+
+priv fn required_message(name: [u8]) -> str { "Prop \"${show_js(name)}\" should be optional." }
+
+const REQUIRED_HELP: str = "Remove the `required: true` option, or drop the `required` key entirely to make this prop optional."
+
+const HTML_ELEMENTS: [str; 115] = [
+    "a", "abbr", "address", "area", "article", "aside", "audio", "b", "base", "bdi", "bdo", "blockquote", "body", "br", "button", "canvas", "caption",
+    "cite", "code", "col", "colgroup", "data", "datalist", "dd", "del", "details", "dfn", "dialog", "div", "dl", "dt", "em", "embed", "fencedframe",
+    "fieldset", "figcaption", "figure", "footer", "form", "geolocation", "h1", "h2", "h3", "h4", "h5", "h6", "head", "header", "hgroup", "hr", "html",
+    "i", "iframe", "img", "input", "ins", "kbd", "label", "legend", "li", "link", "main", "map", "mark", "menu", "meta", "meter", "nav", "noscript",
+    "object", "ol", "optgroup", "option", "output", "p", "picture", "pre", "progress", "q", "rp", "rt", "ruby", "s", "samp", "script", "search",
+    "section", "select", "selectedcontent", "slot", "small", "source", "span", "strong", "style", "sub", "summary", "sup", "table", "tbody", "td",
+    "template", "textarea", "tfoot", "th", "thead", "time", "title", "tr", "track", "u", "ul", "var", "video", "wbr",
+]
+const OLD_ELEMENTS: [str; 29] = [
+    "acronym", "applet", "basefont", "bgsound", "big", "blink", "center", "dir", "font", "frame", "frameset", "isindex", "keygen", "listing",
+    "marquee", "menuitem", "multicol", "nextid", "nobr", "noembed", "noframes", "param", "plaintext", "rb", "rtc", "spacer", "strike", "tt", "xmp",
+]
+const SVG_ELEMENTS: [str; 63] = [
+    "a", "animate", "animateMotion", "animateTransform", "circle", "clipPath", "defs", "desc", "ellipse", "feBlend", "feColorMatrix",
+    "feComponentTransfer", "feComposite", "feConvolveMatrix", "feDiffuseLighting", "feDisplacementMap", "feDistantLight", "feDropShadow", "feFlood",
+    "feFuncA", "feFuncB", "feFuncG", "feFuncR", "feGaussianBlur", "feImage", "feMerge", "feMergeNode", "feMorphology", "feOffset", "fePointLight",
+    "feSpecularLighting", "feSpotLight", "feTile", "feTurbulence", "filter", "foreignObject", "g", "image", "line", "linearGradient", "marker",
+    "mask", "metadata", "mpath", "path", "pattern", "polygon", "polyline", "radialGradient", "rect", "script", "set", "stop", "style", "svg",
+    "switch", "symbol", "text", "textPath", "title", "tspan", "use", "view",
+]
+const KEBAB_ELEMENTS: [str; 8] = [
+    "annotation-xml", "color-profile", "font-face", "font-face-src", "font-face-uri", "font-face-format", "font-face-name", "missing-glyph",
+]
+const VUE2_COMPONENTS: [str; 10] = [
+    "template", "slot", "component", "Component", "transition", "Transition", "transition-group", "TransitionGroup", "keep-alive", "KeepAlive",
+]
+const VUE3_COMPONENTS: [str; 4] = [
+    "teleport", "Teleport", "suspense", "Suspense",
+]
+
+struct ReservedNames {
+    vue2: bool
+    vue3: bool
+    exact: bool
+}
+
+pub fn vue_no_reserved_component_names(c: Cx, o: Opts, mut out: Out) {
+    if !c.is_vue() { return }
+    let r = ReservedNames { vue2: o.flag("disallowVueBuiltInComponents", false), vue3: o.flag("disallowVue3BuiltInComponents", false), exact: o.flag("htmlElementCaseSensitive", false) }
+    for n in c.all(.ObjectExpression) {
+        if !c.is_component_object(n) { continue }
+        reserved_value(c, r, c.inner(c.option_value(n, "name")), mut out)
+        let parts = c.inner(c.option_value(n, "components"))
+        if c.kind(parts) != .ObjectExpression { continue }
+        for p in c.list(c.n(parts).a) {
+            let .Some(name) = c.prop_key(p) else { continue }
+            let (start, end) = c.key_span(p)
+            reserved_name(r, name, start, end, mut out)
+        }
+    }
+    for n in c.all(.CallExpression) {
+        let m = c.member(c.n(n).a)
+        if m != 0 && c.prop_is(m, "component") && c.len(c.n(n).b) == 2 {
+            let arg = c.arg(n, 0)
+            if arg != 0 && c.parens(arg) == 0 { reserved_value(c, r, arg, mut out) }
+        } else if c.calls(n, "defineOptions") {
+            let object = c.object_arg(n, 0)
+            if object != 0 { reserved_value(c, r, c.inner(c.option_value(object, "name")), mut out) }
+        }
+    }
+}
+
+priv fn reserved_value(c: Cx, r: ReservedNames, value: u32, mut out: Out) { if c.plain_text(value) is .Some(name) { reserved_name(r, name, c.n(value).start, c.n(value).end, mut out) } }
+
+priv fn reserved_name(r: ReservedNames, name: [u8], start: u32, end: u32, mut out: Out) {
+    let lower: Vec<u8> = []
+    if !r.exact && name.len() > 0 && name[0] >= 'A' && name[0] <= 'Z' {
+        lower = to_vec(name)
+        lower[0] += 32
+    }
+    let why = if one_of(name, HTML_ELEMENTS) || one_of(lower, HTML_ELEMENTS) { " in HTML" } else if (r.vue2 || r.vue3) && one_of(name, VUE2_COMPONENTS) { " in Vue.js" } else if r.vue3 && one_of(name, VUE3_COMPONENTS) { " in Vue.js 3.x" } else if is_reserved_other(name, lower) { "" } else { return }
+    out.span(start, end, "Name \"${show(name)}\" is reserved$why.")
+}
+
+/// `lower` is the name with its first letter in lower case, when that counts too.
+priv fn is_reserved_other(name: [u8], lower: [u8]) -> bool {
+    if one_of(name, OLD_ELEMENTS) || one_of(name, KEBAB_ELEMENTS) || one_of(name, SVG_ELEMENTS) || one_of(lower, OLD_ELEMENTS) { return true }
+    if lower.len() == 0 { return false }
+    let plain = true
+    for b in lower { if b < 'a' || b > 'z' { plain = false } }
+    if plain { return one_of(lower, SVG_ELEMENTS) }
+    let kebab: Vec<u8> = [lower[0]]
+    for b in lower[1..] {
+        if b >= 'A' && b <= 'Z' {
+            kebab.push('-')
+            kebab.push(b + 32)
+        } else { kebab.push(b) }
+    }
+    has_byte(kebab, '-') && !has_byte(lower, '-') && one_of(kebab, KEBAB_ELEMENTS)
+}
+
+pub fn vue_no_reserved_keys(c: Cx, o: Opts, mut out: Out) {
+    if !c.is_vue() { return }
+    let extra = o.names("reserved")
+    let groups = o.names("groups")
+    for n in c.all(.ObjectExpression) {
+        if c.vue_object(n) == .None { continue }
+        for p in c.list(c.n(n).a) {
+            let .Some(group) = c.prop_key(p) else { continue }
+            if !one_of(group, ["props", "data", "asyncData", "computed", "methods", "setup"]) && !one_of(group, groups) { continue }
+            let private = same(group, "data") || same(group, "asyncData")
+            let value = c.inner(c.n(p).b)
+            let x = c.n(value)
+            match x.kind {
+                .ArrayExpression => reserved_items(c, value, extra, mut out),
+                .ObjectExpression => reserved_keys(c, value, show(group), private, extra, mut out),
+                .FunctionExpression | .ArrowFunctionExpression => {
+                    let body = c.inner(x.c)
+                    if x.kind == .ArrowFunctionExpression && c.kind(body) == .ObjectExpression { reserved_keys(c, body, show(group), private, extra, mut out) }
+                    if c.kind(x.c) != .BlockStatement { continue }
+                    for s in c.list(c.n(x.c).a) {
+                        if c.kind(s) != .ReturnStatement { continue }
+                        let object = c.inner(c.n(s).a)
+                        if c.kind(object) == .ObjectExpression { reserved_keys(c, object, show(group), private, extra, mut out) }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    if !c.setup { return }
+    for n in c.macro_calls("defineProps") {
+        let value = c.inner(c.arg(n, 0))
+        if c.kind(value) == .ArrayExpression { reserved_items(c, value, extra, mut out) }
+        if c.kind(value) == .ObjectExpression { reserved_keys(c, value, "", false, extra, mut out) }
+    }
+    for n in c.typed_props() { for m in c.props_members(n) { reserved_key(c, m, "", false, extra, mut out) } }
+}
+
+priv fn is_reserved_key(name: [u8], extra: [str]) -> bool {
+    one_of(name, ["$$data", "$$props", "$$el", "$$options", "$$parent", "$$root", "$$children", "$$slots", "$$scopedSlots", "$$refs", "$$isServer", "$$attrs", "$$listeners", "$$watch", "$$set", "$$delete", "$$on", "$$once",
+        "$$off", "$$emit", "$$mount", "$$forceUpdate", "$$nextTick", "$$destroy"]) || one_of(name, extra)
+}
+
+priv fn reserved_items(c: Cx, array: u32, extra: [str], mut out: Out) {
+    for x in c.list(c.n(array).a) {
+        if x == 0 || !c.is_bare(x, .StringLit) { continue }
+        let name = c.str_value(x)
+        if is_reserved_key(name, extra) { out.node(c.n(x), "Key `${show(name)}` is reserved.") }
+    }
+}
+
+priv fn reserved_keys(c: Cx, object: u32, group: str, private: bool, extra: [str], mut out: Out) {
+    for p in c.list(c.n(object).a) { reserved_key(c, p, group, private, extra, mut out) }
+}
+
+/// `private` says keys that start with `_` aren't allowed either.
+priv fn reserved_key(c: Cx, p: u32, group: str, private: bool, extra: [str], mut out: Out) {
+    let .Some(name) = c.prop_key(p) else { return }
+    let (start, end) = c.key_span(p)
+    if is_reserved_key(name, extra) { out.span(start, end, "Key `${show(name)}` is reserved.") } else if private && name.len() > 0 && name[0] == '_' { out.span(start, end, "Key `${show_js(name)}` is reserved in `$group` group.") }
+}
+
+pub fn vue_no_reserved_props(c: Cx, o: Opts, mut out: Out) {
+    if !c.is_vue() { return }
+    let reserved: Vec<str> = if o.num("vueVersion", 3) == 2 { ["key", "ref", "is", "slot", "slot-scope", "slotScope", "class", "style"] } else { ["key", "ref"] }
+    let values: Vec<u32> = []
+    for n in c.all(.ObjectExpression) {
+        if c.vue_object(n) == .None { continue }
+        for p in c.list(c.n(n).a) { if c.is_value_prop(p) && c.key_is(p, "props") { values.push(c.n(p).b) } }
+    }
+    if c.setup { for n in c.macro_calls("defineProps") { if c.arg(n, 0) != 0 { values.push(c.arg(n, 0)) } } }
+    for v in values {
+        let value = c.inner(v)
+        if c.kind(value) == .ObjectExpression { for p in c.list(c.n(value).a) { reserved_prop(c, p, reserved, mut out) } }
+        if c.kind(value) != .ArrayExpression { continue }
+        for x in c.list(c.n(value).a) {
+            if x == 0 || c.kind(x) == .SpreadElement { continue }
+            let item = c.inner(x)
+            if c.plain_text(item) is .Some(name) && one_of(name, reserved) { out.node(c.n(item), reserved_prop_message(name)) }
+        }
+    }
+    for n in c.typed_props() { for m in c.props_members(n) { reserved_prop(c, m, reserved, mut out) } }
+}
+
+priv fn reserved_prop(c: Cx, p: u32, reserved: [str], mut out: Out) {
+    let .Some(name) = c.prop_key(p) else { return }
+    if !one_of(name, reserved) { return }
+    let (start, end) = c.key_span(p)
+    out.span(start, end, reserved_prop_message(name))
+}
+
+priv fn reserved_prop_message(name: [u8]) -> str { "'${to_kebab_case(show(name))}' is a reserved attribute and cannot be used as props." }
+
+struct PropCasing {
+    snake: bool
+    ignored: Vec<JsRegex>
+}
+
+pub fn vue_prop_name_casing(c: Cx, o: Opts, mut out: Out) {
+    let r = PropCasing { snake: o.mode(0, "camelCase") == "snake_case", ignored: [] }
+    for pattern in o.names("ignoreProps") { if option_regex(pattern, "u", mut out) is .Some(x) { r.ignored.push(x) } }
+    for v in c.props_values() {
+        let value = c.inner(v)
+        if c.kind(value) == .ArrayExpression {
+            for x in c.list(c.n(value).a) { if x != 0 && c.is_bare(x, .StringLit) { prop_casing(r, c.str_value(x), c.n(x).start, c.n(x).end, mut out) } }
+        }
+        if c.kind(value) != .ObjectExpression { continue }
+        for p in c.list(c.n(value).a) {
+            let key = c.key_of(p)
+            if key == 0 { continue }
+            if c.n(p).flags & COMPUTED != 0 { key = c.inner(key) } else if c.kind(key) == .Identifier {
+                prop_casing(r, c.name(key), c.n(key).start, c.name_end(key), mut out)
+                continue
+            }
+            let name: Vec<u8> = []
+            if c.kind(key) == .RegExpLit { name = to_vec(c.text(key)) } else if c.plain_text(key) is .Some(text) { name = text } else { continue }
+            prop_casing(r, name, c.n(key).start, c.n(key).end, mut out)
+        }
+    }
+    for n in c.typed_props() {
+        for m in c.props_members(n) {
+            let .Some(name) = c.prop_key(m) else { continue }
+            let (start, end) = c.key_span(m)
+            prop_casing(r, name, start, end, mut out)
+        }
+    }
+}
+
+priv fn prop_casing(r: PropCasing, name: [u8], start: u32, end: u32, mut out: Out) {
+    if if r.snake { is_snake_case(name) } else { is_camel_case(name) } { return }
+    if !has_lone_surrogate(name) { for x in r.ignored { if x.test(name) { return } } }
+    out.span(start, end, "Prop '${show_js(name)}' is not in ${if r.snake { "snake_case" } else { "camelCase" }}.")
+}
+
+pub fn vue_require_default_prop(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.ObjectExpression) { if c.is_component_object(n) { default_props(c, c.option_value(n, "props"), 0, mut out) } }
+    if !c.setup { return }
+    for n in c.macro_calls("defineProps") {
+        let up = c.up(n)
+        if c.kind(up) == .CallExpression && c.parens(n) == 0 && c.calls(up, "withDefaults") { continue }
+        default_macro(c, n, n, 0, mut out)
+    }
+    for n in c.macro_calls("withDefaults") {
+        if c.len(c.n(n).b) != 2 || c.arg(n, 0) == 0 || c.arg(n, 1) == 0 { continue }
+        let call = c.inner(c.arg(n, 0))
+        if c.kind(call) == .CallExpression && c.calls(call, "defineProps") { default_macro(c, n, call, c.inner(c.arg(n, 1)), mut out) }
+    }
+}
+
+/// Checks a `defineProps` call. `outer` is that call or the `withDefaults` around it, `defaults` what that one got.
+priv fn default_macro(c: Cx, outer: u32, call: u32, defaults: u32, mut out: Out) {
+    let d = c.declarator_around(outer)
+    if d != 0 && c.kind(c.n(d).a) != .ObjectPattern { d = 0 }
+    if c.arg(call, 0) != 0 { return default_props(c, c.arg(call, 0), d, mut out) }
+    if d == 0 && defaults == 0 { return }
+    let names = if d == 0 { [] } else { c.destructured_defaults(d) }
+    if c.kind(defaults) == .ObjectExpression { for p in c.list(c.n(defaults).a) { if c.prop_key(p) is .Some(name) { names.push(name) } } }
+    for m in c.props_members(call) {
+        let x = c.n(m)
+        if !(x.kind is .TSPropertySignature | .TSMethodSignature) || x.flags & OPTIONAL == 0 { continue }
+        if x.kind == .TSPropertySignature && x.b != 0 && c.kind(c.n(x.b).a) == .TSKeywordType && same(c.text(c.n(x.b).a), "boolean") && c.parens(c.n(x.b).a) == 0 { continue }
+        let .Some(name) = c.prop_key(m) else { continue }
+        if !in_names(names, name) { out.span(x.start, c.member_end(m), default_message(show_js(name))) }
+    }
+}
+
+priv fn default_message(name: str) -> str { "Prop '$name' requires default value to be set." }
+
+/// `declarator` takes the props apart, or is 0.
+priv fn default_props(c: Cx, value: u32, declarator: u32, mut out: Out) {
+    let props = c.inner(value)
+    if c.kind(props) != .ObjectExpression { return }
+    let names = if declarator == 0 { [] } else { c.destructured_defaults(declarator) }
+    for p in c.list(c.n(props).a) {
+        if c.kind(p) != .Property || c.n(p).flags & SHORTHAND != 0 { continue }
+        if c.is_value_prop(p) && !lacks_default(c, c.inner(c.n(p).b)) { continue }
+        if c.prop_key(p) is .Some(name) {
+            if !in_names(names, name) { out.node(c.n(p), default_message(show_js(name))) }
+        } else if declarator == 0 {
+            let (start, end) = c.key_span(p)
+            out.node(c.n(p), default_message("[${show(c.src(start, end))}]"))
+        }
+    }
+}
+
+priv fn lacks_default(c: Cx, value: u32) -> bool {
+    match c.kind(value) {
+        .Identifier => c.id_in(value, ["String", "Number", "Function", "Object", "Array", "Symbol"]),
+        .CallExpression | .MemberExpression => false,
+        .ArrayExpression => !only_boolean(c, value),
+        .ObjectExpression => {
+            for p in c.list(c.n(value).a) {
+                if c.key_is(p, "default") { return false }
+                if !c.is_value_prop(p) { continue }
+                let v = c.inner(c.n(p).b)
+                if c.key_is(p, "required") && c.kind(v) == .BoolLit && same(c.text(v), "true") { return false }
+                if c.kind(c.key_of(p)) == .Identifier && c.key_is(p, "type") && only_boolean(c, v) { return false }
+            }
+            true
+        },
+        _ => true,
+    }
+}
+
+/// Whether a prop's type is `Boolean` or `[Boolean]`.
+priv fn only_boolean(c: Cx, value: u32) -> bool {
+    if c.kind(value) != .ArrayExpression { return c.is_id(value, "Boolean") }
+    let one: u32 = 0
+    for x in c.list(c.n(value).a) {
+        if x == 0 { continue }
+        if one != 0 { return false }
+        one = x
+    }
+    one != 0 && c.kind(one) != .SpreadElement && c.is_id(c.inner(one), "Boolean")
+}
+
+pub fn vue_require_prop_type_constructor(c: Cx, _o: Opts, mut out: Out) {
+    if !c.is_vue() { return }
+    for v in c.props_values() {
+        let props = c.inner(v)
+        if c.kind(props) != .ObjectExpression { continue }
+        for p in c.list(c.n(props).a) {
+            if !c.is_value_prop(p) { continue }
+            let .Some(name) = c.prop_key(p) else { continue }
+            let value = c.inner(c.n(p).b)
+            if c.kind(value) == .ObjectExpression { value = c.inner(c.option_value(value, "type")) }
+            if c.kind(value) != .ArrayExpression {
+                prop_type(c, value, name, mut out)
+                continue
+            }
+            for x in c.list(c.n(value).a) { if x != 0 && c.kind(x) != .SpreadElement { prop_type(c, c.inner(x), name, mut out) } }
+        }
+    }
+}
+
+priv fn prop_type(c: Cx, value: u32, name: [u8], mut out: Out) {
+    let x = c.n(value)
+    if value == 0 || !(x.kind is .BoolLit | .NumberLit | .StringLit | .BigIntLit | .RegExpLit | .TemplateLiteral | .BinaryExpression | .UpdateExpression) { return }
+    out.node(x, "The \"${show_js(name)}\" property should be a constructor.")
+    if c.plain_text(value) is .Some(text) && is_name_text(text) { out.replace(c, x.start, x.end, show(text)) }
+}
+
+/// Whether text could be a name in JavaScript.
+priv fn is_name_text(b: [u8]) -> bool {
+    if b.len() == 0 || !is_id_start(b[0]) || has_space(b) || has_lone_surrogate(b) { return false }
+    for x in b { if !is_id_part(x) { return false } }
+    true
+}
+
+pub fn vue_require_prop_types(c: Cx, _o: Opts, mut out: Out) {
+    if c.setup {
+        for n in c.macro_calls("defineProps") {
+            let arg = c.arg(n, 0)
+            if c.n(n).c == 0 && arg != 0 && c.parens(arg) == 0 { typed_props(c, arg, mut out) }
+        }
+        for n in c.macro_calls("defineModel") { if c.n(n).c == 0 { typed_model(c, n, mut out) } }
+        return
+    }
+    for n in c.all(.ExportDefaultDeclaration) {
+        let object = c.exported_object(n)
+        if c.is_bare(c.n(n).a, .CallExpression) {
+            let m = c.member(c.n(c.n(n).a).a)
+            if m != 0 && c.prop_is(m, "extend") { object = c.object_arg(c.n(n).a, 0) }
+        }
+        if object != 0 { typed_props(c, c.inner(c.option_value(object, "props")), mut out) }
+    }
+    for n in c.all(.NewExpression) {
+        let object = if c.calls(n, "Vue") { c.object_arg(n, 0) } else { 0 }
+        if object != 0 { typed_props(c, c.inner(c.option_value(object, "props")), mut out) }
+    }
+}
+
+priv fn type_message(name: str) -> str { "Prop \"$name\" should define at least its type." }
+
+priv fn typed_model(c: Cx, call: u32, mut out: Out) {
+    let args = c.n(call).b
+    let first = c.arg(call, 0)
+    if first == 0 {
+        if c.len(args) == 0 { out.node(c.n(call), type_message("modelValue")) }
+        return
+    }
+    if c.parens(first) != 0 { return }
+    if c.kind(first) == .StringLit {
+        let second = c.arg(call, 1)
+        if second != 0 && c.parens(second) == 0 && (c.kind(second) == .Identifier || c.kind(second) == .ObjectExpression && tells_type(c, second)) { return }
+        let name = c.str_value(first)
+        out.node(c.n(call), type_message(if has_lone_surrogate(name) { c.show(first) } else { show(name) }))
+    } else if c.kind(first) == .ObjectExpression && !tells_type(c, first) { out.node(c.n(call), type_message("modelValue")) }
+}
+
+priv fn typed_props(c: Cx, props: u32, mut out: Out) {
+    if c.kind(props) == .ArrayExpression {
+        for x in c.list(c.n(props).a) {
+            if x == 0 || c.kind(x) == .SpreadElement { continue }
+            let name = "Unknown prop"
+            if c.parens(x) == 0 {
+                if c.kind(x) == .Identifier { name = show(c.name(x)) }
+                if c.plain_text(x) is .Some(text) && !has_lone_surrogate(text) { name = show(text) }
+            }
+            let (start, end) = c.with_parens(x)
+            out.span(start, end, type_message(name))
+        }
+    }
+    if c.kind(props) != .ObjectExpression { return }
+    for p in c.list(c.n(props).a) {
+        if c.kind(p) != .Property { continue }
+        let .Some(name) = c.prop_key(p) else {
+            let (start, end) = c.key_span(p)
+            out.span(start, end, type_message("Unknown prop"))
+            continue
+        }
+        let value = c.inner(c.n(p).b)
+        let lacks = !c.is_value_prop(p) || match c.kind(value) {
+            .ObjectExpression => !tells_type(c, value),
+            .ArrayExpression => c.len(c.n(value).a) == 0,
+            .FunctionExpression => true,
+            _ => false,
+        }
+        if lacks { out.node(c.n(p), type_message(show_js(name))) }
+    }
+}
+
+/// Whether a prop's options have its type or a validator.
+priv fn tells_type(c: Cx, options: u32) -> bool {
+    for p in c.list(c.n(options).a) {
+        if c.key_is(p, "validator") { return true }
+        if !c.key_is(p, "type") { continue }
+        let value = c.inner(c.n(p).b)
+        if !c.is_value_prop(p) || c.kind(value) != .ArrayExpression || c.len(c.n(value).a) > 0 { return true }
+    }
+    false
+}
+
+pub fn vue_valid_define_emits(c: Cx, _o: Opts, mut out: Out) {
+    if !c.setup { return }
+    valid_macro(c, "defineEmits", in_names(c.default_options, "emits"), "combine all events into a single `defineEmits` call.", "Custom events are not defined.", "Define at least one event in `defineEmits`.",
+        "Custom events are defined in both `defineEmits` and `export default {}`.", mut out)
+}
+
+pub fn vue_valid_define_props(c: Cx, _o: Opts, mut out: Out) {
+    if !c.setup { return }
+    valid_macro(c, "defineProps", in_names(c.default_options, "props"), "combine all `defineProps` calls into a single `defineProps` call.", "Props are not defined.", "Define at least one prop in `defineProps`.",
+        "Props are defined in both `defineProps` and `export default {}`.", mut out)
+}
+
+priv fn valid_macro(c: Cx, name: str, exported: bool, combine: str, empty: str, empty_help: str, both: str, mut out: Out) {
+    let first = true
+    for n in c.macro_calls(name) {
+        let x = c.n(n)
+        if !first {
+            out.node(x, "`$name` has been called multiple times.")
+            out.help(combine)
+            continue
+        }
+        first = false
+        let (msg, help) = match c.macro_problem(n, exported) {
+            .None => continue,
+            .InBoth => (both.clone(), "Remove `export default`."),
+            .TypeAndArguments => ("`$name` has both a type-only emit and an argument.", "remove the argument for better type inference."),
+            .NotDefined => (empty.clone(), empty_help.clone()),
+            .Local => ("`$name` is referencing locally declared variables.", "inline the variable or import it from another module."),
+        }
+        out.node(x, msg)
+        out.help(help)
+    }
+}
+
+pub fn vue_valid_define_options(c: Cx, _o: Opts, mut out: Out) {
+    if !c.setup { return }
+    let calls = c.macro_calls("defineOptions")
+    for n in calls {
+        let x = c.n(n)
+        if calls.len() > 1 { out.node(x, "`defineOptions` has been called multiple times.") }
+        if x.c != 0 { out.node(c.n(x.c), "`defineOptions()` cannot accept type arguments.") }
+        let arg = c.arg(n, 0)
+        if arg == 0 {
+            out.node(x, "Options are not defined.")
+            continue
+        }
+        if c.is_bare(arg, .ObjectExpression) {
+            for p in c.list(c.n(arg).a) {
+                for (option, macro) in [("props", "defineProps"), ("emits", "defineEmits"), ("expose", "defineExpose"), ("slots", "defineSlots")] {
+                    if c.key_is(p, option) { out.node(x, "`defineOptions()` cannot be used to declare `$option`. Use `$macro()` instead.") }
+                }
+            }
+        }
+        let (start, end) = c.with_parens(arg)
+        for r in c.s.refs {
+            let id = c.n(r.ident)
+            if id.start < start || id.end > end || r.flags & VALUE_REF == 0 || c.is_queried(r.ident) || !is_option_local(c, r.ident, start, end) { continue }
+            out.span(id.start, c.name_end(r.ident), "`defineOptions` is referencing locally declared variables.")
+        }
+    }
+}
+
+/// Whether a name is in the type `typeof a.b`.
+priv fn Cx.is_queried(c: Cx, ident: u32) -> bool {
+    let up = c.up(ident)
+    while c.kind(up) == .TSQualifiedName { up = c.up(up) }
+    c.kind(up) == .TSTypeQuery
+}
+
+/// Whether a name in a macro's options, which start and end there, is one the script declares and that has no fixed value.
+priv fn is_option_local(c: Cx, ident: u32, start: u32, end: u32) -> bool {
+    let v = c.root_var(c.name(ident))
+    if v == NO { return false }
+    let name = c.n(c.def(c.defs(v)[0]).name)
+    if name.start >= start && name.end <= end { return false }
+    let d = c.declaration_of(v)
+    match c.kind(d) {
+        .ImportSpecifier | .ImportDefaultSpecifier | .ImportNamespaceSpecifier => false,
+        .VariableDeclarator => c.n(c.up(d)).flags & CONST == 0 || c.n(d).b == 0 || c.parens(c.n(d).b) != 0 || !is_literal(c.kind(c.n(d).b)),
+        _ => true,
+    }
+}
+
+pub fn vue_return_in_emits_validator(c: Cx, _o: Opts, mut out: Out) {
+    if !c.is_vue() { return }
+    for k in [K.FunctionExpression, .ArrowFunctionExpression] {
+        for f in c.all(k) {
+            let p = c.prop_around(f)
+            if p == 0 { continue }
+            let object = c.up(p)
+            if c.kind(object) != .ObjectExpression || c.parens(object) != 0 { continue }
+            let up = c.up(object)
+            if !(c.kind(up) == .CallExpression && c.setup && c.calls(up, "defineEmits") || c.is_group(object, "emits")) { continue }
+            let .Some(name) = c.prop_key(p) else { continue }
+            let returns = false
+            let truthy = false
+            if k == .ArrowFunctionExpression && c.kind(c.n(f).c) != .BlockStatement {
+                returns = true
+                truthy = !is_falsy_value(c, c.n(f).c)
+            } else {
+                for r in c.own_returns(f) {
+                    if c.n(r).a == 0 { continue }
+                    returns = true
+                    if !is_falsy_value(c, c.n(r).a) { truthy = true }
+                }
+            }
+            if truthy { continue }
+            out.node(c.n(f), "Expected to return a ${if returns { "true" } else { "boolean" }} value in \"${show_js(name)}\" emits validator.")
+        }
+    }
+}
+
+priv fn is_falsy_value(c: Cx, n: u32) -> bool {
+    if c.parens(n) != 0 { return false }
+    match c.kind(n) {
+        .BoolLit => same(c.text(n), "false"),
+        .NumberLit => c.num_value(n) == 0.0,
+        .NullLit => true,
+        .StringLit => c.str_value(n).len() == 0,
+        .BigIntLit => same(c.bigint_value(n), "0"),
+        .Identifier => c.id_in(n, ["undefined", "NaN"]),
+        _ => false,
+    }
+}

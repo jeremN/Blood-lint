@@ -1,0 +1,605 @@
+/// Rules from eslint-plugin-unicorn as oxlint has them: the DOM, dates, big integers, classes and default parameters.
+namespace bloodlint
+
+/// The events a page's elements and windows have `on` properties for, sorted.
+const EVENTS: [str; 198] = [
+    "AnimationEnd", "AnimationIteration", "AnimationStart", "DOMAttrModified", "DOMCharacterDataModified", "DOMContentLoaded",
+    "DOMNodeInserted", "DOMNodeInsertedIntoDocument", "DOMNodeRemoved", "DOMNodeRemovedFromDocument", "DOMSubtreeModified",
+    "MSGestureChange", "MSGestureEnd", "MSGestureHold", "MSGestureStart", "MSGestureTap", "MSGotPointerCapture", "MSInertiaStart",
+    "MSLostPointerCapture", "MSPointerCancel", "MSPointerDown", "MSPointerEnter", "MSPointerHover", "MSPointerLeave", "MSPointerMove",
+    "MSPointerOut", "MSPointerOver", "MSPointerUp", "abort", "activate", "afterblur", "afterprint", "animationcancel", "animationend",
+    "animationiteration", "animationstart", "appinstalled", "auxclick", "beforeblur", "beforecopy", "beforecut", "beforeinput",
+    "beforeinstallprompt", "beforematch", "beforepaste", "beforeprint", "beforetoggle", "beforeunload", "blur", "cancel", "canplay",
+    "canplaythrough", "change", "click", "close", "compositionend", "compositionstart", "compositionupdate", "connect", "consolemessage",
+    "contextlost", "contextmenu", "contextrestored", "controllerchange", "copy", "cuechange", "cut", "dblclick", "deactivate",
+    "devicechange", "devicemotion", "deviceorientation", "drag", "dragend", "dragenter", "dragexit", "dragleave", "dragover", "dragstart",
+    "drop", "durationchange", "emptied", "encrypted", "ended", "error", "exit", "fetch", "focus", "focusin", "focusout", "foreignfetch",
+    "formdata", "fullscreenchange", "gotpointercapture", "hashchange", "help", "input", "install", "invalid", "keydown", "keypress",
+    "keyup", "load", "loadabort", "loadcommit", "loadeddata", "loadedmetadata", "loadredirect", "loadstart", "loadstop", "losecapture",
+    "lostpointercapture", "message", "messageerror", "mousecancel", "mousedown", "mouseenter", "mouseleave", "mousemove", "mouseout",
+    "mouseover", "mouseup", "oanimationend", "oanimationiteration", "oanimationstart", "offline", "online", "open", "orientationchange",
+    "otransitionend", "pagehide", "pageshow", "paste", "pause", "play", "playing", "pointercancel", "pointerdown", "pointerenter",
+    "pointerleave", "pointermove", "pointerout", "pointerover", "pointerrawupdate", "pointerup", "popstate", "progress", "propertychange",
+    "ratechange", "readystatechange", "reset", "resize", "responsive", "rightclick", "scroll", "scrollend", "search",
+    "securitypolicyviolation", "seeked", "seeking", "select", "selectionchange", "selectstart", "show", "sizechanged", "slotchange",
+    "sourceclosed", "sourceended", "sourceopen", "stalled", "statechange", "storage", "submit", "suspend", "text", "textInput", "textinput",
+    "timeupdate", "toggle", "touchcancel", "touchend", "touchmove", "touchstart", "transitioncancel", "transitionend", "transitionrun",
+    "transitionstart", "unload", "unresponsive", "update", "updateend", "updatefound", "updatestart", "visibilitychange", "volumechange",
+    "waiting", "webkitTransitionEnd", "wheel"
+]
+
+pub fn unicorn_prefer_add_event_listener(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.AssignmentExpression) {
+        let m = c.n(n).a
+        if !c.is_dot(m) { continue }
+        let name = c.name(c.n(m).b)
+        let from: u64 = 0
+        while name[from..].starts_with("on") { from += 2 }
+        if from == 0 || !in_sorted(EVENTS, name[from..]) { continue }
+        out.node(c.prop_node(m), "Prefer `addEventListener()` over their `on`-function counterparts.")
+        out.help("`addEventListener()` can register multiple handlers and accepts options such as `{ once: true }`; assigning to `on<event>` replaces any previously registered handler.")
+    }
+}
+
+pub fn unicorn_prefer_bigint_literals(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.CallExpression) {
+        let x = c.n(n)
+        let callee = c.inner(x.a)
+        if x.flags & OPTIONAL != 0 || c.len(x.b) != 1 || !c.is_id(callee, "BigInt") || !c.is_free(callee) { continue }
+        let arg = c.item(x.b, 0)
+        let value = c.inner(arg)
+        let text = ""
+        match c.kind(value) {
+            .BigIntLit => {
+                if value != arg || !c.bare(arg) { continue }
+                text = c.show(arg)
+            },
+            .StringLit => {
+                text = u2_bigint_text(trim_wide(c.str_value(value)))
+                if text == "" { continue }
+            },
+            .NumberLit => {
+                let v = c.num_value(value)
+                if v == 1.0 / 0.0 || v.floor() != v { continue }
+                if !u2_loses_integer(c.text(value), v) { text = u2_bigint_number(c.text(value)) }
+            },
+            _ => continue,
+        }
+        let (from, to) = c.with_parens(arg)
+        out.span(from, to, "Prefer bigint literals over `BigInt(...)`.")
+        out.help("Use a bigint literal (e.g. `123n`) instead of calling `BigInt` with a literal argument.")
+        if text != "" { out.fix(x.start, x.end, c.pad(x.start, x.end, text)) }
+    }
+}
+
+priv fn u2_without_zeros(b: [u8]) -> str {
+    let i: u64 = 0
+    while i < b.len() && b[i] == '0' { i += 1 }
+    if i == b.len() { "0" } else { show(b[i..]) }
+}
+
+/// The big integer a string spells, as a literal; or nothing.
+priv fn u2_bigint_text(b: [u8]) -> str {
+    if b.len() == 0 || !is_digit(b[0]) { return "" }
+    let mark = if b.len() > 1 && b[0] == '0' { b[1] | 32 } else { 0 }
+    let base = mark == 'x' || mark == 'o' || mark == 'b'
+    let from: u64 = if base { 2 } else { 0 }
+    for d in b[from..] {
+        let fits = match mark {
+            'x' => is_digit(d) || (d | 32) >= 'a' && (d | 32) <= 'f',
+            'o' => d >= '0' && d <= '7',
+            'b' => d == '0' || d == '1',
+            _ => is_digit(d),
+        }
+        if !fits { return "" }
+    }
+    if base { "${show(b)}n" } else { "${u2_without_zeros(b)}n" }
+}
+
+/// The big integer literal for a number literal's text, or nothing when it has a fraction or exponent.
+priv fn u2_bigint_number(raw: [u8]) -> str {
+    let mark = if raw.len() > 1 && raw[0] == '0' { raw[1] | 32 } else { 0 }
+    if mark == 'x' || mark == 'o' || mark == 'b' { return "${show(raw)}n" }
+    let octal = raw.len() > 1 && raw[0] == '0'
+    for b in raw {
+        if b == '.' || b == 'e' || b == 'E' { return "" }
+        if b < '0' || b > '7' { octal = false }
+    }
+    "${if octal { "0o" } else { "" }}${u2_without_zeros(raw)}n"
+}
+
+/// Whether an integer literal isn't exactly the double it becomes.
+priv fn u2_loses_integer(raw: [u8], value: f64) -> bool {
+    let whole = true
+    for b in raw { if !is_digit(b) && b != '_' { whole = false } }
+    let octal = raw.len() > 1 && raw[0] == '0'
+    for b in raw { if b < '0' || b > '7' { octal = false } }
+    if !whole || octal { return loses_digits(raw) }
+    if value <= 9007199254740991.0 { return false }
+    // The number in base 2^32, smallest digit first.
+    let limbs: Vec<u64> = []
+    for b in raw {
+        if b == '_' { continue }
+        let carry = (b - '0').to_u64()
+        for i in 0..limbs.len() {
+            let v = limbs[i] * 10 + carry
+            limbs[i] = v & 0xFFFFFFFF
+            carry = v >> 32
+        }
+        if carry > 0 { limbs.push(carry) }
+    }
+    if limbs.len() == 0 { return false }
+    let low: u64 = 0
+    while limbs[low] == 0 { low += 1 }
+    let last = limbs.len() - 1
+    let top = last * 32 + 64 - limbs[last].leading_zeros()
+    top - (low * 32 + limbs[low].trailing_zeros()) > 53
+}
+
+pub fn unicorn_prefer_blob_reading_methods(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.CallExpression) {
+        let x = c.n(n)
+        if x.flags & OPTIONAL != 0 || c.len(x.b) != 1 || !c.is_plain_member(x.a) || !c.is_dot(x.a) || c.n(x.a).flags & OPTIONAL != 0 { continue }
+        let name = c.n(x.a).b
+        let better = if c.is_id(name, "readAsText") { "text" } else if c.is_id(name, "readAsArrayBuffer") { "arrayBuffer" } else { continue }
+        out.node(c.n(name), "Prefer `Blob#$better()` over `FileReader#${show(c.name(name))}(blob)`.")
+    }
+}
+
+pub fn unicorn_prefer_class_fields(c: Cx, _o: Opts, mut out: Out) {
+    for k in [K.ClassDeclaration, .ClassExpression] {
+        for n in c.all(k) {
+            let members = c.list(c.n(c.n(n).c).a)
+            let ctor = 0
+            for m in members {
+                if c.kind(m) == .MethodDefinition && c.n(m).flags & CTOR != 0 && c.n(m).flags & (STATIC | COMPUTED) == 0 {
+                    ctor = m
+                    break
+                }
+            }
+            if ctor == 0 { continue }
+            let statement = 0
+            for s in c.body_of(c.n(ctor).b) {
+                if c.kind(s) != .EmptyStatement {
+                    statement = s
+                    break
+                }
+            }
+            if statement == 0 || c.kind(statement) != .ExpressionStatement { continue }
+            let assign = c.n(statement).a
+            let x = c.n(assign)
+            if !c.is_bare(assign, .AssignmentExpression) || x.op != .Eq || !is_literal(c.kind(x.b)) || !c.bare(x.b) { continue }
+            let m = c.n(x.a)
+            if m.kind != .MemberExpression || m.flags & COMPUTED != 0 || !c.is_bare(m.a, .ThisExpression) { continue }
+            let name = if c.kind(m.b) == .PrivateIdentifier { to_vec(c.text(m.b)[1..]) } else { c.name(m.b) }
+            let field = 0
+            for p in members {
+                let y = c.n(p)
+                if y.kind != .PropertyDefinition || y.flags & (STATIC | COMPUTED | ABSTRACT) != 0 { continue }
+                let same_name = if c.kind(y.a) == .PrivateIdentifier { same(c.text(y.a)[1..], name) } else { c.name_is(p, name) }
+                if same_name {
+                    field = p
+                    break
+                }
+            }
+            let y = c.n(field)
+            if field != 0 && y.b != 0 {
+                out.node(x, "Encountered same-named class field declaration and `this` assignment in constructor.")
+                out.help("Replace the class field declaration with the value from `this` assignment.")
+                continue
+            }
+            out.node(x, "Prefer class field declaration over `this` assignment in constructor for static values.")
+            out.help("Declare static values as class fields instead of assigning them to `this` in the constructor.")
+            let gone = Fix { start: c.n(statement).start, end: c.n(statement).end, text: "" }
+            let value = c.codegen(x.b)
+            if field == 0 {
+                let at = c.n(ctor).start
+                out.fixes(c, [Fix { start: at, end: at, text: "${show(name)} = $value;\n" }, move gone])
+            } else {
+                let at = c.n(if y.c != 0 { y.c } else { y.a }).end
+                out.fixes(c, [Fix { start: at, end: at, text: " = $value" }, move gone])
+            }
+        }
+    }
+}
+
+/// The call an expression is, perhaps in an optional chain; or 0.
+priv fn u2_call(c: Cx, n: u32) -> u32 {
+    if n == 0 || !c.bare(n) { return 0 }
+    let at = c.skip_chain(n)
+    if c.kind(at) == .CallExpression { at } else { 0 }
+}
+
+/// The only expression of a statement or of a block's only statement, or 0.
+priv fn u2_only_expression(c: Cx, n: u32) -> u32 {
+    let at = n
+    if c.kind(at) == .BlockStatement {
+        if c.len(c.n(at).a) != 1 { return 0 }
+        at = c.item(c.n(at).a, 0)
+    }
+    if c.kind(at) == .ExpressionStatement && c.n(at).flags & DIRECTIVE == 0 { c.n(at).a } else { 0 }
+}
+
+/// The object whose `classList` a plain `x.classList.add(..)` changes, when the method is the one named; or 0.
+priv fn u2_class_owner(c: Cx, call: u32, method: str) -> u32 {
+    let x = c.n(call)
+    let m = c.inner(x.a)
+    if x.flags & OPTIONAL != 0 || c.len(x.b) != 1 || c.kind(c.item(x.b, 0)) == .SpreadElement { return 0 }
+    if !c.is_dot(m) || c.n(m).flags & OPTIONAL != 0 || !c.is_id(c.n(m).b, method) { return 0 }
+    let list = c.inner(c.n(m).a)
+    if c.is_dot(list) && c.is_id(c.n(list).b, "classList") { c.n(list).a } else { 0 }
+}
+
+/// The `toggle` call for two branches of which one adds a class and the other removes it, or nothing.
+priv fn u2_toggle(c: Cx, condition: u32, then: u32, other: u32) -> str {
+    let a = u2_call(c, then)
+    let b = u2_call(c, other)
+    if a == 0 || b == 0 { return "" }
+    let adds = u2_class_owner(c, a, "add") != 0
+    let first = u2_class_owner(c, a, if adds { "add" } else { "remove" })
+    let second = u2_class_owner(c, b, if adds { "remove" } else { "add" })
+    if first == 0 || second == 0 || !c.same_unwrapped(first, second) { return "" }
+    if !c.same_unwrapped(c.item(c.n(a).b, 0), c.item(c.n(b).b, 0)) { return "" }
+    let add = if adds { a } else { b }
+    "${u2_text(c, c.n(c.member(c.n(add).a)).a)}.toggle(${u2_text(c, c.item(c.n(add).b, 0))}, ${u2_condition(c, condition, adds)})"
+}
+
+priv fn u2_condition(c: Cx, n: u32, holds: bool) -> str { if holds { u2_text(c, n) } else { "!(${u2_text(c, n)})" } }
+
+priv fn u2_prefer_toggle(start: u32, end: u32, mut out: Out) {
+    out.span(start, end, "Prefer `classList.toggle()` over `classList.add()` and `classList.remove()`")
+    out.help("Use `classList.toggle()` instead")
+}
+
+pub fn unicorn_prefer_classlist_toggle(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.IfStatement) {
+        let x = c.n(n)
+        if x.c == 0 { continue }
+        let text = u2_toggle(c, x.a, u2_only_expression(c, x.b), u2_only_expression(c, x.c))
+        if text == "" { continue }
+        u2_prefer_toggle(x.start, x.end, mut out)
+        out.fix(x.start, x.end, "$text;")
+    }
+    for n in c.all(.ConditionalExpression) {
+        let x = c.n(n)
+        let text = u2_toggle(c, x.a, x.b, x.c)
+        if text != "" {
+            u2_prefer_toggle(c.n(x.b).start, c.n(x.c).end, mut out)
+            out.fix(x.start, x.end, text)
+        }
+        let p = c.n(x.parent)
+        if p.kind != .MemberExpression || p.flags & COMPUTED == 0 || !c.bare(n) || !c.bare(x.parent) || c.kind(p.parent) != .CallExpression { continue }
+        // `a.classList[x ? "add" : "remove"](..)`.
+        let call = c.n(p.parent)
+        if call.flags & OPTIONAL != 0 || c.len(call.b) != 1 || c.kind(c.item(call.b, 0)) == .SpreadElement { continue }
+        let m = c.n(c.member(call.a))
+        let chosen = c.n(m.b)
+        if m.kind != .MemberExpression || m.flags & COMPUTED == 0 || m.flags & OPTIONAL != 0 || !c.is_bare(m.b, .ConditionalExpression) { continue }
+        let list = c.skip_chain(c.inner(m.a))
+        if c.kind(list) != .MemberExpression || !c.prop_is(list, "classList") || list == c.inner(m.a) && !c.is_dot(list) { continue }
+        let yes = c.inner(chosen.b)
+        let no = c.inner(chosen.c)
+        if c.kind(yes) != .StringLit || c.kind(no) != .StringLit { continue }
+        let adds = same(c.str_value(yes), "add") && same(c.str_value(no), "remove")
+        if !adds && !(same(c.str_value(yes), "remove") && same(c.str_value(no), "add")) { continue }
+        u2_prefer_toggle(call.start, call.end, mut out)
+        out.fix(call.start, call.end, "${u2_text(c, m.a)}.toggle(${u2_text(c, c.item(call.b, 0))}, ${u2_condition(c, chosen.a, adds)})")
+    }
+}
+
+pub fn unicorn_prefer_code_point(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.MemberExpression) {
+        let x = c.n(n)
+        if !c.is_dot(n) { continue }
+        let was = "fromCharCode"
+        let better = "fromCodePoint"
+        if c.is_id(x.b, "charCodeAt") {
+            let call = c.n(x.parent)
+            if call.kind != .CallExpression || !c.bare(n) || call.flags & OPTIONAL != 0 || !c.is_plain_member(call.a) || !c.prop_is(call.a, "charCodeAt") { continue }
+            was = "charCodeAt"
+            better = "codePointAt"
+        } else if !c.is_id(x.b, "fromCharCode") || !c.is_name(x.a, "String") { continue }
+        out.node(c.n(x.b), "Prefer `$better` over `$was`")
+        out.help("Unicode is better supported in `$better` than `$was`")
+    }
+}
+
+priv fn u2_is_new_date(c: Cx, n: u32) -> bool {
+    let x = c.n(c.inner(n))
+    x.kind == .NewExpression && c.is_id(x.a, "Date") && c.bare(x.a) && c.len(x.b) == 0
+}
+
+priv fn u2_prefer_now(start: u32, end: u32, msg: str, mut out: Out) {
+    out.span(start, end, msg)
+    out.help("Change to `Date.now()`.")
+}
+
+pub fn unicorn_prefer_date_now(c: Cx, _o: Opts, mut out: Out) {
+    if c.all(.NewExpression).len() == 0 { return }
+    let plain = "Prefer `Date.now()` over `new Date()`"
+    for n in c.all(.CallExpression) {
+        let x = c.n(n)
+        if c.len(x.b) == 0 {
+            let m = c.inner(x.a)
+            if !c.is_dot(m) || !c.id_in(c.n(m).b, ["getTime", "valueOf"]) || !u2_is_new_date(c, c.n(m).a) { continue }
+            u2_prefer_now(x.start, x.end, "Prefer `Date.now()` over `new Date().${show(c.name(c.n(m).b))}()`", mut out)
+            if !c.has_comment(x.start, x.end) { out.fix(x.start, x.end, "Date.now()") }
+        } else if c.len(x.b) == 1 && c.bare(x.a) && c.id_in(x.a, ["Number", "BigInt"]) && u2_is_new_date(c, c.item(x.b, 0)) {
+            u2_prefer_now(x.start, x.end, "Prefer `Date.now()` over `${show(c.name(x.a))}(new Date())`", mut out)
+            let y = if c.is_id(x.a, "Number") { x } else { c.n(c.inner(c.item(x.b, 0))) }
+            if !c.has_comment(y.start, y.end) { out.fix(y.start, y.end, "Date.now()") }
+        }
+    }
+    for n in c.all(.UnaryExpression) {
+        let x = c.n(n)
+        if !(x.op is .Plus | .Minus) || !u2_is_new_date(c, x.a) { continue }
+        let (from, to) = c.with_parens(x.a)
+        u2_prefer_now(from, to, plain, mut out)
+        let y = if x.op == .Plus { x } else { c.n(c.inner(x.a)) }
+        if !c.has_comment(y.start, y.end) { out.fix(y.start, y.end, c.pad(y.start, y.end, "Date.now()")) }
+    }
+    for n in c.all(.AssignmentExpression) {
+        let x = c.n(n)
+        if !(x.op is .MinusEq | .StarEq | .SlashEq | .PercentEq | .StarStarEq) || !u2_is_new_date(c, x.b) { continue }
+        let (from, to) = c.with_parens(x.b)
+        u2_prefer_now(from, to, plain, mut out)
+    }
+    for n in c.all(.BinaryExpression) {
+        let x = c.n(n)
+        if !(x.op is .Minus | .Star | .Slash | .Percent | .StarStar) { continue }
+        for side in [x.a, x.b] {
+            if !u2_is_new_date(c, side) { continue }
+            let (from, to) = c.with_parens(side)
+            u2_prefer_now(from, to, plain, mut out)
+        }
+    }
+}
+
+pub fn unicorn_prefer_default_parameters(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.AssignmentExpression) {
+        let x = c.n(n)
+        if c.kind(x.a) != .Identifier || c.kind(x.parent) != .ExpressionStatement || !c.bare(n) { continue }
+        if x.op == .Eq {
+            let param = u2_defaulted(c, x.b)
+            if param != 0 && c.same_name(param, x.a) { u2_prefer_default(c, n, x.parent, param, .Reassigned, mut out) }
+        } else if x.op is .OrOrEq | .QQEq && is_literal(c.kind(c.inner(x.b))) { u2_prefer_default(c, n, x.parent, x.a, .First, mut out) }
+    }
+    for n in c.all(.VariableDeclaration) {
+        let x = c.n(n)
+        if c.len(x.a) != 1 { continue }
+        let d = c.n(c.item(x.a, 0))
+        if d.b == 0 || c.kind(d.a) != .Identifier { continue }
+        let param = u2_defaulted(c, d.b)
+        if param != 0 { u2_prefer_default(c, n, n, param, .Alone, mut out) }
+    }
+}
+
+/// How a parameter that gets a default later may be used: just there, written to just there, or first there.
+@derive(Copy)
+priv enum Usage { Alone, Reassigned, First }
+
+/// The identifier `a` of `a || 1` and `a ?? 1`, or 0.
+priv fn u2_defaulted(c: Cx, n: u32) -> u32 {
+    let x = c.n(n)
+    if x.kind == .LogicalExpression && x.op != .AmpAmp && c.kind(x.a) == .Identifier && is_literal(c.kind(c.inner(x.b))) { x.a } else { 0 }
+}
+
+priv fn u2_prefer_default(c: Cx, n: u32, statement: u32, used: u32, usage: Usage, mut out: Out) {
+    let f = c.up(c.up(statement))
+    if c.kind(c.up(statement)) != .BlockStatement || !is_function(c.kind(f)) { return }
+    let owner = c.n(c.up(f))
+    if owner.kind is .MethodDefinition | .Property && owner.flags & SET != 0 && owner.b == f { return }
+    let all = c.params(f)
+    if all.len() == 0 { return }
+    let last = all[all.len() - 1]
+    if c.kind(last) == .TSParameterProperty { last = c.n(last).a }
+    if c.kind(last) != .Identifier || !c.same_name(last, used) { return }
+    for p in all[..all.len() - 1] { if u2_param(c, p) != 0 && c.same_name(u2_param(c, p), used) { return } }
+    for s in c.body_of(f) {
+        if s == statement { break }
+        if !u2_is_harmless(c, s, used) { return }
+    }
+    let v = c.var_of(used)
+    if v == NO { return }
+    let mine = false
+    for own in c.declared(f) { if own == v { mine = true } }
+    if !mine { return }
+    let writes: u64 = 0
+    let first = NO
+    for r in c.refs(v) {
+        let ref = c.ref_at(r)
+        if ref.flags & INIT != 0 { continue }
+        if ref.flags & WRITE != 0 { writes += 1 }
+        first = std.num.min(first, c.n(ref.ident).start)
+    }
+    let fits = match usage {
+        .Alone => u2_uses(c, v) == 1,
+        .Reassigned => writes == 1,
+        .First => first == c.n(used).start,
+    }
+    if !fits { return }
+    out.node(c.n(n), "Prefer default parameters over reassignment for '${show(c.name(used))}'.")
+    out.help("Replace the reassignment with a default parameter.")
+}
+
+/// Whether a statement can't change or read a parameter.
+priv fn u2_is_harmless(c: Cx, statement: u32, param: u32) -> bool {
+    let x = c.n(statement)
+    match x.kind {
+        .FunctionDeclaration => true,
+        .ExpressionStatement => u2_is_harmless_value(c, x.a, param),
+        .VariableDeclaration => {
+            for d in c.list(x.a) { if c.n(d).b != 0 && !u2_is_harmless_value(c, c.n(d).b, param) { return false } }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn u2_is_harmless_value(c: Cx, n: u32, param: u32) -> bool {
+    let x = c.n(n)
+    match x.kind {
+        .TemplateLiteral | .FunctionExpression | .ArrowFunctionExpression => true,
+        .Identifier => !c.same_name(n, param),
+        .AssignmentExpression => c.kind(x.a) == .Identifier && !c.same_name(x.a, param) && u2_is_harmless_value(c, x.b, param),
+        .BinaryExpression => c.kind(x.a) != .PrivateIdentifier && u2_is_harmless_value(c, x.a, param) && u2_is_harmless_value(c, x.b, param),
+        .UnaryExpression => x.op != .Delete && u2_is_harmless_value(c, x.a, param),
+        _ => is_literal(x.kind),
+    }
+}
+
+pub fn unicorn_prefer_dom_node_append(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.CallExpression) {
+        let x = c.n(n)
+        let m = c.member(x.a)
+        if x.flags & OPTIONAL != 0 || c.len(x.b) != 1 || !c.is_dot(m) || !c.is_id(c.n(m).b, "appendChild") || c.kind(c.item(x.b, 0)) == .SpreadElement { continue }
+        let key = c.prop_node(m)
+        out.node(key, "Prefer `Node#append()` over `Node#appendChild()` for DOM nodes.")
+        out.help("Replace `Node#appendChild()` with `Node#append()`.")
+        out.fix(key.start, key.end, "append")
+    }
+}
+
+pub fn unicorn_prefer_dom_node_dataset(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.CallExpression) {
+        let x = c.n(n)
+        let m = c.member(x.a)
+        if !c.is_dot(m) || !c.id_in(c.n(m).b, ["setAttribute", "removeAttribute", "hasAttribute", "getAttribute"]) { continue }
+        let key = c.n(m).b
+        let sets = c.is_id(key, "setAttribute")
+        let removes = c.is_id(key, "removeAttribute")
+        let gets = c.is_id(key, "getAttribute")
+        if c.len(x.b) != (if sets { 2 } else { 1 }) || !c.is_bare(c.item(x.b, 0), .StringLit) { continue }
+        if gets && c.kind(x.parent) == .AwaitExpression && c.bare(n) { continue }
+        let name = c.str_value(c.item(x.b, 0))
+        if !name[..].starts_with("data-") && !name[..].starts_with("DATA-") { continue }
+        out.node(c.n(if removes { c.item(x.b, 0) } else { key }), "Prefer using `dataset` over `${show(c.name(key))}`.")
+        if x.flags & OPTIONAL != 0 || (sets || removes) && !c.is_statement_call(n) { continue }
+        let optional = c.n(m).flags & OPTIONAL != 0
+        if (sets || !removes && !gets) && c.call_is_optional(n) || u2_has_half(name) { continue }
+        let property = u2_camel_case(name[5..])
+        let object = u2_text(c, c.n(m).a)
+        let access = if u2_is_name(property) { ".$property" } else { "[${quoted_string(property, '"')}]" }
+        let data = "$object${if optional { "?." } else { "." }}dataset"
+        let text = if sets { "$data$access = ${u2_text(c, c.item(x.b, 1))}" } else if gets { "$data$access" } else if removes { "delete $data$access" }
+            else { "Object.hasOwn($data, ${quoted_string(property, '"')})" }
+        out.replace(c, x.start, x.end, text)
+    }
+}
+
+/// Whether a string value has half of a surrogate pair in it.
+priv fn u2_has_half(b: [u8]) -> bool {
+    for i in 0..b.len() { if b[i] == 0xED && peek(b, i + 1) >= 0xA0 { return true } }
+    false
+}
+
+/// `foo-bar` as `fooBar`.
+priv fn u2_camel_case(b: [u8]) -> str {
+    let low: [u8] = std.text.lower(show(b))
+    let new = std.bytes.Bytes.with_capacity(low.len())
+    let big = false
+    for x in low {
+        if x == '-' { big = true } else {
+            new.push_byte(if big && x >= 'a' && x <= 'z' { x - 32 } else { x })
+            big = false
+        }
+    }
+    show(new.view_of())
+}
+
+/// Whether text can stand after a dot as a property's name.
+priv fn u2_is_name(text: str) -> bool {
+    let b: [u8] = text
+    let i: u64 = 0
+    while i < b.len() {
+        let x = b[i].to_u32()
+        let size: u64 = if x < 0x80 { 1 } else if x < 0xE0 { 2 } else if x < 0xF0 { 3 } else { 4 }
+        let cp = if size == 1 { x } else if size == 2 { x & 0x1F } else if size == 3 { x & 0x0F } else { x & 0x07 }
+        for k in 1..size { cp = cp << 6 | (peek(b, i + k) & 0x3F).to_u32() }
+        let starts = if cp < 0x80 { is_id_start(b[i]) } else { in_ranges(ID_START_RANGES, cp) }
+        let goes_on = i > 0 && (if cp < 0x80 { is_id_part(b[i]) } else { in_ranges(ID_PART_RANGES, cp) || cp == 0x200C || cp == 0x200D })
+        if !starts && !goes_on { return false }
+        i += size
+    }
+    b.len() > 0
+}
+
+pub fn unicorn_prefer_dom_node_remove(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.CallExpression) {
+        let x = c.n(n)
+        if x.flags & OPTIONAL != 0 || c.len(x.b) != 1 { continue }
+        let m = c.inner(x.a)
+        if !c.is_dot(m) || !c.is_id(c.n(m).b, "removeChild") || u2_is_no_node(c, c.n(m).a) { continue }
+        let arg = c.item(x.b, 0)
+        if c.kind(arg) == .SpreadElement || u2_is_no_node(c, arg) { continue }
+        out.node(c.prop_node(m), "Prefer `childNode.remove()` over `parentNode.removeChild(childNode)`.")
+        out.help("Replace `parentNode.removeChild(childNode)` with `childNode.remove()`.")
+    }
+}
+
+/// Whether an expression surely is no DOM node.
+priv fn u2_is_no_node(c: Cx, n: u32) -> bool {
+    let k = c.kind(n)
+    is_literal(k) || c.is_nullish(n) || k is .ArrayExpression | .ArrowFunctionExpression | .ClassExpression | .FunctionExpression | .ObjectExpression | .TemplateLiteral
+}
+
+pub fn unicorn_prefer_dom_node_text_content(c: Cx, _o: Opts, mut out: Out) {
+    for k in [K.MemberExpression, .Property] {
+        for n in c.all(k) {
+            let x = c.n(n)
+            if x.flags & COMPUTED != 0 { continue }
+            let key = if k == .MemberExpression { x.b } else { x.a }
+            if !c.is_id(key, "innerText") { continue }
+            if k == .Property {
+                if c.kind(x.parent) != .ObjectPattern { continue }
+                if x.flags & SHORTHAND != 0 && c.kind(c.up(x.parent)) != .AssignmentExpression && !u2_is_binding(c, x.parent) { continue }
+            }
+            out.node(c.n(key), "Prefer `.textContent` over `.innerText`.")
+            out.help("Replace `.innerText` with `.textContent`.")
+            if k == .MemberExpression { out.fix(c.n(key).start, c.n(key).end, "textContent") }
+        }
+    }
+}
+
+const TARGET_PACKAGES: [str; 2] = ["@angular/core", "eventemitter3"]
+
+pub fn unicorn_prefer_event_target(c: Cx, _o: Opts, mut out: Out) {
+    for k in [K.ClassDeclaration, .ClassExpression, .NewExpression] {
+        for n in c.all(k) {
+            let ident = if k == .NewExpression { c.n(n).a } else { c.n(n).b }
+            if ident == 0 || !c.is_id(ident, "EventEmitter") || !c.bare(ident) || u2_has_own_emitter(c, ident) { continue }
+            out.node(c.n(ident), "Prefer `EventTarget` over `EventEmitter`.")
+            out.help("Change `EventEmitter` to `EventTarget`. EventEmitters are only available in Node.js, while EventTargets are also available in browsers.")
+        }
+    }
+}
+
+/// Whether an `EventEmitter` comes from a package that has its own.
+priv fn u2_has_own_emitter(c: Cx, ident: u32) -> bool {
+    for p in TARGET_PACKAGES { if c.is_from_module(ident, p) { return true } }
+    let d = c.n(c.declared_by(ident))
+    if d.kind != .VariableDeclarator || d.b == 0 { return false }
+    if c.kind(d.a) == .ObjectPattern {
+        for p in c.list(c.n(d.a).a) {
+            let x = c.n(p)
+            if x.kind != .Property { continue }
+            let to = if c.kind(x.b) == .AssignmentPattern { c.n(x.b).a } else { x.b }
+            if c.name_is(p, "EventEmitter") && c.is_id(to, "EventEmitter") { return u2_loads_package(c, d.b) }
+        }
+        return false
+    }
+    let m = c.inner(d.b)
+    c.is_id(d.a, "EventEmitter") && c.is_dot(m) && c.n(m).flags & OPTIONAL == 0 && c.is_id(c.n(m).b, "EventEmitter") && u2_loads_package(c, c.n(m).a)
+}
+
+/// Whether an expression is `require(..)` or `await import(..)` of such a package.
+priv fn u2_loads_package(c: Cx, n: u32) -> bool {
+    let x = c.n(c.inner(n))
+    let source = 0
+    if x.kind == .CallExpression {
+        if x.flags & OPTIONAL != 0 || !c.is_name(x.a, "require") || c.len(x.b) != 1 || !c.bare(c.item(x.b, 0)) { return false }
+        source = c.item(x.b, 0)
+    } else if x.kind == .AwaitExpression && c.kind(c.inner(x.a)) == .ImportExpression { source = c.inner(c.n(c.inner(x.a)).a) } else { return false }
+    if c.kind(source) != .StringLit && !c.is_static_template(source) { return false }
+    c.static_str(source) is .Some(s) && one_of(s, TARGET_PACKAGES)
+}

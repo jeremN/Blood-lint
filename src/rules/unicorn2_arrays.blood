@@ -1,0 +1,579 @@
+/// Rules from eslint-plugin-unicorn as oxlint has them: array methods, `prefer-array-find` to `prefer-at`.
+namespace bloodlint
+
+/// Whether an expression is the call of `filter` with a callback.
+priv fn u2_is_filter(c: Cx, n: u32) -> bool {
+    c.kind(n) == .CallExpression && c.method_call(n, [], ["filter"], 1, 2) != 0 && c.kind(c.item(c.n(n).b, 0)) != .SpreadElement
+}
+
+priv fn u2_prefer_find(c: Cx, filter: u32, mut out: Out) {
+    let (from, to) = u2_method_span(c, filter)
+    out.span(from, to, "Prefer `find` over filtering and accessing the first result.")
+    out.help("Use `find(predicate)` instead of `filter(predicate)[0]` or similar patterns.")
+}
+
+/// Whether a pattern takes just the first element of an array.
+priv fn u2_takes_first(c: Cx, pattern: u32) -> bool {
+    let x = c.n(pattern)
+    x.kind == .ArrayPattern && c.len(x.a) == 1 && c.item(x.a, 0) != 0 && c.kind(c.item(x.a, 0)) != .RestElement
+}
+
+pub fn unicorn_prefer_array_find(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.MemberExpression) {
+        let x = c.n(n)
+        if x.flags & COMPUTED == 0 || !c.is_bare(x.b, .NumberLit) || c.num_value(x.b) != 0.0 { continue }
+        let call = c.inner(x.a)
+        if c.kind(call) != .CallExpression || u2_is_target(c, n) || u2_is_default(c, n) { continue }
+        if u2_is_filter(c, call) { u2_prefer_find(c, call, mut out) }
+    }
+    for n in c.all(.CallExpression) {
+        let x = c.n(n)
+        let m = c.inner(x.a)
+        if c.kind(m) != .MemberExpression || c.len(x.b) > 1 { continue }
+        let from = c.inner(c.n(m).a)
+        if c.kind(from) != .CallExpression || !u2_is_filter(c, from) { continue }
+        if c.len(x.b) == 0 {
+            if !c.prop_in(m, ["pop", "shift"]) { continue }
+        } else {
+            let arg = c.item(x.b, 0)
+            let y = c.n(arg)
+            let end = y.kind == .UnaryExpression && y.op == .Minus && c.bare(arg) && c.is_number(y.a, 1.0)
+            if !c.prop_is(m, "at") || !end && !(c.is_bare(arg, .NumberLit) && c.num_value(arg) == 0.0) { continue }
+        }
+        u2_prefer_find(c, from, mut out)
+    }
+    for n in c.all(.VariableDeclarator) {
+        let x = c.n(n)
+        if x.b == 0 || !c.is_bare(x.b, .CallExpression) || !u2_is_filter(c, x.b) { continue }
+        if u2_takes_first(c, x.a) { u2_prefer_find(c, x.b, mut out) }
+        if c.kind(x.a) == .Identifier && !is_export(c.kind(c.up(x.parent))) && u2_only_first_used(c, n) { u2_prefer_find(c, x.b, mut out) }
+    }
+    for n in c.all(.AssignmentExpression) {
+        let x = c.n(n)
+        if u2_takes_first(c, x.a) && c.is_bare(x.b, .CallExpression) && u2_is_filter(c, x.b) { u2_prefer_find(c, x.b, mut out) }
+    }
+}
+
+/// Whether a variable is only read for its first element.
+priv fn u2_only_first_used(c: Cx, declarator: u32) -> bool {
+    let first = false
+    for v in c.declared(declarator) {
+        for r in c.refs(v) {
+            if c.ref_at(r).flags & INIT != 0 { continue }
+            let i = c.ref_at(r).ident
+            let p = c.n(c.up(i))
+            if !c.bare(i) { return false }
+            match p.kind {
+                .MemberExpression => {
+                    if p.flags & COMPUTED == 0 || !c.is_bare(p.b, .NumberLit) || c.num_value(p.b) != 0.0 { return false }
+                    first = true
+                },
+                .VariableDeclarator => { if u2_takes_first(c, p.a) { first = true } },
+                .AssignmentExpression => { if p.a == i { return false } else if u2_takes_first(c, p.a) { first = true } },
+                _ => return false,
+            }
+        }
+    }
+    first
+}
+
+priv fn u2_prefer_flat(c: Cx, call: u32, method: u32, mut out: Out) {
+    let x = c.n(call)
+    out.node(x, "Prefer Array#flat() over legacy techniques to flatten arrays.")
+    out.help("Call `.flat()` on the array instead.")
+    if method != 0 { out.fix(c.n(c.n(method).b).start, x.end, "flat()") }
+}
+
+/// The name of an identifier an expression is, looking through wrappers; or 0.
+fn u2_ident(c: Cx, n: u32) -> u32 {
+    let at = c.inner(n)
+    if c.kind(at) == .Identifier { at } else { 0 }
+}
+
+/// The identifier a parameter declares, with or without a default; or 0.
+fn u2_param(c: Cx, p: u32) -> u32 {
+    let at = if c.kind(p) == .TSParameterProperty { c.n(p).a } else { p }
+    if c.kind(at) == .AssignmentPattern { at = c.n(at).a }
+    if c.kind(at) == .Identifier { at } else { 0 }
+}
+
+/// The bare identifier a function returns in its first statement, or 0.
+priv fn u2_returned(c: Cx, f: u32) -> u32 {
+    let body = c.body_of(f)
+    if body.len() == 0 { return 0 }
+    let at = body[0]
+    let kind = c.kind(at)
+    if kind == .BlockStatement {
+        if c.len(c.n(at).a) == 0 { return 0 }
+        at = c.item(c.n(at).a, 0)
+        if c.kind(at) != .ReturnStatement { return 0 }
+    } else if !(kind is .ReturnStatement | .ExpressionStatement) { return 0 }
+    if c.n(at).a != 0 && c.is_bare(c.n(at).a, .Identifier) { c.n(at).a } else { 0 }
+}
+
+/// Whether an expression is surely something other than an array: 1 when it is, 2 when it's surely an array, else 0.
+priv fn u2_array_kind(c: Cx, n: u32) -> u32 {
+    let x = c.n(n)
+    match x.kind {
+        .ArrayExpression => 2,
+        .NewExpression => if c.is_id(x.a, "Array") { 2 } else { 1 },
+        .ObjectExpression | .TemplateLiteral | .ArrowFunctionExpression | .FunctionExpression | .ClassExpression | .JSXElement | .JSXFragment => 1,
+        .BinaryExpression => if c.kind(x.a) == .PrivateIdentifier { 1 } else { 0 },
+        _ => if is_literal(x.kind) { 1 } else { 0 },
+    }
+}
+
+pub fn unicorn_prefer_array_flat(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.CallExpression) {
+        let x = c.n(n)
+        let m = c.member(x.a)
+        if m == 0 { continue }
+        let plain = c.is_plain_member(x.a)
+        let args = c.len(x.b)
+        if args == 1 && c.prop_is(m, "flatMap") {
+            let f = c.item(x.b, 0)
+            if !c.is_bare(f, .ArrowFunctionExpression) || c.n(f).flags & ASYNC != 0 || c.params(f).len() != 1 { continue }
+            let param = u2_param(c, c.params(f)[0])
+            let given = if c.n(f).flags & EXPR_BODY != 0 { u2_ident(c, c.n(f).c) } else { u2_returned(c, f) }
+            if param == 0 || given == 0 || !c.same_name(param, given) { continue }
+            let object = c.n(m).a
+            if plain && c.kind(object) == .Identifier {
+                let known = u2_array_kind(c, u2_const_value(c, object))
+                if known == 1 || known == 0 && is_upper_start(c.name(object)) { continue }
+            }
+            u2_prefer_flat(c, n, if plain { m } else { 0 }, mut out)
+        } else if args == 2 && c.prop_is(m, "reduce") {
+            if u2_reduce_flattens(c, c.item(x.b, 0)) && c.is_empty_array(c.item(x.b, 1)) { u2_prefer_flat(c, n, if plain { m } else { 0 }, mut out) }
+        } else if args == 1 && c.prop_is(m, "concat") {
+            if x.flags & OPTIONAL != 0 || !plain || c.n(m).flags & OPTIONAL != 0 || !c.is_empty_array(c.n(m).a) || c.kind(c.item(x.b, 0)) != .SpreadElement { continue }
+            u2_prefer_flat(c, n, 0, mut out)
+        } else if args == 2 && c.prop_in(m, ["call", "apply"]) {
+            let object = c.n(m).a
+            if x.flags & OPTIONAL != 0 || c.n(m).flags & OPTIONAL != 0 || !c.is_plain_member(object) || !c.is_prototype_method(object, "concat", "Array") { continue }
+            if !c.is_empty_array(c.item(x.b, 0)) || c.prop_is(m, "call") != (c.kind(c.item(x.b, 1)) == .SpreadElement) { continue }
+            u2_prefer_flat(c, n, 0, mut out)
+        } else if args == 1 && c.is_dot(m) && c.is_id(c.n(m).b, "flatten") {
+            if x.flags & OPTIONAL != 0 || x.c != 0 || c.kind(x.a) != .MemberExpression || c.n(m).flags & OPTIONAL != 0 { continue }
+            let arg = c.item(x.b, 0)
+            if !c.id_in(c.n(m).a, ["_", "lodash", "underscore"]) || c.kind(arg) == .SpreadElement || u2_is_not_array(c, arg) { continue }
+            u2_prefer_flat(c, n, 0, mut out)
+        }
+    }
+}
+
+/// Whether a callback is `(a, b) => a.concat(b)` or `(a, b) => [...a, ...b]`.
+priv fn u2_reduce_flattens(c: Cx, f: u32) -> bool {
+    if !c.is_bare(f, .ArrowFunctionExpression) || c.n(f).flags & ASYNC != 0 || c.n(f).flags & EXPR_BODY == 0 || c.params(f).len() != 2 { return false }
+    let a = u2_param(c, c.params(f)[0])
+    let b = u2_param(c, c.params(f)[1])
+    let body = c.n(f).c
+    if a == 0 || b == 0 || !c.bare(body) { return false }
+    let x = c.n(body)
+    let first = 0
+    let second = 0
+    if x.kind == .CallExpression {
+        let m = c.method_call(body, [], ["concat"], 1, 1)
+        if m == 0 { return false }
+        first = c.n(m).a
+        second = c.item(x.b, 0)
+    } else if x.kind == .ArrayExpression && c.len(x.a) == 2 {
+        let l = c.item(x.a, 0)
+        let r = c.item(x.a, 1)
+        if l == 0 || r == 0 || c.kind(l) != .SpreadElement || c.kind(r) != .SpreadElement { return false }
+        first = c.n(l).a
+        second = c.n(r).a
+    } else { return false }
+    c.is_bare(first, .Identifier) && c.is_bare(second, .Identifier) && c.same_name(first, a) && c.same_name(second, b)
+}
+
+/// Whether something passed to lodash's `flatten` is surely no array.
+priv fn u2_is_not_array(c: Cx, n: u32) -> bool {
+    let at = c.inner(n)
+    match c.kind(at) {
+        .Identifier => c.id_in(at, ["arguments", "undefined"]) && c.declared_by(at) == 0 || u2_array_kind(c, u2_const_value(c, at)) == 1,
+        .CallExpression => c.method_call(at, U2_TYPED_ARRAYS, ["from", "of"], 0, NO) != 0,
+        .UnaryExpression => true,
+        _ => u2_array_kind(c, at) == 1,
+    }
+}
+
+pub fn unicorn_prefer_array_flat_map(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.CallExpression) {
+        let x = c.n(n)
+        if x.flags & OPTIONAL != 0 || c.len(x.b) > 1 { continue }
+        let m = c.member(x.a)
+        if m == 0 { continue }
+        if c.prop_is(m, "flatMap") {
+            u2_filter_flat_map(c, n, mut out)
+            continue
+        }
+        if !c.prop_is(m, "flat") || !c.is_plain_member(x.a) || c.n(m).flags & OPTIONAL != 0 { continue }
+        let map = c.n(m).a
+        let y = c.n(map)
+        if y.kind != .CallExpression || y.flags & OPTIONAL != 0 { continue }
+        let mapper = c.method_call(map, [], ["map"], 0, NO)
+        if mapper == 0 { continue }
+        let object = c.inner(c.n(mapper).a)
+        if c.is_id(object, "Children") || c.is_dot(object) && c.is_id(c.n(object).b, "Children") { continue }
+        if c.len(x.b) == 1 {
+            let depth = c.item(x.b, 0)
+            if !c.is_bare(depth, .NumberLit) || c.num_value(depth).floor() != 1.0 { continue }
+        }
+        out.node(x, "`Array.flatMap` performs `Array.map` and `Array.flat` in one step.")
+        out.help("Prefer `.flatMap(…)` over `.map(…).flat()`.")
+        let end = c.with_parens(y.a).1
+        out.fixes(c, [Fix { start: end - 3, end: end, text: "flatMap" }, Fix { start: c.with_parens(map).1, end: x.end, text: "" }])
+    }
+}
+
+/// Reports `a.filter(x => y).flatMap(x => [1, 2])`.
+priv fn u2_filter_flat_map(c: Cx, n: u32, mut out: Out) {
+    let x = c.n(n)
+    let m = c.inner(x.a)
+    if x.c != 0 || c.len(x.b) != 1 || !c.is_dot(m) || c.n(m).flags & OPTIONAL != 0 { return }
+    let filter = c.n(c.inner(c.n(m).a))
+    if filter.kind != .CallExpression || filter.flags & OPTIONAL != 0 || filter.c != 0 || c.len(filter.b) != 1 { return }
+    let f = c.inner(filter.a)
+    if !c.is_dot(f) || c.n(f).flags & OPTIONAL != 0 || !c.is_id(c.n(f).b, "filter") { return }
+    let first = u2_simple_callback(c, c.item(filter.b, 0))
+    let second = u2_simple_callback(c, c.item(x.b, 0))
+    if first == 0 || second == 0 || !c.same_name(c.params(first)[0], c.params(second)[0]) { return }
+    let made = c.n(c.n(second).c)
+    if made.kind != .ArrayExpression || c.len(made.a) < 2 || u2_has_optional(c, c.n(f).a) || c.has_comment(x.start, x.end) || c.is_not_indexed(c.n(f).a) { return }
+    out.node(c.prop_node(m), "Prefer a single `.flatMap(…)` over `.filter(…).flatMap(…)`.")
+    out.help("Replace `.filter(…).flatMap(…)` with a single `.flatMap(…)`.")
+}
+
+/// The arrow function an argument is when it takes one plain name and gives an expression, without types; or 0.
+priv fn u2_simple_callback(c: Cx, n: u32) -> u32 {
+    let x = c.n(n)
+    if x.kind != .ArrowFunctionExpression || x.flags & EXPR_BODY == 0 || x.flags & ASYNC != 0 || c.params(n).len() != 1 { return 0 }
+    for t in c.list(x.d) { if t != 0 { return 0 } }
+    let p = c.n(c.params(n)[0])
+    if p.kind == .Identifier && p.a == 0 && p.flags & OPTIONAL == 0 { n } else { 0 }
+}
+
+priv fn u2_has_optional(c: Cx, n: u32) -> bool {
+    let at = c.inner(n)
+    while c.kind(at) is .CallExpression | .MemberExpression {
+        if c.n(at).flags & OPTIONAL != 0 { return true }
+        at = c.inner(c.n(at).a)
+    }
+    c.kind(at) == .ChainExpression
+}
+
+pub fn unicorn_prefer_array_index_of(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.CallExpression) {
+        if c.method_call(n, [], ["findIndex", "findLastIndex"], 1, 1) == 0 { continue }
+        let f = c.inner(c.item(c.n(n).b, 0))
+        let x = c.n(f)
+        if !(x.kind is .ArrowFunctionExpression | .FunctionExpression) || x.flags & (ASYNC | GENERATOR) != 0 { continue }
+        let all = c.params(f)
+        let count = all.len()
+        if count > 0 && c.kind(all[count - 1]) == .RestElement { count -= 1 }
+        if count != 1 { continue }
+        let param = u2_param(c, all[0])
+        let value = x.c
+        if x.flags & EXPR_BODY == 0 {
+            let body = c.body_of(f)
+            if body.len() == 0 || c.kind(body[0]) != .ReturnStatement { continue }
+            value = c.n(body[0]).a
+        }
+        if param == 0 || value == 0 || !c.is_bare(value, .BinaryExpression) || c.n(value).op != .EqEqEq { continue }
+        let used = c.inner(c.n(value).a)
+        if c.kind(used) != .Identifier || !c.same_name(used, param) { used = c.inner(c.n(value).b) }
+        if c.kind(used) != .Identifier || !c.same_name(used, param) { continue }
+        let v = c.var_of(used)
+        if v == NO { continue }
+        let mine = false
+        for own in c.declared(f) { if own == v { mine = true } }
+        if !mine || u2_uses(c, v) != 1 { continue }
+        let (from, to) = u2_method_span(c, n)
+        out.span(from, to, "Prefer `indexOf` over `findIndex` for simple equality checks")
+        out.help("Use `indexOf(value)` instead of `findIndex(x => x === value)` for better clarity and performance")
+    }
+}
+
+/// How often a variable is used after it's declared.
+fn u2_uses(c: Cx, v: u32) -> u64 {
+    let count: u64 = 0
+    for r in c.refs(v) { if c.ref_at(r).flags & INIT == 0 { count += 1 } }
+    count
+}
+
+pub fn unicorn_prefer_array_some(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.CallExpression) {
+        let m = c.method_call(n, [], ["find", "findLast"], 1, 2)
+        if m == 0 { continue }
+        let p = c.n(c.up(n))
+        // Compared with `undefined` or `null`: whether that asks for nothing to be found.
+        let compared = false
+        let negate = false
+        if p.kind == .BinaryExpression && p.a == n {
+            if c.is_id(p.b, "undefined") { compared = p.op is .EqEq | .EqEqEq | .NotEq | .NotEqEq } else if c.kind(p.b) == .NullLit { compared = p.op is .EqEq | .NotEq }
+            negate = p.op is .EqEq | .EqEqEq
+        }
+        if !compared && !c.is_boolean_node(n) { continue }
+        let key = c.prop_node(m)
+        out.node(key, "Prefer `.some(…)` over `.find(…)` or `.findLast(…)`.")
+        if !c.is_plain_member(c.n(n).a) { continue }
+        if compared {
+            let (from, to) = c.with_parens(n)
+            out.replace_help(c, p.start, p.end, "${if negate { "!" } else { "" }}${show(c.src(from, key.start))}some${show(c.src(key.end, to))}")
+        } else { out.replace_help(c, key.start, key.end, "some") }
+    }
+    for n in c.all(.BinaryExpression) {
+        let x = c.n(n)
+        let y = c.n(x.b)
+        let left = c.n(x.a)
+        if y.kind == .UnaryExpression {
+            if !(x.op is .NotEqEq | .NotEq | .Gt | .EqEqEq | .EqEq) || y.op != .Minus || !c.is_number(y.a, 1.0) || left.kind != .CallExpression { continue }
+            let m = c.method_call(x.a, [], ["findIndex", "findLastIndex"], 1, 1)
+            if m != 0 && c.kind(c.item(left.b, 0)) != .SpreadElement { out.node(c.prop_node(m), "Prefer `.some(…)` over `.findIndex(…)` or `.findLastIndex(…)`.") }
+        } else if y.kind == .NumberLit && c.bare(x.b) && same(c.text(x.b), "0") {
+            if x.op is .Ge | .Lt {
+                if left.kind != .CallExpression { continue }
+                let m = c.method_call(x.a, [], ["findIndex", "findLastIndex"], 0, 1)
+                if m != 0 { out.node(c.prop_node(m), "Prefer `.some(…)` over `.findIndex(…)` or `.findLastIndex(…)`.") }
+            } else if x.op is .Gt | .NotEqEq {
+                if left.kind != .MemberExpression || !c.prop_is(x.a, "length") || c.kind(left.a) != .CallExpression { continue }
+                let m = c.method_call(left.a, [], ["filter"], 1, NO)
+                if m == 0 || !u2_may_be_function(c, c.item(c.n(left.a).b, 0)) { continue }
+                out.node(c.prop_node(m), "Prefer `.some(…)` over non-zero length check from `.filter(…)`.")
+                if c.is_plain_member(c.n(left.a).a) { out.help("Replace `.filter(…).length` with `.some(…)`") }
+            }
+        }
+    }
+}
+
+priv fn u2_may_be_function(c: Cx, n: u32) -> bool {
+    let k = c.kind(n)
+    if k == .SpreadElement { return false }
+    if !c.bare(n) || k == .BinaryExpression && c.kind(c.n(n).a) == .PrivateIdentifier { return true }
+    !(is_literal(k) || c.is_id(n, "undefined") || k is .ArrayExpression | .BinaryExpression | .ClassExpression | .ObjectExpression | .TemplateLiteral
+        | .UnaryExpression | .UpdateExpression | .AssignmentExpression | .AwaitExpression | .LogicalExpression | .NewExpression
+        | .TaggedTemplateExpression | .ThisExpression)
+}
+
+const AT_HELP: str = "Use `.at()` for index access."
+
+/// Reports `was`, with a fix to `object.at(index)` unless the object is `arguments`.
+priv fn u2_prefer_at(c: Cx, n: u32, was: str, object: u32, optional: bool, index: str, mut out: Out) {
+    out.node(c.n(n), "Prefer `.at()` over `$was`.")
+    out.help(AT_HELP)
+    if c.is_name(object, "arguments") && was != "charAt()" { return }
+    out.fix(c.n(n).start, c.n(n).end, "${u2_text(c, object)}${if optional { "?." } else { "." }}at($index)")
+}
+
+/// Whether an expression is a default in a pattern that is assigned to. Oxlint skips those, but not the default of `{a = 1}`.
+priv fn u2_is_default(c: Cx, n: u32) -> bool {
+    let up = c.up(n)
+    let p = c.n(up)
+    p.kind == .AssignmentPattern && p.b == n && c.bare(n) && !(c.kind(p.parent) == .Property && c.n(p.parent).flags & SHORTHAND != 0) && !u2_is_binding(c, up)
+}
+
+/// Whether an element or call is written to, deleted or taken apart where it stands.
+priv fn u2_is_target(c: Cx, n: u32) -> bool {
+    let p = c.n(c.up(n))
+    match p.kind {
+        .UpdateExpression | .ArrayPattern => true,
+        .UnaryExpression => p.op == .Delete && c.bare(n),
+        .AssignmentPattern | .AssignmentExpression => p.a == n,
+        _ => false,
+    }
+}
+
+/// An index from 0 as text, or nothing.
+priv fn u2_index(c: Cx, n: u32) -> str {
+    let at = c.inner(n)
+    if c.kind(at) != .NumberLit { return "" }
+    let v = c.num_value(at)
+    if v < 0.0 || v > 9223372036854775807.0 || v.floor() != v { "" } else { "${v.to_i64()}" }
+}
+
+/// The value of `-1` and the like, or 0.
+priv fn u2_negative(c: Cx, n: u32) -> i64 {
+    let x = c.n(c.inner(n))
+    if x.kind != .UnaryExpression || x.op != .Minus { return 0 }
+    let at = c.inner(x.a)
+    if c.kind(at) != .NumberLit { return 0 }
+    let v = c.num_value(at)
+    if v <= 0.0 || v > 9223372036854775807.0 || v.floor() != v { 0 } else { (0.0 - v).to_i64() }
+}
+
+/// The number `n` stands before the end when it's `object.length - number`, as a negative index; or nothing.
+priv fn u2_from_end(c: Cx, n: u32, object: u32) -> str {
+    let x = c.n(c.inner(n))
+    if x.kind != .BinaryExpression || x.op != .Minus { return "" }
+    let length = c.inner(x.a)
+    let by = c.inner(x.b)
+    if !c.is_dot(length) || !c.is_id(c.n(length).b, "length") || c.kind(by) != .NumberLit { return "" }
+    let v = c.num_value(by)
+    let of = c.n(length).a
+    if v <= 0.0 || v > 9223372036854775807.0 || c.inner(of) != of || !c.bare(of) || !c.same_unwrapped(object, of) { return "" }
+    "${(0.0 - v).to_i64()}"
+}
+
+/// Whether an expression, or the `const` it names, has no `at` method.
+priv fn u2_lacks_at(c: Cx, n: u32) -> bool {
+    let at = c.inner(n)
+    if c.kind(at) == .Identifier { at = u2_const_value(c, at) }
+    let k = c.kind(at)
+    is_literal(k) && k != .StringLit || k is .ObjectExpression | .ArrowFunctionExpression | .FunctionExpression | .ClassExpression
+}
+
+pub fn unicorn_prefer_at(c: Cx, o: Opts, mut out: Out) {
+    let everything = o.flag("checkAllIndexAccess", false)
+    let functions: Vec<str> = []
+    for name in o.names("getLastElementFunctions") { functions.push(show(trim_wide(name))) }
+    for n in c.all(.MemberExpression) {
+        let x = c.n(n)
+        if x.flags & COMPUTED == 0 || u2_is_target(c, n) { continue }
+        let index = c.inner(x.b)
+        if c.kind(index) == .NumberLit && c.num_value(index) == 0.0 && u2_slice_first(c, n, mut out) { continue }
+        let optional = x.flags & OPTIONAL != 0
+        let at = u2_from_end(c, x.b, x.a)
+        if at != "" {
+            u2_prefer_at(c, n, "[index]", x.a, optional, at, mut out)
+            continue
+        }
+        if !everything || u2_is_length_minus(c, x.b) { continue }
+        let known = u2_index(c, x.b)
+        if known != "" {
+            if !u2_lacks_at(c, x.a) { u2_prefer_at(c, n, "[index]", x.a, optional, known, mut out) }
+            continue
+        }
+        let sum = c.n(index)
+        if sum.kind != .BinaryExpression || sum.op != .Plus { continue }
+        let left = u2_index(c, sum.a) != ""
+        let right = u2_index(c, sum.b) != ""
+        if !left && !right || u2_lacks_at(c, x.a) { continue }
+        if left && right { u2_prefer_at(c, n, "[index]", x.a, optional, u2_text(c, x.b), mut out) } else {
+            out.node(x, "Prefer `.at()` over `[index]`.")
+            out.help(AT_HELP)
+        }
+    }
+    for n in c.all(.CallExpression) {
+        let x = c.n(n)
+        let m = c.member(x.a)
+        if m == 0 || !c.is_dot(m) || !c.id_in(c.n(m).b, ["charAt", "substring", "pop", "shift", "last"]) || u2_is_target(c, n) { continue }
+        let name = c.n(m).b
+        let object = c.n(m).a
+        let optional = c.n(m).flags & OPTIONAL != 0
+        if c.is_id(name, "charAt") {
+            if x.flags & OPTIONAL != 0 || c.len(x.b) != 1 || c.kind(c.item(x.b, 0)) == .SpreadElement { continue }
+            let at = u2_from_end(c, c.item(x.b, 0), object)
+            if at == "" {
+                if !everything { continue }
+                at = u2_index(c, c.item(x.b, 0))
+            }
+            if at != "" { u2_prefer_at(c, n, "charAt()", object, optional, at, mut out) } else {
+                out.node(x, "Prefer `.at()` over `charAt()`.")
+                out.help(AT_HELP)
+            }
+        } else if c.is_id(name, "substring") {
+            if c.len(x.b) != 2 || c.spreads(x.b, 2) || !u2_takes_one(c, c.item(x.b, 0), c.item(x.b, 1)) { continue }
+            out.node(x, "Prefer `String#at()` over `String#substring()` when getting one character.")
+            out.help(AT_HELP)
+        } else if c.is_id(name, "last") {
+            if optional || x.flags & OPTIONAL != 0 || c.len(x.b) != 1 || c.kind(c.item(x.b, 0)) == .SpreadElement { continue }
+            let ident = u2_ident(c, object)
+            if ident == 0 || !c.id_in(ident, ["_", "lodash", "underscore"]) && !one_of(c.name(ident), functions) { continue }
+            let arg = c.item(x.b, 0)
+            out.node(x, "Prefer `.at()` over `${show(c.name(ident))}.last()`.")
+            out.help(AT_HELP)
+            if c.is_name(arg, "arguments") { continue }
+            let text = u2_text(c, arg)
+            let k = c.kind(arg)
+            let loose = c.bare(arg) && k is .SequenceExpression | .AssignmentExpression | .YieldExpression | .ConditionalExpression | .LogicalExpression | .UnaryExpression
+                | .UpdateExpression | .AwaitExpression | .NewExpression | .CallExpression | .TSAsExpression | .TSSatisfiesExpression | .TSTypeAssertion | .ArrowFunctionExpression
+                || c.is_bare(arg, .BinaryExpression) && c.kind(c.n(arg).a) != .PrivateIdentifier
+            out.fix(x.start, x.end, if loose { "($text).at(-1)" } else { "$text.at(-1)" })
+        } else if !optional && x.flags & OPTIONAL == 0 && c.len(x.b) == 0 { u2_slice_pop(c, n, m, mut out) }
+    }
+}
+
+/// Whether an index is `x.length - number`, of any `x`.
+priv fn u2_is_length_minus(c: Cx, n: u32) -> bool {
+    let x = c.n(c.inner(n))
+    if x.kind != .BinaryExpression || x.op != .Minus { return false }
+    let length = c.inner(x.a)
+    let by = c.inner(x.b)
+    c.is_dot(length) && c.is_id(c.n(length).b, "length") && c.kind(by) == .NumberLit && c.num_value(by) > 0.0
+}
+
+/// The member expression of a plain `x.slice(..)` call, or 0.
+priv fn u2_slice(c: Cx, call: u32) -> u32 {
+    let x = c.n(call)
+    if x.kind != .CallExpression || x.flags & OPTIONAL != 0 || c.len(x.b) == 0 || c.len(x.b) > 2 || c.spreads(x.b, 2) { return 0 }
+    let m = c.member(x.a)
+    if m != 0 && c.is_dot(m) && c.is_id(c.n(m).b, "slice") { m } else { 0 }
+}
+
+/// Reports `x.slice(-1)[0]`.
+priv fn u2_slice_first(c: Cx, n: u32, mut out: Out) -> bool {
+    let x = c.n(n)
+    let call = if c.is_bare(x.a, .ChainExpression) { c.n(x.a).a } else { c.inner(x.a) }
+    let m = u2_slice(c, call)
+    if m == 0 || x.flags & OPTIONAL != 0 { return false }
+    let args = c.n(call).b
+    let at = u2_negative(c, c.item(args, 0))
+    if at == 0 || c.len(args) == 1 && at < -5 { return false }
+    if c.len(args) == 2 {
+        let end = c.inner(c.item(args, 1))
+        if c.kind(end) == .NumberLit && c.same_number(end, 0.0) { return false }
+    }
+    u2_prefer_at(c, n, "slice()[0]", c.n(m).a, c.n(m).flags & OPTIONAL != 0, "$at", mut out)
+    true
+}
+
+/// Reports `x.slice(-1).pop()`.
+priv fn u2_slice_pop(c: Cx, n: u32, method: u32, mut out: Out) {
+    let call = c.inner(c.n(method).a)
+    let m = u2_slice(c, call)
+    if m == 0 || c.n(m).flags & OPTIONAL != 0 { return }
+    let args = c.n(call).b
+    let at = u2_negative(c, c.item(args, 0))
+    if at == 0 { return }
+    if c.len(args) == 1 {
+        if at != -1 { return }
+    } else {
+        let end = c.inner(c.item(args, 1))
+        if c.kind(end) == .NumberLit && c.num_value(end) == 0.0 { return }
+        if c.is_id(c.n(method).b, "pop") && (u2_negative(c, end) == 0 || u2_negative(c, end) != at + 1) { return }
+    }
+    let x = c.n(n)
+    let object = c.n(m).a
+    if x.start == c.with_parens(object).0 {
+        u2_prefer_at(c, n, "slice().pop/shift", object, false, "$at", mut out)
+        return
+    }
+    out.node(x, "Prefer `.at()` over `slice().pop/shift`.")
+    out.help(AT_HELP)
+    if !c.is_name(object, "arguments") { out.fix(x.start, x.end, "(${u2_text(c, object)}.at($at))") }
+}
+
+/// Whether `substring` with these arguments gives one character.
+priv fn u2_takes_one(c: Cx, first: u32, second: u32) -> bool {
+    let a = c.inner(first)
+    let b = c.inner(second)
+    if c.kind(a) == .NumberLit && c.kind(b) == .NumberLit {
+        let v = c.num_value(a)
+        let w = c.num_value(b)
+        if v <= 9007199254740991.0 && w <= 9007199254740991.0 && v.floor() == v && w.floor() == w && (v - w).abs() == 1.0 { return true }
+    }
+    if u2_one_more(c, b, a) || u2_one_more(c, a, b) { return true }
+    let x = c.n(a)
+    x.kind == .BinaryExpression && x.op == .Minus && u2_is_one(c, x.b) && c.same_unwrapped(x.a, b)
+}
+
+priv fn u2_is_one(c: Cx, n: u32) -> bool {
+    let at = c.inner(n)
+    c.kind(at) == .NumberLit && c.same_number(at, 1.0)
+}
+
+/// Whether `n` is `index + 1` or `1 + index`.
+priv fn u2_one_more(c: Cx, n: u32, index: u32) -> bool {
+    let x = c.n(n)
+    x.kind == .BinaryExpression && x.op == .Plus && (u2_is_one(c, x.b) && c.same_unwrapped(x.a, index) || u2_is_one(c, x.a) && c.same_unwrapped(x.b, index))
+}

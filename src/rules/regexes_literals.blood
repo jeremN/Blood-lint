@@ -180,7 +180,7 @@ pub fn no_loss_of_precision(c: Cx, o: Opts, mut out: Out) {
     }
 }
 
-priv fn loses_digits(raw: [u8]) -> bool {
+fn loses_digits(raw: [u8]) -> bool {
     let d = digits(raw)
     if d.len() < 2 { return false }
     let bits: u64 = if d[0] != '0' { 0 } else { match d[1] | 32 { 'x' => 4, 'o' => 3, 'b' => 1, _ => 0 } }

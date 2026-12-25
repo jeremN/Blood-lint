@@ -493,8 +493,9 @@ priv fn Parser.type_member(mut p: Parser) -> u32 fails { SyntaxError } {
     }
     let flags: u32 = 0
     if p.w == .Readonly {
+        // Before a line break it is a property's name.
         let (t, _) = p.peek()?
-        if !ends_key(t.kind) {
+        if !t.nl && !ends_key(t.kind) {
             p.advance()?
             flags |= READONLY
         }

@@ -1,0 +1,106 @@
+/// Disable comments as oxlint reads them, which applies when the configuration is in its format. Unlike in ESLint,
+/// they may be line comments, spaces also separate the names, a ` - ` starts a description, and an `enable`
+/// only ends a `disable` that names the same.
+namespace bloodlint
+
+/// Where a comment switches a rule off, or every rule for `NO`.
+pub struct Quiet {
+    from: u32
+    to: u32
+    rule: u32
+    name: str
+    /// Only reports that start in the range are hidden, as opposed to any that overlap it.
+    line: bool
+    comment: u32
+    used: bool = false
+}
+
+/// An `enable`, and whether it ended something.
+pub struct Reopened { comment: u32, name: str, rule: u32 }
+
+pub fn Linter.quiet_ranges(l: Linter, c: Cx, mut unmatched: Vec<Reopened>) -> Vec<Quiet> {
+    let out: Vec<Quiet> = []
+    // The `disable` comments still in effect.
+    let open: Vec<Quiet> = []
+    let size = c.t.src.len()
+    for i in 0..c.t.comments.len().to_u32() {
+        let x = c.comment(i)
+        let body = c.comment_text(i)
+        let text = trim(body)
+        let tool: u64 = if text.starts_with("eslint-") || text.starts_with("oxlint-") { 6 } else if text.starts_with("bloodlint-") { 9 } else { continue }
+        let rest = text[tool..]
+        let from = if x.block { x.end - 2 } else { x.end }
+        let next = after_word(rest, "-disable-next-line")
+        let same_line = after_word(rest, "-disable-line")
+        if next > 0 || same_line > 0 {
+            let range: (u32, u32) = if next > 0 {
+                let to = newline_after(c.t.src, from.to_u64())
+                (from, newline_after(c.t.src, if to < size { to + 1 } else { to }).to_u32())
+            } else {
+                (c.lines[c.line_of(x.start).to_u64()], x.start + 2)
+            }
+            for name in ox_names(rest[(if next > 0 { next } else { same_line })..]) {
+                out.push(Quiet { from: range.0, to: range.1, rule: l.quiet_rule(name), name: show(name), line: true, comment: i })
+            }
+            continue
+        }
+        let off = after_word(rest, "-disable")
+        let on = after_word(rest, "-enable")
+        if off > 0 {
+            for name in ox_names(rest[off..]) {
+                let known = false
+                for q in open { if show(name) == q.name { known = true } }
+                if !known { open.push(Quiet { from, to: size.to_u32() + 1, rule: l.quiet_rule(name), name: show(name), line: false, comment: i }) }
+            }
+        } else if on > 0 {
+            for name in ox_names(rest[on..]) {
+                let kept: Vec<Quiet> = []
+                let found = false
+                for q in move open {
+                    if show(name) == q.name {
+                        found = true
+                        q.to = x.start + 2
+                        out.push(move q)
+                    } else { kept.push(move q) }
+                }
+                open = move kept
+                if !found { unmatched.push(Reopened { comment: i, name: show(name), rule: l.quiet_rule(name) }) }
+            }
+        }
+    }
+    for q in move open { out.push(move q) }
+    out
+}
+
+/// The rule a comment names, `NO` for none in particular, or `NO - 1` for one that doesn't exist.
+priv fn Linter.quiet_rule(l: Linter, name: [u8]) -> u32 { if name.len() == 0 { NO } else { rule_named(l.index, show(name), true) ?? NO - 1 } }
+
+/// Whether a range hides a report. Names count without their plugin, so `no-shadow` is also `typescript/no-shadow`.
+pub fn Quiet.hides(q: Quiet, r: Report) -> bool {
+    if q.rule != NO && q.rule != r.rule && !after_slash(RULES[r.rule.to_u64()].name).eq(after_slash(q.name)) { return false }
+    if q.line { return r.start >= q.from && r.start < q.to }
+    r.start < q.to && (r.end == NO || r.end > q.from || r.start >= q.from)
+}
+
+/// The names in a comment's list; an empty one stands for every rule.
+priv fn ox_names(text: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let end = text.len()
+    let from = end
+    for i in 0..text.len() {
+        let b = text[i]
+        if b == '-' && i + 1 < text.len() && (text[i + 1] == '-' || i > 0 && is_blank(text[i - 1]) && is_blank(text[i + 1])) {
+            end = i
+            break
+        }
+        if b == ',' || is_blank(b) {
+            if from < i { out.push(to_vec(text[from..i])) }
+            from = text.len()
+        } else if from == text.len() { from = i }
+    }
+    if from < end { out.push(to_vec(text[from..end])) }
+    if out.len() == 0 { out.push([]) }
+    out
+}
+
+priv fn newline_after(src: [u8], from: u64) -> u64 { src.find_byte(from, src.len(), '\n') }

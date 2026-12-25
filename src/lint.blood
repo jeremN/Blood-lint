@@ -24,7 +24,15 @@ pub struct Message {
 }
 
 /// A script inside a file, or the whole file.
-priv struct Script { start: u32, end: u32, ts: bool, jsx: bool, module: bool }
+priv struct Script {
+    start: u32
+    end: u32
+    ts: bool
+    jsx: bool
+    module: bool
+    /// It's a Vue component's `<script setup>`.
+    setup: bool = false
+}
 
 pub fn ext_of(path: str) -> str {
     let i = path.len()
@@ -49,7 +57,8 @@ priv fn scripts_of(src: [u8], ext: str, rules: Ruleset) -> Vec<Script> {
         jsx: ext == "jsx" || ext == "tsx" || ext == "js" || ext == "mjs" || ext == "cjs", module: true,
     }
     if ext == "cjs" { whole.module = false }
-    if !(ext == "svelte" || ext == "vue" || ext == "astro") { return [whole] }
+    if ext == "vue" { return vue_scripts(src) }
+    if !(ext == "svelte" || ext == "astro") { return [whole] }
     let out: Vec<Script> = []
     if ext == "astro" && src.starts_with("---") {
         let i: u64 = 3
@@ -89,6 +98,81 @@ priv fn scripts_of(src: [u8], ext: str, rules: Ruleset) -> Vec<Script> {
     out
 }
 
+/// The scripts of a Vue component, which has two at most: as oxlint finds them, so without any that isn't closed.
+priv fn vue_scripts(src: [u8]) -> Vec<Script> {
+    let out: Vec<Script> = []
+    let i: u64 = 0
+    // Whether the last `<!--` before `i` is still open.
+    let hidden = false
+    while i < src.len() && out.len() < 2 {
+        let rest = src[i..]
+        if src[i] == '<' && rest.starts_with("<!--") {
+            hidden = true
+            i += 4
+            continue
+        }
+        if src[i] == '-' && rest.starts_with("-->") { hidden = false }
+        if src[i] != '<' || !rest.starts_with("<script") {
+            i += 1
+            continue
+        }
+        i += 7
+        if hidden || !(peek(src, i) == ' ' || peek(src, i) == '>') { continue }
+        let end = tag_end(src, i)
+        let attrs = src[i..end]
+        let start = end + 1
+        i = start
+        while i < src.len() && !(src[i] == '<' && src[i..].starts_with("</script>")) { i += 1 }
+        if i >= src.len() { break }
+        let lang = script_lang(attrs)
+        if !one_of(lang, ["js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx"]) { break }
+        out.push(Script { start: start.to_u32(), end: i.to_u32(), ts: has_byte(lang, 't'), jsx: has_byte(lang, 'x'), module: !same(lang, "cjs"), setup: has_text(attrs, "setup") })
+        i += 9
+    }
+    out
+}
+
+/// Where the `>` of a tag is, going past those in quotes, braces and `<>`; or the end of the file.
+priv fn tag_end(src: [u8], from: u64) -> u64 {
+    let quote: u8 = 0
+    let angles: u64 = 0
+    let braces: u64 = 0
+    for i in from..src.len() {
+        let b = src[i]
+        if quote != 0 {
+            if b == quote { quote = 0 }
+        } else if b == '{' { braces += 1 } else if braces > 0 {
+            if b == '}' { braces -= 1 }
+        } else if b == '"' || b == '\'' { quote = b } else if b == '<' { angles += 1 } else if b == '>' {
+            if angles == 0 { return i }
+            angles -= 1
+        }
+    }
+    src.len()
+}
+
+/// What the `lang` of a script's tag says, or `mjs`.
+priv fn script_lang(attrs: [u8]) -> [u8] {
+    let i: u64 = 0
+    while i < attrs.len() && !attrs[i..].starts_with("lang") { i += 1 }
+    i = std.num.min(i + 4, attrs.len())
+    while is_blank(peek(attrs, i)) { i += 1 }
+    if peek(attrs, i) != '=' { return "mjs" }
+    i += 1
+    while is_blank(peek(attrs, i)) { i += 1 }
+    let quote = peek(attrs, i)
+    if quote == 0 { return "mjs" }
+    let from = i
+    if quote == '"' || quote == '\'' {
+        from += 1
+        i += 1
+        while i < attrs.len() && attrs[i] != quote { i += 1 }
+        return if i < attrs.len() { attrs[from..i] } else { "mjs" }
+    }
+    while i < attrs.len() && !is_blank(attrs[i]) && attrs[i] != '>' { i += 1 }
+    attrs[from..i]
+}
+
 pub fn has_text(b: [u8], text: [u8]) -> bool {
     if text.len() > b.len() { return false }
     for i in 0..b.len() - text.len() + 1 { if b[i] == text[0] && b[i..].starts_with(text) { return true } }
@@ -114,17 +198,38 @@ priv fn words_outside(src: [u8], own: Script, svelte: bool) -> Map<Vec<u8>, bool
     seen
 }
 
-/// The names each script of a component declares at its top, which the others can use.
-priv fn names_of_scripts(src: [u8], scripts: Vec<Script>, ecma: u32) -> Vec<Vec<Vec<u8>>> {
-    let out: Vec<Vec<Vec<u8>>> = []
+/// What the scripts of a component learn from each other.
+priv struct ScriptNames {
+    /// The names it declares at its top.
+    names: Vec<Vec<u8>>
+    /// The properties of the object it exports by default.
+    options: Vec<Vec<u8>>
+}
+
+priv fn names_of_scripts(src: [u8], scripts: Vec<Script>, ecma: u32) -> Vec<ScriptNames> {
+    let out: Vec<ScriptNames> = []
     for s in scripts {
         let names: Vec<Vec<u8>> = []
+        let options: Vec<Vec<u8>> = []
         let opts = Options { ts: s.ts, jsx: s.jsx, module: true, commonjs: false, implied_strict: false, es5: ecma <= 5, es2015: ecma <= 2015, global_return: false }
         try {
-            let (_, scopes) = bind(parse(to_vec(src[s.start.to_u64()..s.end.to_u64()]), opts)?, opts)
+            let (tree, scopes) = bind(parse(to_vec(src[s.start.to_u64()..s.end.to_u64()]), opts)?, opts)
             for v in scopes.vars { if scopes.scopes[v.scope.to_u64()].kind is .Global | .Module { names.push(scopes.names[v.sym.to_u64()].clone()) } }
+            options = default_options(move tree, move scopes, opts)
         } catch { SyntaxError { .. } => {} }
-        out.push(move names)
+        out.push(ScriptNames { names: move names, options: move options })
+    }
+    out
+}
+
+/// The names in the object literal a script exports by default.
+priv fn default_options(move t: Ast, move s: Scopes, opts: Options) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let c = Cx.new(move t, move s, Lang { opts })
+    for n in c.all(.ExportDefaultDeclaration) {
+        let object = c.n(n).a
+        if c.kind(object) != .ObjectExpression || c.parens(object) != 0 { continue }
+        for p in c.list(c.n(object).a) { if c.prop_key(p) is .Some(name) { out.push(name) } }
     }
     out
 }
@@ -206,7 +311,7 @@ priv fn names_rule(named: u32, text: [u8], rule: u32, eslint: bool) -> bool {
     has_byte(full, '/') && after_slash(full).eq(after_slash(text))
 }
 
-priv fn after_slash(name: [u8]) -> [u8] {
+pub fn after_slash(name: [u8]) -> [u8] {
     let i = name.len()
     while i > 0 && name[i - 1] != '/' { i -= 1 }
     name[i..]
@@ -248,14 +353,6 @@ pub fn Linter.lint(l: Linter, src: Vec<u8>, path: str, set: Ruleset) -> Vec<Mess
     let out: Vec<Message> = []
     let lines: Vec<u32> = if part || scripts.len() == 1 && scripts[0].start > 0 { line_starts(src) } else { [] }
     let units = if lines.len() > 0 { Units.new(src) } else { Units.few() }
-    // Comments can turn a rule on too, by a name with the plugin's in it.
-    let about_tests = has_text(src, b"jest/") || has_text(src, b"vitest/")
-    if !about_tests {
-        for a in set.active {
-            let name = RULES[a.rule.to_u64()].name
-            if name.starts_with("jest/") || name.starts_with("vitest/") { about_tests = true }
-        }
-    }
     for at in 0..scripts.len() {
         let s = scripts[at]
         let kind = if set.source_type is .Some(k) { if part { "module" } else { k.clone() } } else if s.module { "module" } else { "commonjs" }
@@ -263,9 +360,14 @@ pub fn Linter.lint(l: Linter, src: Vec<u8>, path: str, set: Ruleset) -> Vec<Mess
             ecma: set.ecma, opts: Options { ts: s.ts, jsx: s.jsx || (set.jsx ?? false) && !(ext == "ts" || ext == "mts" || ext == "cts"), module: kind == "module", commonjs: kind == "commonjs" || set.global_return, implied_strict: set.implied_strict, es5: set.ecma <= 5, es2015: set.ecma <= 2015, global_return: set.global_return },
             dts: is_dts(path),
             globals: set.globals.clone(), envs: set.envs, used: if part { words_outside(src, s, ext == "svelte") } else { [] }, svelte: ext == "svelte", oxlint: set.oxlint, settings: set.settings.clone(), path: path.clone(), first: at == 0,
-            tests: about_tests,
+            setup: s.setup,
         }
-        for other in 0..shared.len() { if other != at { for n in shared[other] { lang.globals.insert(n.clone(), 2) } } }
+        for x in scripts { if x.setup { lang.has_setup = true } }
+        for other in 0..shared.len() {
+            if other == at { continue }
+            for n in shared[other].names { lang.globals.insert(n.clone(), 2) }
+            for n in shared[other].options { lang.default_options.push(n.clone()) }
+        }
         if path.ends_with(".svelte.js") || path.ends_with(".svelte.ts") { for n in RUNES { lang.globals.insert(to_vec(n), 1) } }
         if kind == "commonjs" {
             for n in ["global", "module", "require"] { lang.globals.insert(to_vec(n), 1) }
@@ -274,11 +376,26 @@ pub fn Linter.lint(l: Linter, src: Vec<u8>, path: str, set: Ruleset) -> Vec<Mess
         let whole = s.start == 0 && s.end.to_u64() == src.len()
         let text = if whole { src.clone() } else { to_vec(src[s.start.to_u64()..s.end.to_u64()]) }
         try {
-            let t = parse(move text, lang.opts)?
+            let t = if set.oxlint && set.source_type is .None && lang.opts.module && (ext == "js" || ext == "jsx" || ext == "ts" || ext == "tsx") {
+                // As in oxlint, code that isn't a module gets a second chance as a script.
+                let sloppy = lang.opts
+                sloppy.module = false
+                let strict: Result<Ast, SyntaxError> = try parse(text.clone(), lang.opts)
+                match strict {
+                    .Ok(t) => t,
+                    .Err(e) => match try parse(move text, sloppy) {
+                        .Ok(t) => {
+                            lang.opts = sloppy
+                            t
+                        },
+                        .Err(_) => fail e,
+                    },
+                }
+            } else { parse(move text, lang.opts)? }
             let (t2, scopes) = bind(move t, lang.opts)
             let c = Cx.new(move t2, move scopes, lang)
             let from = out.len()
-            l.run(c, set, part && ext != "astro", mut out)
+            l.run(mut c, set, part && ext != "astro", mut out)
             if whole { continue }
             let seen: u64 = 0
             for m in mut out {
@@ -310,13 +427,32 @@ pub fn Linter.lint(l: Linter, src: Vec<u8>, path: str, set: Ruleset) -> Vec<Mess
 /// Rules that can't judge a component's script alone, because its markup also writes to variables.
 priv fn blind_in_components(name: str) -> bool { name == "prefer-const" || name == "no-unassigned-vars" || name == "no-useless-assignment" }
 
-priv fn Linter.run(l: Linter, c: Cx, set: Ruleset, part: bool, mut out: Vec<Message>) {
+priv fn Linter.run(l: Linter, mut c: Cx, set: Ruleset, part: bool, mut out: Vec<Message>) {
     let rep = Out {}
     let toggles: Vec<Toggle> = []
     let line_offs: Vec<LineOff> = []
     let inline: Vec<Active> = []
     let off: Vec<u32> = []
-    l.read_comments(c, set.known, mut toggles, mut line_offs, mut inline, mut off, mut rep)
+    let quiet: Vec<Quiet> = []
+    if c.oxlint {
+        let unmatched: Vec<Reopened> = []
+        quiet = l.quiet_ranges(c, mut unmatched)
+        for x in move unmatched { toggles.push(Toggle { at: 0, on: true, rule: x.rule, comment: x.comment, name: x.name.clone() }) }
+    } else {
+        l.read_comments(c, set.known, mut toggles, mut line_offs, mut inline, mut off, mut rep)
+    }
+    // What only some plugins' rules look at.
+    let docs = false
+    let tests = false
+    for list in [set.active.view_of(), inline.view_of()] {
+        for a in list {
+            let name = RULES[a.rule.to_u64()].name
+            if name.starts_with("jsdoc/") { docs = true }
+            if name.starts_with("jest/") || name.starts_with("vitest/") { tests = true }
+        }
+    }
+    if docs { c.docs = c.read_docs() }
+    if tests { c.jest = c.find_jest() }
     let level: Vec<u8> = Vec.filled<u8>(RULES.len(), OFF)
     for a in set.active {
         level[a.rule.to_u64()] = a.level
@@ -353,10 +489,17 @@ priv fn Linter.run(l: Linter, c: Cx, set: Ruleset, part: bool, mut out: Vec<Mess
         if c.svelte && r.start.to_u64() < c.t.src.len() && c.t.src[r.start.to_u64()] == '$' && one_of(RULES[r.rule.to_u64()].name, ["no-unused-labels", "no-labels"]) { continue }
         let (line, col) = c.place(r.start)
         let hidden = false
+        for q in mut quiet {
+            if q.hides(r) {
+                q.used = true
+                hidden = true
+            }
+        }
+        if hidden || c.oxlint && r.rule == NO { continue }
         let last = NO
         // A plugin rule may report the directive itself, which then doesn't hide the report.
         let plugin = r.rule.to_u64() < RULES.len() && has_byte(RULES[r.rule.to_u64()].name, '/')
-        for i in 0..toggles.len() {
+        for i in 0..(if c.oxlint { 0 } else { toggles.len() }) {
             if plugin && c.in_comment(toggles[i].comment, r) { continue }
             if toggles[i].at <= r.start && names_rule(toggles[i].rule, toggles[i].name, r.rule, eslint) { last = if toggles[i].on { NO } else { i.to_u32() } }
         }
@@ -380,6 +523,8 @@ priv fn Linter.run(l: Linter, c: Cx, set: Ruleset, part: bool, mut out: Vec<Mess
     }
     if set.report_unused != OFF {
         let was = out.len()
+        for q in quiet { if !q.line { toggles.push(Toggle { at: q.from, on: false, rule: q.rule, comment: q.comment, used: q.used, name: q.name.clone() }) } }
+        for q in quiet { if q.line { line_offs.push(LineOff { line: 0, rule: q.rule, comment: q.comment, used: q.used, name: q.name.clone() }) } }
         c.report_unused(toggles, line_offs, set.report_unused, mut out)
         if out.len() == was { return }
         let mine: Vec<Message> = []

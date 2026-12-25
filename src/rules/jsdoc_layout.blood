@@ -1,0 +1,273 @@
+/// Rules from oxlint's jsdoc plugin about how a comment's lines are laid out.
+namespace bloodlint
+
+/// A tag the options name lists of, or `*description` for the text before the first one.
+priv struct PrefixTags {
+    mode: str
+    always: Vec<str>
+    never: Vec<str>
+    any: Vec<str>
+}
+
+priv fn doc_tag_names(o: Opts, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(x) = o.v.at_view(1) else { return out }
+    let .Some(tags) = x.get_view("tags") else { return out }
+    let .Some(list) = tags.get_view(key) else { return out }
+    for i in 0..list.len() { if list.at_view(i) is .Some(v) && v.as_str() is .Some(s) { out.push(s) } }
+    out
+}
+
+/// Whether a line with or without its asterisk is wrong for the tag it belongs to.
+priv fn PrefixTags.is_wrong(p: PrefixTags, tag: [u8], prefixed: bool) -> bool {
+    if one_of(tag, p.any) { return false }
+    if prefixed { one_of(tag, p.never) || p.mode == "never" && !one_of(tag, p.always) } else { one_of(tag, p.always) || p.mode == "always" && !one_of(tag, p.never) }
+}
+
+pub fn jsdoc_require_asterisk_prefix(c: Cx, o: Opts, mut out: Out) {
+    if c.docs.all.len() + c.docs.trailing.len() == 0 { return }
+    let tags = PrefixTags { mode: o.mode(0, "always"), always: doc_tag_names(o, "always"), never: doc_tag_names(o, "never"), any: doc_tag_names(o, "any") }
+    let skip = c.doc_filter()
+    for d in c.docs.all { c.check_prefixes(d, tags, skip, mut out) }
+    for d in c.docs.trailing { c.check_prefixes(d, tags, skip, mut out) }
+}
+
+/// The offset in a line of the character over a column, counted in UTF-16 units, or the line's length.
+priv fn at_doc_column(line: [u8], column: u32) -> u64 {
+    let at: u32 = 0
+    for i in 0..line.len() {
+        if line[i] >= 0x80 && line[i] < 0xC0 { continue }
+        at += if line[i] >= 0xF0 { 2 } else { 1 }
+        if at > column { return i }
+    }
+    line.len()
+}
+
+priv fn Cx.check_prefixes(c: Cx, d: JsDoc, tags: PrefixTags, skip: DocFilter, mut out: Out) {
+    let body = c.src(d.start, d.end)
+    if !has_byte(body, '\n') || doc_space_at(body, 0) == 0 || c.skips_doc(skip, d, true) { return }
+    // How far the comment's opener is from the start of its line, and what a line like that is indented with.
+    let from = (d.start - 3).to_u64()
+    let src = c.t.src
+    while from > 0 && !(src[from - 1] == '\n' || src[from - 1] == '\r' || from > 2 && doc_break(src, from - 3) == 3) { from -= 1 }
+    let ahead = src[from..(d.start - 3).to_u64()]
+    let indent: u8 = if ahead.starts_with("\t") { '\t' } else { ' ' }
+    let column: u32 = 0
+    for x in ahead { column += if x >= 0xF0 { 2 } else if x >= 0x80 && x < 0xC0 { 0 } else { 1 } }
+    let edits: Vec<Fix> = []
+    let label: u32 = 0
+    let first_prefixed = false
+    let adds = false
+    let removes = false
+    let tag: [u8] = "*description"
+    let fenced = false
+    let start: u64 = 0
+    while start <= body.len() {
+        let end = start
+        while end < body.len() && body[end] != '\n' { end += 1 }
+        let at = d.start + start.to_u32()
+        let line = body[start..end]
+        let opening = start == 0
+        let last = end == body.len()
+        start = end + 1
+        while line.ends_with("\r") { line = line[..line.len() - 1] }
+        let trimmed = trim_js_start(line)
+        let content = if opening { trimmed } else { trim_js_start(if trimmed.starts_with("*") { trimmed[1..] } else { trimmed }) }
+        let tagged = false
+        if !fenced && content.starts_with("@") {
+            let name = js_word(content[1..])
+            if name.len() > 0 && !has_byte(name, '/') {
+                tag = name
+                tagged = true
+            }
+        }
+        if flips_fence(content) { fenced = !fenced }
+        if opening || last && !tagged { continue }
+        let prefixed = trimmed.starts_with("*")
+        if !tags.is_wrong(tag, prefixed) { continue }
+        if edits.len() == 0 {
+            label = at + at_doc_column(line, column).to_u32()
+            first_prefixed = prefixed
+        }
+        let lead = line.len() - trimmed.len()
+        if prefixed {
+            removes = true
+            let from = at + lead.to_u32()
+            edits.push(Fix { start: from, end: from + 1 + doc_space_at(trimmed, 1).to_u32(), text: "" })
+            continue
+        }
+        adds = true
+        let text = Vec.filled<u8>(column.to_u64(), indent)
+        text.push(' ')
+        text.push('*')
+        if content.len() > 0 {
+            text.push(' ')
+            for x in further_indent(line[..lead], column.to_u64(), indent) { text.push(x) }
+        }
+        edits.push(Fix { start: at, end: at + lead.to_u32(), text: show(text) })
+    }
+    if edits.len() == 0 { return }
+    out.span(label, label, if first_prefixed { "Expected JSDoc line to have no prefix." } else { "Expected JSDoc line to have the prefix." })
+    out.fixes(c, edits)
+    out.help(if !removes { "Add asterisk prefix" } else if !adds { "Remove asterisk prefix" } else { "Update JSDoc asterisk prefixes" })
+}
+
+/// What a line is indented with beyond the place of the text after an asterisk.
+priv fn further_indent(lead: [u8], column: u64, indent: u8) -> [u8] {
+    if lead.len() < column { return "" }
+    for x in lead[..column] { if x != indent { return "" } }
+    let rest = lead[column..]
+    rest[at_doc_column(rest, 3)..]
+}
+
+/// Whether a tag's description takes a hyphen: `always` or `never`, or no answer.
+priv fn Cx.hyphen_mode(c: Cx, name: str, param: str, mode: str, tags: Option<std.json.Value>) -> Option<str> {
+    if name == param { return .Some(mode.clone()) }
+    let .Some(map) = tags else { return .None }
+    if c.preferred_doc(name) != name { return .None }
+    if map.get_view(name) is .Some(v) { return v.as_str() }
+    if map is std.json.Value.Object { keys, values } {
+        for i in 0..values.len() { if c.preferred_doc(keys[i]) == name { return values[i].as_str() } }
+    }
+    if map.get_view("*") is .Some(v) { v.as_str() } else { .None }
+}
+
+/// The name to use for a tag: what the settings say, or JSDoc itself.
+priv fn Cx.preferred_doc(c: Cx, name: str) -> str {
+    for x in c.doc_replacements() { if x == name { return name.clone() } }
+    if c.doc_preference(name) is .Some(p) { return p.name ?? name }
+    doc_alias(name)
+}
+
+pub fn jsdoc_require_hyphen_before_param_description(c: Cx, o: Opts, mut out: Out) {
+    if c.docs.tags.len() == 0 { return }
+    let mode = o.mode(0, "always")
+    let tags: Option<std.json.Value> = .None
+    if o.v.at_view(1) is .Some(x) && x.get_view("tags") is .Some(v) && v.is_object() { tags = .Some(v.to_owned()) }
+    let param = c.doc_name("param")
+    let skip = c.doc_filter()
+    for d in c.docs.all { c.check_hyphens(d, param, mode, tags, skip, mut out) }
+    for d in c.docs.trailing { c.check_hyphens(d, param, mode, tags, skip, mut out) }
+}
+
+priv fn Cx.check_hyphens(c: Cx, d: JsDoc, param: str, mode: str, tags: Option<std.json.Value>, skip: DocFilter, mut out: Out) {
+    if d.from == d.to || space_at(c.t.src, d.start.to_u64()) == 0 || c.skips_doc(skip, d, true) { return }
+    for t in c.doc_tags(d) {
+        if tags is .None && !c.doc_tag(t).eq(param) { continue }
+        if c.hyphen_mode(show(c.doc_tag(t)), param, mode, tags) is .Some(m) { c.check_hyphen(t, m == "always", mut out) }
+    }
+}
+
+/// How much white space a line starts with.
+priv fn line_lead(b: [u8]) -> u64 {
+    let i: u64 = 0
+    while i < b.len() && b[i] != '\n' {
+        let n = space_at(b, i)
+        if n == 0 { break }
+        i += n
+    }
+    i
+}
+
+/// A text from its first character that isn't white space or a line's asterisk.
+priv fn first_doc_text(text: [u8]) -> [u8] {
+    let b = text
+    loop {
+        b = b[line_lead(b)..]
+        if !b.starts_with("\n") { return b }
+        b = b[1..]
+        b = b[line_lead(b)..]
+        if b.starts_with("*") { b = b[1..] }
+    }
+}
+
+/// The length of the name a line starts with; brackets may hold white space, and so may the commas of `@template`.
+priv fn doc_name_len(line: [u8], lists: bool) -> u64 {
+    let depth: u32 = 0
+    let before: u8 = ' '
+    let i: u64 = 0
+    while i < line.len() {
+        let n = space_at(line, i)
+        if n > 0 {
+            if depth == 0 && (!lists || before != ',' && before != ' ') { return i }
+            before = ' '
+            i += n
+            continue
+        }
+        if line[i] == '[' { depth += 1 } else if line[i] == ']' && depth > 0 { depth -= 1 }
+        before = line[i]
+        i += 1
+    }
+    line.len()
+}
+
+priv fn has_inline_link(line: [u8]) -> bool {
+    for i in 0..line.len() {
+        if line[i] == '{' && line[i..].starts_with("{@link") && peek(line, i + 6) != '}' && has_byte(line[i + 6..], '}') { return true }
+    }
+    false
+}
+
+/// The text after a tag's type and name, and whether it has a name.
+priv fn Cx.hyphen_text(c: Cx, t: DocTag) -> ([u8], bool) {
+    let name = c.doc_tag(t)
+    let body = c.src(t.end, t.to)
+    let content = first_doc_text(body)
+    if content.len() == 0 { return (content, false) }
+    let plain = one_of(name, ["default", "defaultvalue", "description", "example", "file", "fileoverview", "license", "overview", "summary"])
+    let see = name.eq("see")
+    let nameless = plain || one_of(name, ["access", "author", "exception", "kind", "return", "returns", "since", "throws", "version", "variation"])
+    if see {
+        let end: u64 = 0
+        while end < body.len() && body[end] != '\n' { end += 1 }
+        if has_inline_link(body[..end]) { nameless = true }
+    }
+    let rest = body
+    if !plain && !see && content.starts_with("{") && doc_type_range(content) is .Some((_, to)) { rest = first_doc_text(content[to..]) } else { rest = body[line_lead(body)..] }
+    let end: u64 = 0
+    while end < rest.len() && rest[end] != '\n' { end += 1 }
+    let line = rest[..end]
+    if nameless || trim_wide(line).len() == 0 { return (rest, false) }
+    let n = doc_name_len(line, name.eq("template"))
+    if !name.eq("template") && line.starts_with("\"") {
+        for i in 1..line.len() {
+            if line[i] == '"' {
+                n = i + 1
+                break
+            }
+        }
+    }
+    (rest[n..], n > 0)
+}
+
+priv fn Cx.check_hyphen(c: Cx, t: DocTag, always: bool, mut out: Out) {
+    let (after, named) = c.hyphen_text(t)
+    let text = first_doc_text(after)
+    if text.len() == 0 { return }
+    let before = after[..after.len() - text.len()]
+    let start = t.to - text.len().to_u32()
+    let name = show(c.doc_tag(t))
+    if text.starts_with("-") {
+        let line: u64 = if text[1..].starts_with("\n") { 2 } else if text[1..].starts_with("\r\n") { 3 } else { 0 }
+        let alone = line > 0 && (has_byte(text[line..], '\n') || first_doc_text(text[1..]).len() > 0)
+        if always && !alone { return }
+        let end: u64 = 1
+        while end < text.len() && text[end] != '\n' && text[end] != '\r' { end += 1 }
+        let to: u64 = 1
+        while to < end {
+            let n = space_at(text, to)
+            if n == 0 { break }
+            to += n
+        }
+        let from = if alone && named && !has_byte(before, '\n') { start - before.len().to_u32() } else { start }
+        out.span(start, start + 1, if always { "There must be no hyphen followed by newline after the @$name name." } else { "There must be no hyphen before @$name description." })
+        out.fix(from, start + to.to_u32(), "")
+        out.help("Delete this code.")
+    } else if always && !(named && has_byte(before, '\n')) {
+        let word: u64 = 0
+        while word < text.len() && space_at(text, word) == 0 { word += 1 }
+        out.span(start, start + word.to_u32(), "There must be a hyphen before @$name description.")
+        out.fix(start, start, "- ")
+        out.help("Insert `- `")
+    }
+}

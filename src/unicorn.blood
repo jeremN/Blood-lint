@@ -366,9 +366,11 @@ pub fn Cx.is_number(c: Cx, n: u32, value: f64) -> bool { c.is_bare(n, .NumberLit
 pub fn Cx.pad(c: Cx, start: u32, end: u32, text: str) -> str {
     let b: [u8] = text
     if b.len() == 0 { return "" }
-    let left = start > 0 && is_id_part(c.src(start - 1, start)[0]) && is_id_part(b[0])
+    let before = if start > 0 { c.src(start - 1, start)[0] } else { 0 }
+    // oxlint takes the bytes next to the range for characters of their own, so few of those outside ASCII count.
+    let left = is_id_part(b[0]) && if before < 0x80 { is_id_part(before) } else { before == 0xAA || before == 0xB5 || before == 0xB7 || before == 0xBA }
     let after = peek(c.t.src, end.to_u64())
-    let right = is_id_start(after) && !(b[b.len() - 1] == ' ' || b[b.len() - 1] >= 9 && b[b.len() - 1] <= 13)
+    let right = is_id_start(after) && after != 0xD7 && !(b[b.len() - 1] == ' ' || b[b.len() - 1] >= 9 && b[b.len() - 1] <= 13)
     "${if left { " " } else { "" }}$text${if right { " " } else { "" }}"
 }
 

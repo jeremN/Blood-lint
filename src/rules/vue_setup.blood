@@ -1,0 +1,425 @@
+/// Rules from oxlint's vue plugin: `<script setup>`, `setup()` and what has to run before their first `await`.
+namespace bloodlint
+
+pub fn vue_no_dupe_keys(c: Cx, o: Opts, mut out: Out) {
+    let extra = o.names("groups")
+    for n in c.all(.ObjectExpression) {
+        if c.vue_object(n) == .None && !is_marked_component(c, n) { continue }
+        let seen: Map<Vec<u8>, bool> = []
+        for p in c.list(c.n(n).a) {
+            let .Some(group) = named_key(c, p) else { continue }
+            if !one_of(group, ["props", "computed", "data", "methods", "setup"]) && !one_of(group, extra) { continue }
+            dupe_group(c, c.n(p).b, mut seen, mut out)
+        }
+    }
+    if !c.setup { return }
+    for n in c.macro_calls("defineProps") { if c.is_bare(c.n(n).a, .Identifier) { dupe_props(c, n, mut out) } }
+}
+
+/// Whether a `@vue/component` comment stands right before the statement an object literal is in.
+priv fn is_marked_component(c: Cx, n: u32) -> bool {
+    if c.t.comments.len() == 0 { return false }
+    if !c.has_component_mark() { return false }
+    let start = c.with_parens(n).0
+    let at = c.up(n)
+    while at != 0 {
+        if c.kind(at) is .ExportDefaultDeclaration | .ExportNamedDeclaration | .ExpressionStatement | .VariableDeclaration { start = c.n(at).start }
+        at = c.up(at)
+    }
+    let tok = c.tok_from(start)
+    let from = if tok == 0 { 0 } else { c.tok(tok - 1).end }
+    let (a, b) = c.comments(from, start)
+    for i in a..b { if is_component_mark(c, i) { return true } }
+    false
+}
+
+priv fn is_component_mark(c: Cx, i: u32) -> bool { same(trim_wide(c.comment_text(i)), "@vue/component") }
+
+priv fn Cx.has_component_mark(c: Cx) -> bool {
+    for i in 0..c.t.comments.len().to_u32() { if is_component_mark(c, i) { return true } }
+    false
+}
+
+/// A property's name as JavaScript would make it, `[true]` included.
+priv fn named_key(c: Cx, p: u32) -> Option<Vec<u8>> {
+    let key = c.key_of(p)
+    if key != 0 && c.n(p).flags & COMPUTED != 0 && c.parens(key) == 0 {
+        if c.kind(key) == .BoolLit { return .Some(to_vec(c.text(key))) }
+        if c.kind(key) == .NullLit { return .None }
+    }
+    c.prop_key(p)
+}
+
+priv fn dupe_group(c: Cx, value: u32, mut seen: Map<Vec<u8>, bool>, mut out: Out) {
+    let x = c.n(value)
+    match x.kind {
+        .ArrayExpression => {
+            for item in c.list(x.a) {
+                if item == 0 || c.kind(item) == .NullLit { continue }
+                if c.static_str(item) is .Some(name) {
+                    if name.len() == 0 { continue }
+                    dupe_key(name, c.n(item).start, c.n(item).end, mut seen, mut out)
+                }
+            }
+        },
+        .ObjectExpression => dupe_object(c, value, mut seen, mut out),
+        .FunctionExpression | .ArrowFunctionExpression => {
+            if c.kind(x.c) == .ObjectExpression { dupe_object(c, x.c, mut seen, mut out) }
+            if c.kind(x.c) != .BlockStatement { return }
+            for s in c.list(c.n(x.c).a) {
+                if c.kind(s) == .ReturnStatement && c.kind(c.n(s).a) == .ObjectExpression { dupe_object(c, c.n(s).a, mut seen, mut out) }
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn dupe_object(c: Cx, object: u32, mut seen: Map<Vec<u8>, bool>, mut out: Out) {
+    // A getter's setter has the same name; the first one is no duplicate.
+    let getters: Map<Vec<u8>, bool> = []
+    let items = c.list(c.n(object).a)
+    for p in items { if c.kind(p) == .Property && c.n(p).flags & GET != 0 && named_key(c, p) is .Some(name) { getters.insert(name, true) } }
+    for p in items {
+        let .Some(name) = named_key(c, p) else { continue }
+        if name.len() == 0 { continue }
+        if c.n(p).flags & SET != 0 && (getters.lookup(name) ?? false) {
+            getters.insert(name, false)
+            continue
+        }
+        let (start, end) = c.key_span(p)
+        dupe_key(name, start, end, mut seen, mut out)
+    }
+}
+
+priv fn dupe_key(move name: Vec<u8>, start: u32, end: u32, mut seen: Map<Vec<u8>, bool>, mut out: Out) {
+    if seen.contains(name) { out.span(start, end, "Duplicate key '${show_js(name)}'. May cause name collision in script or template tag.") } else { seen.insert(name, true) }
+}
+
+/// Reports the top-level bindings of a `<script setup>` that share a name with one of its props.
+priv fn dupe_props(c: Cx, call: u32, mut out: Out) {
+    let names: Vec<Vec<u8>> = []
+    let arg = c.arg(call, 0)
+    if arg != 0 {
+        if c.kind(arg) == .ObjectExpression { for p in c.list(c.n(arg).a) { if named_key(c, p) is .Some(name) { names.push(name) } } }
+        if c.kind(arg) == .ArrayExpression {
+            for item in c.list(c.n(arg).a) { if item != 0 && c.kind(item) != .NullLit && c.static_str(item) is .Some(name) { names.push(name) } }
+        }
+    } else {
+        for m in c.props_members(call) { if named_key(c, m) is .Some(name) { names.push(name) } }
+    }
+    if names.len() == 0 { return }
+    let bound: Vec<u32> = []
+    let renamed: Vec<Vec<u8>> = []
+    let d = c.declarator_around(call)
+    if d != 0 && is_props_init(c, c.n(d).b, call) {
+        let id = c.n(d).a
+        props_bindings(c, id, mut bound)
+        if c.kind(id) == .ObjectPattern {
+            for p in c.list(c.n(id).a) {
+                let x = c.n(p)
+                if x.kind == .Property && x.flags & COMPUTED == 0 && c.kind(x.a) == .Identifier && c.kind(x.b) == .Identifier && !c.same_name(x.a, x.b) { renamed.push(c.name(x.a)) }
+            }
+        }
+    }
+    for name in names {
+        if in_names(renamed, name) { continue }
+        let v = c.root_var(name)
+        if v == NO || !c.var(v).is_value || is_type_import(c, c.declaration_of(v)) { continue }
+        let decl = c.declaration_of(v)
+        let x = c.n(decl)
+        let (start, end) = (x.start, x.end)
+        if x.kind == .VariableDeclarator {
+            if x.b != 0 {
+                let (from, to) = c.with_parens(x.b)
+                if from <= c.n(call).start && c.n(call).end <= to || reads_any(c, bound, from, to) { continue }
+            }
+            start = c.n(x.a).start
+            end = if c.kind(x.a) == .Identifier { c.name_end(x.a) } else { c.pattern_end(x.a) }
+        }
+        out.span(start, end, "Duplicate key '${show_js(name)}'. May cause name collision in script or template tag.")
+    }
+}
+
+/// Whether an import only brings in a type.
+fn is_type_import(c: Cx, specifier: u32) -> bool {
+    c.kind(specifier) is .ImportSpecifier | .ImportDefaultSpecifier | .ImportNamespaceSpecifier && (c.n(specifier).flags | c.n(c.up(specifier)).flags) & TYPE_ONLY != 0
+}
+
+/// Whether a declarator's value is a `defineProps` call, with `withDefaults` around it or not.
+priv fn is_props_init(c: Cx, init: u32, call: u32) -> bool {
+    let at = init
+    loop {
+        if at == 0 || c.kind(at) != .CallExpression || c.parens(at) != 0 { return false }
+        if at == call { return true }
+        if !c.is_bare(c.n(at).a, .Identifier) || !c.is_id(c.n(at).a, "withDefaults") { return false }
+        at = c.arg(at, 0)
+    }
+}
+
+/// The variables a pattern binds, leaving out those in arrays.
+priv fn props_bindings(c: Cx, pattern: u32, mut out: Vec<u32>) {
+    let x = c.n(pattern)
+    match x.kind {
+        .Identifier => {
+            let v = c.root_var(c.name(pattern))
+            if v != NO { out.push(v) }
+        },
+        .ObjectPattern => { for p in c.list(x.a) { props_bindings(c, if c.kind(p) == .Property { c.n(p).b } else { c.n(p).a }, mut out) } },
+        .AssignmentPattern => props_bindings(c, x.a, mut out),
+        _ => {},
+    }
+}
+
+priv fn reads_any(c: Cx, vars: [u32], from: u32, to: u32) -> bool {
+    for v in vars {
+        let name = c.n(c.def(c.defs(v)[0]).name).start
+        for r in c.refs(v) {
+            let x = c.n(c.ref_at(r).ident)
+            if x.start >= from && x.end <= to && x.start != name { return true }
+        }
+    }
+    false
+}
+
+pub fn vue_no_export_in_script_setup(c: Cx, _o: Opts, mut out: Out) {
+    if !c.setup { return }
+    for n in c.all(.ExportNamedDeclaration) {
+        let x = c.n(n)
+        if x.flags & TYPE_ONLY != 0 { continue }
+        if x.a == 0 {
+            for s in c.list(x.b) { if c.n(s).flags & TYPE_ONLY == 0 && (x.c != 0 || !is_type_import(c, imported_as(c, c.n(s).a))) { out.node(c.n(s), SETUP_EXPORT) } }
+            continue
+        }
+        if x.flags & DECLARE != 0 || c.kind(x.a) is .TSInterfaceDeclaration | .TSTypeAliasDeclaration { continue }
+        // One for each name it declares.
+        let names = if c.kind(x.a) == .VariableDeclaration { c.declared(x.a).len() } else { 1 }
+        for _ in 0..names { out.node(c.n(x.a), SETUP_EXPORT) }
+    }
+    for n in c.all(.ExportAllDeclaration) { if c.n(n).flags & TYPE_ONLY == 0 { out.node(c.n(n), SETUP_EXPORT) } }
+    for n in c.all(.ExportDefaultDeclaration) {
+        let d = c.n(n).a
+        if c.kind(d) != .TSInterfaceDeclaration && c.n(d).flags & DECLARE == 0 {
+            let (start, end) = c.with_parens(d)
+            out.span(start, end, SETUP_EXPORT)
+        }
+    }
+    let (start, end) = c.default_export()
+    if end != 0 { out.span(start, end, SETUP_EXPORT) }
+}
+
+/// The import specifier binding the name an export specifier exports, or 0.
+priv fn imported_as(c: Cx, name: u32) -> u32 {
+    if c.kind(name) != .Identifier { return 0 }
+    let v = c.root_var(c.name(name))
+    if v == NO { return 0 }
+    let d = c.declaration_of(v)
+    if c.kind(d) is .ImportSpecifier | .ImportDefaultSpecifier | .ImportNamespaceSpecifier { d } else { 0 }
+}
+
+/// Where a module says it has a default export, or two zeros.
+pub fn Cx.default_export(c: Cx) -> (u32, u32) {
+    for n in c.all(.ExportDefaultDeclaration) {
+        let t = c.tok(c.first(n) + 1)
+        return (t.start, t.end)
+    }
+    for n in c.all(.ExportNamedDeclaration) {
+        for s in c.list(c.n(n).b) {
+            let name = c.n(c.n(s).b)
+            if c.is_id(c.n(s).b, "default") || name.kind == .StringLit && same(c.str_value(c.n(s).b), "default") { return (name.start, name.end) }
+        }
+    }
+    (0, 0)
+}
+
+pub fn vue_require_default_export(c: Cx, _o: Opts, mut out: Out) {
+    if !c.is_vue() || c.setup || c.has_setup || c.default_export().1 != 0 { return }
+    let defines = false
+    for n in c.all(.CallExpression) {
+        let f = c.inner(c.n(n).a)
+        if c.is_id(f, "defineComponent") || c.kind(f) == .MemberExpression && c.is_dot(f) && c.is_id(c.n(f).b, "component") && c.is_id(c.inner(c.n(f).a), "Vue") {
+            defines = true
+            break
+        }
+    }
+    let end = c.t.src.len().to_u32()
+    out.span(end, end + 9, if defines { "Component must be the default export." } else { "Missing default export." })
+}
+
+const SETUP_EXPORT: str = "<script setup>` cannot contain ES module exports."
+
+pub fn vue_no_expose_after_await(c: Cx, _o: Opts, mut out: Out) {
+    if !c.is_vue() || c.all(.AwaitExpression).len() == 0 { return }
+    for object in c.plain_components() {
+        let f = c.setup_function(object)
+        if f == 0 { continue }
+        let list = c.params(f)
+        if list.len() < 2 { continue }
+        let bound: u32 = 0
+        let context = c.kind(list[1]) == .Identifier
+        if context { bound = list[1] }
+        if c.kind(list[1]) == .ObjectPattern {
+            for p in c.list(c.n(list[1]).a) {
+                if c.kind(p) != .Property || !c.key_is(p, "expose") { continue }
+                bound = c.n(p).b
+                if c.kind(bound) == .AssignmentPattern { bound = c.n(bound).a }
+                if c.kind(bound) != .Identifier {
+                    bound = 0
+                    continue
+                }
+                break
+            }
+        }
+        if bound == 0 { continue }
+        let v = c.lookup(f, c.name(bound))
+        if v == NO { continue }
+        for call in c.after_await(f, .CallExpression) {
+            let callee = c.inner(c.n(call).a)
+            if context {
+                if c.kind(callee) != .MemberExpression || !c.is_dot(callee) || !c.is_id(c.n(callee).b, "expose") { continue }
+                callee = c.inner(c.n(callee).a)
+            }
+            if c.kind(callee) == .Identifier && c.var_of(callee) == v { expose_late(c, call, "expose", mut out) }
+        }
+    }
+    if !c.setup || c.sym("defineExpose") == 0 { return }
+    let waited = false
+    for s in c.list(c.n(c.t.root).a) {
+        if !waited {
+            waited = c.has_await(s)
+            continue
+        }
+        if c.kind(s) != .ExpressionStatement { continue }
+        let call = c.skip_chain(c.inner(c.n(s).a))
+        if c.kind(call) == .CallExpression && c.calls(call, "defineExpose") { expose_late(c, call, "defineExpose", mut out) }
+    }
+}
+
+priv fn expose_late(c: Cx, call: u32, name: str, mut out: Out) {
+    out.node(c.n(call), "`$name` is forbidden after an `await` expression.")
+    out.help("`expose` should be called synchronously in `setup()` (or `defineExpose()` in `<script setup>`). Move the call before the first `await`.")
+}
+
+pub fn vue_no_lifecycle_after_await(c: Cx, _o: Opts, mut out: Out) {
+    if !c.is_vue() || c.setup || c.all(.AwaitExpression).len() == 0 { return }
+    for object in c.plain_components() {
+        let f = c.setup_function(object)
+        if f == 0 { continue }
+        for call in c.after_await(f, .CallExpression) {
+            if c.len(c.n(call).b) >= 2 { continue }
+            let name = c.vue_import(c.inner(c.n(call).a), ["onBeforeMount", "onBeforeUnmount", "onBeforeUpdate", "onErrorCaptured", "onMounted", "onRenderTracked",
+                "onRenderTriggered", "onUnmounted", "onUpdated", "onActivated", "onDeactivated"])
+            if name == "" { continue }
+            out.node(c.n(call), "Lifecycle hook `$name` is called after `await` in `setup()`.")
+            out.help("Lifecycle hooks should be called synchronously in `setup()`. Move the hook call before the first `await`.")
+        }
+    }
+}
+
+pub fn vue_no_watch_after_await(c: Cx, _o: Opts, mut out: Out) {
+    if !c.is_vue() || c.setup || c.all(.AwaitExpression).len() == 0 { return }
+    for object in c.plain_components() {
+        let f = c.setup_function(object)
+        if f == 0 { continue }
+        for s in c.after_await(f, .ExpressionStatement) {
+            let call = c.skip_chain(c.inner(c.n(s).a))
+            if c.kind(call) != .CallExpression { continue }
+            let name = c.vue_import(c.inner(c.n(call).a), ["watch", "watchEffect"])
+            if name == "" { continue }
+            out.node(c.n(call), "`$name` is forbidden after an `await` expression.")
+            out.help("`watch` and `watchEffect` should be called synchronously in `setup()`. Move the call before the first `await`.")
+        }
+    }
+}
+
+pub fn vue_no_import_compiler_macros(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.ImportDeclaration) {
+        let x = c.n(n)
+        if c.len(x.a) == 0 || !one_of(c.str_value(x.b), ["vue", "@vue/runtime-core", "@vue/runtime-dom"]) { continue }
+        for i in 0..c.len(x.a) {
+            let s = c.n(c.item(x.a, i))
+            if s.kind != .ImportSpecifier || !c.id_in(s.a, ["defineProps", "defineEmits", "defineExpose", "withDefaults", "defineModel", "defineOptions", "defineSlots"]) { continue }
+            let name = show(c.name(s.a))
+            out.node(s, if c.setup { "'$name' is a compiler macro and doesn't need to be imported." } else { "'$name' is a compiler macro and can't be imported outside of `<script setup>`." })
+            out.help("Remove the import statement for this macro.")
+            if !c.setup { continue }
+            if c.len(x.a) == 1 {
+                out.fix(x.start, x.end, "")
+                continue
+            }
+            let first = i == 0 || c.kind(c.item(x.a, i - 1)) != .ImportSpecifier
+            if first && i + 1 < c.len(x.a) {
+                out.fix(s.start, c.tok(c.tok_from(s.end)).end, "")
+                continue
+            }
+            // The comma before it goes too, and the braces when nothing else is in them.
+            let comma = c.tok_from(c.n(c.item(x.a, i - 1)).end)
+            out.fix(c.tok(comma).start, if first { c.tok(c.find(c.tok_from(s.end), .RBrace)).end } else { s.end }, "")
+        }
+    }
+}
+
+pub fn vue_prefer_import_from_vue(c: Cx, _o: Opts, mut out: Out) {
+    if c.dts { return }
+    for n in c.all(.ImportDeclaration) { for s in c.list(c.n(n).a) { from_vue(c, c.n(n).b, mut out) } }
+    for n in c.all(.ExportNamedDeclaration) { 
+        for s in c.list(c.n(n).b) {
+            let from = c.n(n).c
+            if from == 0 {
+                let import = imported_as(c, c.n(s).a)
+                if import != 0 { from = c.n(c.up(import)).b }
+            }
+            if from != 0 { from_vue(c, from, mut out) }
+        }
+    }
+    for n in c.all(.ExportAllDeclaration) { from_vue(c, c.n(n).b, mut out) }
+}
+
+priv fn from_vue(c: Cx, source: u32, mut out: Out) {
+    if !one_of(c.str_value(source), ["@vue/reactivity", "@vue/runtime-core", "@vue/runtime-dom", "@vue/shared"]) { return }
+    out.node(c.n(source), "Use imports from `vue` instead of `@vue/*`.")
+    out.replace(c, c.n(source).start, c.n(source).end, "'vue'")
+}
+
+pub fn vue_no_multiple_slot_args(c: Cx, _o: Opts, mut out: Out) {
+    if !c.is_vue() || c.setup { return }
+    for n in c.all(.CallExpression) {
+        let x = c.n(n)
+        if c.len(x.b) == 0 || c.len(x.b) == 1 && c.kind(c.item(x.b, 0)) != .SpreadElement { continue }
+        let m = c.skip_chain(c.inner(x.a))
+        if c.kind(m) == .Identifier {
+            let (value, parens) = slot_value(c, m)
+            if parens { continue }
+            m = value
+        }
+        if c.kind(m) != .MemberExpression || !c.is_dot(m) { continue }
+        let slots = c.member(c.n(m).a)
+        if slots == 0 || !c.is_dot(slots) || !c.id_in(c.n(slots).b, ["$$slots", "$$scopedSlots"]) { continue }
+        let object = c.inner(c.n(slots).a)
+        if c.kind(object) == .Identifier {
+            let (value, parens) = slot_value(c, object)
+            if parens { continue }
+            object = value
+        }
+        if c.kind(object) != .ThisExpression { continue }
+        let i: u32 = if c.len(x.b) > 1 { 1 } else { 0 }
+        let (start, end) = c.with_parens(c.item(x.b, i))
+        out.span(start, end, if i == 1 { "Unexpected multiple arguments." } else { "Unexpected spread argument." })
+        out.help(if i == 1 { "Pass only one argument to the slot function." } else { "Do not use spread arguments when calling slot functions." })
+    }
+}
+
+/// What a variable holds where it's read, going by its `const` or the last assignment before that, and whether that has
+/// parentheses around it.
+priv fn slot_value(c: Cx, ident: u32) -> (u32, bool) {
+    let d = c.declared_by(ident)
+    if c.kind(d) != .VariableDeclarator { return (0, false) }
+    let value: u32 = 0
+    if c.n(c.up(d)).flags & CONST != 0 { value = c.n(d).b } else {
+        for n in c.all(.AssignmentExpression) {
+            let x = c.n(n)
+            if x.start > c.n(ident).start { break }
+            if x.start > c.n(d).end && c.kind(x.a) == .Identifier && c.same_name(x.a, ident) { value = x.b }
+        }
+    }
+    if value == 0 { (0, false) } else { (value, c.parens(value) != 0) }
+}

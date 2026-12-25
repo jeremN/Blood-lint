@@ -92,8 +92,12 @@ pub struct Lang {
     pub path: str = ""
     /// The code is a file's only script or a component's first one.
     pub first: bool = true
-    /// Rules about tests may run, so their calls are looked up.
-    pub tests: bool = true
+    /// The code is a Vue component's `<script setup>`.
+    pub setup: bool = false
+    /// Some script of the component is a `<script setup>`.
+    pub has_setup: bool = false
+    /// The properties of the object literals the component's other scripts export by default.
+    pub default_options: Vec<Vec<u8>> = []
 }
 
 pub struct Cx {
@@ -110,6 +114,11 @@ pub struct Cx {
     pub settings: std.json.Value
     pub path: str
     pub first: bool
+    pub setup: bool
+    pub has_setup: bool
+    pub default_options: Vec<Vec<u8>>
+    /// The file's JSDoc comments, when a jsdoc rule runs.
+    pub docs: Docs = Docs {}
     pub inline_globals: Vec<InlineGlobal>
     /// Inline globals with a setting that isn't one: the comment and the setting.
     pub bad_globals: Vec<(u32, str)>
@@ -226,19 +235,18 @@ pub fn Cx.new(move t: Ast, move s: Scopes, lang: Lang) -> Cx {
     let lines = line_starts(t.src)
     // Only long lines make counting from their start slow.
     let units = if t.src.len() > lines.len() * 256 { Units.new(t.src) } else { Units.few() }
-    let c = Cx {
+    Cx {
         t: move t, s: move s, ecma: lang.ecma, opts, dts: lang.dts, globals: move globals,
-        envs: lang.envs, svelte: lang.svelte, oxlint: lang.oxlint, settings: lang.settings.clone(), path: lang.path.clone(), first: lang.first, inline_globals: move inline_globals, bad_globals: move bad_globals,
+        envs: lang.envs, svelte: lang.svelte, oxlint: lang.oxlint, settings: lang.settings.clone(), path: lang.path.clone(), first: lang.first,
+        setup: lang.setup, has_setup: lang.has_setup, default_options: lang.default_options.clone(), inline_globals: move inline_globals, bad_globals: move bad_globals,
         exported: move exported, used: lang.used.clone(), lines: move lines, units: move units, by_kind: move by_kind,
         kind_at: move kind_at, inner_scope: move inner_scope, ref_head: move ref_head, next_ref: move next_ref,
         def_head: move def_head, next_def: move next_def, jest: Jest {},
     }
-    if lang.tests { c.jest = c.find_jest() }
-    c
 }
 
-/// The one-based line and column of an offset, as ESLint reports them.
-pub fn Cx.place(c: Cx, at: u32) -> (u32, u32) { position(c.t.src, c.lines, c.units, at) }
+/// The one-based line and column of an offset, as ESLint reports them; the end of the text for one past it.
+pub fn Cx.place(c: Cx, at: u32) -> (u32, u32) { position(c.t.src, c.lines, c.units, std.num.min(at, c.t.src.len().to_u32())) }
 
 /// Every node of a kind, in source order.
 @inline
@@ -406,11 +414,29 @@ pub fn Cx.static_str(c: Cx, n: u32) -> Option<Vec<u8>> {
     match c.kind(n) {
         .StringLit => .Some(c.str_value(n)),
         .NumberLit => .Some(to_vec(js_number(c.num_value(n)))),
-        .BoolLit | .NullLit | .RegExpLit => .Some(to_vec(c.text(n))),
+        .BoolLit | .NullLit => .Some(to_vec(c.text(n))),
+        .RegExpLit => .Some(regex_name(c.text(n))),
         .BigIntLit => .Some(c.bigint_value(n)),
         .TemplateLiteral => if c.is_static_template(n) { c.cooked(c.item(c.n(n).a, 0)) } else { .None },
         _ => .None,
     }
+}
+
+/// A regular expression as JavaScript turns it into text: its flags in alphabetical order.
+priv fn regex_name(text: [u8]) -> Vec<u8> {
+    let out = to_vec(text)
+    let from = text.len()
+    while from > 0 && text[from - 1] != '/' { from -= 1 }
+    for i in from..out.len() {
+        let j = i
+        while j > from && out[j - 1] > out[j] {
+            let x = out[j]
+            out[j] = out[j - 1]
+            out[j - 1] = x
+            j -= 1
+        }
+    }
+    out
 }
 
 /// The node naming a member or property.
