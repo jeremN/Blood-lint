@@ -7,6 +7,7 @@ pub fn Parser.jsx(mut p: Parser, outer: bool) -> u32 fails { SyntaxError } {
     let s = p.tok.start
     p.enter()?
     p.advance()?
+    p.split_gt()
     if p.at(.Gt) {
         p.take()
         let open = p.leaf(.JSXOpeningFragment, s)
@@ -23,7 +24,11 @@ pub fn Parser.jsx(mut p: Parser, outer: bool) -> u32 fails { SyntaxError } {
     let name = p.jsx_name()?
     let ta: u32 = if p.opts.ts && p.at(.Lt) { p.type_args()? } else { 0 }
     let attrs: Vec<u32> = []
-    while !p.at(.Gt) && !p.at(.Slash) { attrs.push(p.jsx_attribute()?) }
+    p.split_gt()
+    while !p.at(.Gt) && !p.at(.Slash) {
+        attrs.push(p.jsx_attribute()?)
+        p.split_gt()
+    }
     let al = p.list(attrs)
     if p.eat(.Slash)? {
         p.jsx_close(outer)?
@@ -46,13 +51,15 @@ pub fn Parser.jsx(mut p: Parser, outer: bool) -> u32 fails { SyntaxError } {
     p.add(.JSXElement, s, a: open, b: l, c: close)
 }
 
+/// Of an operator such as `>=` after a tag, as in `<a>=</a>`, only the first character is the tag's.
+priv fn Parser.split_gt(mut p: Parser) {
+    if p.tok.kind is .Ge | .Shr | .UShr | .ShrEq | .UShrEq { p.rescan(.Gt, (p.tok.start + 1).to_u64(), false) }
+}
+
 /// Accepts the final `>`. An inner element leaves the lexer right after it, for the text scanner.
 priv fn Parser.jsx_close(mut p: Parser, outer: bool) fails { SyntaxError } {
-    if !p.at(.Gt) {
-        // `<a/>>` or `</a>=`: only the first character is ours.
-        if !(p.tok.kind is .Ge | .Shr | .UShr | .ShrEq | .UShrEq) { fail p.fault("Unexpected token") }
-        p.rescan(.Gt, (p.tok.start + 1).to_u64(), false)
-    }
+    p.split_gt()
+    if !p.at(.Gt) { fail p.fault("Unexpected token") }
     p.take()
     p.lx.at = p.tok.end.to_u64()
     if outer { p.load()? }
@@ -122,7 +129,7 @@ priv fn Parser.jsx_ident(mut p: Parser) -> u32 fails { SyntaxError } {
     if !p.at(.Name) { fail p.fault("Unexpected token") }
     let s = p.tok.start
     let e = p.tok.end.to_u64()
-    while (is_id_part(peek(p.src, e)) || peek(p.src, e) == '-') && wide_space(p.src, e).0 == 0 { e += 1 }
+    while is_word_at(p.src, e) || peek(p.src, e) == '-' { e += 1 }
     p.rescan(.Name, e, false)
     p.advance()?
     p.leaf(.JSXIdentifier, s)

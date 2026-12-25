@@ -1,0 +1,120 @@
+/// Finds the calls of a builtin global function wherever a name for it leads: `eslint-utils`' `ReferenceTracker`.
+namespace bloodlint
+
+priv struct CallTrace {
+    path: Vec<str>
+    /// Whether `new f()` counts too.
+    constructs: bool
+    /// The aliases being followed, by variable; a name of a global is `GLOBAL_NAME | sym`.
+    open: Vec<u32> = []
+    found: Vec<u32> = []
+}
+
+const GLOBAL_NAME: u32 = 0x80000000
+
+/// The calls of the global function at `path`, such as `["Math", "pow"]`: direct, through `window` and its like, and
+/// through variables it was assigned to.
+pub fn Cx.global_calls(c: Cx, path: [str], constructs: bool) -> Vec<u32> {
+    let t = CallTrace { path: [], constructs }
+    for name in path { t.path.push(name.clone()) }
+    if c.all(.CallExpression).len() > 0 || constructs && c.all(.NewExpression).len() > 0 {
+        c.trace_global(path[0], 1, mut t)
+        for name in ["global", "globalThis", "self", "window"] { c.trace_global(name, 0, mut t) }
+    }
+    t.found
+}
+
+/// Follows the reads of a global that nobody redeclares or writes; `depth` is how much of the path it stands for.
+priv fn Cx.trace_global(c: Cx, name: str, depth: u64, mut t: CallTrace) {
+    let sym = c.sym(name)
+    if sym == 0 || c.global(name) == 0 || c.var_in(0, sym) != NO { return }
+    for r in c.s.refs {
+        if r.var == NO && r.flags & WRITE != 0 && c.s.sym_of[r.ident.to_u64()] == sym { return }
+    }
+    c.trace_name(sym, depth, mut t)
+}
+
+/// Follows every read of a global without a variable of its own.
+priv fn Cx.trace_name(c: Cx, sym: u32, depth: u64, mut t: CallTrace) {
+    if t.open.contains(GLOBAL_NAME | sym) { return }
+    t.open.push(GLOBAL_NAME | sym)
+    for r in c.s.refs {
+        if r.var == NO && r.flags & READ != 0 && c.s.sym_of[r.ident.to_u64()] == sym { c.trace_value(r.ident, depth, mut t) }
+    }
+    let _ = t.open.try_pop()
+}
+
+/// Follows an expression that holds what the first `depth` names of the path lead to.
+priv fn Cx.trace_value(c: Cx, start: u32, depth: u64, mut t: CallTrace) {
+    let n = start
+    loop {
+        let up = c.up(n)
+        let x = c.n(up)
+        let passes = is_ts_wrapper(x.kind) || x.kind is .LogicalExpression | .ChainExpression
+            || x.kind == .ConditionalExpression && x.a != n || x.kind == .SequenceExpression && c.item(x.a, c.len(x.a) - 1) == n
+        if !passes { break }
+        n = up
+    }
+    let up = c.up(n)
+    let x = c.n(up)
+    match x.kind {
+        .MemberExpression => { if x.a == n && c.next_name(up, depth, t) { c.trace_value(up, depth + 1, mut t) } },
+        .CallExpression | .NewExpression => {
+            if x.a == n && depth == t.path.len() && (x.kind == .CallExpression || t.constructs) { t.found.push(up) }
+        },
+        .AssignmentExpression => {
+            if x.b != n { return }
+            c.trace_target(x.a, depth, mut t)
+            c.trace_value(up, depth, mut t)
+        },
+        .AssignmentPattern | .VariableDeclarator => { if x.b == n { c.trace_target(x.a, depth, mut t) } },
+        _ => {},
+    }
+}
+
+/// Whether a member or property is named what comes next in the path.
+priv fn Cx.next_name(c: Cx, n: u32, depth: u64, t: CallTrace) -> bool {
+    if depth >= t.path.len() { return false }
+    let key = c.key_of(n)
+    if key == 0 || c.kind(key) == .PrivateIdentifier { return false }
+    if c.n(n).flags & COMPUTED == 0 { return if c.static_name(n) is .Some(name) { same(name, t.path[depth]) } else { false } }
+    if c.unscoped_text(key) is .Some(name) { same(name, t.path[depth]) } else { false }
+}
+
+/// Follows what a value is assigned to.
+priv fn Cx.trace_target(c: Cx, n: u32, depth: u64, mut t: CallTrace) {
+    let x = c.n(n)
+    match x.kind {
+        .Identifier => {
+            let name = c.name(n)
+            let v = c.lookup(n, name)
+            if v == NO {
+                if c.global(name) != 0 { c.trace_name(c.sym(name), depth, mut t) }
+                return
+            }
+            if t.open.contains(v) { return }
+            t.open.push(v)
+            for r in c.refs(v) {
+                if c.ref_at(r).flags & READ != 0 { c.trace_value(c.ref_at(r).ident, depth, mut t) }
+            }
+            let _ = t.open.try_pop()
+        },
+        .ObjectPattern => {
+            for p in c.list(x.a) {
+                if c.kind(p) == .Property && c.next_name(p, depth, t) { c.trace_target(c.n(p).b, depth + 1, mut t) }
+            }
+        },
+        .AssignmentPattern => c.trace_target(x.a, depth, mut t),
+        _ => {},
+    }
+}
+
+/// What an expression without names in it is as a string: `getStringIfConstant` given no scope.
+pub fn Cx.unscoped_text(c: Cx, n: u32) -> Option<Vec<u8>> {
+    let stack: Vec<u32> = [n]
+    while stack.try_pop() is .Some(x) {
+        if c.kind(x) == .Identifier { return .None }
+        c.t.children(x, mut stack)
+    }
+    c.string_if_constant(n)
+}

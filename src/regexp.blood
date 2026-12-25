@@ -1,0 +1,945 @@
+/// JavaScript regular expressions, parsed with the results and the error messages of `@eslint-community/regexpp` (ES2025).
+///
+/// The tree is flat: a node's children are linked through `first` and `next`, node 0 is the pattern, and as a link 0 means
+/// none. Nodes lie in the order they open, except that a quantifier, range or set operation follows its operands.
+/// Offsets are bytes into the pattern. Without the `u` or `v` flag a character past U+FFFF is two `Char`s, the halves of
+/// its surrogate pair, which get two of its four bytes each.
+namespace bloodlint
+
+@derive(Copy, Eq, Show)
+pub enum R {
+    /// The hyphen of a range, left over from parsing.
+    None,
+    Pattern, Group, Capture, Look, // alternatives
+    Alternative, // elements
+    Quantifier, // the element repeated
+    Start, End, Boundary,
+    Any, Digit, Space, Word, Property,
+    Char, Backref,
+    Class, // elements, or one Intersection or Subtraction
+    Range, // from, to
+    Intersection, Subtraction, // left, right
+    Strings, // `\q{..}`: a StringAlt for each alternative
+    StringAlt, // characters
+}
+
+/// A negative lookaround, a `[^..]`, or `\B`, `\D`, `\S`, `\W`, `\P`.
+pub const NEGATED: u32 = 1
+/// A lookbehind.
+pub const BEHIND: u32 = 2
+pub const LAZY: u32 = 4
+
+@derive(Copy)
+pub struct RNode {
+    pub kind: R
+    pub start: u32
+    pub end: u32
+    pub parent: u32 = 0
+    pub first: u32 = 0
+    pub next: u32 = 0
+    /// A character's code point, a numbered backreference's number, or a quantifier's minimum.
+    pub value: u32 = 0
+    /// A quantifier's maximum; `NO` is infinity.
+    pub max: u32 = 0
+    /// The index in `names` of a capture's or backreference's name, or `NO`.
+    pub name: u32 = NO
+    pub flags: u32 = 0
+}
+
+pub struct RegExp {
+    pub src: Vec<u8>
+    /// With an error, what was parsed before it.
+    pub nodes: Vec<RNode>
+    /// The capturing groups, first to last.
+    pub captures: Vec<u32>
+    pub names: Vec<Vec<u8>>
+    /// What's wrong with the pattern, or "".
+    pub error: str
+}
+
+pub fn RegExp.ok(r: RegExp) -> bool { r.error == "" }
+
+@inline
+pub fn RegExp.n(r: RegExp, i: u32) -> RNode { r.nodes[i.to_u64()] }
+
+/// The source of a node.
+pub fn RegExp.raw(r: RegExp, i: u32) -> [u8] { r.src[r.n(i).start.to_u64()..r.n(i).end.to_u64()] }
+
+/// The groups a backreference may mean; a name can belong to one in each alternative.
+pub fn RegExp.targets(r: RegExp, i: u32) -> Vec<u32> {
+    let x = r.n(i)
+    if x.name == NO { return [r.captures[x.value.to_u64() - 1]] }
+    let out: Vec<u32> = []
+    for g in r.captures { if r.n(g).name == x.name { out.push(g) } }
+    out
+}
+
+pub fn parse_regexp(pattern: [u8], u: bool, v: bool) -> RegExp {
+    let p = RParser { src: to_vec(pattern), u: u || v, v, named: u || v }
+    let error = ""
+    try {
+        if u && v { fail RegExpError { msg: "Invalid regular expression flags" } }
+        p.pattern()?
+        if !p.named && p.names.len() > 0 {
+            // A named group anywhere makes `\k` a reference everywhere.
+            p.named = true
+            p.pattern()?
+        }
+    } catch {
+        RegExpError { msg } => { error = "Invalid regular expression: /${show(pattern)}/${if u { "u" } else { "" }}${if v { "v" } else { "" }}: $msg" },
+    }
+    RegExp { src: move p.src, nodes: move p.nodes, captures: move p.captures, names: move p.names, error }
+}
+
+priv struct RegExpError { msg: str }
+
+/// An alternative, for telling whether two groups of the same name can both match.
+@derive(Copy)
+priv struct Branch {
+    parent: u32
+    /// The first alternative beside it.
+    base: u32
+}
+
+priv struct RParser {
+    src: Vec<u8>
+    at: u64 = 0
+    u: bool
+    v: bool
+    /// Whether `\k` must be a named reference.
+    named: bool
+    nodes: Vec<RNode> = []
+    /// The finished elements of the containers still open.
+    stack: Vec<u32> = []
+    captures: Vec<u32> = []
+    names: Vec<Vec<u8>> = []
+    /// How many captures the pattern has.
+    count: u32 = 0
+    branches: Vec<Branch> = []
+    branch: u32 = 0
+    /// How many groups and classes are open.
+    depth: u32 = 0
+    /// The name and branch of each named capture.
+    named_at: Vec<(u32, u32)> = []
+    /// The last number or character read; `NO` after a character set.
+    value: u32 = 0
+    /// The last quantifier's range.
+    min: u32 = 0
+    max: u32 = 0
+}
+
+/// Deeper nesting is refused before it overflows the stack.
+const REGEXP_DEPTH: u32 = 1000
+
+priv fn bad(msg: str) -> RegExpError { RegExpError { msg: msg.clone() } }
+
+/// Whether a space-separated table holds a word.
+priv fn has_word(table: str, w: [u8]) -> bool {
+    let t: [u8] = table
+    let i: u64 = 0
+    while i < t.len() {
+        let from = i
+        while i < t.len() && !is_blank(t[i]) { i += 1 }
+        if i - from == w.len() && w.len() > 0 && same(t[from..i], w) { return true }
+        i += 1
+    }
+    false
+}
+
+/// Whether a table of base-36 distances puts a code point in one of its ranges.
+pub fn in_ranges(table: str, cp: u32) -> bool {
+    let at: u32 = 0
+    let step: u32 = 0
+    let inside = false
+    let digits = false
+    let t: [u8] = table
+    for b in t {
+        if !is_blank(b) {
+            step = step * 36 + if is_digit(b) { b - '0' } else { b - 'a' + 10 }.to_u32()
+            digits = true
+        } else if digits {
+            at += step
+            if inside && cp <= at { return true }
+            if !inside && cp < at { return false }
+            inside = !inside
+            step = 0
+            digits = false
+        }
+    }
+    false
+}
+
+priv fn starts_name(cp: u32) -> bool {
+    if cp < 128 { is_id_start(cp.to_u8()) } else { cp != NO && in_ranges(ID_START_RANGES, cp) }
+}
+
+priv fn continues_name(cp: u32) -> bool {
+    if cp < 128 { is_id_part(cp.to_u8()) } else { starts_name(cp) || cp != NO && in_ranges(ID_PART_RANGES, cp) || cp == 0x200C || cp == 0x200D }
+}
+
+priv fn is_syntax_char(c: u32) -> bool { c < 128 && has_byte(b"^$\\.*+?()[]{}|", c.to_u8()) }
+
+/// The punctuators that mean, or may one day mean, a set operation when doubled.
+priv fn is_double_punct(c: u32) -> bool { c < 128 && has_byte(b"&!#$%*+,.:;<=>?@^`~", c.to_u8()) }
+
+// Reading
+
+@inline
+priv fn RParser.byte(p: RParser, i: u64) -> u8 { if i < p.src.len() { p.src[i] } else { 0 } }
+
+/// The character here and its width in bytes; `NO` at the end.
+priv fn RParser.char(p: RParser, whole: bool) -> (u32, u64) {
+    if p.at >= p.src.len() { return (NO, 0) }
+    let b = p.src[p.at]
+    if b < 0x80 { return (b.to_u32(), 1) }
+    let c1 = (p.byte(p.at + 1) & 0x3F).to_u32()
+    // The second half of a pair.
+    if b < 0xC0 { return (0xDC00 | (b & 0xF).to_u32() << 6 | c1, 2) }
+    if b < 0xE0 { return ((b & 0x1F).to_u32() << 6 | c1, 2) }
+    let c2 = (p.byte(p.at + 2) & 0x3F).to_u32()
+    if b < 0xF0 { return ((b & 0xF).to_u32() << 12 | c1 << 6 | c2, 3) }
+    let cp = (b & 7).to_u32() << 18 | c1 << 12 | c2 << 6 | (p.byte(p.at + 3) & 0x3F).to_u32()
+    if whole { (cp, 4) } else { (0xD800 + (cp.wrapping_sub(0x10000) >> 10), 2) }
+}
+
+priv fn RParser.skip(mut p: RParser, width: u64) {
+    p.at += width
+    if p.at > p.src.len() { p.at = p.src.len() }
+}
+
+priv fn RParser.eat(mut p: RParser, c: u8) -> bool {
+    let hit = p.at < p.src.len() && p.src[p.at] == c
+    if hit { p.at += 1 }
+    hit
+}
+
+priv fn RParser.eat2(mut p: RParser, a: u8, b: u8) -> bool {
+    let hit = p.at + 1 < p.src.len() && p.src[p.at] == a && p.src[p.at + 1] == b
+    if hit { p.at += 2 }
+    hit
+}
+
+priv fn RParser.sees(p: RParser, c: u8) -> bool { p.at < p.src.len() && p.src[p.at] == c }
+
+/// Reads a decimal number; one past any use stops growing.
+priv fn RParser.digits(mut p: RParser) -> Option<u64> {
+    let from = p.at
+    let v: u64 = 0
+    while is_digit(p.byte(p.at)) {
+        if v < 1_000_000_000_000_000_000 { v = v * 10 + (p.src[p.at] - '0').to_u64() }
+        p.at += 1
+    }
+    if p.at > from { .Some(v) } else { .None }
+}
+
+priv fn RParser.hex_digits(mut p: RParser, count: u64) -> bool {
+    let v: u32 = 0
+    for i in 0..count {
+        if !is_hex(p.byte(p.at + i)) { return false }
+        v = v * 16 + hex(p.src[p.at + i])
+    }
+    p.at += count
+    p.value = v
+    true
+}
+
+// Building
+
+priv fn RParser.open(mut p: RParser, kind: R, start: u64, flags: u32) -> u32 {
+    p.nodes.push(RNode { kind, start: start.to_u32(), end: 0, flags })
+    p.nodes.len().to_u32() - 1
+}
+
+/// Ends a container: what was finished since `mark` becomes its children.
+priv fn RParser.close(mut p: RParser, n: u32, mark: u64) {
+    let i = p.stack.len()
+    let next: u32 = 0
+    while i > mark {
+        i -= 1
+        let kid = p.stack[i]
+        p.nodes[kid.to_u64()].parent = n
+        p.nodes[kid.to_u64()].next = next
+        next = kid
+    }
+    p.stack.truncate(mark)
+    p.nodes[n.to_u64()].first = next
+    p.nodes[n.to_u64()].end = p.at.to_u32()
+    p.stack.push(n)
+}
+
+priv fn RParser.leaf(mut p: RParser, kind: R, start: u64, value: u32, flags: u32) {
+    p.nodes.push(RNode { kind, start: start.to_u32(), end: p.at.to_u32(), value, flags })
+    p.stack.push(p.nodes.len().to_u32() - 1)
+}
+
+/// Adds the character just read, whose value is `p.value`.
+priv fn RParser.add_char(mut p: RParser, start: u64) { p.leaf(.Char, start, p.value, 0) }
+
+priv fn RParser.add_set(mut p: RParser, kind: R, start: u64, negated: bool) {
+    p.value = NO
+    p.leaf(kind, start, 0, if negated { NEGATED } else { 0 })
+}
+
+// Patterns
+
+priv fn RParser.pattern(mut p: RParser) fails { RegExpError } {
+    p.at = 0
+    p.depth = 0
+    p.nodes.clear()
+    p.stack.clear()
+    p.captures.clear()
+    p.names.clear()
+    p.named_at.clear()
+    p.branches.clear()
+    p.branches.push(Branch { parent: 0, base: 0 })
+    p.branch = 0
+    p.count_captures()
+    let n = p.open(.Pattern, 0, 0)
+    p.disjunction()?
+    if p.at < p.src.len() {
+        let c = p.src[p.at]
+        if c == ')' { fail bad("Unmatched ')'") }
+        if c == '\\' { fail bad("\\ at end of pattern") }
+        if c == ']' || c == '}' { fail bad("Lone quantifier brackets") }
+        fail bad("Unexpected character '${show(p.src[p.at..p.at + 1])}'")
+    }
+    p.close(n, 0)
+    for x in p.nodes {
+        if x.kind == .Backref && x.name != NO {
+            let found = false
+            for (name, _) in p.named_at { if name == x.name { found = true } }
+            if !found { fail bad("Invalid named capture referenced") }
+        }
+    }
+}
+
+priv fn RParser.count_captures(mut p: RParser) {
+    p.count = 0
+    let in_class = false
+    let i: u64 = 0
+    while i < p.src.len() {
+        let c = p.src[i]
+        if c == '\\' {
+            i += 1
+        } else if c == '[' {
+            in_class = true
+        } else if c == ']' {
+            in_class = false
+        } else if c == '(' && !in_class && (p.byte(i + 1) != '?' || p.byte(i + 2) == '<' && p.byte(i + 3) != '=' && p.byte(i + 3) != '!') {
+            p.count += 1
+        }
+        i += 1
+    }
+}
+
+priv fn RParser.disjunction(mut p: RParser) fails { RegExpError } {
+    p.enter()?
+    let outer = p.branch
+    let base = p.branches.len().to_u32()
+    loop {
+        p.branches.push(Branch { parent: outer, base })
+        p.branch = p.branches.len().to_u32() - 1
+        let mark = p.stack.len()
+        let n = p.open(.Alternative, p.at, 0)
+        while p.at < p.src.len() && p.term()? {}
+        p.close(n, mark)
+        if !p.eat('|') { break }
+    }
+    if p.quantifier(true)? { fail bad("Nothing to repeat") }
+    if p.eat('{') { fail bad("Lone quantifier brackets") }
+    p.branch = outer
+    p.depth -= 1
+}
+
+priv fn RParser.enter(mut p: RParser) fails { RegExpError } {
+    p.depth += 1
+    if p.depth > REGEXP_DEPTH { fail bad("Maximum call stack size exceeded") }
+}
+
+priv fn RParser.term(mut p: RParser) -> bool fails { RegExpError } {
+    let (is_assertion, repeatable) = p.assertion()?
+    if is_assertion {
+        if repeatable { let _ = p.quantifier(false)? }
+        return true
+    }
+    if !p.atom()? { return false }
+    let _ = p.quantifier(false)?
+    true
+}
+
+/// Reads an assertion, and says whether there was one and whether a quantifier may follow.
+priv fn RParser.assertion(mut p: RParser) -> (bool, bool) fails { RegExpError } {
+    let start = p.at
+    if p.eat('^') {
+        p.leaf(.Start, start, 0, 0)
+        return (true, false)
+    }
+    if p.eat('$') {
+        p.leaf(.End, start, 0, 0)
+        return (true, false)
+    }
+    if p.sees('\\') && (p.byte(start + 1) | 32) == 'b' {
+        p.at += 2
+        p.leaf(.Boundary, start, 0, if p.src[start + 1] == 'B' { NEGATED } else { 0 })
+        return (true, false)
+    }
+    if !p.eat2('(', '?') { return (false, false) }
+    let behind = p.eat('<')
+    let negated = p.sees('!')
+    if !p.eat('=') && !p.eat('!') {
+        p.at = start
+        return (false, false)
+    }
+    let n = p.open(.Look, start, if behind { BEHIND } else { 0 } | if negated { NEGATED } else { 0 })
+    p.group_rest(n)?
+    (true, !behind && !p.u)
+}
+
+/// Reads the alternatives and the `)` of a group already opened.
+priv fn RParser.group_rest(mut p: RParser, n: u32) fails { RegExpError } {
+    let mark = p.stack.len()
+    p.disjunction()?
+    if !p.eat(')') { fail bad("Unterminated group") }
+    p.close(n, mark)
+}
+
+/// Reads a quantifier for the last element; a dry run only looks whether there is one.
+priv fn RParser.quantifier(mut p: RParser, dry: bool) -> bool fails { RegExpError } {
+    p.min = 0
+    p.max = NO
+    if p.eat('+') {
+        p.min = 1
+    } else if p.eat('?') {
+        p.max = 1
+    } else if !p.eat('*') && !p.braces(dry)? {
+        return false
+    }
+    let lazy = p.eat('?')
+    if dry { return true }
+    let mark = p.stack.len() - 1
+    let start = p.nodes[p.stack[mark].to_u64()].start
+    let n = p.open(.Quantifier, start.to_u64(), if lazy { LAZY } else { 0 })
+    p.nodes[n.to_u64()].value = p.min
+    p.nodes[n.to_u64()].max = p.max
+    p.close(n, mark)
+    true
+}
+
+priv fn RParser.braces(mut p: RParser, dry: bool) -> bool fails { RegExpError } {
+    let start = p.at
+    if !p.eat('{') { return false }
+    if p.digits() is .Some(min) {
+        let max = min
+        if p.eat(',') { max = p.digits() ?? std.u64.MAX }
+        if p.eat('}') {
+            p.min = if min < NO { min.to_u32() } else { NO - 1 }
+            p.max = if max < NO { max.to_u32() } else if max == std.u64.MAX { NO } else { NO - 1 }
+            if !dry && max < min { fail bad("numbers out of order in {} quantifier") }
+            return true
+        }
+    }
+    if !dry && p.u { fail bad("Incomplete quantifier") }
+    p.at = start
+    false
+}
+
+priv fn RParser.atom(mut p: RParser) -> bool fails { RegExpError } {
+    let start = p.at
+    let c = p.src[start]
+    if c == '.' {
+        p.at += 1
+        p.leaf(.Any, start, 0, 0)
+        return true
+    }
+    if c == '\\' {
+        p.at += 1
+        if p.atom_escape()? { return true }
+        if p.sees('c') {
+            // `\c` without a letter is a backslash.
+            p.value = '\\'
+            p.add_char(start)
+            return true
+        }
+        p.at = start
+        return false
+    }
+    if c == '[' {
+        let _ = p.class(false)?
+        return true
+    }
+    if c == '(' {
+        p.group()?
+        return true
+    }
+    if !p.u && c == '{' && p.braces(true)? { fail bad("Nothing to repeat") }
+    if has_byte(b"^$*+?)|", c) || p.u && has_byte(b"]{}", c) { return false }
+    let (cp, width) = p.char(p.u)
+    p.skip(width)
+    p.value = cp
+    p.add_char(start)
+    true
+}
+
+priv fn RParser.group(mut p: RParser) fails { RegExpError } {
+    let start = p.at
+    p.at += 1
+    if p.sees('?') && p.byte(p.at + 1) != '<' {
+        p.at += 1
+        p.modifiers()?
+        if !p.eat(':') { fail bad("Invalid group") }
+        let n = p.open(.Group, start, 0)
+        return p.group_rest(n)?
+    }
+    let name = NO
+    if p.eat('?') {
+        name = p.group_name()?
+        for (other, branch) in p.named_at {
+            if other == name && !p.are_separate(branch, p.branch) { fail bad("Duplicate capture group name") }
+        }
+        p.named_at.push((name, p.branch))
+    }
+    let n = p.open(.Capture, start, 0)
+    p.nodes[n.to_u64()].name = name
+    p.captures.push(n)
+    p.group_rest(n)?
+}
+
+/// Whether two branches lie in different alternatives of one disjunction.
+priv fn RParser.are_separate(p: RParser, a: u32, b: u32) -> bool {
+    let above: Vec<u32> = [a]
+    let at = a
+    while at != 0 {
+        at = p.branches[at.to_u64()].parent
+        above.push(at)
+    }
+    at = b
+    let child = NO
+    loop {
+        for i in 0..above.len() {
+            if above[i] == at {
+                return child != NO && i > 0 && p.branches[above[i - 1].to_u64()].base == p.branches[child.to_u64()].base
+            }
+        }
+        if at == 0 { break false }
+        child = at
+        at = p.branches[at.to_u64()].parent
+    }
+}
+
+/// The `i-m` of `(?i-m:..)`.
+priv fn RParser.modifiers(mut p: RParser) fails { RegExpError } {
+    let from = p.at
+    while p.sees('i') || p.sees('m') || p.sees('s') { p.at += 1 }
+    let added = p.at
+    let hyphen = p.eat('-')
+    if added == from && !hyphen { return }
+    p.no_repeats(from, added)?
+    if !hyphen { return }
+    let removed = p.at
+    while p.sees('i') || p.sees('m') || p.sees('s') { p.at += 1 }
+    if p.at == removed && added == from && p.sees(':') { fail bad("Invalid empty flags") }
+    p.no_repeats(removed, p.at)?
+    // Reported in this order whichever comes first.
+    for f in b"ims" {
+        if has_byte(p.src[from..added], f) && has_byte(p.src[removed..p.at], f) { fail bad("Duplicated flag '${show([f])}'") }
+    }
+}
+
+priv fn RParser.no_repeats(p: RParser, from: u64, to: u64) fails { RegExpError } {
+    for i in from..to { if has_byte(p.src[from..i], p.src[i]) { fail bad("Duplicated flag '${show(p.src[i..i + 1])}'") } }
+}
+
+// Escapes
+
+/// Reads what follows a backslash outside a class.
+priv fn RParser.atom_escape(mut p: RParser) -> bool fails { RegExpError } {
+    let at = p.at
+    let start = at - 1
+    if p.byte(at) >= '1' && p.byte(at) <= '9' {
+        let v = p.digits() ?? 0
+        if v <= p.count.to_u64() {
+            p.leaf(.Backref, start, v.to_u32(), 0)
+            return true
+        }
+        if p.u { fail bad("Invalid escape") }
+        p.at = at
+    }
+    if p.set_escape()? is .Some(_) || p.char_escape()? { return true }
+    if p.named && p.eat('k') {
+        if !p.sees('<') { fail bad("Invalid named reference") }
+        let name = p.group_name()?
+        p.leaf(.Backref, start, 0, 0)
+        p.nodes[p.nodes.len() - 1].name = name
+        return true
+    }
+    if p.u { fail bad("Invalid escape") }
+    false
+}
+
+/// Reads `d`, `W`, `p{..}` and so on, and says whether the set may hold strings.
+priv fn RParser.set_escape(mut p: RParser) -> Option<bool> fails { RegExpError } {
+    let c = p.byte(p.at)
+    let kind = match c | 32 { 'd' => R.Digit, 's' => R.Space, 'w' => R.Word, 'p' => if p.u { R.Property } else { R.None }, _ => R.None }
+    if kind == .None || c < 'A' { return .None }
+    let start = p.at - 1
+    p.at += 1
+    let strings = kind == .Property && p.property(c == 'P')?
+    p.add_set(kind, start, c < 'a')
+    .Some(strings)
+}
+
+/// Checks the `{Name=Value}` of `\p`.
+priv fn RParser.property(mut p: RParser, negated: bool) -> bool fails { RegExpError } {
+    let ok = false
+    let strings = false
+    if p.eat('{') {
+        let from = p.at
+        while is_id_part(p.byte(p.at)) && p.byte(p.at) != '$' && p.byte(p.at) < 128 { p.at += 1 }
+        let name = p.src[from..p.at]
+        if p.eat('=') {
+            let value = p.at
+            while is_id_part(p.byte(p.at)) && p.byte(p.at) != '$' && p.byte(p.at) < 128 { p.at += 1 }
+            let w = p.src[value..p.at]
+            ok = one_of(name, ["General_Category", "gc"]) && has_word(GENERAL_CATEGORIES, w)
+                || one_of(name, ["Script", "Script_Extensions", "sc", "scx"]) && has_word(SCRIPTS, w)
+        } else {
+            strings = p.v && has_word(STRING_PROPERTIES, name)
+            ok = has_word(GENERAL_CATEGORIES, name) || has_word(BINARY_PROPERTIES, name) || strings
+        }
+    }
+    if !ok || !p.eat('}') || negated && strings { fail bad("Invalid property name") }
+    strings
+}
+
+/// Reads the escape of one character.
+priv fn RParser.char_escape(mut p: RParser) -> bool fails { RegExpError } {
+    let at = p.at
+    if !p.char_value()? {
+        p.at = at
+        return false
+    }
+    p.add_char(at - 1)
+    true
+}
+
+priv fn RParser.char_value(mut p: RParser) -> bool fails { RegExpError } {
+    if p.at >= p.src.len() { return false }
+    let at = p.at
+    let c = p.src[at]
+    p.at += 1
+    let control: u32 = match c { 'f' => 12, 'n' => 10, 'r' => 13, 't' => 9, 'v' => 11, _ => 0 }
+    if control != 0 {
+        p.value = control
+        return true
+    }
+    if c == 'c' {
+        let letter = p.byte(p.at)
+        if (letter | 32) < 'a' || (letter | 32) > 'z' { return false }
+        p.at += 1
+        p.value = (letter & 31).to_u32()
+        return true
+    }
+    if c == '0' && !is_digit(p.byte(p.at)) {
+        p.value = 0
+        return true
+    }
+    if c == 'x' {
+        if p.hex_digits(2) { return true }
+        if p.u { fail bad("Invalid escape") }
+    }
+    if c == 'u' && p.unicode_escape(p.u)? { return true }
+    if !p.u && c >= '0' && c <= '7' {
+        let v = hex(c)
+        let left: u32 = if c <= '3' { 2 } else { 1 }
+        while left > 0 && p.byte(p.at) >= '0' && p.byte(p.at) <= '7' {
+            v = v * 8 + hex(p.src[p.at])
+            p.at += 1
+            left -= 1
+        }
+        p.value = v
+        return true
+    }
+    // Any other character stands for itself, if that's allowed.
+    p.at = at
+    let (cp, width) = p.char(p.u)
+    if p.u && !(is_syntax_char(cp) || cp == '/') || !p.u && (c == 'c' || c == 'k' && p.named) { return false }
+    p.skip(width)
+    p.value = cp
+    true
+}
+
+/// Reads what follows `\u`.
+priv fn RParser.unicode_escape(mut p: RParser, u: bool) -> bool fails { RegExpError } {
+    let at = p.at
+    if p.hex_digits(4) {
+        let lead = p.value
+        let after = p.at
+        if u && lead >= 0xD800 && lead < 0xDC00 && p.eat2('\\', 'u') && p.hex_digits(4) && p.value >= 0xDC00 && p.value < 0xE000 {
+            p.value = 0x10000 + ((lead - 0xD800) << 10) + (p.value - 0xDC00)
+            return true
+        }
+        p.at = after
+        p.value = lead
+        return true
+    }
+    if !u { return false }
+    if p.eat('{') {
+        let from = p.at
+        let v: u32 = 0
+        while is_hex(p.byte(p.at)) {
+            if v < 0x110000 { v = v * 16 + hex(p.src[p.at]) }
+            p.at += 1
+        }
+        if p.at > from && p.eat('}') && v <= 0x10FFFF {
+            p.value = v
+            return true
+        }
+    }
+    fail bad("Invalid unicode escape")
+}
+
+/// Reads `<name>` and gives the name's index.
+priv fn RParser.group_name(mut p: RParser) -> u32 fails { RegExpError } {
+    p.at += 1
+    let name: Vec<u8> = []
+    loop {
+        let at = p.at
+        let (cp, width) = p.char(true)
+        p.skip(width)
+        if cp == '\\' && p.eat('u') {
+            let _ = p.unicode_escape(true)?
+            cp = p.value
+        }
+        if !(if name.len() == 0 { starts_name(cp) } else { continues_name(cp) }) {
+            p.at = at
+            break
+        }
+        push_code(mut name, cp)
+    }
+    if name.len() == 0 || !p.eat('>') { fail bad("Invalid capture group name") }
+    if (try p.names.index_of(name)).ok() is .Some(i) { return i.to_u32() }
+    p.names.push(move name)
+    p.names.len().to_u32() - 1
+}
+
+// Classes
+
+/// Reads a class, and says whether it may match strings.
+priv fn RParser.class(mut p: RParser, nested: bool) -> bool fails { RegExpError } {
+    p.enter()?
+    let start = p.at
+    p.at += 1
+    let negated = p.eat('^')
+    let n = p.open(.Class, start, if negated { NEGATED } else { 0 })
+    let mark = p.stack.len()
+    let strings = false
+    if !p.v { p.class_ranges()? } else if !p.sees(']') { strings = p.class_set()? }
+    if !p.eat(']') { fail bad(if nested || p.at >= p.src.len() { "Unterminated character class" } else { "Invalid character in character class" }) }
+    if negated && strings { fail bad("Negated character class may contain strings") }
+    p.close(n, mark)
+    p.depth -= 1
+    strings
+}
+
+priv fn RParser.class_ranges(mut p: RParser) fails { RegExpError } {
+    loop {
+        let start = p.at
+        if !p.class_atom()? { break }
+        let min = p.value
+        if !p.eat('-') { continue }
+        p.value = '-'
+        p.add_char(p.at - 1)
+        if !p.class_atom()? { break }
+        if min == NO || p.value == NO {
+            if p.u { fail bad("Invalid character class") }
+            continue
+        }
+        if min > p.value { fail bad("Range out of order in character class") }
+        let mark = p.stack.len() - 3
+        let hyphen = p.stack[mark + 1]
+        p.nodes[hyphen.to_u64()].kind = .None
+        p.stack[mark + 1] = p.stack[mark + 2]
+        p.stack.truncate(mark + 2)
+        let n = p.open(.Range, start, 0)
+        p.close(n, mark)
+    }
+}
+
+/// Reads one member of a class without the `v` flag.
+priv fn RParser.class_atom(mut p: RParser) -> bool fails { RegExpError } {
+    let start = p.at
+    let (cp, width) = p.char(p.u)
+    if cp == NO || cp == ']' { return false }
+    p.skip(width)
+    p.value = cp
+    if cp != '\\' {
+        p.add_char(start)
+        return true
+    }
+    if p.eat('b') {
+        p.value = 8
+    } else if p.u && p.eat('-') {
+        p.value = '-'
+    } else if !p.u && p.sees('c') && (is_digit(p.byte(p.at + 1)) || p.byte(p.at + 1) == '_') {
+        p.value = (p.src[p.at + 1] & 31).to_u32()
+        p.at += 2
+    } else if p.set_escape()? is .Some(_) || p.char_escape()? {
+        return true
+    } else if !p.u && p.sees('c') {
+        p.value = '\\'
+    } else {
+        if p.u { fail bad("Invalid escape") }
+        p.at = start
+        return false
+    }
+    p.add_char(start)
+    true
+}
+
+/// Reads a class's contents with the `v` flag, and says whether they may match strings.
+priv fn RParser.class_set(mut p: RParser) -> bool fails { RegExpError } {
+    let start = p.at
+    let strings = false
+    if p.set_char()? {
+        if p.set_range(start)? {
+            let _ = p.set_union(false)?
+            return false
+        }
+    } else if p.set_operand()? is .Some(s) {
+        strings = s
+    } else {
+        if p.eat('\\') { fail bad("Invalid escape") }
+        let c = p.byte(p.at)
+        if c == p.byte(p.at + 1) && is_double_punct(c.to_u32()) { fail bad("Invalid set operation in character class") }
+        fail bad("Invalid character in character class")
+    }
+    if p.eat2('&', '&') {
+        loop {
+            if p.sees('&') { break }
+            let .Some(s) = p.set_operand()? else { break }
+            p.set_operation(.Intersection, start)
+            if !s { strings = false }
+            if !p.eat2('&', '&') { return strings }
+        }
+        fail bad("Invalid character in character class")
+    }
+    if p.eat2('-', '-') {
+        while p.set_operand()? is .Some(_) {
+            p.set_operation(.Subtraction, start)
+            if !p.eat2('-', '-') { return strings }
+        }
+        fail bad("Invalid character in character class")
+    }
+    p.set_union(strings)?
+}
+
+/// Joins the last two elements.
+priv fn RParser.set_operation(mut p: RParser, kind: R, start: u64) {
+    let n = p.open(kind, start, 0)
+    p.close(n, p.stack.len() - 2)
+}
+
+priv fn RParser.set_union(mut p: RParser, start_strings: bool) -> bool fails { RegExpError } {
+    let strings = start_strings
+    loop {
+        let start = p.at
+        if p.set_char()? {
+            let _ = p.set_range(start)?
+        } else if p.set_operand()? is .Some(s) {
+            if s { strings = true }
+        } else {
+            break strings
+        }
+    }
+}
+
+/// Reads `-x` after a character.
+priv fn RParser.set_range(mut p: RParser, start: u64) -> bool fails { RegExpError } {
+    let at = p.at
+    let min = p.value
+    if !p.eat('-') { return false }
+    if !p.set_char()? {
+        p.at = at
+        return false
+    }
+    if min > p.value { fail bad("Range out of order in character class") }
+    let n = p.open(.Range, start, 0)
+    p.close(n, p.stack.len() - 2)
+    true
+}
+
+/// Reads a nested class, a `\q{..}`, a set or a character; `.None` when there's none of them.
+priv fn RParser.set_operand(mut p: RParser) -> Option<bool> fails { RegExpError } {
+    let start = p.at
+    if p.sees('[') {
+        return .Some(p.class(true)?)
+    }
+    if p.eat('\\') {
+        if p.set_escape()? is .Some(s) { return .Some(s) }
+        if p.eat2('q', '{') {
+            let n = p.open(.Strings, start, 0)
+            let mark = p.stack.len()
+            let strings = false
+            loop {
+                let alt = p.open(.StringAlt, p.at, 0)
+                let inner = p.stack.len()
+                while p.set_char()? {}
+                if p.stack.len() != inner + 1 { strings = true }
+                p.close(alt, inner)
+                if !p.eat('|') { break }
+            }
+            if !p.eat('}') { fail bad("Unterminated class string disjunction") }
+            p.close(n, mark)
+            return .Some(strings)
+        }
+        p.at = start
+    }
+    if p.set_char()? { .Some(false) } else { .None }
+}
+
+/// Reads a single character of a class with the `v` flag.
+priv fn RParser.set_char(mut p: RParser) -> bool fails { RegExpError } {
+    let start = p.at
+    let (cp, width) = p.char(true)
+    if cp == NO { return false }
+    if !(cp < 128 && has_byte(b"()[]{}/-\\|", cp.to_u8())) {
+        if is_double_punct(cp) && p.byte(p.at + 1).to_u32() == cp { return false }
+        p.skip(width)
+        p.value = cp
+        p.add_char(start)
+        return true
+    }
+    if !p.eat('\\') { return false }
+    if p.char_escape()? { return true }
+    let c = p.byte(p.at)
+    if c != 0 && has_byte(b"&-!#%,:;<=>@`~", c) {
+        p.value = c.to_u32()
+    } else if c == 'b' {
+        p.value = 8
+    } else {
+        p.at = start
+        return false
+    }
+    p.at += 1
+    p.add_char(start)
+    true
+}
+
+test "patterns parse, and errors read as regexpp words them" {
+    assert parse_regexp(r"(?<year>\d{4})|(?<year>\k<year>)", true, false).ok()
+    assert parse_regexp(r"[\p{L}--[a-z]]", false, true).ok()
+    assert parse_regexp(r"\p{Script=Greek}(?<=a)(?i-m:b)", true, false).ok()
+    assert parse_regexp("a{,2}{", false, false).ok()
+    assert parse_regexp("[", false, false).error == "Invalid regular expression: /[/: Unterminated character class"
+    assert parse_regexp(r"\p{Foo}", true, false).error == r"Invalid regular expression: /\p{Foo}/u: Invalid property name"
+    assert parse_regexp("a{2,1}", false, false).error == "Invalid regular expression: /a{2,1}/: numbers out of order in {} quantifier"
+}
+
+test "nodes nest in order and hold their offsets" {
+    let r = parse_regexp("a(b)+", false, false)
+    assert r.captures.len() == 1
+    let g = r.captures[0]
+    assert same(r.raw(g), "(b)")
+    assert r.n(r.n(g).parent).kind == .Quantifier
+    assert same(r.raw(r.n(g).parent), "(b)+")
+}

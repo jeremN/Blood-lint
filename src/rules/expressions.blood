@@ -592,7 +592,7 @@ priv fn like_literal_value(c: Cx, n: u32) -> Val {
             let arg = c.n(n).a
             .Num(-(if c.kind(arg) == .BigIntLit { number(c.bigint_value(arg)) } else { c.num_value(arg) }))
         },
-        _ => .Regex,
+        _ => .Regex(to_vec(c.text(n))),
     }
 }
 

@@ -1,0 +1,425 @@
+/// Rules about how strings and numbers are written.
+namespace bloodlint
+
+pub fn no_nonoctal_decimal_escape(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.StringLit) {
+        let raw = c.text(i)
+        let at = next_escape(raw, 0)
+        while at < raw.len() {
+            let e = raw[at + 1]
+            if e == '8' || e == '9' {
+                let start = c.n(i).start + at.to_u32()
+                out.span(start, start + 2, "Don't use '\\${show(raw[at + 1..at + 2])}' escape sequence.")
+            }
+            at = next_escape(raw, at + 2)
+        }
+    }
+}
+
+/// The next backslash from `from` on that has a character after it, or the length.
+priv fn next_escape(raw: [u8], from: u64) -> u64 {
+    let i = from
+    while i + 1 < raw.len() {
+        if raw[i] == '\\' { return i }
+        i += 1
+    }
+    raw.len()
+}
+
+pub fn no_octal_escape(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.StringLit) {
+        let raw = c.text(i)
+        let at = next_escape(raw, 0)
+        while at < raw.len() {
+            let len = octal_len(raw, at + 1)
+            if len > 0 {
+                out.node(c.n(i), "Don't use octal: '\\${show(raw[at + 1..at + 1 + len])}'. Use '\\u....' instead.")
+                break
+            }
+            at = next_escape(raw, at + 2)
+        }
+    }
+}
+
+/// How many characters of an octal escape follow a backslash; a plain `\0` has none.
+priv fn octal_len(raw: [u8], at: u64) -> u64 {
+    let a = raw[at]
+    if a < '0' || a > '7' { return 0 }
+    let b = peek(raw, at + 1)
+    if b < '0' || b > '7' { return if a != '0' || b == '8' || b == '9' { 1 } else { 0 } }
+    let d = peek(raw, at + 2)
+    if a <= '3' && d >= '0' && d <= '7' { 3 } else { 2 }
+}
+
+pub fn no_octal(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.NumberLit) {
+        let raw = c.text(i)
+        if raw[0] == '0' && is_digit(peek(raw, 1)) { out.node(c.n(i), "Octal literals should not be used.") }
+    }
+}
+
+pub fn no_floating_decimal(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.NumberLit) {
+        let raw = c.text(i)
+        let x = c.n(i)
+        if raw[0] == '.' {
+            out.node(x, "A leading decimal point can be confused with a dot.")
+            let before = c.before(i)
+            let apart = before == NO || c.tok(before).end != x.start || can_touch(c.tok_text(before), "0")
+            out.fix(x.start, x.start, if apart { "0" } else { " 0" })
+        }
+        if raw[raw.len() - 1] == '.' {
+            out.node(x, "A trailing decimal point can be confused with a dot.")
+            out.fix(x.end, x.end, "0")
+        }
+    }
+}
+
+pub fn no_multi_str(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.StringLit) {
+        let raw = c.text(i)
+        let breaks = false
+        for k in 0..raw.len() { if raw[k] == '\n' || raw[k] == '\r' || raw[k] == 0xE2 && wide_space(raw, k).1 { breaks = true } }
+        if breaks && !is_jsx(c.kind(c.up(i))) { out.node(c.n(i), "Multiline support is limited to browsers supporting ES5 only.") }
+    }
+}
+
+priv fn is_jsx(k: K) -> bool { k.index() >= K.JSXElement.index() && k.index() <= K.JSXNamespacedName.index() }
+
+pub fn no_template_curly_in_string(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.StringLit) {
+        let raw = c.text(i)
+        if !has_byte(raw, '{') { continue }
+        // JSX strings have no escapes.
+        let found = if has_byte(raw, '\\') && c.kind(c.up(i)) != .JSXAttribute { has_placeholder(c.str_value(i)) } else { has_placeholder(raw) }
+        if found { out.node(c.n(i), "Unexpected template string expression.") }
+    }
+}
+
+/// Whether a string holds `${..}` with something inside.
+priv fn has_placeholder(s: [u8]) -> bool {
+    let i: u64 = 0
+    while i + 3 < s.len() {
+        if s[i] == '$' && s[i + 1] == '{' && s[i + 2] != '}' { return has_byte(s[i + 3..], '}') }
+        i += 1
+    }
+    false
+}
+
+pub fn no_irregular_whitespace(c: Cx, o: Opts, mut out: Out) {
+    let src: [u8] = c.t.src
+    let found: Vec<(u32, u32)> = []
+    // A byte order mark isn't part of the text.
+    let i: u64 = if src.starts_with(b"\xEF\xBB\xBF") { 3 } else { 0 }
+    while i < src.len() {
+        let b = src[i]
+        if b >= 0x20 && b < 0xC2 || b < 0x0B || b == 0x0D {
+            i += 1
+            continue
+        }
+        let from = i
+        let n = irregular_len(src, i)
+        while n > 0 {
+            i += n
+            n = irregular_len(src, i)
+        }
+        if i > from {
+            found.push((from.to_u32(), i.to_u32()))
+        } else {
+            i += 1
+            if b == 0xE2 && wide_space(src, from).1 {
+                i = from + 3
+                found.push((from.to_u32(), i.to_u32()))
+            }
+        }
+    }
+    if found.len() == 0 { return }
+    if o.flag("skipStrings", true) { drop_inside(c, c.all(.StringLit), mut found) }
+    if o.flag("skipRegExps", false) { drop_inside(c, c.all(.RegExpLit), mut found) }
+    if o.flag("skipTemplates", false) { drop_inside(c, c.all(.TemplateElement), mut found) }
+    if o.flag("skipJSXText", false) { drop_inside(c, c.all(.JSXText), mut found) }
+    if o.flag("skipComments", false) { for x in c.t.comments { drop_from(x.start, x.end, mut found) } }
+    for (start, end) in found { if end != 0 { out.span(start, end, "Irregular whitespace not allowed.") } }
+}
+
+/// Byte length of the irregular space at `i`, or 0; line separators are counted apart.
+priv fn irregular_len(src: [u8], i: u64) -> u64 {
+    let b = peek(src, i)
+    if b == 0x0B || b == 0x0C { return 1 }
+    if b < 0xC2 { return 0 }
+    let (n, breaks) = wide_space(src, i)
+    if n > 0 { return if breaks { 0 } else { n } }
+    if b == 0xC2 && peek(src, i + 1) == 0x85 { return 2 }
+    let next = peek(src, i + 1)
+    let last = peek(src, i + 2)
+    if b == 0xE1 && next == 0xA0 && last == 0x8E || b == 0xE2 && next == 0x80 && last == 0x8B { 3 } else { 0 }
+}
+
+priv fn drop_inside(c: Cx, nodes: [u32], mut found: Vec<(u32, u32)>) { for n in nodes { drop_from(c.n(n).start, c.n(n).end, mut found) } }
+
+/// Marks what starts in a range as not to be reported, by an end of 0.
+priv fn drop_from(start: u32, end: u32, mut found: Vec<(u32, u32)>) {
+    let lo: u64 = 0
+    let hi = found.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if found[mid].0 < start { lo = mid + 1 } else { hi = mid }
+    }
+    while lo < found.len() && found[lo].0 < end {
+        found[lo] = (found[lo].0, 0)
+        lo += 1
+    }
+}
+
+pub fn no_loss_of_precision(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.NumberLit) {
+        let raw = c.text(i)
+        if raw.len() > 15 || has_byte(raw, 'e') || has_byte(raw, 'E') {
+            if loses_digits(raw) { out.node(c.n(i), "This number literal will lose precision at runtime.") }
+        }
+    }
+}
+
+priv fn loses_digits(raw: [u8]) -> bool {
+    let d = digits(raw)
+    if d.len() < 2 { return false }
+    let bits: u64 = if d[0] != '0' { 0 } else { match d[1] | 32 { 'x' => 4, 'o' => 3, 'b' => 1, _ => 0 } }
+    if bits > 0 { return loses_bits(d[2..], bits) }
+    if d[0] == '0' {
+        let octal = true
+        for b in d { if b < '0' || b > '7' { octal = false } }
+        if octal { return loses_bits(d, 3) }
+    }
+    loses_decimals(d, number(raw))
+}
+
+/// Whether an integer needs more than a double's 53 bits, or is too large for one.
+priv fn loses_bits(d: [u8], bits: u64) -> bool {
+    let first: u64 = 0
+    let last: u64 = 0
+    let at: u64 = 0
+    for b in d {
+        let v = hex(b)
+        for k in 0..bits {
+            at += 1
+            if v >> (bits - 1 - k).to_u32() & 1 != 0 {
+                if first == 0 { first = at }
+                last = at
+            }
+        }
+    }
+    first != 0 && (last - first >= 53 || at - first >= 1024)
+}
+
+/// Whether a decimal number differs from the double it becomes, printed with as many digits.
+priv fn loses_decimals(d: [u8], value: f64) -> bool {
+    // The digits of the coefficient, and the power of ten its first one stands for.
+    let sig: Vec<u8> = []
+    let point = NO.to_i64()
+    let exp: i64 = 0
+    let seen: i64 = 0
+    let i: u64 = 0
+    while i < d.len() && (d[i] | 32) != 'e' {
+        if d[i] == '.' {
+            if is_digit(peek(d, i + 1)) { point = seen }
+        } else {
+            seen += 1
+            sig.push(d[i])
+        }
+        i += 1
+    }
+    if i < d.len() {
+        i += 1
+        let neg = peek(d, i) == '-'
+        if neg || peek(d, i) == '+' { i += 1 }
+        while i < d.len() {
+            if exp < 1_000_000_000_000 { exp = exp * 10 + (d[i] - '0').to_i64() }
+            i += 1
+        }
+        if neg { exp = 0 - exp }
+    }
+    let lead: u64 = 0
+    while lead < sig.len() && sig[lead] == '0' { lead += 1 }
+    if lead == sig.len() { return false }
+    let to = sig.len()
+    if point == NO.to_i64() {
+        point = seen
+        while sig[to - 1] == '0' { to -= 1 }
+    }
+    if value == 0.0 || value == 1.0 / 0.0 || to - lead > 100 { return true }
+    let magnitude = point - lead.to_i64() - 1 + exp
+    // Fifteen digits always survive among the normal doubles.
+    if to - lead <= 15 && magnitude > -300 { return false }
+    !rounds_to(value, sig[lead..to], magnitude)
+}
+
+/// Whether a double, rounded half up to as many digits as `sig` has, gives `sig` with its first digit standing for
+/// `10 ** magnitude`: `toPrecision`.
+priv fn rounds_to(value: f64, sig: [u8], magnitude: i64) -> bool {
+    let bits = value.to_bits()
+    let field = bits >> 52 & 0x7FF
+    let fraction = bits & 0xF_FFFF_FFFF_FFFF
+    let mantissa = if field == 0 { fraction } else { fraction | 1 << 52 }
+    let power2 = (if field == 0 { 1 } else { field }).to_i64() - 1075
+    let power10 = magnitude - sig.len().to_i64() + 1
+    // Compare twenty times each side, so half a unit in the last place, or in the next, is whole.
+    let twice = big_of(mantissa)
+    twice.scale(20, 1)
+    let unit = big_of(1)
+    if power2 >= 0 { twice.scale(2, power2.to_u64()) } else { unit.scale(2, (0 - power2).to_u64()) }
+    if power10 >= 0 { unit.scale(10, power10.to_u64()) } else { twice.scale(10, (0 - power10).to_u64()) }
+    // Below a power of ten digits are ten times finer.
+    let power = sig[0] == '1'
+    for b in sig[1..] { if b != '0' { power = false } }
+    let low = unit.duplicate()
+    low.times(sig, 20, if power { 1 } else { 10 }, false)
+    let high = move unit
+    high.times(sig, 20, 10, true)
+    twice.cmp(low) >= 0 && twice.cmp(high) < 0
+}
+
+/// A natural number in base 2 ** 32, lowest digit first, without leading zeros.
+priv struct Big { d: Vec<u32> }
+
+priv fn big_of(v: u64) -> Big {
+    let out = Big { d: [(v & 0xFFFF_FFFF).to_u32(), (v >> 32).to_u32()] }
+    out.settle()
+    out
+}
+
+priv fn Big.settle(mut a: Big) { while a.d.len() > 0 && a.d[a.d.len() - 1] == 0 { a.d.truncate(a.d.len() - 1) } }
+
+priv fn Big.duplicate(a: Big) -> Big { Big { d: a.d.clone() } }
+
+/// `a * by + more`
+priv fn Big.muladd(mut a: Big, by: u32, more: u32) {
+    let carry = more.to_u64()
+    for i in 0..a.d.len() {
+        let x = a.d[i].to_u64() * by.to_u64() + carry
+        a.d[i] = (x & 0xFFFF_FFFF).to_u32()
+        carry = x >> 32
+    }
+    if carry > 0 { a.d.push(carry.to_u32()) }
+}
+
+/// `a * by ** times`
+priv fn Big.scale(mut a: Big, by: u32, times: u64) {
+    for _ in 0..times { a.muladd(by, 0) }
+}
+
+/// `a * (sig * by ± nudge)`
+priv fn Big.times(mut a: Big, sig: [u8], by: u32, nudge: u32, up: bool) {
+    let f = Big { d: [] }
+    for b in sig { f.muladd(10, (b - '0').to_u32()) }
+    f.muladd(by, if up { nudge } else { 0 })
+    if !up {
+        let i: u64 = 0
+        let left = nudge
+        while left > 0 && i < f.d.len() {
+            let x = f.d[i]
+            f.d[i] = x.wrapping_sub(left)
+            left = if x < left { 1 } else { 0 }
+            i += 1
+        }
+        f.settle()
+    }
+    let out: Vec<u32> = Vec.filled<u32>(a.d.len() + f.d.len(), 0)
+    for i in 0..a.d.len() {
+        let carry: u64 = 0
+        for j in 0..f.d.len() {
+            let x = a.d[i].to_u64() * f.d[j].to_u64() + out[i + j].to_u64() + carry
+            out[i + j] = (x & 0xFFFF_FFFF).to_u32()
+            carry = x >> 32
+        }
+        out[i + f.d.len()] = carry.to_u32()
+    }
+    a.d = move out
+    a.settle()
+}
+
+/// Below 0, 0 or above it, as `a` is less than, equal to or greater than `b`.
+priv fn Big.cmp(a: Big, b: Big) -> i32 {
+    if a.d.len() != b.d.len() { return if a.d.len() < b.d.len() { -1 } else { 1 } }
+    let i = a.d.len()
+    while i > 0 {
+        i -= 1
+        if a.d[i] != b.d[i] { return if a.d[i] < b.d[i] { -1 } else { 1 } }
+    }
+    0
+}
+
+pub fn no_magic_numbers(c: Cx, o: Opts, mut out: Out) {
+    if c.all(.NumberLit).len() + c.all(.BigIntLit).len() == 0 { return }
+    let r = MagicRule {
+        objects: o.flag("detectObjects", false), consts: o.flag("enforceConst", false), indexes: o.flag("ignoreArrayIndexes", false),
+        defaults: o.flag("ignoreDefaultValues", false), fields: o.flag("ignoreClassFieldInitialValues", false),
+        enums: o.flag("ignoreEnums", false), types: o.flag("ignoreNumericLiteralTypes", false),
+        readonly: o.flag("ignoreReadonlyClassProperties", false), type_indexes: o.flag("ignoreTypeIndexes", false),
+    }
+    if o.get("ignore") is .Some(list) {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(x) {
+                if x.as_f64() is .Some(v) { r.numbers.push(v) }
+                if x.as_str() is .Some(s) { r.bigints.push(plain_bigint(s)) }
+            }
+        }
+    }
+    for i in c.all(.NumberLit) { magic_number(c, i, r, mut out) }
+    for i in c.all(.BigIntLit) { magic_number(c, i, r, mut out) }
+}
+
+priv struct MagicRule {
+    objects: bool, consts: bool, indexes: bool, defaults: bool, fields: bool, enums: bool, types: bool, readonly: bool, type_indexes: bool
+    numbers: Vec<f64> = []
+    bigints: Vec<Vec<u8>> = []
+}
+
+/// A signed BigInt option such as `+5n` as its digits, with a `-` only when it's below zero.
+priv fn plain_bigint(s: [u8]) -> Vec<u8> {
+    let d = if s.len() > 0 { s[..s.len() - 1] } else { s }
+    if d.starts_with("+") || d.eq("-0") { d = d[1..] }
+    to_vec(d)
+}
+
+priv fn magic_number(c: Cx, n: u32, r: MagicRule, mut out: Out) {
+    let x = c.n(n)
+    let sign = c.n(x.parent)
+    let signed = sign.kind == .UnaryExpression && (sign.op == .Minus || sign.op == .Plus)
+    let negative = signed && sign.op == .Minus
+    let full = if signed { x.parent } else { n }
+    let up = c.up(full)
+    let y = c.n(up)
+    let index = false
+    if x.kind == .NumberLit {
+        let v = c.num_value(n)
+        if negative { v = 0.0 - v }
+        for ok in r.numbers { if ok == v { return } }
+        index = v >= 0.0 && v < 4294967295.0 && v == v.floor()
+    } else {
+        let v = c.bigint_value(n)
+        // Separators and leading zeros don't occur here; zero has no sign.
+        let below = negative && !same(v, "0")
+        for ok in r.bigints {
+            let minus = peek(ok, 0) == '-'
+            if minus == below && same(if minus { ok[1..] } else { ok[..] }, v) { return }
+        }
+        index = !below && (v.len() < 10 || v.len() == 10 && number(v) < 4294967295.0)
+    }
+    if r.defaults && y.kind == .AssignmentPattern && y.b == full || r.fields && y.kind == .PropertyDefinition && y.b == full
+        || r.enums && y.kind == .TSEnumMember || r.readonly && y.kind == .PropertyDefinition && y.flags & READONLY != 0
+        || r.indexes && index && y.kind == .MemberExpression && y.b == full || is_jsx(y.kind) { return }
+    if r.types || r.type_indexes {
+        let at = up
+        while c.kind(c.up(at)) == .TSUnionType { at = c.up(at) }
+        if r.types && c.kind(c.up(at)) == .TSTypeAliasDeclaration { return }
+        while c.kind(c.up(at)) is .TSUnionType | .TSIntersectionType { at = c.up(at) }
+        if r.type_indexes && c.kind(c.up(at)) == .TSIndexedAccessType { return }
+    }
+    if y.kind == .CallExpression && c.len(y.b) > 1 && c.item(y.b, 1) == full && (c.is_id(y.a, "parseInt") || c.is_member(y.a, "Number", "parseInt")) { return }
+    if y.kind == .VariableDeclarator {
+        if r.consts && c.n(y.parent).flags & CONST == 0 { out.node(c.n(full), "Number constants declarations must use 'const'.") }
+        return
+    }
+    if !r.objects && (y.kind is .ObjectExpression | .Property || y.kind == .AssignmentExpression && c.kind(y.a) != .Identifier) { return }
+    out.node(c.n(full), "No magic number: ${if negative { "-" } else if signed { "+" } else { "" }}${c.show(n)}.")
+}

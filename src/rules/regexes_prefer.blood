@@ -1,0 +1,481 @@
+/// Rules that prefer a newer way of writing something, and those about calls of builtin functions.
+namespace bloodlint
+
+pub fn radix(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.CallExpression) {
+        let x = c.n(i)
+        let f = c.n(x.a)
+        if !(f.kind is .Identifier | .MemberExpression | .ChainExpression) || !c.is_parse_int(x.a) { continue }
+        let args = c.list(x.b)
+        if args.len() == 0 {
+            out.node(x, "Missing parameters.")
+            continue
+        }
+        if c.kind(args[0]) == .SpreadElement || args.len() > 1 && c.kind(args[1]) == .SpreadElement { continue }
+        if args.len() == 1 {
+            out.node(x, "Missing radix parameter.")
+        } else if !is_radix(c, args[1]) {
+            out.node(x, "Invalid radix parameter, must be an integer between 2 and 36.")
+        }
+    }
+}
+
+/// Whether a callee is the builtin `parseInt` or `Number.parseInt`.
+priv fn Cx.is_parse_int(c: Cx, n: u32) -> bool {
+    if c.kind(n) == .Identifier { return c.is_id(n, "parseInt") && c.is_global(n) }
+    c.is_member(n, "Number", "parseInt") && c.is_global(c.n(c.skip_chain(n)).a)
+}
+
+priv fn is_radix(c: Cx, n: u32) -> bool {
+    let x = c.n(n)
+    let at = n
+    if x.kind == .UnaryExpression && x.op is .Plus | .Minus && c.kind(x.a) == .NumberLit {
+        if x.op == .Minus { return false }
+        at = x.a
+    }
+    if c.kind(at) == .NumberLit {
+        let v = c.num_value(at)
+        return v >= 2.0 && v <= 36.0 && v == v.floor()
+    }
+    !is_literal(x.kind) && !(c.is_id(n, "undefined") && c.is_global(n))
+}
+
+pub fn symbol_description(c: Cx, o: Opts, mut out: Out) {
+    if c.sym("Symbol") == 0 { return }
+    for i in c.all(.CallExpression) {
+        let x = c.n(i)
+        if c.len(x.b) == 0 && c.is_id(x.a, "Symbol") && c.is_global(x.a) { out.node(x, "Expected Symbol to have a description.") }
+    }
+}
+
+priv fn is_plus(x: Node) -> bool { x.kind == .BinaryExpression && x.op == .Plus }
+
+/// Whether ESLint calls a node a string: any template counts.
+priv fn is_string_node(k: K) -> bool { k is .StringLit | .TemplateLiteral }
+
+pub fn no_useless_concat(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.BinaryExpression) {
+        let x = c.n(i)
+        if x.op != .Plus { continue }
+        let left = x.a
+        while is_plus(c.n(left)) { left = c.n(left).b }
+        if !is_string_node(c.kind(left)) { continue }
+        let right = x.b
+        while is_plus(c.n(right)) { right = c.n(right).a }
+        if is_string_node(c.kind(right)) && c.same_line(c.n(left).end, c.n(right).start) {
+            out.tok(c.tok(c.find(c.after(left), .Plus)), "Unexpected string concatenation of literals.")
+        }
+    }
+}
+
+pub fn prefer_numeric_literals(c: Cx, o: Opts, mut out: Out) {
+    if c.sym("parseInt") == 0 && c.sym("Number") == 0 { return }
+    for i in c.all(.CallExpression) {
+        let x = c.n(i)
+        if c.len(x.b) != 2 { continue }
+        let text = c.item(x.b, 0)
+        let base = c.item(x.b, 1)
+        if !is_string_node(c.kind(text)) || c.kind(base) != .NumberLit || !c.is_parse_int(x.a) { continue }
+        let .Some(str) = c.static_str(text) else { continue }
+        let radix = c.num_value(base)
+        let (system, prefix) = if radix == 2.0 { ("binary", "0b") } else if radix == 8.0 { ("octal", "0o") } else if radix == 16.0 { ("hexadecimal", "0x") } else { continue }
+        out.node(x, "Use $system literals instead of ${c.show(x.a)}().")
+        // What follows the digits is dropped, unless it's only space, which literals may end with too.
+        let len: u64 = 0
+        while len < str.len() && is_hex(str[len]) && hex(str[len]).to_f64() < radix { len += 1 }
+        let to = len
+        while to < str.len() {
+            let n = space_at(str, to)
+            if n == 0 { break }
+            to += n
+        }
+        if len == 0 || to < str.len() || c.has_comment(x.start, x.end) { continue }
+        let digits = "$prefix${show(str[..len])}"
+        let before = c.before(i)
+        let after = c.after(i)
+        let space = before != NO && c.tok(before).end == x.start && !can_touch(c.tok_text(before), digits)
+        let space_after = c.tok(after).kind != .Eof && c.tok(after).start == x.end && !can_touch(digits, c.tok_text(after))
+        out.fix(x.start, x.end, "${if space { " " } else { "" }}$digits${show(str[len..])}${if space_after { " " } else { "" }}")
+    }
+}
+
+/// Byte length of the space or line break at `i`, or 0.
+priv fn space_at(s: [u8], i: u64) -> u64 { if is_blank(peek(s, i)) { 1 } else { wide_space(s, i).0 } }
+
+/// Where the space ending at `at` starts.
+priv fn space_before(s: [u8], at: u64) -> u64 {
+    let i = at
+    loop {
+        if i >= 1 && is_blank(s[i - 1]) {
+            i -= 1
+        } else if i >= 3 && wide_space(s, i - 3).0 == 3 {
+            i -= 3
+        } else if i >= 2 && wide_space(s, i - 2).0 == 2 {
+            i -= 2
+        } else {
+            break i
+        }
+    }
+}
+
+pub fn prefer_object_has_own(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.CallExpression) {
+        let callee = c.n(i).a
+        let x = c.n(callee)
+        if x.kind != .MemberExpression || c.kind(x.a) != .MemberExpression || !c.name_is(callee, "call") || !c.name_is(x.a, "hasOwnProperty") { continue }
+        let object = c.n(x.a).a
+        let holder = if c.kind(object) == .MemberExpression && c.name_is(object, "prototype") { c.n(object).a } else { object }
+        if !(c.kind(object) == .ObjectExpression && c.len(c.n(object).a) == 0 || c.is_id(holder, "Object")) || !c.sees_global(i, "Object") { continue }
+        out.node(c.n(i), "Use 'Object.hasOwn()' instead of 'Object.prototype.hasOwnProperty.call()'.")
+        if c.has_comment(x.start, x.end) { continue }
+        let before = c.before(callee)
+        let space = before != NO && c.tok(before).end == x.start && !can_touch(c.tok_text(before), "Object.hasOwn")
+        out.fix(x.start, x.end, if space { " Object.hasOwn" } else { "Object.hasOwn" })
+    }
+}
+
+pub fn prefer_reflect(c: Cx, o: Opts, mut out: Out) {
+    let exceptions = o.names("exceptions")
+    for i in c.all(.CallExpression) {
+        let callee = c.n(c.n(i).a)
+        if callee.kind != .MemberExpression || !(c.kind(callee.b) is .Identifier | .PrivateIdentifier) { continue }
+        let name = c.name(callee.b)
+        let on_function = one_of(name, ["apply", "call"])
+        if !on_function && !one_of(name, ["defineProperty", "getOwnPropertyDescriptor", "getPrototypeOf", "setPrototypeOf",
+            "isExtensible", "getOwnPropertyNames", "preventExtensions"]) { continue }
+        if c.is_id(callee.a, "Reflect") || one_of(name, exceptions) { continue }
+        let method = show(name)
+        out.node(c.n(i), if on_function { "Avoid using Function.prototype.$method, instead use Reflect.apply." }
+            else { "Avoid using Object.$method, instead use Reflect.$method." })
+    }
+    if one_of("delete", exceptions) { return }
+    for i in c.all(.UnaryExpression) {
+        if c.n(i).op == .Delete && c.kind(c.n(i).a) != .Identifier { out.node(c.n(i), "Avoid using the delete keyword, instead use Reflect.deleteProperty.") }
+    }
+}
+
+pub fn prefer_promise_reject_errors(c: Cx, o: Opts, mut out: Out) {
+    if c.sym("Promise") == 0 { return }
+    let empty = o.flag("allowEmptyReject", false)
+    for i in c.all(.CallExpression) {
+        if c.is_member(c.n(i).a, "Promise", "reject") && c.is_global(c.n(c.skip_chain(c.n(i).a)).a) { reject_call(c, i, empty, mut out) }
+    }
+    for i in c.all(.NewExpression) {
+        let x = c.n(i)
+        if c.len(x.b) == 0 || !c.is_id(x.a, "Promise") || !c.is_global(x.a) { continue }
+        let f = c.item(x.b, 0)
+        if !is_function(c.kind(f)) { continue }
+        let params = c.list(c.n(f).b)
+        if params.len() < 2 || c.kind(params[1]) != .Identifier { continue }
+        let name = c.name(params[1])
+        for v in c.declared(f) {
+            if !c.var_name(v).eq(name) { continue }
+            for r in c.refs(v) {
+                let at = c.ref_at(r)
+                if at.flags & READ != 0 && c.is_callee(at.ident) { reject_call(c, c.up(at.ident), empty, mut out) }
+            }
+            break
+        }
+    }
+}
+
+priv fn reject_call(c: Cx, call: u32, empty: bool, mut out: Out) {
+    let args = c.list(c.n(call).b)
+    if if args.len() == 0 { empty } else { c.could_be_error(args[0]) && !(c.is_id(args[0], "undefined") && c.is_global(args[0])) } { return }
+    out.node(c.n(call), "Expected the Promise rejection reason to be an Error.")
+}
+
+pub fn prefer_exponentiation_operator(c: Cx, o: Opts, mut out: Out) {
+    for i in c.global_calls(["Math", "pow"], false) {
+        let x = c.n(i)
+        out.node(x, "Use the '**' operator instead of 'Math.pow'.")
+        if c.len(x.b) != 2 || c.has_comment(x.start, x.end) { continue }
+        let base = c.item(x.b, 0)
+        let exponent = c.item(x.b, 1)
+        if c.kind(base) == .SpreadElement || c.kind(exponent) == .SpreadElement { continue }
+        let wrap_base = binds_below(c, base, 16) || c.kind(base) is .AwaitExpression | .UnaryExpression
+        let wrap_exponent = binds_below(c, exponent, 15)
+        let first = c.first(base)
+        let leads = c.starts_statement(i)
+        let wrap = c.power_needs_parens(i) || !wrap_base && leads && (c.tok_is(first, .LBrace) || c.tok_eq(first, "function")
+            || c.tok_eq(first, "class") || c.tok_eq(first, "async") && c.tok_eq(first + 1, "function"))
+        let before = c.before(i)
+        let after = c.after(i)
+        let text = ""
+        if !wrap && !wrap_base && before != NO && c.tok(before).end == x.start && !can_touch(c.tok_text(before), c.tok_text(first)) {
+            text.push(" ")
+        } else if leads && (wrap || wrap_base || c.tok(first).kind is .LParen | .LBrack | .Regex | .Template) && c.needs_semicolon(i) {
+            text.push(";")
+        }
+        if wrap { text.push("(") }
+        text.push(if wrap_base { "(${c.show(base)})" } else { c.show(base) })
+        text.push("**")
+        text.push(if wrap_exponent { "(${c.show(exponent)})" } else { c.show(exponent) })
+        if wrap { text.push(")") }
+        if !wrap && !wrap_exponent && c.tok(after).kind != .Eof && c.tok(after).start == x.end && !can_touch(c.tok_text(c.last(exponent)), c.tok_text(after)) { text.push(" ") }
+        out.fix(x.start, x.end, text)
+    }
+}
+
+/// Whether an operand binds looser than `level`; type wrappers always do.
+priv fn binds_below(c: Cx, n: u32, level: i32) -> bool { is_ts_wrapper(c.kind(n)) || c.precedence(n) < level }
+
+/// Whether `a ** b` in the place of a call would be read differently without parentheses.
+priv fn Cx.power_needs_parens(c: Cx, n: u32) -> bool {
+    let at = if c.kind(c.up(n)) == .ChainExpression { c.up(c.up(n)) } else { c.up(n) }
+    let x = c.n(at)
+    let needs = match x.kind {
+        .ClassDeclaration | .ClassExpression | .UnaryExpression | .UpdateExpression | .AwaitExpression | .ImportExpression
+        | .TaggedTemplateExpression | .TSAsExpression | .TSSatisfiesExpression | .TSNonNullExpression | .TSInstantiationExpression => true,
+        .BinaryExpression => x.op == .StarStar && x.b != n,
+        .CallExpression | .NewExpression => x.a == n || at != c.up(n),
+        .MemberExpression => x.flags & COMPUTED == 0 || x.b != n,
+        _ => false,
+    }
+    needs && !c.in_parens(n)
+}
+
+pub fn prefer_object_spread(c: Cx, o: Opts, mut out: Out) {
+    for i in c.global_calls(["Object", "assign"], false) {
+        let args = c.list(c.n(i).b)
+        if args.len() == 0 || c.kind(args[0]) != .ObjectExpression { continue }
+        let changes = false
+        for k in 0..args.len() {
+            if c.kind(args[k]) == .SpreadElement { changes = true }
+            if c.kind(args[k]) != .ObjectExpression || args.len() == 1 { continue }
+            for p in c.list(c.n(args[k]).a) {
+                if c.kind(p) == .Property && (c.n(p).flags & (GET | SET) != 0 || k > 0 && c.name_is(p, "__proto__")) { changes = true }
+            }
+        }
+        if changes { continue }
+        out.node(c.n(i), if args.len() == 1 { "Use an object literal instead of `Object.assign`. eg: `{ foo: bar }`." }
+            else { "Use an object spread instead of `Object.assign` eg: `{ ...foo }`." })
+        out.fixes(c, spread_edits(c, i))
+    }
+}
+
+/// The edits that turn `Object.assign(a, b)` into an object literal.
+priv fn spread_edits(c: Cx, n: u32) -> Vec<Fix> {
+    let x = c.n(n)
+    let src: [u8] = c.t.src
+    let paren = c.find(c.after(x.a), .LParen)
+    let open = c.tok(paren)
+    let close = c.tok(c.last(n))
+    let wrap = !(c.kind(x.parent) is .VariableDeclarator | .ArrayExpression | .ReturnStatement | .CallExpression | .Property)
+        && !(c.kind(x.parent) == .AssignmentExpression && c.n(x.parent).a != n) && !c.in_parens(n)
+    let semi = wrap && c.starts_statement(n) && c.needs_semicolon(n)
+    let edits: Vec<Fix> = [
+        Fix { start: x.start, end: open.start, text: "" },
+        Fix { start: open.start, end: open.end, text: if semi { ";({" } else if wrap { "({" } else { "{" } },
+        Fix { start: close.start, end: close.end, text: if wrap { "})" } else { "}" } },
+    ]
+    for a in c.list(x.b) {
+        let from = c.first(a)
+        let to = c.last(a)
+        let around: u32 = 0
+        while from - around > paren + 1 && c.tok_is(from - around - 1, .LParen) && c.tok_is(to + around + 1, .RParen) { around += 1 }
+        let left = c.tok(from - around)
+        let right = c.tok(to + around)
+        if c.kind(a) != .ObjectExpression {
+            let own = around == 0 && c.kind(a) is .AssignmentExpression | .ArrowFunctionExpression | .ConditionalExpression
+            edits.push(Fix { start: left.start, end: left.start, text: if own { "...(" } else { "..." } })
+            if own { edits.push(Fix { start: right.end, end: right.end, text: ")" }) }
+            continue
+        }
+        for k in 0..around {
+            edits.push(Fix { start: c.tok(from - k).start, end: c.tok(from - k).end, text: "" })
+            edits.push(Fix { start: c.tok(to + k).start, end: c.tok(to + k).end, text: "" })
+        }
+        // The space inside the braces goes too, but not a line comment's end.
+        let left_end = left.end.to_u64()
+        while space_at(src, left_end) > 0 { left_end += space_at(src, left_end) }
+        let right_start = right.start
+        let (_, after) = c.comments(c.tok(to + around - 1).end, right.start)
+        let line = after > 0 && !c.comment(after - 1).block && c.comment(after - 1).start >= c.tok(to + around - 1).end
+        if !line { right_start = space_before(src, right_start.to_u64()).to_u32() }
+        if right_start < left_end.to_u32() { right_start = left_end.to_u32() }
+        edits.push(Fix { start: left.start, end: left_end.to_u32(), text: "" })
+        edits.push(Fix { start: right_start, end: right.end, text: "" })
+        let comma = c.tok(to + around + 1)
+        if comma.kind == .Comma && (c.len(c.n(a).a) == 0 || c.tok_is(to - 1, .Comma)) { edits.push(Fix { start: comma.start, end: comma.end, text: "" }) }
+    }
+    edits
+}
+
+pub fn prefer_template(c: Cx, o: Opts, mut out: Out) {
+    let leaves: Vec<u32> = []
+    // Of concatenations starting at one place, as in `'a' + b - c + d`, only the innermost counts.
+    let tops: Vec<u32> = []
+    for i in c.all(.BinaryExpression) {
+        let x = c.n(i)
+        if x.op != .Plus || is_plus(c.n(x.parent)) { continue }
+        if !c.joins_string(i) { continue }
+        if tops.len() > 0 && c.n(tops[tops.len() - 1]).start == x.start { let _ = tops.try_pop() }
+        tops.push(i)
+    }
+    for i in tops {
+        let x = c.n(i)
+        leaves.push(i)
+        let others = false
+        let octal = false
+        while leaves.try_pop() is .Some(n) {
+            let y = c.n(n)
+            if is_plus(y) {
+                leaves.push(y.a)
+                leaves.push(y.b)
+            } else if is_string_node(y.kind) {
+                if y.kind == .StringLit && has_digit_escape(c.text(n)) { octal = true }
+            } else {
+                others = true
+            }
+        }
+        if !others { continue }
+        out.node(x, "Unexpected string concatenation.")
+        if octal { continue }
+        let text = std.bytes.Bytes.with_capacity(64)
+        if c.starts_statement(i) && c.needs_semicolon(i) { text.push_byte(';') }
+        text.push_bytes(c.as_template(i, b"", b""))
+        out.fix(x.start, x.end, show(text.view_of()))
+    }
+}
+
+/// Whether a string has a digit escape other than `\0`, which templates don't allow.
+priv fn has_digit_escape(raw: [u8]) -> bool {
+    let at = next_escape(raw, 0)
+    while at < raw.len() {
+        if is_digit(raw[at + 1]) && (raw[at + 1] != '0' || is_digit(peek(raw, at + 2))) { return true }
+        at = next_escape(raw, at + 2)
+    }
+    false
+}
+
+/// Whether an operand becomes a `${..}` where it starts.
+priv fn Cx.starts_curly(c: Cx, n: u32) -> bool {
+    let at = n
+    while c.kind(at) == .BinaryExpression { at = c.n(at).a }
+    !is_string_node(c.kind(at))
+}
+
+/// Whether an operand becomes a `${..}` where it ends.
+priv fn Cx.ends_curly(c: Cx, n: u32) -> bool { c.starts_curly(if c.kind(n) == .BinaryExpression { c.n(n).b } else { n }) }
+
+/// Appends the space and comments from an offset up to a token, without the tokens on the way.
+priv fn Cx.push_gaps(c: Cx, from: u32, to: u32, mut out: Vec<u8>) {
+    let at = from
+    for i in c.tok_from(from)..to + 1 {
+        out.push_bytes(c.src(at, c.tok(i).start))
+        at = c.tok(i).end
+    }
+}
+
+/// The space and comments between two operands.
+priv fn Cx.gap_around(c: Cx, left: u32, right: u32) -> Vec<u8> {
+    let out: Vec<u8> = []
+    c.push_gaps(c.n(left).end, c.first(right), mut out)
+    out
+}
+
+/// One operand as a template literal.
+priv fn Cx.template_piece(c: Cx, n: u32, before: [u8], after: [u8]) -> Vec<u8> {
+    let raw = c.text(n)
+    if c.kind(n) == .TemplateLiteral { return to_vec(raw) }
+    let out: Vec<u8> = ['`']
+    if c.kind(n) != .StringLit {
+        out.push('$')
+        out.push('{')
+        out.push_bytes(before)
+        out.push_bytes(raw)
+        out.push_bytes(after)
+        out.push('}')
+        out.push('`')
+        return out
+    }
+    let quote = raw[0]
+    let text = raw[1..raw.len() - 1]
+    let i: u64 = 0
+    let slashes: u64 = 0
+    while i < text.len() {
+        let b = text[i]
+        i += 1
+        if b == '\\' {
+            slashes += 1
+            if peek(text, i) == quote {
+                slashes = 0
+                continue
+            }
+        } else {
+            if (b == '`' || b == '$' && peek(text, i) == '{') && slashes % 2 == 0 { out.push('\\') }
+            slashes = 0
+        }
+        out.push(b)
+    }
+    out.push('`')
+    out
+}
+
+/// Whether an expression is a string, or a concatenation with one in it.
+priv fn Cx.joins_string(c: Cx, n: u32) -> bool {
+    let at = n
+    while is_plus(c.n(at)) {
+        if c.joins_string(c.n(at).b) { return true }
+        at = c.n(at).a
+    }
+    is_string_node(c.kind(at))
+}
+
+/// An expression as a template literal; `before` and `after` are the space and comments to keep around it.
+priv fn Cx.as_template(c: Cx, n: u32, before: [u8], after: [u8]) -> Vec<u8> {
+    // Down the left operands to the first that is one piece, then back up joining the right ones.
+    let spine: Vec<u32> = []
+    let at = n
+    let strings_at: u64 = 0
+    while is_plus(c.n(at)) {
+        spine.push(at)
+        if c.joins_string(c.n(at).b) { strings_at = spine.len() }
+        at = c.n(at).a
+    }
+    if !is_string_node(c.kind(at)) && strings_at < spine.len() {
+        at = spine[strings_at]
+        spine.truncate(strings_at)
+    }
+    let k = spine.len()
+    let gap: Vec<u8> = []
+    let joins = false
+    if k > 0 {
+        let y = c.n(spine[k - 1])
+        joins = c.ends_curly(y.a)
+        if joins { gap = c.gap_around(y.a, y.b) }
+    } else {
+        gap = to_vec(after)
+    }
+    let out = c.template_piece(at, before, gap)
+    while k > 0 {
+        k -= 1
+        let y = c.n(spine[k])
+        let tail: Vec<u8> = []
+        let next_joins = false
+        if k > 0 {
+            let z = c.n(spine[k - 1])
+            next_joins = c.ends_curly(z.a)
+            if next_joins { tail = c.gap_around(z.a, z.b) }
+        } else {
+            tail = to_vec(after)
+        }
+        if joins || c.starts_curly(y.b) {
+            let _ = out.try_pop()
+            let lead: Vec<u8> = []
+            if !joins { lead = c.gap_around(y.a, y.b) }
+            let right = c.as_template(y.b, lead, tail)
+            out.push_bytes(right[1..])
+        } else {
+            let plus = c.find(c.after(y.a), .Plus)
+            c.push_gaps(c.n(y.a).end, plus, mut out)
+            out.push('+')
+            c.push_gaps(c.tok(plus).end, c.first(y.b), mut out)
+            // ESLint puts what should follow in front.
+            out.push_bytes(c.as_template(y.b, tail, b""))
+        }
+        joins = next_joins
+    }
+    out
+}

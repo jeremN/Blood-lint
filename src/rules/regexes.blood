@@ -1,0 +1,387 @@
+/// ESLint rules about regular expressions.
+namespace bloodlint
+
+/// The pattern and the flags of a regex literal.
+pub fn Cx.regex_parts(c: Cx, n: u32) -> ([u8], [u8]) {
+    let raw = c.text(n)
+    let slash = raw.len() - 1
+    while raw[slash] != '/' { slash -= 1 }
+    (raw[1..slash], raw[slash + 1..])
+}
+
+priv fn parse_flagged(pattern: [u8], flags: [u8]) -> RegExp { parse_regexp(pattern, has_byte(flags, 'u'), has_byte(flags, 'v')) }
+
+/// The calls and constructions whose callee is plainly the name `RegExp`.
+priv fn Cx.regexp_calls(c: Cx) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if c.sym("RegExp") == 0 { return out }
+    for k in [K.CallExpression, K.NewExpression] {
+        for i in c.all(k) { if c.is_id(c.n(i).a, "RegExp") { out.push(i) } }
+    }
+    out
+}
+
+/// The text of a string literal, or nothing for anything else.
+priv fn Cx.str_or_empty(c: Cx, n: u32) -> Vec<u8> {
+    if c.kind(n) == .StringLit { return c.str_value(n) }
+    []
+}
+
+/// An argument of a call, or 0.
+pub fn Cx.regexp_arg(c: Cx, call: u32, i: u32) -> u32 { if c.len(c.n(call).b) > i { c.item(c.n(call).b, i) } else { 0 } }
+
+pub fn no_control_regex(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.RegExpLit) {
+        let (pattern, flags) = c.regex_parts(i)
+        control_chars(c.n(i), pattern, flags, mut out)
+    }
+    for i in c.regexp_calls() {
+        let arg = c.regexp_arg(i, 0)
+        if c.kind(arg) != .StringLit || !c.is_global(c.n(i).a) { continue }
+        let more = c.regexp_arg(i, 1)
+        control_chars(c.n(arg), c.str_value(arg), c.str_or_empty(more), mut out)
+    }
+}
+
+priv fn control_chars(n: Node, pattern: [u8], flags: [u8], mut out: Out) {
+    let relevant = false
+    for b in pattern { if b < 32 || b == '\\' { relevant = true } }
+    if !relevant { return }
+    // An invalid pattern still counts up to its error.
+    let r = parse_flagged(pattern, flags)
+    let list = ""
+    for x in r.nodes {
+        if x.kind != .Char || x.value > 31 { continue }
+        let raw = r.src[x.start.to_u64()..x.end.to_u64()]
+        if raw[0].to_u32() != x.value && !raw.starts_with("\\x") && !raw.starts_with("\\u") { continue }
+        if list != "" { list.push(", ") }
+        list.push("\\x${if x.value > 15 { "1" } else { "0" }}${hex_digit(x.value & 15)}")
+    }
+    if list != "" { out.node(n, "Unexpected control character(s) in regular expression: $list.") }
+}
+
+priv fn hex_digit(v: u32) -> str { show("0123456789abcdef"[v.to_u64()..v.to_u64() + 1]) }
+
+pub fn no_empty_character_class(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.RegExpLit) {
+        let (pattern, flags) = c.regex_parts(i)
+        if std.bytes.rfind(pattern, "[]") is .None { continue }
+        let r = parse_flagged(pattern, flags)
+        if !r.ok() { continue }
+        for x in r.nodes { if x.kind == .Class && x.first == 0 && x.flags & NEGATED == 0 { out.node(c.n(i), "Empty class.") } }
+    }
+}
+
+/// Where the character at an offset ends.
+priv fn char_end(s: [u8], at: u64) -> u64 {
+    let b = peek(s, at)
+    let end = at + if b < 0xC0 { 1 } else if b < 0xE0 { 2 } else if b < 0xF0 { 3 } else { 4 }
+    if end < s.len() { end } else { s.len() }
+}
+
+pub fn no_invalid_regexp(c: Cx, o: Opts, mut out: Out) {
+    let calls = c.regexp_calls()
+    if calls.len() == 0 { return }
+    let known = "dgimsuvy"
+    for s in o.names("allowConstructorFlags") { known.push(s) }
+    for i in calls {
+        if !c.is_global(c.n(i).a) { continue }
+        let more = c.regexp_arg(i, 1)
+        let flags: Option<Vec<u8>> = if more == 0 { .Some([]) } else if c.kind(more) == .StringLit { .Some(c.str_value(more)) } else { .None }
+        let msg = if flags is .Some(f) { bad_flags(f, known) } else { "" }
+        let first = c.regexp_arg(i, 0)
+        if msg == "" && c.kind(first) == .StringLit {
+            let pattern = c.str_value(first)
+            if flags is .Some(f) {
+                msg = parse_flagged(pattern, f).error.clone()
+            } else if !parse_regexp(pattern, true, false).ok() && !parse_regexp(pattern, false, true).ok() {
+                msg = parse_regexp(pattern, false, false).error.clone()
+            }
+        }
+        if msg != "" { out.node(c.n(i), "$msg.") }
+    }
+}
+
+/// What's wrong with a constructor's flags, or "".
+priv fn bad_flags(flags: [u8], known: [u8]) -> str {
+    if has_byte(flags, 'u') && has_byte(flags, 'v') { return "Regex 'u' and 'v' flags cannot be used together" }
+    let repeated: Vec<u8> = []
+    let wrong: Vec<u8> = []
+    let i: u64 = 0
+    while i < flags.len() {
+        let from = i
+        i = char_end(flags, i)
+        let flag = flags[from..i]
+        let known_flag = std.bytes.rfind(known, flag) is .Some(_)
+        if known_flag && std.bytes.rfind(flags[..from], flag) is .None { continue }
+        wrong.push_bytes(flag)
+        if known_flag { repeated.push_bytes(flag) }
+    }
+    if repeated.len() > 0 { return "Duplicate flags ('${show(repeated)}') supplied to RegExp constructor" }
+    if wrong.len() > 0 { "Invalid flags supplied to RegExp constructor '${show(wrong)}'" } else { "" }
+}
+
+pub fn no_regex_spaces(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.RegExpLit) {
+        let (pattern, flags) = c.regex_parts(i)
+        regex_spaces(c.n(i), pattern, flags, pattern, c.n(i).start + 1, mut out)
+    }
+    for i in c.regexp_calls() {
+        let first = c.regexp_arg(i, 0)
+        let more = c.regexp_arg(i, 1)
+        if c.kind(first) != .StringLit || more != 0 && c.kind(more) != .StringLit || c.lookup(i, "RegExp") != NO { continue }
+        let x = c.n(first)
+        regex_spaces(c.n(i), c.str_value(first), c.str_or_empty(more), c.src(x.start + 1, x.end - 1), x.start + 1, mut out)
+    }
+}
+
+priv fn regex_spaces(n: Node, pattern: [u8], flags: [u8], raw: [u8], raw_start: u32, mut out: Out) {
+    if std.bytes.rfind(raw, "  ") is .None { return }
+    let r = parse_flagged(pattern, flags)
+    if !r.ok() { return }
+    let i: u64 = 0
+    while i < pattern.len() {
+        let from = i
+        while i < pattern.len() && pattern[i] == ' ' { i += 1 }
+        // A quantifier after the run belongs to its last space.
+        let len = i - from
+        if len > 0 && i < pattern.len() && has_byte(b"+*{?", pattern[i]) { len -= 1 }
+        i += 1
+        if len < 2 { continue }
+        let in_class = false
+        for x in r.nodes { if x.kind == .Class && x.start <= from && x.end > from { in_class = true } }
+        if in_class { continue }
+        out.node(n, "Spaces are hard to count. Use {$len}.")
+        if pattern.eq(raw) { out.fix(raw_start + from.to_u32(), raw_start + (from + len).to_u32(), " {$len}") }
+        return
+    }
+}
+
+pub fn no_useless_backreference(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.RegExpLit) {
+        let (pattern, flags) = c.regex_parts(i)
+        backreferences(c.n(i), pattern, flags, mut out)
+    }
+    for i in c.global_calls(["RegExp"], true) {
+        if c.string_if_constant(c.regexp_arg(i, 0)) is .Some(pattern) {
+            let flags = c.string_if_constant(c.regexp_arg(i, 1)) ?? []
+            backreferences(c.n(i), pattern, flags, mut out)
+        }
+    }
+}
+
+priv fn backreferences(n: Node, pattern: [u8], flags: [u8], mut out: Out) {
+    let relevant = false
+    for i in 1..pattern.len() { if pattern[i - 1] == '\\' && (pattern[i] == 'k' || pattern[i] >= '1' && pattern[i] <= '9') { relevant = true } }
+    if !relevant { return }
+    let r = parse_flagged(pattern, flags)
+    if !r.ok() { return }
+    for i in 0..r.nodes.len().to_u32() {
+        if r.n(i).kind != .Backref { continue }
+        let groups = r.targets(i)
+        // Groups in other alternatives matter only when all are.
+        let problem: u32 = NO
+        let worst = ""
+        let count: u32 = 0
+        let other: u32 = 0
+        let useful = false
+        for g in groups {
+            let why = r.why_unset(i, g)
+            if why == "" { useful = true }
+            if why == "which is in another alternative" {
+                other += 1
+                if count > 0 { continue }
+            } else {
+                count += 1
+                if count > 1 { continue }
+            }
+            if problem == NO || count == 1 {
+                problem = g
+                worst = why
+            }
+        }
+        if useful || problem == NO { continue }
+        let more = if count > 0 { count } else { other } - 1
+        let others = if more == 0 { "" } else if more == 1 { " and another group" } else { " and other $more groups" }
+        out.node(n, "Backreference '${show(r.raw(i))}' will be ignored. It references group '${show(r.raw(problem))}'$others $worst.")
+    }
+}
+
+/// Why a group can't have matched when a backreference to it is reached, or "".
+priv fn RegExp.why_unset(r: RegExp, bref: u32, group: u32) -> str {
+    let around: Vec<u32> = [0]
+    let at = bref
+    while at != 0 {
+        if at == group { return "from within that group" }
+        around.push(at)
+        at = r.n(at).parent
+    }
+    // The highest node around the group that isn't around the backreference.
+    let top = group
+    let negative = false
+    loop {
+        if r.n(top).kind == .Look && r.n(top).flags & NEGATED != 0 { negative = true }
+        if around.contains(r.n(top).parent) { break }
+        top = r.n(top).parent
+    }
+    let look = r.n(top).parent
+    while look != 0 && r.n(look).kind != .Look { look = r.n(look).parent }
+    let backward = look != 0 && r.n(look).flags & BEHIND != 0
+    if r.n(top).kind == .Alternative { return "which is in another alternative" }
+    if !backward && r.n(bref).end <= r.n(group).start { return "which appears later in the pattern" }
+    if backward && r.n(group).end <= r.n(bref).start { return "which appears before in the same lookbehind" }
+    if negative { "which is in a negative lookaround" } else { "" }
+}
+
+pub fn prefer_named_capture_group(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.RegExpLit) {
+        let (pattern, flags) = c.regex_parts(i)
+        unnamed_groups(c.n(i), pattern, flags, mut out)
+    }
+    for i in c.global_calls(["RegExp"], true) {
+        let first = c.regexp_arg(i, 0)
+        if first == 0 || c.kind(first) == .RegExpLit { continue }
+        let more = c.regexp_arg(i, 1)
+        let flags = if more == 0 { [] } else { c.unscoped_text(more) ?? [] }
+        if c.unscoped_text(first) is .Some(pattern) { unnamed_groups(c.n(i), pattern, flags, mut out) }
+    }
+}
+
+priv fn unnamed_groups(n: Node, pattern: [u8], flags: [u8], mut out: Out) {
+    if !has_byte(pattern, '(') { return }
+    let r = parse_flagged(pattern, flags)
+    if !r.ok() { return }
+    for g in r.captures {
+        if r.n(g).name == NO { out.node(n, "Capture group '${show(r.raw(g))}' should be converted to a named or non-capturing group.") }
+    }
+}
+
+pub fn require_unicode_regexp(c: Cx, o: Opts, mut out: Out) {
+    let flag = o.text("requireFlag", "")
+    let msg = "Use the '${if flag == "v" { "v" } else { "u" }}' flag."
+    for i in c.all(.RegExpLit) { if lacks_flag(c.regex_parts(i).1, flag) { out.node(c.n(i), msg) } }
+    for i in c.global_calls(["RegExp"], true) {
+        if c.kind(c.regexp_arg(i, 0)) == .SpreadElement { continue }
+        let more = c.regexp_arg(i, 1)
+        if if c.string_if_constant(more) is .Some(flags) { lacks_flag(flags, flag) } else { more == 0 } { out.node(c.n(i), msg) }
+    }
+}
+
+priv fn lacks_flag(flags: [u8], wanted: str) -> bool {
+    if wanted == "v" { !has_byte(flags, 'v') } else { !has_byte(flags, 'u') && (wanted == "u" || !has_byte(flags, 'v')) }
+}
+
+pub fn prefer_regex_literals(c: Cx, o: Opts, mut out: Out) {
+    let wrapping = o.flag("disallowRedundantWrapping", false)
+    for i in c.global_calls(["RegExp"], true) {
+        let args = c.list(c.n(i).b)
+        if args.len() == 0 || args.len() > 2 || args.len() == 2 && !c.is_static_string(args[1]) { continue }
+        if c.kind(args[0]) == .RegExpLit {
+            if !wrapping { continue }
+            out.node(c.n(i), if args.len() == 1 { "Regular expression literal is unnecessarily wrapped within a 'RegExp' constructor." }
+                else { "Use regular expression literal with flags instead of the 'RegExp' constructor." })
+        } else if c.is_static_string(args[0]) {
+            out.node(c.n(i), "Use a regular expression literal instead of the 'RegExp' constructor.")
+        }
+    }
+}
+
+/// A string, or a template without `${}`, plain or tagged with `String.raw`.
+priv fn Cx.is_static_string(c: Cx, n: u32) -> bool {
+    let x = c.n(n)
+    x.kind == .StringLit || c.is_static_template(n) || x.kind == .TaggedTemplateExpression && c.is_static_template(x.b)
+        && c.is_member(x.a, "String", "raw") && c.is_global(c.n(c.skip_chain(x.a)).a)
+}
+
+pub fn no_useless_escape(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.StringLit) {
+        if !(c.kind(c.up(i)) is .JSXAttribute | .JSXElement | .JSXFragment) { string_escapes(c, i, mut out) }
+    }
+    for i in c.all(.TemplateElement) {
+        let up = c.up(i)
+        let tag = c.n(c.up(up))
+        if tag.kind != .TaggedTemplateExpression || tag.b != up { string_escapes(c, i, mut out) }
+    }
+    if c.all(.RegExpLit).len() == 0 { return }
+    let allowed = o.names("allowRegexCharacters")
+    for i in c.all(.RegExpLit) {
+        let (pattern, flags) = c.regex_parts(i)
+        if !has_byte(pattern, '\\') { continue }
+        let r = parse_flagged(pattern, flags)
+        if !r.ok() { continue }
+        for k in 0..r.nodes.len().to_u32() {
+            if r.n(k).kind == .Char && r.is_useless_escape(k, has_byte(flags, 'v'), allowed) {
+                let at = r.n(k).start.to_u64() + 1
+                let to = char_end(pattern, at)
+                let start = c.n(i).start + at.to_u32()
+                out.span(start, start + 1, "Unnecessary escape character: \\${show(pattern[at..to])}.")
+            }
+        }
+    }
+}
+
+priv fn string_escapes(c: Cx, n: u32, mut out: Out) {
+    let raw = c.text(n)
+    let template = c.kind(n) == .TemplateElement
+    let i: u64 = 0
+    while i + 1 < raw.len() {
+        if raw[i] != '\\' {
+            i += 1
+            continue
+        }
+        let at = i
+        let e = raw[i + 1]
+        i += 1
+        if is_digit(e) { continue }
+        i = char_end(raw, i)
+        if has_byte(b"\\nrvtbfux\n\r", e) || e == 0xE2 && peek(raw, at + 2) == 0x80 && peek(raw, at + 3) & 0xFE == 0xA8 { continue }
+        if template {
+            if e == '`' || e == '$' && peek(raw, at + 2) == '{' || e == '{' && at > 0 && raw[at - 1] == '$' { continue }
+        } else if e == raw[0] {
+            continue
+        }
+        let start = c.n(n).start + at.to_u32()
+        out.span(start, start + 1, "Unnecessary escape character: \\${show(raw[at + 1..i])}.")
+    }
+}
+
+/// Whether a character is written with a backslash that means nothing.
+priv fn RegExp.is_useless_escape(r: RegExp, n: u32, sets: bool, allowed: [str]) -> bool {
+    let x = r.n(n)
+    let raw = r.raw(n)
+    if raw.len() < 2 || raw[0] != '\\' || raw[1] < 128 && (raw.len() > 2 || raw[1].to_u32() != x.value) || one_of(raw[1..], allowed) { return false }
+    let e = raw[1]
+    if has_byte(b"\\bcdDfnpPrsStvwWxu0123456789]", e) { return false }
+    let class = x.parent
+    while class != 0 && !(r.n(class).kind is .Class | .Alternative) { class = r.n(class).parent }
+    let y = r.n(class)
+    if y.kind != .Class { return !has_byte(b"^/.$*+?[{}|()Bk", e) }
+    if sets && has_byte(b"q/[{}|()-", e) { return false }
+    let first = y.start + 1 == x.start
+    if e == '^' && first { return false }
+    if !sets { return e != '-' || first || x.end == y.end - 1 }
+    if e >= 128 || !has_byte(b"!#$%&*+,.:;<=>?@^`~", e) { return true }
+    // Doubled, these would be a set operation.
+    if r.src[x.end.to_u64()] == e { return false }
+    if r.src[x.start.to_u64() - 1] != e { return true }
+    e == '^' && y.flags & NEGATED != 0 && y.start + 2 >= x.start
+}
+
+pub fn no_div_regex(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.RegExpLit) {
+        let x = c.n(i)
+        if c.text(i)[1] != '=' { continue }
+        out.node(x, "A regular expression literal can be confused with '/='.")
+        out.fix(x.start + 1, x.start + 2, "[=]")
+    }
+}
+
+pub fn wrap_regex(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.RegExpLit) {
+        let x = c.n(i)
+        let up = c.n(x.parent)
+        if up.kind != .MemberExpression || up.a != i || c.in_parens(i) { continue }
+        out.node(x, "Wrap the regexp literal in parens to disambiguate the slash.")
+        out.fix(x.start, x.end, "(${c.show(i)})")
+    }
+}

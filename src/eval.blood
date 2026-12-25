@@ -2,11 +2,13 @@
 namespace bloodlint
 
 pub enum Val {
-    Undefined, Null, Regex,
+    Undefined, Null,
     Bool(bool),
     Num(f64),
     Big(Vec<u8>),
     Str(Vec<u8>),
+    /// A regular expression as `/source/flags`.
+    Regex(Vec<u8>),
     List(Vec<Val>),
     /// A builtin function or object, by its path: `String`, `Math`, `String.raw`.
     Builtin(Vec<u8>),
@@ -31,7 +33,7 @@ pub fn Val.text(v: Val) -> Option<Vec<u8>> {
         .Null => .Some(to_vec("null")),
         .Bool(b) => .Some(to_vec(if b { "true" } else { "false" })),
         .Num(x) => .Some(to_vec(js_number(x))),
-        .Big(s) | .Str(s) => .Some(s.clone()),
+        .Big(s) | .Str(s) | .Regex(s) => .Some(s.clone()),
         .List(items) => {
             let out: Vec<u8> = []
             for i in 0..items.len() {
@@ -43,7 +45,7 @@ pub fn Val.text(v: Val) -> Option<Vec<u8>> {
             .Some(move out)
         },
         .Object => .Some(to_vec("[object Object]")),
-        .Regex | .Builtin(_) => .None,
+        .Builtin(_) => .None,
     }
 }
 
@@ -70,7 +72,7 @@ pub fn Val.number(v: Val) -> Option<f64> {
             let .Some(s) = v.text() else { return .None }
             .Some(string_number(s))
         },
-        .Object => .Some(nan()),
+        .Object | .Regex(_) => .Some(nan()),
         _ => .None,
     }
 }
@@ -118,7 +120,10 @@ priv fn Cx.eval(c: Cx, n: u32, depth: u32) -> Option<Val> {
         .BoolLit => .Some(.Bool(c.text(n).len() == 4)),
         .NullLit => .Some(.Null),
         .BigIntLit => .Some(.Big(c.bigint_value(n))),
-        .RegExpLit => .Some(.Regex),
+        .RegExpLit => {
+            let (pattern, flags) = c.regex_parts(n)
+            .Some(regex_value(pattern, flags))
+        },
         .ExpressionStatement | .ChainExpression => c.eval(x.a, d),
         .SequenceExpression => c.eval(c.item(x.a, c.len(x.a) - 1), d),
         .AssignmentExpression => if x.op == .Eq { c.eval(x.b, d) } else { .None },
@@ -237,7 +242,7 @@ priv fn Cx.eval_name(c: Cx, n: u32, d: u32) -> Option<Val> {
     if def.kind != .Variable || c.kind(def.node) != .VariableDeclarator || c.kind(c.n(def.node).a) != .Identifier { return .None }
     if c.n(c.up(def.node)).flags & CONST == 0 && !c.is_effectively_const(v) { return .None }
     let .Some(value) = c.eval(c.n(def.node).b, d) else { return .None }
-    if value is .List(_) | .Object | .Regex && c.is_mutated(v) { return .None }
+    if value is .List(_) | .Object | .Regex(_) && c.is_mutated(v) { return .None }
     .Some(move value)
 }
 
@@ -330,7 +335,7 @@ priv fn Cx.eval_binary(c: Cx, x: Node, d: u32) -> Option<Val> {
         return .Some(.Bool(eq == (x.op is .EqEqEq | .EqEq)))
     }
     if l is .Big(_) || r is .Big(_) { return .None }
-    if x.op == .Plus && (l is .Str(_) | .List(_) | .Object || r is .Str(_) | .List(_) | .Object) {
+    if x.op == .Plus && (l is .Str(_) | .List(_) | .Object | .Regex(_) || r is .Str(_) | .List(_) | .Object | .Regex(_)) {
         let .Some(out) = l.text() else { return .None }
         let .Some(more) = r.text() else { return .None }
         for b in more { out.push(b) }
@@ -384,7 +389,8 @@ priv fn member(object: Val, name: [u8]) -> Option<Val> {
         },
         .Str(s) => {
             if name.eq("length") { return .Some(.Num(utf16_len(s).to_f64())) }
-            .None
+            let at = array_index(name)
+            if at == NO { .None } else { .Some(char_at(s, at)) }
         },
         .List(items) => {
             if name.eq("length") { return .Some(.Num(items.len().to_f64())) }
@@ -394,6 +400,27 @@ priv fn member(object: Val, name: [u8]) -> Option<Val> {
         },
         _ => .None,
     }
+}
+
+/// The UTF-16 unit of a string at an index.
+priv fn char_at(s: [u8], at: u32) -> Val {
+    let left = at
+    let i: u64 = 0
+    while i < s.len() {
+        let units: u32 = if s[i] >= 0xF0 { 2 } else { 1 }
+        let end = i + 1
+        while end < s.len() && s[end] & 0xC0 == 0x80 { end += 1 }
+        if left < units {
+            if units == 1 || end - i != 4 { return .Str(to_vec(s[i..end])) }
+            let v = (s[i] & 7).to_u32() << 18 | (s[i + 1] & 63).to_u32() << 12 | (s[i + 2] & 63).to_u32() << 6 | (s[i + 3] & 63).to_u32()
+            let out: Vec<u8> = []
+            push_code(mut out, if left == 0 { 0xD7C0 + (v >> 10) } else { 0xDC00 + (v & 1023) })
+            return .Str(move out)
+        }
+        left -= units
+        i = end
+    }
+    .Undefined
 }
 
 priv fn array_index(name: [u8]) -> u32 {
@@ -451,12 +478,58 @@ priv fn call_method(object: Val, name: [u8], args: Vec<Val>) -> Option<Val> {
     }
 }
 
+/// A regular expression as `String(x)` spells it, with its flags in order.
+priv fn regex_value(pattern: [u8], flags: [u8]) -> Val {
+    let out: Vec<u8> = ['/']
+    if pattern.len() == 0 { out.push_str("(?:)") } else { out.push_bytes(pattern) }
+    out.push('/')
+    for f in b"dgimsuvy" { if has_byte(flags, f) { out.push(f) } }
+    .Regex(move out)
+}
+
+/// What `RegExp(..args)` gives; `.None` when it throws.
+priv fn make_regex(args: Vec<Val>) -> Option<Val> {
+    let pattern: Vec<u8> = []
+    let flags: Vec<u8> = []
+    if args.len() > 0 && !(args[0] is .Undefined) {
+        let .Some(s) = args[0].text() else { return .None }
+        if args[0] is .Regex(_) {
+            let end = std.bytes.rfind_byte(s, '/') ?? 0
+            flags = to_vec(s[end + 1..])
+            s = to_vec(s[1..end])
+        }
+        // A slash that would end a literal is escaped.
+        let class = false
+        let escaped = false
+        for b in s {
+            if escaped {
+                escaped = false
+            } else if b == '/' && !class {
+                pattern.push('\\')
+            } else if b == '\\' {
+                escaped = true
+            } else if b == '[' {
+                class = true
+            } else if b == ']' {
+                class = false
+            }
+            pattern.push(b)
+        }
+    }
+    if args.len() > 1 && !(args[1] is .Undefined) {
+        let .Some(s) = args[1].text() else { return .None }
+        flags = move s
+    }
+    if bad_flags(flags, "dgimsuvy") != "" || !parse_regexp(pattern, has_byte(flags, 'u'), has_byte(flags, 'v')).ok() { return .None }
+    .Some(regex_value(pattern, flags))
+}
+
 priv fn call_builtin(name: [u8], args: Vec<Val>, new: bool) -> Option<Val> {
-    if new { return if name.eq("RegExp") { .Some(.Regex) } else if one_of(name, ["Object", "Map", "Set", "Date"]) { .Some(.Object) } else { .None } }
+    if name.eq("RegExp") { return make_regex(args) }
+    if new { return if one_of(name, ["Object", "Map", "Set", "Date"]) { .Some(.Object) } else { .None } }
     if name.eq("String") { return if args.len() == 0 { .Some(.Str([])) } else if args[0].text() is .Some(s) { .Some(.Str(move s)) } else { .None } }
     if name.eq("Boolean") { return .Some(.Bool(args.len() > 0 && args[0].truthy())) }
     if name.eq("Number") { return if args.len() == 0 { .Some(.Num(0.0)) } else if args[0].number() is .Some(x) { .Some(.Num(x)) } else { .None } }
-    if name.eq("RegExp") { return .Some(.Regex) }
     if name.eq("isNaN") && args.len() == 1 { return if args[0].number() is .Some(x) { .Some(.Bool(x != x)) } else { .None } }
     if name.eq("parseInt") && args.len() == 1 {
         let .Some(s) = args[0].text() else { return .None }

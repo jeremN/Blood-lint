@@ -374,6 +374,8 @@ pub fn position(src: [u8], lines: [u32], units: Units, at: u32) -> (u32, u32) {
     }
     let from = lines[lo]
     let column = if at - from < 1024 || units.sums.len() == 0 { utf16_len(src[from.to_u64()..at.to_u64()]) } else { units.at(src, at) - units.at(src, from) }
+    // Between the halves of a pair, only the first is behind.
+    if at >= 2 && at.to_u64() < src.len() && src[at.to_u64()] & 0xC0 == 0x80 && src[at.to_u64() - 2] >= 0xF0 { column -= 1 }
     // Columns start after a byte order mark.
     if lo == 0 && has_bom(src) { (1, column) } else { (lo.to_u32() + 1, column + 1) }
 }

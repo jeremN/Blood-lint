@@ -1,0 +1,224 @@
+/// Characters that a class splits although they look like one.
+namespace bloodlint
+
+/// Two or more neighbouring characters of a class, by their first and last node.
+priv struct Misled { msg: str, first: u32, last: u32 }
+
+pub fn no_misleading_character_class(c: Cx, o: Opts, mut out: Out) {
+    let escapes = o.flag("allowEscape", false)
+    // Regex literals that a constructor gives other flags.
+    let done: Vec<u32> = []
+    for i in c.global_calls(["RegExp"], true) {
+        let arg = c.regexp_arg(i, 0)
+        let more = c.regexp_arg(i, 1)
+        if arg == 0 { continue }
+        if c.kind(arg) == .RegExpLit {
+            if more == 0 { continue }
+            done.push(arg)
+            if c.string_if_constant(more) is .Some(flags) { misled_in_source(c, arg, c.regex_parts(arg).0, flags, escapes, mut out) }
+            continue
+        }
+        let .Some(value) = c.value(arg) else { continue }
+        if value is .Regex(_) { continue }
+        let .Some(pattern) = value.text() else { continue }
+        let flags: Option<Vec<u8>> = if more == 0 { .Some([]) } else { c.string_if_constant(more) }
+        let .Some(flags) = flags else { continue }
+        misled_in_string(c, arg, pattern, flags, escapes, mut out)
+    }
+    for i in c.all(.RegExpLit) {
+        if done.contains(i) { continue }
+        let (pattern, flags) = c.regex_parts(i)
+        misled_in_source(c, i, pattern, flags, escapes, mut out)
+    }
+}
+
+priv fn misled_in_source(c: Cx, n: u32, pattern: [u8], flags: [u8], escapes: bool, mut out: Out) {
+    if !has_byte(pattern, '[') { return }
+    let r = parse_flagged(pattern, flags)
+    let start = c.n(n).start + 1
+    for m in r.misled(|k| escapes && is_acceptable_escape(r.raw(k), r.n(k).value)) {
+        out.span(start + r.n(m.first).start, start + r.n(m.last).end, m.msg)
+    }
+}
+
+priv fn misled_in_string(c: Cx, n: u32, pattern: [u8], flags: [u8], escapes: bool, mut out: Out) {
+    if !has_byte(pattern, '[') { return }
+    let r = parse_flagged(pattern, flags)
+    let x = c.n(n)
+    let template = c.is_static_template(n)
+    let raw = if template || x.kind == .StringLit { c.src(x.start + 1, x.end - 1) } else { b"" }
+    let spans = source_spans(raw, template)
+    if spans.len() != pattern.len() {
+        // The pattern isn't written here: say each thing once.
+        let told: Vec<str> = []
+        for m in r.misled(|k| false) {
+            if one_of(m.msg, told) { continue }
+            out.node(x, m.msg)
+            told.push(m.msg.clone())
+        }
+        return
+    }
+    for m in r.misled(|k| {
+        let (from, to) = r.span_in(spans, k, k)
+        escapes && is_acceptable_escape(raw[from.to_u64()..to.to_u64()], r.n(k).value)
+    }) {
+        let (from, to) = r.span_in(spans, m.first, m.last)
+        out.span(x.start + 1 + from, x.start + 1 + to, m.msg)
+    }
+}
+
+/// Where the nodes from `first` to `last` are written, given where each byte of the pattern is.
+priv fn RegExp.span_in(r: RegExp, spans: [(u32, u32)], first: u32, last: u32) -> (u32, u32) {
+    (spans[r.n(first).start.to_u64()].0, spans[r.n(last).end.to_u64() - 1].1)
+}
+
+/// Whether a character is written as an escape that isn't just itself after backslashes.
+priv fn is_acceptable_escape(raw: [u8], value: u32) -> bool {
+    if raw.len() < 2 || raw[0] != '\\' { return false }
+    let i: u64 = 0
+    while i < raw.len() - 1 && raw[i] == '\\' { i += 1 }
+    // Without `u`, half of an astral character stands for itself.
+    if raw.len() - i == 2 && raw[i] >= 0xF0 { return false }
+    let itself: Vec<u8> = []
+    push_code(mut itself, value)
+    !raw[i..].eq(itself)
+}
+
+/// For each byte of the string that `raw` stands for, the part of `raw` its UTF-16 unit comes from.
+priv fn source_spans(raw: [u8], template: bool) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    let i: u64 = 0
+    // Whether the last three bytes are the first half of a pair.
+    let half = false
+    while i < raw.len() {
+        let from = i
+        let was_half = half
+        half = false
+        if raw[i] != '\\' {
+            i = char_end(raw, i)
+            if template && raw[from] == '\r' && peek(raw, i) == '\n' {
+                i += 1
+                out.push((from.to_u32(), i.to_u32()))
+            } else {
+                spans_of(from.to_u32(), i.to_u32(), mut out)
+            }
+            continue
+        }
+        let e = peek(raw, i + 1)
+        i += 2
+        if e == 'x' {
+            i += 2
+        } else if e == 'u' {
+            if peek(raw, i) == '{' {
+                while i < raw.len() && raw[i] != '}' { i += 1 }
+                i += 1
+            } else {
+                i += 4
+            }
+        } else if e == '\r' {
+            if peek(raw, i) == '\n' { i += 1 }
+        } else if e >= '0' && e <= '7' {
+            let end = i + if e <= '3' { 2 } else { 1 }
+            while i < end && peek(raw, i) >= '0' && peek(raw, i) <= '7' { i += 1 }
+        } else {
+            i = char_end(raw, from + 1)
+        }
+        if i > raw.len() { i = raw.len() }
+        let value = cook(raw[from..i], template) ?? []
+        let span = (from.to_u32(), i.to_u32())
+        if value.len() == 4 && e >= 0xF0 {
+            for _ in 0..2 { out.push((span.0, span.0 + 3)) }
+            for _ in 0..2 { out.push((span.0 + 3, span.1)) }
+        } else if was_half && value.len() == 3 && value[0] == 0xED && value[1] >= 0xB0 {
+            let _ = out.try_pop()
+            for _ in 0..2 { out.push(span) }
+        } else {
+            for _ in value { out.push(span) }
+            half = value.len() == 3 && value[0] == 0xED && value[1] >= 0xA0 && value[1] < 0xB0
+        }
+        // A line continuation keeps the halves around it together.
+        if value.len() == 0 { half = was_half }
+    }
+    out
+}
+
+/// The spans of an unescaped character, whose UTF-16 halves count as two bytes each.
+priv fn spans_of(from: u32, to: u32, mut out: Vec<(u32, u32)>) {
+    for i in 0..to - from {
+        out.push(if to - from != 4 { (from, to) } else if i < 2 { (from, from + 2) } else { (from + 2, to) })
+    }
+}
+
+/// The runs of characters in the pattern's classes that read as one, passing over the `skipped`.
+priv fn RegExp.misled(r: RegExp, skipped: |u32| -> bool) -> Vec<Misled> {
+    let out: Vec<Misled> = []
+    if !r.ok() { return out }
+    let all: Vec<u32> = []
+    let kept: Vec<u32> = []
+    for x in r.nodes {
+        if x.kind != .Class { continue }
+        let k = x.first
+        while k != 0 {
+            let y = r.n(k)
+            if y.kind is .Char | .Range {
+                let one = if y.kind == .Char { k } else { y.first }
+                all.push(one)
+                kept.push(if skipped(one) { 0 } else { one })
+            }
+            if y.kind != .Char {
+                r.misled_run(all, kept, mut out)
+                all.clear()
+                kept.clear()
+            }
+            if y.kind == .Range {
+                let max = r.n(y.first).next
+                all.push(max)
+                kept.push(if skipped(max) { 0 } else { max })
+            }
+            k = y.next
+        }
+        r.misled_run(all, kept, mut out)
+        all.clear()
+        kept.clear()
+    }
+    out
+}
+
+/// Looks through neighbouring characters; those to pass over are 0 in `kept`.
+priv fn RegExp.misled_run(r: RegExp, all: [u32], kept: [u32], mut out: Vec<Misled>) {
+    let joined: Option<(u64, u64)> = .None
+    for i in 1..all.len() {
+        if kept[i] == 0 { continue }
+        let b = r.n(kept[i]).value
+        if b < 0x300 { continue }
+        let before = r.n(all[i - 1]).value
+        if is_combining(b) && !is_combining(before) {
+            out.push(Misled { msg: "Unexpected combined character in character class.", first: all[i - 1], last: all[i] })
+        }
+        if kept[i - 1] == 0 { continue }
+        let a = before
+        let msg = if a >= 0xD800 && a < 0xDC00 && b >= 0xDC00 && b < 0xE000 {
+            if r.raw(all[i - 1]).starts_with("\\u{") || r.raw(all[i]).starts_with("\\u{") { "Unexpected surrogate pair in character class." }
+            else { "Unexpected surrogate pair in character class. Use 'u' flag." }
+        } else if b >= 0x1F3FB && b <= 0x1F3FF && !(a >= 0x1F3FB && a <= 0x1F3FF) {
+            "Unexpected modified Emoji in character class."
+        } else if b >= 0x1F1E6 && b <= 0x1F1FF && a >= 0x1F1E6 && a <= 0x1F1FF {
+            "Unexpected national flag in character class."
+        } else { "" }
+        if msg != "" { out.push(Misled { msg, first: all[i - 1], last: all[i] }) }
+        if b != 0x200D || a == 0x200D || i + 1 >= all.len() || kept[i + 1] == 0 || r.n(kept[i + 1]).value == 0x200D { continue }
+        if joined is .Some((from, to)) {
+            if to == i - 1 {
+                joined = .Some((from, i + 1))
+                continue
+            }
+            out.push(Misled { msg: ZWJ, first: all[from], last: all[to] })
+        }
+        joined = .Some((i - 1, i + 1))
+    }
+    if joined is .Some((from, to)) { out.push(Misled { msg: ZWJ, first: all[from], last: all[to] }) }
+}
+
+const ZWJ: str = "Unexpected joined character sequence in character class."
+
+priv fn is_combining(v: u32) -> bool { v >= 0x300 && in_ranges(MARK_RANGES, v) }

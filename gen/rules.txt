@@ -80,8 +80,10 @@ no-const-assign no_const_assign recommended
 no-constant-binary-expression no_constant_binary_expression recommended
 no-constant-condition no_constant_condition recommended
 no-continue no_continue
+no-control-regex no_control_regex recommended
 no-debugger no_debugger recommended
 no-delete-var no_delete_var recommended
+no-div-regex no_div_regex
 no-dupe-args no_dupe_args recommended
 no-dupe-class-members no_dupe_class_members recommended
 no-dupe-else-if no_dupe_else_if recommended
@@ -90,6 +92,7 @@ no-duplicate-case no_duplicate_case recommended
 no-duplicate-imports no_duplicate_imports
 no-else-return no_else_return
 no-empty no_empty recommended
+no-empty-character-class no_empty_character_class recommended
 no-empty-function no_empty_function
 no-empty-pattern no_empty_pattern recommended
 no-empty-static-block no_empty_static_block recommended
@@ -102,6 +105,7 @@ no-extra-boolean-cast no_extra_boolean_cast recommended
 no-extra-label no_extra_label
 no-extra-parens no_extra_parens
 no-extra-semi no_extra_semi
+no-floating-decimal no_floating_decimal
 no-func-assign no_func_assign recommended
 no-global-assign no_global_assign recommended
 no-implicit-coercion no_implicit_coercion
@@ -110,16 +114,22 @@ no-implied-eval no_implied_eval
 no-import-assign no_import_assign recommended
 no-inline-comments no_inline_comments
 no-inner-declarations no_inner_declarations
+no-invalid-regexp no_invalid_regexp recommended
+no-irregular-whitespace no_irregular_whitespace recommended
 no-iterator no_iterator
 no-label-var no_label_var
 no-labels no_labels
 no-lone-blocks no_lone_blocks
 no-lonely-if no_lonely_if
+no-loss-of-precision no_loss_of_precision recommended
+no-magic-numbers no_magic_numbers
+no-misleading-character-class no_misleading_character_class recommended
 no-mixed-operators no_mixed_operators
 no-mixed-requires no_mixed_requires
 no-mixed-spaces-and-tabs no_mixed_spaces_and_tabs
 no-multi-assign no_multi_assign
 no-multi-spaces no_multi_spaces
+no-multi-str no_multi_str
 no-multiple-empty-lines no_multiple_empty_lines
 no-native-reassign no_global_assign
 no-negated-condition no_negated_condition
@@ -132,8 +142,11 @@ no-new-object no_new_object
 no-new-require no_new_require
 no-new-symbol no_new_symbol
 no-new-wrappers no_new_wrappers
+no-nonoctal-decimal-escape no_nonoctal_decimal_escape recommended
 no-obj-calls no_obj_calls recommended
 no-object-constructor no_object_constructor
+no-octal no_octal recommended
+no-octal-escape no_octal_escape
 no-param-reassign no_param_reassign
 no-path-concat no_path_concat
 no-plusplus no_plusplus
@@ -142,6 +155,7 @@ no-process-exit no_process_exit
 no-proto no_proto
 no-prototype-builtins no_prototype_builtins recommended
 no-redeclare no_redeclare recommended
+no-regex-spaces no_regex_spaces recommended
 no-restricted-exports no_restricted_exports
 no-restricted-globals no_restricted_globals
 no-restricted-imports no_restricted_imports
@@ -160,6 +174,7 @@ no-spaced-func no_spaced_func
 no-sparse-arrays no_sparse_arrays recommended
 no-sync no_sync
 no-tabs no_tabs
+no-template-curly-in-string no_template_curly_in_string
 no-ternary no_ternary
 no-throw-literal no_throw_literal
 no-trailing-spaces no_trailing_spaces
@@ -178,10 +193,13 @@ no-unused-labels no_unused_labels recommended
 no-unused-private-class-members no_unused_private_class_members recommended
 no-unused-vars no_unused_vars recommended
 no-use-before-define no_use_before_define
+no-useless-backreference no_useless_backreference recommended
 no-useless-call no_useless_call
 no-useless-catch no_useless_catch recommended
 no-useless-computed-key no_useless_computed_key
+no-useless-concat no_useless_concat
 no-useless-constructor no_useless_constructor
+no-useless-escape no_useless_escape recommended
 no-useless-rename no_useless_rename
 no-var no_var
 no-void no_void
@@ -203,11 +221,22 @@ padding-line-between-statements padding_line_between_statements
 prefer-arrow-callback prefer_arrow_callback
 prefer-const prefer_const
 prefer-destructuring prefer_destructuring
+prefer-exponentiation-operator prefer_exponentiation_operator
+prefer-named-capture-group prefer_named_capture_group
+prefer-numeric-literals prefer_numeric_literals
+prefer-object-has-own prefer_object_has_own
+prefer-object-spread prefer_object_spread
+prefer-promise-reject-errors prefer_promise_reject_errors
+prefer-reflect prefer_reflect
+prefer-regex-literals prefer_regex_literals
 prefer-rest-params prefer_rest_params
 prefer-spread prefer_spread
+prefer-template prefer_template
 preserve-caught-error preserve_caught_error recommended
 quote-props quote_props
 quotes quotes
+radix radix
+require-unicode-regexp require_unicode_regexp
 require-yield require_yield recommended
 rest-spread-spacing rest_spread_spacing
 semi semi
@@ -224,6 +253,7 @@ space-unary-ops space_unary_ops
 spaced-comment spaced_comment
 strict strict
 switch-colon-spacing switch_colon_spacing
+symbol-description symbol_description
 template-curly-spacing template_curly_spacing
 template-tag-spacing template_tag_spacing
 unicode-bom unicode_bom
@@ -233,5 +263,6 @@ use-isnan use_isnan recommended
 valid-typeof valid_typeof recommended
 vars-on-top vars_on_top
 wrap-iife wrap_iife
+wrap-regex wrap_regex
 yield-star-spacing yield_star_spacing
 yoda yoda
