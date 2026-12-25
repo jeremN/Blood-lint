@@ -79,7 +79,8 @@ pub fn Val.number(v: Val) -> Option<f64> {
 
 pub fn nan() -> f64 { 0.0 / 0.0 }
 
-priv fn string_number(raw: [u8]) -> f64 {
+/// What `Number` makes of a string.
+pub fn string_number(raw: [u8]) -> f64 {
     let s = trim(raw)
     if s.len() == 0 { return 0.0 }
     let neg = s[0] == '-'
@@ -100,7 +101,7 @@ priv fn string_number(raw: [u8]) -> f64 {
     if neg { 0.0 - x } else { x }
 }
 
-priv fn to_int32(x: f64) -> i32 {
+pub fn to_int32(x: f64) -> i32 {
     if x != x || x == 1.0 / 0.0 || x == 0.0 - 1.0 / 0.0 { return 0 }
     let two32 = 4294967296.0
     let a = if x < 0.0 { 0.0 - x } else { x }

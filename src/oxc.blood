@@ -165,16 +165,27 @@ pub fn Cx.attr_expr(c: Cx, attr: u32) -> u32 {
 pub fn Cx.element_name(c: Cx, open: u32) -> [u8] { c.text(c.n(open).a) }
 
 /// The element's type for accessibility rules, following the `jsx-a11y` settings for component names.
-pub fn Cx.element_type(c: Cx, open: u32) -> Vec<u8> {
-    let name = to_vec(c.element_name(open))
-    if c.settings.get_view("jsx-a11y") is .None { return name }
-    if c.setting("jsx-a11y", "polymorphicPropName").as_str() is .Some(prop) {
-        if c.attr_text(c.attr_any_case(open, prop)) is .Some(v) { name = v }
+pub fn Cx.tag(c: Cx, open: u32) -> [u8] {
+    let name = c.element_name(open)
+    let .Some(s) = c.settings.get_view("jsx-a11y") else { return name }
+    if s.get_view("polymorphicPropName") is .Some(prop) {
+        if prop.as_str_view() is .Some(p) {
+            let attr = c.attr_any_case(open, p)
+            if attr != 0 && c.kind(c.n(attr).b) == .StringLit {
+                let raw = c.text(c.n(attr).b)
+                name = raw[1..raw.len() - 1]
+            }
+        }
     }
-    let mapped = c.setting("jsx-a11y", "components").get(show(name)) ?? std.json.Value.Null
-    if mapped.as_str() is .Some(tag) { return to_vec(tag) }
+    if s.get_view("components") is .Some(map) {
+        if map.get_view(show(name)) is .Some(tag) {
+            if tag.as_str_view() is .Some(t) { return t }
+        }
+    }
     name
 }
+
+pub fn Cx.element_type(c: Cx, open: u32) -> Vec<u8> { to_vec(c.tag(open)) }
 
 /// Every HTML tag, sorted.
 pub const HTML_TAGS: [str; 149] = [

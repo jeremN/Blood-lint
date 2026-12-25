@@ -1,0 +1,342 @@
+/// The jsx-a11y rules about one element and its attributes.
+namespace bloodlint
+
+pub fn jsx_a11y_click_events_have_key_events(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.JSXOpeningElement) {
+        if c.attr_any_case(n, "onClick") == 0 || c.a11y_handles(n, KEY_HANDLERS) { continue }
+        let tag = c.tag(n)
+        if !a11y_is_html(tag) || c.a11y_interactive(tag, n) || c.a11y_presentational(n) || c.a11y_hidden(n) { continue }
+        out.node(c.n(n), "Enforce a clickable non-interactive element has at least one keyboard event listener.")
+        out.help("Visible, non-interactive elements with click handlers must have one of `keyup`, `keydown`, or `keypress` listener.")
+    }
+}
+
+pub const KEY_HANDLERS: [str; 3] = ["onKeyDown", "onKeyPress", "onKeyUp"]
+
+/// Whether an element has an attribute for one of these events.
+pub fn Cx.a11y_handles(c: Cx, open: u32, events: [str]) -> bool {
+    for attr in c.list(c.n(open).b) {
+        if c.kind(attr) != .JSXAttribute { continue }
+        let name = c.attr_name(attr)
+        if name.len() > 2 && lower_byte(name[0]) == 'o' && a11y_any_case(name, events) { return true }
+    }
+    false
+}
+
+pub fn jsx_a11y_heading_has_content(c: Cx, o: Opts, mut out: Out) {
+    if c.all(.JSXElement).len() == 0 { return }
+    let components = o.names("components")
+    for n in c.all(.JSXElement) {
+        let open = c.n(n).a
+        let tag = c.tag(open)
+        if !(tag.len() == 2 && tag[0] == 'h' && tag[1] >= '1' && tag[1] <= '6') && !one_of(tag, components) { continue }
+        if c.a11y_has_content(n) || c.a11y_hidden(open) { continue }
+        out.node(c.n(open), "Headings must have content and the content must be accessible by a screen reader.")
+        out.help("Provide screen reader accessible content when using heading elements.")
+    }
+}
+
+/// Whether a template has an expression or any text.
+priv fn Cx.a11y_says_something(c: Cx, template: u32) -> bool {
+    let x = c.n(template)
+    if c.len(x.b) > 0 { return true }
+    for quasi in c.list(x.a) { if c.chunk(quasi).len() > 0 { return true } }
+    false
+}
+
+priv fn Cx.a11y_gives_lang(c: Cx, attr: u32) -> bool {
+    if c.a11y_plain(attr) is .Some(s) { return s.len() > 0 }
+    if c.kind(c.n(attr).b) != .JSXExpressionContainer { return true }
+    let e = c.attr_expr(attr)
+    if e == 0 { return false }
+    if c.parens(e) != 0 { return true }
+    match c.kind(e) {
+        .NullLit | .BoolLit | .NumberLit => false,
+        .Identifier => !c.is_id(e, "undefined"),
+        .StringLit => c.str_value(e).len() > 0,
+        .TemplateLiteral => c.a11y_says_something(e),
+        _ => true,
+    }
+}
+
+pub fn jsx_a11y_html_has_lang(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.JSXOpeningElement) {
+        if !same(c.tag(n), "html") { continue }
+        let x = c.n(n)
+        let attr = c.attr_any_case(n, "lang")
+        if attr == 0 {
+            out.node(c.n(x.a), "Missing lang attribute.")
+            out.help("Add a `lang` attribute to the `html` element whose value represents the primary language of document.")
+        } else if !c.a11y_gives_lang(attr) {
+            out.node(x, "Missing value for `lang` attribute")
+            out.help("Must have meaningful value for `lang` prop.")
+        }
+    }
+}
+
+priv fn Cx.a11y_gives_title(c: Cx, attr: u32) -> bool {
+    if c.a11y_plain(attr) is .Some(s) { return s.len() > 0 }
+    let e = c.a11y_bare(attr)
+    if e == 0 { return false }
+    match c.kind(e) {
+        .StringLit => c.str_value(e).len() > 0,
+        .TemplateLiteral => c.a11y_says_something(e),
+        .Identifier => !c.is_id(e, "undefined"),
+        .CallExpression | .MemberExpression | .LogicalExpression | .ConditionalExpression => true,
+        .TaggedTemplateExpression | .NewExpression => true,
+        _ => false,
+    }
+}
+
+pub fn jsx_a11y_iframe_has_title(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.JSXOpeningElement) {
+        if !same(c.tag(n), "iframe") { continue }
+        let attr = c.attr_any_case(n, "title")
+        if attr != 0 && c.a11y_gives_title(attr) { continue }
+        out.node(c.n(c.n(n).a), "Missing `title` attribute for the `iframe` element.")
+        out.help("Provide `title` property for `iframe` element.")
+    }
+}
+
+priv fn a11y_alphanumeric(b: u8) -> bool { b >= '0' && b <= '9' || lower_byte(b) >= 'a' && lower_byte(b) <= 'z' }
+
+/// Whether a text has a word, in lower case, somewhere no letter or digit touches it.
+priv fn a11y_mentions(text: [u8], word: [u8]) -> bool {
+    let at: u64 = 0
+    while at + word.len() <= text.len() {
+        let end = at + word.len()
+        if !same_ignoring_case(text[at..end], word) { at += 1; continue }
+        let apart = (at == 0 || !a11y_alphanumeric(text[at - 1])) && (end == text.len() || !a11y_alphanumeric(text[end]))
+        if apart && (at == text.len() || text[at] & 0xC0 != 0x80) { return true }
+        at = if word.len() == 0 { at + 1 } else { end }
+    }
+    false
+}
+
+pub fn jsx_a11y_img_redundant_alt(c: Cx, o: Opts, mut out: Out) {
+    if c.all(.JSXOpeningElement).len() == 0 { return }
+    let components = o.names("components")
+    components.push("img")
+    let words: Vec<str> = []
+    for word in o.names("words") { words.push(a11y_lower(word)) }
+    for word in ["image", "photo", "picture"] { words.push(word.clone()) }
+    for n in c.all(.JSXOpeningElement) {
+        if !one_of(c.tag(n), components) { continue }
+        let attr = c.attr_any_case(n, "alt")
+        if attr == 0 || c.n(attr).b == 0 || c.a11y_hidden(n) { continue }
+        let times: u32 = 0
+        if c.a11y_plain(attr) is .Some(s) { if a11y_mentions_any(s, words) { times = 1 } } else {
+            let e = c.a11y_bare(attr)
+            if e == 0 { continue }
+            if c.kind(e) == .StringLit { if a11y_mentions_any(c.str_value(e), words) { times = 1 } }
+            if c.kind(e) == .TemplateLiteral {
+                for quasi in c.list(c.n(e).a) { if a11y_mentions_any(c.chunk(quasi), words) { times += 1 } }
+            }
+        }
+        for _ in 0..times {
+            out.node(c.n(c.n(attr).a), "Redundant `alt` attribute.")
+            out.help("Provide no redundant alt text for image. Screen-readers already announce `img` tags as an image. You don't need to use the words `image`, `photo`, or `picture` (or any specified custom words) in the `alt` prop.")
+        }
+    }
+}
+
+priv fn a11y_mentions_any(text: [u8], words: [str]) -> bool {
+    for word in words { if a11y_mentions(text, word) { return true } }
+    false
+}
+
+pub fn jsx_a11y_interactive_supports_focus(c: Cx, o: Opts, mut out: Out) {
+    if c.all(.JSXOpeningElement).len() == 0 { return }
+    let tabbable = a11y_names(o, "tabbable", ["button", "checkbox", "link", "searchbox", "spinbutton", "switch", "textbox"])
+    for n in c.all(.JSXOpeningElement) {
+        let .Some(role) = c.a11y_plain(c.attr_any_case(n, "role")) else { continue }
+        if !in_sorted(INTERACTIVE_ROLES, role) || in_sorted(CONTENT_ROLES, role) { continue }
+        if !c.a11y_handles(n, MOUSE_HANDLERS) && !c.a11y_handles(n, KEY_HANDLERS) { continue }
+        if c.attr_any_case(n, "tabIndex") != 0 || c.a11y_disabled(n) || c.a11y_hidden(n) || c.a11y_presentational(n) { continue }
+        let tag = c.tag(n)
+        if !a11y_is_html(tag) || c.a11y_interactive(tag, n) || c.a11y_static(tag, n) { continue }
+        if one_of(role, tabbable) {
+            out.node(c.n(n), "Elements with the '${show(role)}' interactive role must be tabbable.")
+            out.help("Add `tabIndex={0}` to make the element reachable via sequential keyboard navigation.")
+        } else {
+            out.node(c.n(n), "Elements with the '${show(role)}' interactive role must be focusable.")
+            out.help("Add `tabIndex={0}` or `tabIndex={-1}` to make the element focusable.")
+        }
+    }
+}
+
+pub fn jsx_a11y_lang(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.JSXOpeningElement) {
+        let attr = c.attr_any_case(n, "lang")
+        if attr == 0 || !same(c.tag(n), "html") { continue }
+        let valid = if c.a11y_plain(attr) is .Some(s) { a11y_is_language(s) } else {
+            let e = c.attr_expr(attr)
+            if e == 0 { continue }
+            let inner = c.inner(e)
+            if c.kind(inner) is .StringLit | .TemplateLiteral {
+                if c.a11y_literal(inner) is .Some(s) { a11y_is_language(s) } else { true }
+            } else { !c.a11y_nothing(e) || c.kind(e) == .NullLit }
+        }
+        if valid { continue }
+        out.node(c.n(attr), "`lang` attribute must have a valid value.")
+        out.help("Set a valid value for `lang` attribute.")
+    }
+}
+
+/// Whether an element turns its sound off.
+priv fn Cx.a11y_muted(c: Cx, open: u32) -> bool {
+    for attr in c.list(c.n(open).b) {
+        if c.kind(attr) != .JSXAttribute || !same(c.attr_name(attr), "muted") { continue }
+        if c.n(attr).b == 0 || c.a11y_says(attr, "true") { return true }
+        let e = c.a11y_bare(attr)
+        if e != 0 && c.kind(e) == .BoolLit && c.is_truthy(e) { return true }
+    }
+    false
+}
+
+pub fn jsx_a11y_media_has_caption(c: Cx, o: Opts, mut out: Out) {
+    if c.all(.JSXElement).len() == 0 { return }
+    let audio: Vec<str> = ["audio"]
+    let video: Vec<str> = ["video"]
+    let track: Vec<str> = ["track"]
+    for i in 0..o.v.len() {
+        let .Some(own) = o.v.at_view(i) else { continue }
+        if !own.is_object() { continue }
+        a11y_add(own, "audio", mut audio)
+        a11y_add(own, "video", mut video)
+        a11y_add(own, "track", mut track)
+        break
+    }
+    for n in c.all(.JSXElement) {
+        let x = c.n(n)
+        let tag = c.tag(x.a)
+        if !one_of(tag, audio) && !one_of(tag, video) || c.a11y_muted(x.a) { continue }
+        let captioned = false
+        for child in c.list(x.b) {
+            if c.kind(child) != .JSXElement || !one_of(c.tag(c.n(child).a), track) { continue }
+            for attr in c.list(c.n(c.n(child).a).b) {
+                if c.kind(attr) != .JSXAttribute || !same(c.attr_name(attr), "kind") { continue }
+                if c.a11y_plain(attr) is .Some(kind) && same_ignoring_case(kind, "captions") { captioned = true }
+            }
+        }
+        if captioned { continue }
+        out.node(x, "Missing `<track>` element with captions inside `<audio>` or `<video>` element")
+        out.help("Media elements such as `<audio>` and `<video>` must have a `<track>` for captions.")
+    }
+}
+
+priv fn a11y_add(options: std.json.Value, key: str, mut names: Vec<str>) {
+    if options.get_view(key) is .Some(own) { for name in strings(own) { names.push(name.clone()) } }
+}
+
+/// Whether an attribute is given a handler.
+priv fn Cx.a11y_has_handler(c: Cx, attr: u32) -> bool {
+    if attr == 0 || c.n(attr).b == 0 { return false }
+    let e = c.attr_expr(attr)
+    if e == 0 { return true }
+    let inner = c.inner(e)
+    c.kind(inner) != .NullLit && !c.is_id(inner, "undefined")
+}
+
+/// Reports the first of an element's mouse handlers when the matching keyboard event has none.
+priv fn Cx.a11y_pair(c: Cx, open: u32, mouse: [str], key: str, mut out: Out) {
+    for name in mouse {
+        let attr = c.attr_any_case(open, name)
+        if !c.a11y_has_handler(attr) { continue }
+        if c.a11y_has_handler(c.attr_any_case(open, key)) { return }
+        out.node(c.n(attr), "`$name` must be accompanied by `$key` for accessibility.")
+        out.help("Try to add `$key`.")
+        return
+    }
+}
+
+pub fn jsx_a11y_mouse_events_have_key_events(c: Cx, o: Opts, mut out: Out) {
+    if c.all(.JSXOpeningElement).len() == 0 { return }
+    let enter = a11y_names(o, "hoverInHandlers", ["onMouseOver"])
+    let leave = a11y_names(o, "hoverOutHandlers", ["onMouseOut"])
+    for n in c.all(.JSXOpeningElement) {
+        if c.len(c.n(n).b) == 0 || !a11y_is_html(c.tag(n)) { continue }
+        c.a11y_pair(n, enter, "onFocus", mut out)
+        c.a11y_pair(n, leave, "onBlur", mut out)
+    }
+}
+
+pub fn jsx_a11y_no_access_key(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.JSXOpeningElement) {
+        let attr = c.attr_any_case(n, "accessKey")
+        if attr == 0 { continue }
+        if c.kind(c.n(attr).b) != .StringLit {
+            let e = c.attr_expr(attr)
+            if e == 0 || c.is_id(e, "undefined") && c.parens(e) == 0 { continue }
+        }
+        out.node(c.n(attr), "No access key attribute allowed.")
+        out.help("Remove the `accessKey` attribute. Inconsistencies between keyboard shortcuts and keyboard commands used by screen readers and keyboard-only users create accessibility complications.")
+    }
+}
+
+priv fn Cx.a11y_focusable(c: Cx, open: u32) -> bool {
+    let index = c.attr_any_case(open, "tabIndex")
+    if index != 0 && c.n(index).b != 0 { return c.a11y_number(index) is .Some(x) && x >= 0.0 }
+    let tag = c.tag(open)
+    if one_of(tag, ["a", "area"]) { return c.attr_any_case(open, "href") != 0 }
+    one_of(tag, ["button", "input", "select", "textarea"]) && c.attr_any_case(open, "disabled") == 0
+}
+
+pub fn jsx_a11y_no_aria_hidden_on_focusable(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.JSXOpeningElement) {
+        let attr = c.attr_any_case(n, "aria-hidden")
+        if attr == 0 || c.n(attr).b != 0 && !c.a11y_says(attr, "true") || !c.a11y_focusable(n) { continue }
+        out.node(c.n(attr), "`aria-hidden` must not be true on focusable elements.")
+        out.help("Remove `aria-hidden=\"true\"` from focusable elements or modify the element to be not focusable.")
+    }
+}
+
+priv fn Cx.a11y_says_false(c: Cx, attr: u32) -> bool {
+    if c.a11y_says(attr, "false") { return true }
+    let e = c.attr_expr(attr)
+    if e == 0 { return false }
+    let inner = c.inner(e)
+    if c.kind(inner) == .BoolLit { return !c.is_truthy(inner) }
+    c.a11y_literal(inner) is .Some(s) && same(s, "false")
+}
+
+pub fn jsx_a11y_no_autofocus(c: Cx, o: Opts, mut out: Out) {
+    let html_only = o.flag("ignoreNonDOM", false)
+    for n in c.all(.JSXOpeningElement) {
+        let attr = c.attr(n, "autoFocus")
+        if attr == 0 || c.a11y_says_false(attr) || html_only && !a11y_is_html(c.tag(n)) { continue }
+        // What opens on request is expected to take the focus.
+        let popup = false
+        let up = c.up(c.up(n))
+        while up != 0 && !popup {
+            let x = c.n(up)
+            popup = x.kind == .JSXElement && (same(c.tag(x.a), "dialog") || c.attr_any_case(x.a, "popover") != 0
+                || c.a11y_says(c.attr_any_case(x.a, "role"), "dialog"))
+            up = x.parent
+        }
+        if popup { continue }
+        out.node(c.n(attr), "The `autoFocus` attribute is found here, which can cause usability issues for sighted and non-sighted users.")
+        out.help("Remove the `autoFocus` attribute.")
+    }
+}
+
+pub fn jsx_a11y_no_distracting_elements(c: Cx, o: Opts, mut out: Out) {
+    if c.all(.JSXOpeningElement).len() == 0 { return }
+    let elements = a11y_names(o, "elements", ["marquee", "blink"])
+    for n in c.all(.JSXOpeningElement) {
+        let tag = c.tag(n)
+        if !one_of(tag, ["marquee", "blink"]) || !one_of(tag, elements) { continue }
+        let text = show(tag)
+        out.node(c.n(c.n(n).a), "Do not use `<$text>` elements as they can create visual accessibility issues and are deprecated.")
+        out.help("Replace the `<$text>` element with alternative, more accessible ways to achieve your desired visual effects.")
+    }
+}
+
+pub fn jsx_a11y_tabindex_no_positive(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.JSXOpeningElement) {
+        let attr = c.attr_any_case(n, "tabIndex")
+        if attr == 0 || !((c.a11y_number(attr) ?? 0.0) > 0.0) { continue }
+        out.node(c.n(attr), "Avoid positive integer values for `tabIndex`.")
+        out.help("Change the `tabIndex` prop to a non-positive value.")
+    }
+}

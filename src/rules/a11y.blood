@@ -1,0 +1,700 @@
+/// Rules from oxlint's jsx-a11y plugin, and what they share.
+namespace bloodlint
+
+/// How many bytes the white space character at `at` takes; 0 when there's none.
+pub fn a11y_space(s: [u8], at: u64) -> u64 {
+    let b = s[at]
+    if b < 128 { return if b == ' ' || b >= 9 && b <= 13 { 1 } else { 0 } }
+    if b == 0xC2 { return if at + 1 < s.len() && (s[at + 1] == 0x85 || s[at + 1] == 0xA0) { 2 } else { 0 } }
+    if at + 2 >= s.len() { return 0 }
+    let x = s[at + 1]
+    let y = s[at + 2]
+    let found = b == 0xE1 && x == 0x9A && y == 0x80
+        || b == 0xE2 && x == 0x80 && (y <= 0x8A || y == 0xA8 || y == 0xA9 || y == 0xAF)
+        || b == 0xE2 && x == 0x81 && y == 0x9F
+        || b == 0xE3 && x == 0x80 && y == 0x80
+    if found { 3 } else { 0 }
+}
+
+/// The next word at or after `at`, which moves past it; empty when there are no more.
+pub fn a11y_word(s: [u8], mut at: u64) -> [u8] {
+    while at < s.len() {
+        let skip = a11y_space(s, at)
+        if skip == 0 { break }
+        at += skip
+    }
+    let from = at
+    while at < s.len() && a11y_space(s, at) == 0 { at += 1 }
+    s[from..at]
+}
+
+pub fn a11y_blank(s: [u8]) -> bool {
+    let at: u64 = 0
+    a11y_word(s, mut at).len() == 0
+}
+
+/// A list option, or what it's by default.
+pub fn a11y_names(o: Opts, key: str, default: [str]) -> Vec<str> {
+    if o.has(key) { return o.names(key) }
+    let out: Vec<str> = []
+    for d in default { out.push(d.clone()) }
+    out
+}
+
+pub fn a11y_any_case(x: [u8], names: [str]) -> bool {
+    for name in names { if same_ignoring_case(x, name) { return true } }
+    false
+}
+
+pub fn a11y_is_html(tag: [u8]) -> bool { in_sorted(HTML_TAGS, tag) }
+
+/// What stands between the quotes of a plain string attribute.
+pub fn Cx.a11y_plain(c: Cx, attr: u32) -> Option<[u8]> {
+    if attr == 0 { return .None }
+    let v = c.n(attr).b
+    if c.kind(v) != .StringLit { return .None }
+    let raw = c.text(v)
+    .Some(raw[1..raw.len() - 1])
+}
+
+/// Whether an attribute is a plain string with this text.
+pub fn Cx.a11y_says(c: Cx, attr: u32, text: [u8]) -> bool { c.a11y_plain(attr) is .Some(s) && same(s, text) }
+
+/// The expression in an attribute's braces when no parentheses stand around it, or 0.
+pub fn Cx.a11y_bare(c: Cx, attr: u32) -> u32 {
+    let x = c.attr_expr(attr)
+    if x != 0 && c.parens(x) == 0 { x } else { 0 }
+}
+
+/// Whether an expression reads `null` or `undefined`, without parentheses.
+pub fn Cx.a11y_nothing(c: Cx, n: u32) -> bool {
+    (c.kind(n) == .NullLit || c.is_id(n, "undefined")) && c.parens(n) == 0
+}
+
+/// The text of a string or of a template without expressions.
+pub fn Cx.a11y_literal(c: Cx, n: u32) -> Option<Vec<u8>> {
+    if c.kind(n) == .StringLit { return .Some(c.str_value(n)) }
+    if c.is_static_template(n) { c.cooked(c.item(c.n(n).a, 0)) } else { .None }
+}
+
+/// Whether a value is true or false when its syntax alone tells.
+pub fn Cx.a11y_truth(c: Cx, n: u32) -> Option<bool> { if c.parens(n) == 0 { c.a11y_truth_within(n) } else { .None } }
+
+priv fn Cx.a11y_truth_within(c: Cx, n: u32) -> Option<bool> {
+    let x = c.n(n)
+    match x.kind {
+        .RegExpLit | .ArrayExpression | .ObjectExpression | .NewExpression => .Some(true),
+        .ArrowFunctionExpression | .FunctionExpression | .ClassExpression => .Some(true),
+        .NullLit => .Some(false),
+        .BoolLit | .NumberLit | .BigIntLit | .StringLit => .Some(c.is_truthy(n)),
+        .TemplateLiteral => if c.a11y_literal(n) is .Some(s) { .Some(s.len() > 0) } else { .None },
+        .SequenceExpression => {
+            let count = c.len(x.a)
+            if count == 0 { .None } else { c.a11y_truth(c.item(x.a, count - 1)) }
+        },
+        _ => .None,
+    }
+}
+
+/// The number an attribute is set to, in any of the ways to write one.
+pub fn Cx.a11y_number(c: Cx, attr: u32) -> Option<f64> {
+    if c.a11y_plain(attr) is .Some(s) { return a11y_parse(s) }
+    let e = c.attr_expr(attr)
+    if e == 0 { .None } else { c.a11y_number_of(e) }
+}
+
+priv fn Cx.a11y_number_of(c: Cx, e: u32) -> Option<f64> {
+    if c.parens(e) != 0 { return .None }
+    let x = c.n(e)
+    match x.kind {
+        .ConditionalExpression => c.a11y_number_of(if c.a11y_truth(x.a) ?? true { x.b } else { x.c }),
+        .StringLit => a11y_parse(c.str_value(e)),
+        .TemplateLiteral => a11y_parse(c.chunk(c.item(x.a, 0))),
+        .NumberLit => .Some(c.num_value(e)),
+        .UnaryExpression => {
+            if c.kind(x.a) != .NumberLit || c.parens(x.a) != 0 { return .None }
+            match x.op {
+                .Plus => .Some(c.num_value(x.a)),
+                .Minus => .Some(0.0 - c.num_value(x.a)),
+                _ => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+pub fn a11y_parse(s: [u8]) -> Option<f64> { (try std.num.parse_f64_bytes(s)).ok() }
+
+/// The names the settings give an attribute, or `default` when they don't mention it.
+pub fn Cx.a11y_spellings(c: Cx, name: str, default: str) -> Vec<str> {
+    if c.settings.get_view("jsx-a11y") is .Some(s) && s.get_view("attributes") is .Some(map) && map.get_view(name) is .Some(own) {
+        return strings(own)
+    }
+    [default.clone()]
+}
+
+/// Whether an element is kept from screen readers.
+pub fn Cx.a11y_hidden(c: Cx, open: u32) -> bool {
+    let attr = c.attr_any_case(open, "aria-hidden")
+    if attr != 0 {
+        if c.n(attr).b == 0 || c.a11y_says(attr, "true") { return true }
+        let e = c.attr_expr(attr)
+        if e != 0 && (c.a11y_truth(e) ?? false) { return true }
+    }
+    if !same_ignoring_case(c.tag(open), "input") { return false }
+    c.a11y_plain(c.attr_any_case(open, "type")) is .Some(kind) && same_ignoring_case(kind, "hidden")
+}
+
+pub fn Cx.a11y_disabled(c: Cx, open: u32) -> bool {
+    if c.attr(open, "disabled") != 0 { return true }
+    let attr = c.attr(open, "aria-disabled")
+    if attr == 0 { return false }
+    if c.a11y_says(attr, "true") { return true }
+    let e = c.a11y_bare(attr)
+    e != 0 && c.kind(e) == .BoolLit && c.is_truthy(e)
+}
+
+/// Whether an element holds something a screen reader can read.
+pub fn Cx.a11y_has_content(c: Cx, element: u32) -> bool {
+    let x = c.n(element)
+    for child in c.list(x.b) {
+        let y = c.n(child)
+        let found = match y.kind {
+            .JSXText => y.end > y.start,
+            .JSXElement => !c.a11y_hidden(y.a),
+            .JSXExpressionContainer => !c.a11y_nothing(y.a),
+            _ => false,
+        }
+        if found { return true }
+    }
+    c.attr_any_case(x.a, "dangerouslySetInnerHTML") != 0 || c.attr_any_case(x.a, "children") != 0
+}
+
+pub fn Cx.a11y_presentational(c: Cx, open: u32) -> bool {
+    c.a11y_plain(c.attr(open, "role")) is .Some(role) && one_of(role, ["presentation", "none"])
+}
+
+/// Whether an element takes input from the user.
+pub fn Cx.a11y_interactive(c: Cx, tag: [u8], open: u32) -> bool {
+    if one_of(tag, ["a", "area"]) { return c.attr(open, "href") != 0 }
+    if same(tag, "img") { return c.attr(open, "usemap") != 0 }
+    if same(tag, "input") {
+        return !(c.a11y_plain(c.attr(open, "type")) is .Some(kind) && same_ignoring_case(kind, "hidden"))
+    }
+    one_of(tag, ["audio", "button", "canvas", "datalist", "embed", "menuitem", "option", "select", "summary", "td", "th", "tr", "textarea", "video"])
+}
+
+/// Whether an element is there to hold content.
+pub fn Cx.a11y_static(c: Cx, tag: [u8], open: u32) -> bool {
+    if !in_sorted(CONTENT_TAGS, tag) { return false }
+    !same(tag, "section") || c.attr_any_case(open, "aria-label") != 0 || c.attr_any_case(open, "aria-labelledby") != 0
+}
+
+/// Where a property stands in `ARIA_PROPS`, whatever its case; the list's length when it isn't one.
+pub fn a11y_prop(name: [u8]) -> u64 {
+    if name.len() < 5 || !same_ignoring_case(name[..5], "aria-") { return ARIA_PROPS.len() }
+    let lo: u64 = 0
+    let hi = ARIA_PROPS.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let at: [u8] = ARIA_PROPS[mid].name
+        let i: u64 = 5
+        while i < at.len() && i < name.len() && at[i] == lower_byte(name[i]) { i += 1 }
+        if i == at.len() && i == name.len() { return mid }
+        if i == at.len() || i < name.len() && at[i] < lower_byte(name[i]) { lo = mid + 1 } else { hi = mid }
+    }
+    ARIA_PROPS.len()
+}
+
+pub fn a11y_lower(s: [u8]) -> str {
+    let out: Vec<u8> = []
+    for b in s { out.push(lower_byte(b)) }
+    show(out)
+}
+
+/// What an `alt` attribute is known to hold.
+@derive(Copy, Eq)
+priv enum A11yAlt { Unknown, Nullish, Falsy, Empty, Truthy }
+
+priv fn Cx.a11y_alt(c: Cx, n: u32) -> A11yAlt {
+    let e = c.inner(n)
+    let x = c.n(e)
+    match x.kind {
+        .NullLit => return .Nullish,
+        .Identifier => return if c.is_id(e, "undefined") { .Nullish } else { .Unknown },
+        .StringLit | .TemplateLiteral => {
+            let .Some(s) = c.a11y_literal(e) else { return .Unknown }
+            return if s.len() == 0 { .Empty } else { .Truthy }
+        },
+        .SequenceExpression => {
+            let count = c.len(x.a)
+            return if count == 0 { .Unknown } else { c.a11y_alt(c.item(x.a, count - 1)) }
+        },
+        .ConditionalExpression => return match c.a11y_alt(x.a) {
+            .Truthy => c.a11y_alt(x.b),
+            .Unknown => .Unknown,
+            _ => c.a11y_alt(x.c),
+        },
+        .UnaryExpression => {
+            if x.op == .Void { return .Nullish }
+            if x.op != .Bang { return .Unknown }
+            return match c.a11y_alt(x.a) {
+                .Truthy => .Falsy,
+                .Unknown => .Unknown,
+                _ => .Truthy,
+            }
+        },
+        .LogicalExpression => {
+            let left = c.a11y_alt(x.a)
+            let right = match x.op {
+                .PipePipe => left is .Falsy | .Nullish | .Empty,
+                .AmpAmp => left == .Truthy,
+                _ => left == .Nullish,
+            }
+            return if right { c.a11y_alt(x.b) } else { left }
+        },
+        _ => (),
+    }
+    let .Some(truth) = c.a11y_truth_within(e) else { return .Unknown }
+    if truth { .Truthy } else { .Falsy }
+}
+
+priv fn Cx.a11y_good_alt(c: Cx, attr: u32) -> bool {
+    if c.n(attr).b == 0 { return false }
+    let e = c.attr_expr(attr)
+    e == 0 || !(c.a11y_alt(e) is .Falsy | .Nullish)
+}
+
+/// Whether an element is labelled through `aria-label` or the like: an attribute that isn't plainly empty.
+priv fn Cx.a11y_labelled_by(c: Cx, attr: u32) -> bool {
+    if attr == 0 || c.n(attr).b == 0 || c.a11y_says(attr, "") { return false }
+    let e = c.a11y_bare(attr)
+    e == 0 || !c.is_id(e, "undefined")
+}
+
+const A11Y_ALT_KINDS: [str; 4] = ["img", "object", "area", "input[type=\"image\"]"]
+
+pub fn jsx_a11y_alt_text(c: Cx, o: Opts, mut out: Out) {
+    if c.all(.JSXOpeningElement).len() == 0 { return }
+    let only = o.get("elements") is .Some(list) && list.is_array()
+    let elements = o.names("elements")
+    let on: Vec<bool> = []
+    let custom: Vec<Vec<str>> = []
+    for kind in A11Y_ALT_KINDS {
+        on.push(!only || elements.any { e => e == kind })
+        custom.push(o.names(kind))
+    }
+    for n in c.all(.JSXOpeningElement) {
+        let tag = c.tag(n)
+        let x = c.n(n)
+        if on[0] && (same(tag, "img") || one_of(tag, custom[0])) {
+            let alt = c.attr_any_case(n, "alt")
+            if alt != 0 {
+                if c.a11y_good_alt(alt) { continue }
+                out.node(x, "Invalid `alt` value.")
+                out.help("Must have meaningful value for `alt` prop. Use alt=\"\" for presentational images.")
+                continue
+            }
+            if c.a11y_plain(c.attr_any_case(n, "role")) is .Some(role) && one_of(role, ["presentation", "none"]) {
+                out.node(x, "ARIA used where native HTML could suffice.")
+                out.help("Prefer alt=\"\" over presentational role. Native HTML attributes should be preferred for accessibility before resorting to ARIA attributes.")
+                continue
+            }
+            let label = c.attr_any_case(n, "aria-label")
+            let by = c.attr_any_case(n, "aria-labelledby")
+            if label != 0 {
+                if c.a11y_labelled_by(label) { continue }
+                out.node(x, "Missing value for `aria-label` attribute.")
+                out.help("Give `aria-label` a meaningful value. Prever the `alt` attribute over `aria-label` for images.")
+            } else if by != 0 {
+                if c.a11y_labelled_by(by) { continue }
+                out.node(x, "Missing value for `aria-labelledby` attribute.")
+                out.help("Give `aria-labelledby` an ID to a label element. Prefer the `alt` attribute over `aria-labelledby` for images.")
+            } else {
+                out.node(x, "Missing `alt` attribute.")
+                out.help("Must have `alt` prop, either with meaningful text, or an empty string for decorative images.")
+            }
+            continue
+        }
+        let what = if on[1] && (same(tag, "object") || one_of(tag, custom[1])) {
+            if c.a11y_plain(c.attr_any_case(n, "title")) is .Some(title) && title.len() > 0 { continue }
+            if c.a11y_has_content(x.parent) { continue }
+            "Embedded <object> elements"
+        } else {
+            let area = on[2] && (same(tag, "area") || one_of(tag, custom[2]))
+            let image = !area && on[3] && (one_of(tag, custom[3])
+                || same_ignoring_case(tag, "input") && c.a11y_says(c.attr_any_case(n, "type"), "image"))
+            if !area && !image { continue }
+            let alt = c.attr_any_case(n, "alt")
+            if alt != 0 && c.a11y_good_alt(alt) { continue }
+            if area { "Each area of an image map" } else { "<input> elements with type=\"image\"" }
+        }
+        if c.a11y_labelled_by(c.attr_any_case(n, "aria-label")) || c.a11y_labelled_by(c.attr_any_case(n, "aria-labelledby")) { continue }
+        out.node(x, "Missing alternative text.")
+        out.help("$what must have a text alternative through the `alt`, `aria-label`, or `aria-labelledby` prop.")
+    }
+}
+
+/// Adds what a screen reader reads for an element to `text`, or says there's nothing.
+priv fn Cx.a11y_text(c: Cx, element: u32, mut text: Vec<u8>) -> bool {
+    let x = c.n(element)
+    if c.a11y_plain(c.attr_any_case(x.a, "aria-label")) is .Some(label) {
+        for b in label { text.push(b) }
+        return true
+    }
+    if same(c.tag(x.a), "img") {
+        if c.a11y_plain(c.attr_any_case(x.a, "alt")) is .Some(alt) {
+            for b in alt { text.push(b) }
+            return true
+        }
+    }
+    if c.a11y_hidden(x.a) { return false }
+    let first = true
+    for child in c.list(x.b) {
+        let kind = c.kind(child)
+        if !(kind is .JSXText | .JSXElement) { continue }
+        let before = text.len()
+        if !first { text.push(' ') }
+        if kind == .JSXText { for b in c.text(child) { text.push(b) } } else if !c.a11y_text(child, mut text) {
+            text.truncate(before)
+            continue
+        }
+        first = false
+    }
+    true
+}
+
+/// A link's text in lower case, without punctuation and with single spaces.
+priv fn a11y_plain_words(text: [u8]) -> str {
+    let kept = ""
+    for ch in std.text.lower(show(text)).chars() {
+        if !(ch is ',' | '.' | '?' | '¿' | '!' | '‽' | '¡' | ';' | ':') { kept.push_char(ch) }
+    }
+    let out = ""
+    let at: u64 = 0
+    loop {
+        let word = a11y_word(kept, mut at)
+        if word.len() == 0 { return out }
+        if out.len() > 0 { out.push(" ") }
+        out.push(show(word))
+    }
+}
+
+pub fn jsx_a11y_anchor_ambiguous_text(c: Cx, o: Opts, mut out: Out) {
+    if c.all(.JSXElement).len() == 0 { return }
+    let words = a11y_names(o, "words", ["click here", "here", "link", "a link", "learn more"])
+    for n in c.all(.JSXElement) {
+        if !same(c.tag(c.n(n).a), "a") { continue }
+        let raw: Vec<u8> = []
+        if !c.a11y_text(n, mut raw) || a11y_blank(raw) { continue }
+        let text = a11y_plain_words(raw)
+        if !one_of(text, words) { continue }
+        out.node(c.n(n), "Ambiguous text within anchor, screen reader users rely on link text for context.")
+        out.help("Avoid using ambiguous text like \"$text\", replace it with more descriptive text that provides context.")
+    }
+}
+
+/// Whether an element is the value of a component's attribute, which may give it content.
+priv fn Cx.a11y_is_component_prop(c: Cx, n: u32) -> bool {
+    let holder = c.n(c.up(n))
+    if holder.kind != .JSXExpressionContainer || c.kind(holder.parent) != .JSXAttribute { return false }
+    let name = c.n(c.up(holder.parent)).a
+    match c.kind(name) {
+        .JSXMemberExpression => true,
+        .JSXIdentifier => {
+            let first = c.text(name)[0]
+            (first < 'a' || first > 'z') && !same(c.text(name), "this")
+        },
+        _ => false,
+    }
+}
+
+pub fn jsx_a11y_anchor_has_content(c: Cx, o: Opts, mut out: Out) {
+    if c.all(.JSXElement).len() == 0 { return }
+    let components = o.names("components")
+    for n in c.all(.JSXElement) {
+        let x = c.n(n)
+        let tag = c.tag(x.a)
+        if !same(tag, "a") && !one_of(tag, components) { continue }
+        if c.a11y_hidden(x.a) || c.a11y_has_content(n) { continue }
+        if c.attr_any_case(x.a, "title") != 0 || c.attr_any_case(x.a, "aria-label") != 0 || c.a11y_is_component_prop(n) { continue }
+        out.node(x, "Missing accessible content when using `a` elements.")
+        out.help("Provide screen reader accessible content when using `a` elements.")
+        if c.len(x.b) != 1 || c.kind(c.item(x.b, 0)) != .JSXElement { continue }
+        let parts: Vec<Fix> = []
+        for attr in c.list(c.n(c.n(c.item(x.b, 0)).a).b) {
+            let y = c.n(attr)
+            if y.kind != .JSXAttribute { continue }
+            let name = c.attr_name(attr)
+            if !same_ignoring_case(name, "aria-hidden") && !same_ignoring_case(name, "hidden") { continue }
+            parts.push(Fix { start: y.start, end: y.end, text: "" })
+        }
+        if parts.len() > 0 { out.fixes(c, parts) }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum A11yHref { Nullish, Invalid, Valid }
+
+priv fn a11y_href_text(s: [u8]) -> A11yHref {
+    if s.len() == 0 || same(s, "#") { return .Invalid }
+    let at: u64 = 0
+    while at < s.len() && !(s[at] == '_' || s[at] >= '0' && s[at] <= '9' || lower_byte(s[at]) >= 'a' && lower_byte(s[at]) <= 'z') { at += 1 }
+    if s[at..].starts_with("javascript:") { .Invalid } else { .Valid }
+}
+
+priv fn Cx.a11y_href(c: Cx, attr: u32) -> A11yHref {
+    let v = c.n(attr).b
+    if v == 0 || c.kind(v) == .JSXFragment { return .Nullish }
+    if c.a11y_plain(attr) is .Some(s) { return a11y_href_text(s) }
+    let e = c.a11y_bare(attr)
+    if e == 0 { return .Valid }
+    if c.a11y_nothing(e) { return .Nullish }
+    if c.a11y_literal(e) is .Some(s) { a11y_href_text(s) } else { .Valid }
+}
+
+pub fn jsx_a11y_anchor_is_valid(c: Cx, o: Opts, mut out: Out) {
+    if c.all(.JSXOpeningElement).len() == 0 { return }
+    let components = o.names("components")
+    let aspects = a11y_names(o, "aspects", ["noHref", "invalidHref", "preferButton"])
+    let no_href = one_of("noHref", aspects)
+    let invalid_href = one_of("invalidHref", aspects)
+    let prefer_button = one_of("preferButton", aspects)
+    let names = c.a11y_spellings("href", "href")
+    for name in o.names("specialLink") { names.push(name.clone()) }
+    for n in c.all(.JSXOpeningElement) {
+        let tag = c.tag(n)
+        if !same(tag, "a") && !one_of(tag, components) { continue }
+        let x = c.n(n)
+        let has = false
+        let invalid = false
+        let spread = false
+        for attr in c.list(x.b) {
+            if c.kind(attr) != .JSXAttribute { spread = true } else if a11y_any_case(c.attr_name(attr), names) {
+                match c.a11y_href(attr) {
+                    .Nullish => (),
+                    .Invalid => { has = true; invalid = true },
+                    .Valid => { has = true },
+                }
+            }
+        }
+        let clicks = c.attr_any_case(n, "onclick") != 0
+        if !has && spread || has && !invalid { continue }
+        if clicks && prefer_button {
+            out.node(c.n(x.a), "The `a` element has `href` and `onClick`.")
+            out.help("Use a `button` element instead of an `a` element.")
+        } else if !has && no_href {
+            out.node(c.n(x.a), "Missing `href` attribute for the `a` element.")
+            if names.len() == 1 { out.help("Provide the `${names[0]}` attribute for the `a` element.") } else {
+                let list = ""
+                for name in names { list.push(if list.len() == 0 { "`$name`" } else { ", `$name`" }) }
+                out.help("Provide one of these attributes for the `a` element: $list")
+            }
+        } else if has && invalid_href {
+            out.node(c.n(x.a), "Use of incorrect `href` for the 'a' element.")
+            out.help("Provide a correct `href` for the `a` element.")
+        }
+    }
+}
+
+pub fn jsx_a11y_aria_activedescendant_has_tabindex(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.JSXOpeningElement) {
+        if c.attr_any_case(n, "aria-activedescendant") == 0 { continue }
+        let tag = c.tag(n)
+        if !a11y_is_html(tag) { continue }
+        let index = c.attr_any_case(n, "tabIndex")
+        if index == 0 { if c.a11y_interactive(tag, n) { continue } } else if !((c.a11y_number(index) ?? 0.0) < -1.0) { continue }
+        let name = c.n(n).a
+        if c.kind(name) != .JSXIdentifier { continue }
+        out.node(c.n(name), "Elements with `aria-activedescendant` must be tabbable.")
+        out.help("Add a `tabindex` attribute to this ${c.show(name)}.")
+    }
+}
+
+pub fn jsx_a11y_aria_props(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.JSXAttribute) {
+        let name = c.attr_name(n)
+        if name.len() < 5 || !same_ignoring_case(name[..5], "aria-") || a11y_prop(name) < ARIA_PROPS.len() { continue }
+        let text = a11y_lower(name)
+        let x = c.n(n)
+        out.node(x, "'$text' is not a valid ARIA attribute.")
+        let meant = match text {
+            "aria-labeledby" => "aria-labelledby",
+            "aria-role" => "role",
+            "aria-sorted" => "aria-sort",
+            "aria-lable" => "aria-label",
+            "aria-value" => "aria-valuenow",
+            _ => "",
+        }
+        if meant.len() == 0 {
+            out.help("You can find a list of valid ARIA attributes at https://www.w3.org/TR/wai-aria-1.1/#state_prop_def")
+            continue
+        }
+        out.help("Did you mean '$meant'?")
+        out.fix(c.n(x.a).start, c.n(x.a).end, meant)
+    }
+}
+
+priv fn a11y_type_text(p: AriaProp) -> str {
+    match p.type_of {
+        .Boolean | .OptionalBoolean => "'true' or 'false'",
+        .Tristate => "'true', 'false', or 'mixed'",
+        .String => "a string value",
+        .Integer => "an integer value",
+        .Number => "a number value",
+        .Id => "a single element ID",
+        .IdList => "a space-separated list of element IDs",
+        .Token => "one of the following tokens: ${p.tokens}",
+        .TokenList => "a space-separated list of the following tokens: ${p.tokens}",
+    }
+}
+
+/// Whether one of a property's tokens, listed as `a, b, c`, reads `word` in any case.
+priv fn a11y_has_token(tokens: str, word: [u8]) -> bool {
+    let all: [u8] = tokens
+    let from: u64 = 0
+    for i in 0..all.len() + 1 {
+        if i < all.len() && all[i] != ',' { continue }
+        if same_ignoring_case(all[from..i], word) { return true }
+        if i + 2 > all.len() { break }
+        from = i + 2
+    }
+    false
+}
+
+/// Whether a property can have this text as its value.
+priv fn a11y_fits(p: AriaProp, s: [u8]) -> bool {
+    match p.type_of {
+        .Boolean | .OptionalBoolean => a11y_has_token("true, false", s),
+        .Tristate => a11y_has_token("true, false, mixed", s),
+        .String | .Id => true,
+        .Integer | .Number => a11y_parse(s) is .Some(_),
+        .IdList => !a11y_blank(s),
+        .Token => a11y_has_token(p.tokens, s),
+        .TokenList => {
+            let at: u64 = 0
+            let word = a11y_word(s, mut at)
+            if word.len() == 0 { return false }
+            while word.len() > 0 {
+                if !a11y_has_token(p.tokens, word) { return false }
+                word = a11y_word(s, mut at)
+            }
+            true
+        },
+    }
+}
+
+/// Whether an attribute's value suits an ARIA property, or can't be told from the source.
+priv fn Cx.a11y_suits(c: Cx, p: AriaProp, attr: u32) -> bool {
+    let v = c.n(attr).b
+    if v == 0 { return p.type_of is .Boolean | .OptionalBoolean | .Tristate || a11y_has_token(p.tokens, "true") }
+    if c.a11y_plain(attr) is .Some(s) { return a11y_fits(p, s) }
+    let e = c.a11y_bare(attr)
+    if e == 0 { return true }
+    let x = c.n(e)
+    let texts = p.type_of is .String | .Id | .IdList
+    let numbers = p.type_of is .Integer | .Number
+    match x.kind {
+        .StringLit => a11y_fits(p, c.str_value(e)),
+        .TemplateLiteral => if c.a11y_literal(e) is .Some(s) { a11y_fits(p, s) } else { texts },
+        .BoolLit => !texts && !numbers && a11y_fits(p, c.text(e)),
+        .NumberLit => numbers,
+        .BigIntLit => false,
+        .UnaryExpression => {
+            if x.op != .Bang { return true }
+            let .Some(truth) = c.a11y_truth(x.a) else { return true }
+            !texts && !numbers && a11y_fits(p, if truth { "false" } else { "true" })
+        },
+        _ => true,
+    }
+}
+
+pub fn jsx_a11y_aria_proptypes(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.JSXAttribute) {
+        let at = a11y_prop(c.attr_name(n))
+        if at == ARIA_PROPS.len() || c.a11y_suits(ARIA_PROPS[at], n) { continue }
+        let name = ARIA_PROPS[at].name
+        out.node(c.n(n), "This is not a valid ARIA state and property value for '$name'.")
+        out.help("The valid value for '$name' is: ${a11y_type_text(ARIA_PROPS[at])}.\nYou can find a list of valid ARIA state and property values at https://www.w3.org/TR/wai-aria/#x6-7-definitions-of-states-and-properties-all-aria-attributes")
+    }
+}
+
+pub fn jsx_a11y_aria_role(c: Cx, o: Opts, mut out: Out) {
+    if c.all(.JSXOpeningElement).len() == 0 { return }
+    let html_only = o.flag("ignoreNonDOM", false)
+    let allowed = o.names("allowedInvalidRoles")
+    for n in c.all(.JSXOpeningElement) {
+        let attr = c.attr(n, "role")
+        if attr == 0 || html_only && !a11y_is_html(c.tag(n)) { continue }
+        let v = c.n(attr).b
+        let place = attr
+        let rest = ""
+        if c.a11y_plain(attr) is .Some(s) {
+            let at: u64 = 0
+            let word = a11y_word(s, mut at)
+            if word.len() > 0 {
+                while word.len() > 0 && (in_sorted(ARIA_ROLES, word) || one_of(word, allowed)) { word = a11y_word(s, mut at) }
+                if word.len() == 0 { continue }
+                rest = ", `${show(word)}` is an invalid aria role"
+            }
+            place = v
+        } else if c.kind(v) == .JSXExpressionContainer {
+            if c.kind(c.n(v).a) != .NullLit || c.parens(c.n(v).a) != 0 { continue }
+        }
+        out.node(c.n(place), "Elements with ARIA roles must use a valid, non-abstract ARIA role.")
+        out.help("Set a valid, non-abstract ARIA role for element with ARIA$rest")
+    }
+}
+
+/// Whether taking an attribute away can't take an effect with it.
+priv fn Cx.a11y_removable(c: Cx, attr: u32) -> bool {
+    let v = c.n(attr).b
+    if v == 0 || c.kind(v) == .StringLit { return true }
+    if c.kind(v) != .JSXExpressionContainer { return false }
+    let e = c.attr_expr(attr)
+    e == 0 || is_literal(c.kind(c.inner(e)))
+}
+
+pub fn jsx_a11y_aria_unsupported_elements(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.JSXOpeningElement) {
+        let attrs = c.n(n).b
+        if c.len(attrs) == 0 || !in_sorted(NO_ARIA_TAGS, c.tag(n)) { continue }
+        let spread = false
+        let kept = false
+        for i in 0..c.len(attrs) {
+            let attr = c.item(attrs, i)
+            if c.kind(attr) != .JSXAttribute { spread = true; continue }
+            let name = c.attr_name(attr)
+            if !same_ignoring_case(name, "role") && a11y_prop(name) == ARIA_PROPS.len() { continue }
+            let x = c.n(attr)
+            out.node(x, "This element does not support ARIA roles, states, or properties.")
+            out.help("Try removing the prop `${a11y_lower(name)}`.")
+            // Without this attribute, an earlier one that stays would come through.
+            let bares = spread
+            if kept { for j in 0..i {
+                let other = c.item(attrs, j)
+                if c.kind(other) == .JSXAttribute && same_ignoring_case(c.attr_name(other), name) { bares = true }
+            } }
+            if !bares && c.a11y_removable(attr) { out.fix(x.start, x.end, "") } else { kept = true }
+        }
+    }
+}
+
+pub fn jsx_a11y_autocomplete_valid(c: Cx, o: Opts, mut out: Out) {
+    if c.all(.JSXOpeningElement).len() == 0 { return }
+    let inputs = a11y_names(o, "inputComponents", ["input"])
+    for n in c.all(.JSXOpeningElement) {
+        let attr = c.attr_any_case(n, "autocomplete")
+        let .Some(value) = c.a11y_plain(attr) else { continue }
+        if !one_of(c.tag(n), inputs) { continue }
+        let at: u64 = 0
+        let first = a11y_word(value, mut at)
+        let second = a11y_word(value, mut at)
+        let valid = if second.len() == 0 { in_sorted(AUTOCOMPLETE, first) } else {
+            a11y_word(value, mut at).len() == 0 && one_of(first, ["billing", "shipping"]) && in_sorted(AUTOCOMPLETE_ADDRESS, second)
+        }
+        if valid { continue }
+        out.node(c.n(attr), "`${show(value)}` is not a valid value for `autocomplete`.")
+        out.help("Change `${show(value)}` to a valid value for `autocomplete`.")
+    }
+}

@@ -1,0 +1,125 @@
+/// Language tags as BCP 47 has them, for jsx-a11y/lang.
+namespace bloodlint
+
+priv fn a11y_letters(s: [u8]) -> bool {
+    for b in s { if !(lower_byte(b) >= 'a' && lower_byte(b) <= 'z') { return false } }
+    true
+}
+
+priv fn a11y_digits(s: [u8]) -> bool {
+    for b in s { if b < '0' || b > '9' { return false } }
+    true
+}
+
+/// Whether a two- or three-letter code, in lower case, is a registered language.
+priv fn a11y_known_language(code: [u8]) -> bool {
+    if code.len() < 2 || code.len() > 3 { return false }
+    let key: u64 = 0
+    for i in 0u64..3 { key = key * 27 + if i < code.len() { (code[i] - 'a').to_u64() + 1 } else { 0 } }
+    LANGUAGES[key / 64] >> (key % 64) & 1 == 1
+}
+
+priv fn a11y_between(s: [u8], from: [u8], to: [u8]) -> bool { !(s.cmp(from) is .Less) && !(s.cmp(to) is .Greater) }
+
+/// Whether a variant is registered, and for the tag it stands in.
+priv fn a11y_known_variant(name: [u8], tag: [u8]) -> bool {
+    let lo: u64 = 0
+    let hi = VARIANTS.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let at: [u8] = VARIANTS[mid].name
+        match at.cmp(name) {
+            .Less => { lo = mid + 1 },
+            .Greater => { hi = mid },
+            .Equal => {
+                let prefixes: [u8] = VARIANTS[mid].prefixes
+                if prefixes.len() == 0 { return true }
+                let next: u64 = 0
+                loop {
+                    let prefix = a11y_word(prefixes, mut next)
+                    if prefix.len() == 0 { return false }
+                    if tag.starts_with(prefix) { return true }
+                }
+            },
+        }
+    }
+    false
+}
+
+@derive(Copy, Eq)
+priv enum A11yPart { Start, Language, Extended, Script, Region, Extension, Private }
+
+/// Whether a text is a well-formed language tag whose parts are all registered.
+pub fn a11y_is_language(text: [u8]) -> bool {
+    for old in OLD_TAGS { if same_ignoring_case(old, text) { return true } }
+    if text.len() > 2 && lower_byte(text[0]) == 'x' && text[1] == '-' {
+        for b in text { if b != '-' && !a11y_letters([b]) && !a11y_digits([b]) { return false } }
+        return true
+    }
+    // The tag with every part in its usual case, and where its variants are in it.
+    let tag: Vec<u8> = []
+    let variants: Vec<(u64, u64)> = []
+    let part: A11yPart = .Start
+    // Whether an extension or private part was announced and has yet to come.
+    let owing = false
+    let singles: u64 = 0
+    let from: u64 = 0
+    while from <= text.len() {
+        let to = from
+        while to < text.len() && text[to] != '-' { to += 1 }
+        let sub = text[from..to]
+        let size = sub.len()
+        let first = from == 0
+        from = to + 1
+        if size == 0 || size > 8 { return false }
+        let letters = a11y_letters(sub)
+        for b in sub { if !(b >= '0' && b <= '9') && !a11y_letters([b]) { return false } }
+        if !first { tag.push('-') }
+        let start = tag.len()
+        for b in sub { tag.push(lower_byte(b)) }
+        let low = tag[start..]
+        if part == .Start {
+            if size < 2 || !letters || !a11y_known_language(low) && !a11y_between(low, "qaa", "qtz") { return false }
+            part = if size < 4 { .Language } else { .Extended }
+            continue
+        }
+        if part == .Private { owing = false; continue }
+        if size == 1 {
+            if owing { return false }
+            owing = true
+            if low[0] == 'x' { part = .Private; continue }
+            let bit = if letters { (low[0] - 'a').to_u64() } else { (low[0] - '0').to_u64() + 26 }
+            if singles >> bit & 1 == 1 { return false }
+            singles |= 1u64 << bit
+            part = .Extension
+            continue
+        }
+        if part == .Extension { owing = false; continue }
+        if part == .Language && size == 3 && letters {
+            if !in_sorted(EXTENDED_LANGUAGES, tag) { return false }
+            // The registry has room for only one of these.
+            part = .Extended
+            continue
+        }
+        if part is .Language | .Extended && size == 4 && letters {
+            tag[start] = tag[start] - 32
+            if !in_sorted(LANGUAGE_SCRIPTS, tag[start..]) && !a11y_between(tag[start..], "Qaaa", "Qabx") { return false }
+            part = .Script
+            continue
+        }
+        if part is .Language | .Extended | .Script && (size == 2 && letters || size == 3 && a11y_digits(sub)) {
+            if letters { for i in start..tag.len() { tag[i] = tag[i] - 32 } }
+            let area = tag[start..]
+            if !in_sorted(REGIONS, area) && !a11y_between(area, "QM", "QZ") && !a11y_between(area, "XA", "XZ") { return false }
+            part = .Region
+            continue
+        }
+        if size < 4 || size == 4 && !a11y_digits(low[..1]) { return false }
+        for v in variants { if same(tag[v.0..v.1], low) { return false } }
+        variants.push((start, tag.len()))
+        part = .Region
+    }
+    if owing { return false }
+    for v in variants { if !a11y_known_variant(tag[v.0..v.1], tag) { return false } }
+    true
+}

@@ -1,0 +1,210 @@
+/// The jsx-a11y rules about controls and their labels.
+namespace bloodlint
+
+/// Whether an element has one of these attributes with something in it, or spreads attributes that could be anything.
+priv fn Cx.a11y_labels(c: Cx, open: u32, names: [str], loose: bool) -> bool {
+    for attr in c.list(c.n(open).b) {
+        if c.kind(attr) != .JSXAttribute { return true }
+        if !one_of(c.attr_name(attr), names) { continue }
+        if !loose {
+            if c.a11y_plain(attr) is .Some(s) { if !a11y_blank(s) { return true } } else if c.n(attr).b != 0 { return true }
+        } else if c.a11y_has_value(attr, true) { return true }
+    }
+    false
+}
+
+/// What the search for a label or control inside an element goes by.
+priv struct A11ySearch {
+    depth: u64
+    names: Vec<str>
+    /// Patterns for the components that are controls, which don't label anything themselves.
+    controls: Vec<Vec<u8>>
+    loose: bool
+}
+
+priv fn a11y_is_control(s: A11ySearch, name: [u8]) -> bool {
+    if s.loose && one_of(name, ["input", "meter", "output", "progress", "select", "textarea"]) { return true }
+    for own in s.controls { if if s.loose { glob_match(own, name) } else { same(own, name) } { return true } }
+    false
+}
+
+/// Whether one of an element's or fragment's children has text a screen reader can read, or might have.
+priv fn Cx.a11y_finds_label(c: Cx, parent: u32, depth: u64, s: A11ySearch) -> bool {
+    if depth > s.depth { return false }
+    for child in c.list(c.n(parent).b) {
+        let x = c.n(child)
+        let found = match x.kind {
+            .JSXExpressionContainer => true,
+            .JSXText => !a11y_blank(c.text(child)),
+            .JSXElement => {
+                let empty = c.len(x.b) == 0
+                c.a11y_labels(x.a, s.names, s.loose) || empty && c.a11y_is_opaque(x.a, s) || c.a11y_finds_label(child, depth + 1, s)
+            },
+            .JSXFragment => c.a11y_finds_label(child, depth + 1, s),
+            _ => false,
+        }
+        if found { return true }
+    }
+    false
+}
+
+/// Whether an element is a component that may well bring its own text.
+priv fn Cx.a11y_is_opaque(c: Cx, open: u32, s: A11ySearch) -> bool {
+    let name = c.tag(open)
+    name.len() > 0 && name[0] >= 'A' && name[0] <= 'Z' && !a11y_is_control(s, name)
+}
+
+priv fn Cx.a11y_finds_control(c: Cx, parent: u32, depth: u64, s: A11ySearch) -> bool {
+    if depth > s.depth { return false }
+    for child in c.list(c.n(parent).b) {
+        let x = c.n(child)
+        let found = match x.kind {
+            .JSXExpressionContainer => true,
+            .JSXElement => a11y_is_control(s, c.tag(x.a)) || c.a11y_finds_control(child, depth + 1, s),
+            .JSXFragment => c.a11y_finds_control(child, depth + 1, s),
+            _ => false,
+        }
+        if found { return true }
+    }
+    false
+}
+
+pub fn jsx_a11y_control_has_associated_label(c: Cx, o: Opts, mut out: Out) {
+    if c.all(.JSXElement).len() == 0 { return }
+    let ignored = a11y_names(o, "ignoreElements", ["audio", "canvas", "embed", "input", "textarea", "tr", "video"])
+    ignored.push("link")
+    let roles = a11y_names(o, "ignoreRoles", ["grid", "listbox", "menu", "menubar", "radiogroup", "row", "tablist", "toolbar", "tree", "treegrid"])
+    let search = A11ySearch { depth: o.num("depth", 2), names: ["alt", "aria-label", "aria-labelledby"], controls: [], loose: false }
+    for name in o.names("labelAttributes") { search.names.push(name.clone()) }
+    for name in o.names("controlComponents") { search.controls.push(to_vec(name)) }
+    for n in c.all(.JSXElement) {
+        let open = c.n(n).a
+        let tag = c.tag(open)
+        let role = c.a11y_plain(c.attr(open, "role"))
+        let control = c.a11y_interactive(tag, open) || a11y_is_control(search, tag)
+            || role is .Some(r) && in_sorted(INTERACTIVE_ROLES, r) && a11y_is_html(tag)
+        if !control || one_of(tag, ignored) || role is .Some(r) && one_of(r, roles) || c.a11y_hidden(open) { continue }
+        if c.a11y_labels(open, search.names, false) || c.a11y_finds_label(n, 1, search) { continue }
+        out.node(c.n(open), "A control must be associated with a text label.")
+        out.help("Add a text label to the control element. This can be done by adding text content, an `aria-label` attribute, or an `aria-labelledby` attribute.")
+    }
+}
+
+/// An attribute's value as jsx-ast-utils reads it: booleans are numbers, and a name stands for its own text.
+priv enum A11yValue { Unknown, Text(Vec<u8>), Num(f64), Big(bool) }
+
+priv fn a11y_text_value(move s: Vec<u8>) -> A11yValue {
+    if same_ignoring_case(s, "false") { return .Num(0.0) }
+    if same_ignoring_case(s, "true") { return .Num(1.0) }
+    .Text(s)
+}
+
+/// Whether a text is only what JavaScript's `trim` takes off.
+priv fn a11y_js_blank(s: [u8]) -> bool {
+    let at: u64 = 0
+    while at < s.len() {
+        if s[at..].starts_with("\u{FEFF}") { at += 3; continue }
+        if s[at..].starts_with("\u{85}") { return false }
+        let skip = a11y_space(s, at)
+        if skip == 0 { return false }
+        at += skip
+    }
+    true
+}
+
+priv fn a11y_holds(v: A11yValue, trimmed: bool) -> bool {
+    match v {
+        .Unknown => true,
+        .Text(s) => s.len() > 0 && !(trimmed && a11y_js_blank(s)),
+        .Num(x) => x != 0.0 && x == x,
+        .Big(some) => some,
+    }
+}
+
+priv fn a11y_as_number(v: A11yValue) -> Option<f64> {
+    match v {
+        .Text(s) => .Some(string_number(s)),
+        .Num(x) => .Some(x),
+        _ => .None,
+    }
+}
+
+priv fn Cx.a11y_value(c: Cx, n: u32) -> A11yValue {
+    let e = c.inner(n)
+    let x = c.n(e)
+    match x.kind {
+        .StringLit => a11y_text_value(c.str_value(e)),
+        .TemplateLiteral => if c.is_static_template(e) { .Text(to_vec(c.chunk(c.item(x.a, 0)))) } else { .Unknown },
+        .NullLit => .Num(0.0),
+        .BoolLit => .Num(if c.is_truthy(e) { 1.0 } else { 0.0 }),
+        .NumberLit => .Num(c.num_value(e)),
+        .BigIntLit => .Big(c.is_truthy(e)),
+        .Identifier => {
+            if c.is_id(e, "undefined") { return .Num(nan()) }
+            if c.is_id(e, "Infinity") { .Num(1.0 / 0.0) } else { .Text(c.name(e)) }
+        },
+        .UnaryExpression => {
+            if x.op is .Void | .Typeof { return .Num(nan()) }
+            if x.op == .Delete { return .Num(1.0) }
+            let v = c.a11y_value(x.a)
+            if v is .Unknown { return .Unknown }
+            if x.op == .Bang { return .Num(if a11y_holds(v, false) { 0.0 } else { 1.0 }) }
+            if x.op == .Minus && v is .Big(_) { return v }
+            let .Some(number) = a11y_as_number(v) else { return .Unknown }
+            match x.op {
+                .Minus => .Num(0.0 - number),
+                .Plus => .Num(number),
+                // `~x` is 0 for -1 alone.
+                _ => .Num(if to_int32(number) == -1 { 0.0 } else { 1.0 }),
+            }
+        },
+        _ => .Unknown,
+    }
+}
+
+priv fn Cx.a11y_has_value(c: Cx, attr: u32, trimmed: bool) -> bool {
+    if c.a11y_plain(attr) is .Some(s) { return a11y_holds(a11y_text_value(to_vec(s)), trimmed) }
+    let e = c.attr_expr(attr)
+    e == 0 || a11y_holds(c.a11y_value(e), trimmed)
+}
+
+/// Adds a list option to what's there by default, unless some of it isn't text.
+priv fn a11y_extend(o: Opts, key: str, mut names: Vec<str>) {
+    let .Some(own) = o.get(key) else { return }
+    let more = strings(own)
+    if more.len() != own.len() { return }
+    for name in more { names.push(name.clone()) }
+}
+
+pub fn jsx_a11y_label_has_associated_control(c: Cx, o: Opts, mut out: Out) {
+    if c.all(.JSXElement).len() == 0 { return }
+    let labels: Vec<str> = ["label"]
+    a11y_extend(o, "labelComponents", mut labels)
+    let depth = o.num("depth", 2)
+    let search = A11ySearch { depth: if depth > 25 { 25 } else { depth }, names: ["alt", "aria-label", "aria-labelledby"], controls: [], loose: true }
+    a11y_extend(o, "labelAttributes", mut search.names)
+    for pattern in o.names("controlComponents") { expand_braces(pattern, mut search.controls) }
+    let assert_by = o.text("assert", "either")
+    let ids = c.a11y_spellings("for", "htmlFor")
+    for n in c.all(.JSXElement) {
+        let open = c.n(n).a
+        if !one_of(c.tag(open), labels) { continue }
+        if !c.a11y_labels(open, search.names, true) && !c.a11y_finds_label(n, 1, search) {
+            out.node(c.n(open), "A form label must have accessible text.")
+            out.help("Ensure the label either has text inside it or is accessibly labelled using an attribute such as `aria-label`, or `aria-labelledby`. You can mark more attributes as accessible labels by configuring the `labelAttributes` option.")
+            continue
+        }
+        let id: u32 = 0
+        for name in ids { if id == 0 { id = c.attr(open, name) } }
+        let by_id = id != 0 && c.a11y_has_value(id, false)
+        let fine = match assert_by {
+            "htmlFor" => by_id,
+            "nesting" => c.a11y_finds_control(n, 1, search),
+            "both" => by_id && c.a11y_finds_control(n, 1, search),
+            _ => by_id || c.a11y_finds_control(n, 1, search),
+        }
+        if fine { continue }
+        out.node(c.n(open), "A form label must be associated with a control.")
+        out.help("Either give the label a `htmlFor` attribute with the id of the associated control, or wrap the label around the control.")
+    }
+}

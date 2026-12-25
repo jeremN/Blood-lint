@@ -1,0 +1,423 @@
+/// The jsx-a11y rules about roles, and about which elements take input.
+namespace bloodlint
+
+/// Whether a list of lists in the options, or by default, has `word` under `name`.
+priv fn a11y_lists(o: Opts, name: [u8], word: [u8], default: [TagRole]) -> bool {
+    if o.v.at_view(0) is .Some(own) && own.is_object() {
+        let .Some(words) = own.get_view(show(name)) else { return false }
+        for i in 0..words.len() {
+            if words.at_view(i) is .Some(x) && x.as_str_view() is .Some(s) && same(s, word) { return true }
+        }
+        return false
+    }
+    for d in default { if same(d.tag, name) && same(d.role, word) { return true } }
+    false
+}
+
+/// The first word of an element's plain `role`, or nothing.
+priv fn Cx.a11y_first_role(c: Cx, open: u32) -> [u8] {
+    let .Some(s) = c.a11y_plain(c.attr_any_case(open, "role")) else { return "" }
+    let at: u64 = 0
+    a11y_word(s, mut at)
+}
+
+const A11Y_ELEMENT_ROLES: [TagRole; 3] = [
+    TagRole { tag: "tr", role: "none" },
+    TagRole { tag: "tr", role: "presentation" },
+    TagRole { tag: "canvas", role: "img" },
+]
+
+pub fn jsx_a11y_no_interactive_element_to_noninteractive_role(c: Cx, o: Opts, mut out: Out) {
+    for n in c.all(.JSXOpeningElement) {
+        let role = c.a11y_first_role(n)
+        if role.len() == 0 || !in_sorted(CONTENT_ROLES, role) && !one_of(role, ["presentation", "none"]) { continue }
+        let tag = c.tag(n)
+        if !a11y_is_html(tag) || !same(tag, "input") && !c.a11y_interactive(tag, n) || a11y_lists(o, tag, role, A11Y_ELEMENT_ROLES) { continue }
+        out.node(c.n(c.attr_any_case(n, "role")), "Interactive elements should not be assigned non-interactive roles.")
+        out.help("WAI-ARIA roles should not be used to convert an interactive element to a non-interactive element. Wrap the element or use a different structure.")
+    }
+}
+
+const A11Y_CONTENT_ROLES: [TagRole; 20] = [
+    TagRole { tag: "ul", role: "menu" },
+    TagRole { tag: "ul", role: "menubar" },
+    TagRole { tag: "ul", role: "radiogroup" },
+    TagRole { tag: "ul", role: "tablist" },
+    TagRole { tag: "ul", role: "tree" },
+    TagRole { tag: "ul", role: "treegrid" },
+    TagRole { tag: "ol", role: "menu" },
+    TagRole { tag: "ol", role: "menubar" },
+    TagRole { tag: "ol", role: "radiogroup" },
+    TagRole { tag: "ol", role: "tablist" },
+    TagRole { tag: "ol", role: "tree" },
+    TagRole { tag: "ol", role: "treegrid" },
+    TagRole { tag: "li", role: "menuitem" },
+    TagRole { tag: "li", role: "menuitemcheckbox" },
+    TagRole { tag: "li", role: "menuitemradio" },
+    TagRole { tag: "li", role: "row" },
+    TagRole { tag: "li", role: "tab" },
+    TagRole { tag: "li", role: "treeitem" },
+    TagRole { tag: "fieldset", role: "radiogroup" },
+    TagRole { tag: "fieldset", role: "presentation" },
+]
+
+pub fn jsx_a11y_no_noninteractive_element_to_interactive_role(c: Cx, o: Opts, mut out: Out) {
+    for n in c.all(.JSXOpeningElement) {
+        let role = c.a11y_first_role(n)
+        if role.len() == 0 || !in_sorted(INTERACTIVE_ROLES, role) { continue }
+        let tag = c.tag(n)
+        if !c.a11y_static(tag, n) || a11y_lists(o, tag, role, A11Y_CONTENT_ROLES) { continue }
+        out.node(c.n(c.attr_any_case(n, "role")), "Non-interactive elements should not be assigned interactive roles.")
+        out.help("Remove the interactive role or use an appropriate interactive element instead.")
+    }
+}
+
+/// The handlers some elements may have all the same, listed under the element's name.
+const A11Y_HANDLED: [TagRole; 12] = [
+    TagRole { tag: "alert", role: "onKeyUp" },
+    TagRole { tag: "alert", role: "onKeyDown" },
+    TagRole { tag: "alert", role: "onKeyPress" },
+    TagRole { tag: "dialog", role: "onKeyUp" },
+    TagRole { tag: "dialog", role: "onKeyDown" },
+    TagRole { tag: "dialog", role: "onKeyPress" },
+    TagRole { tag: "body", role: "onError" },
+    TagRole { tag: "body", role: "onLoad" },
+    TagRole { tag: "iframe", role: "onError" },
+    TagRole { tag: "iframe", role: "onLoad" },
+    TagRole { tag: "img", role: "onError" },
+    TagRole { tag: "img", role: "onLoad" },
+]
+
+/// Whether an element can take the focus.
+priv fn Cx.a11y_takes_focus(c: Cx, tag: [u8], open: u32) -> bool {
+    if c.a11y_number(c.attr_any_case(open, "tabIndex")) is .Some(x) && x - x == 0.0 { return true }
+    if one_of(tag, ["a", "area"]) { return c.attr_any_case(open, "href") != 0 }
+    if !one_of(tag, ["button", "select", "textarea", "input"]) || c.attr_any_case(open, "disabled") != 0 { return false }
+    !same(tag, "input") || !(c.a11y_plain(c.attr_any_case(open, "type")) is .Some(kind) && same_ignoring_case(kind, "hidden"))
+}
+
+/// Whether an element's `role`, as far as it's known, makes it interactive, static or neither.
+@derive(Copy, Eq)
+priv enum A11yRole { None, Exempt, Interactive, Static, Other }
+
+priv fn Cx.a11y_role_kind(c: Cx, tag: [u8], open: u32) -> A11yRole {
+    let attr = c.attr_any_case(open, "role")
+    let e = c.a11y_bare(attr)
+    if e != 0 && c.kind(e) == .StringLit { return c.a11y_role_text(c.str_value(e), tag, open) }
+    if c.a11y_plain(attr) is .Some(s) { c.a11y_role_text(s, tag, open) } else { .None }
+}
+
+priv fn Cx.a11y_role_text(c: Cx, text: [u8], tag: [u8], open: u32) -> A11yRole {
+    if a11y_any_case(text, ["presentation", "none"]) || a11y_any_case(text, ABSTRACT_ROLES) { return .Exempt }
+    let at: u64 = 0
+    loop {
+        let word = a11y_word(text, mut at)
+        if word.len() == 0 { return .None }
+        if same_ignoring_case(word, "separator") { return if c.a11y_takes_focus(tag, open) { .Interactive } else { .Static } }
+        if a11y_any_case(word, INTERACTIVE_ROLES) { return .Interactive }
+        if a11y_any_case(word, CONTENT_ROLES) { return .Static }
+        if a11y_any_case(word, ["presentation", "none"]) || a11y_any_case(word, ABSTRACT_ROLES) { return .Other }
+    }
+}
+
+pub fn jsx_a11y_no_noninteractive_element_interactions(c: Cx, o: Opts, mut out: Out) {
+    if c.all(.JSXOpeningElement).len() == 0 { return }
+    let handlers = a11y_names(o, "handlers", ["onError", "onLoad", "onFocus", "onBlur"])
+    if !o.has("handlers") {
+        for name in KEY_HANDLERS { handlers.push(name.clone()) }
+        for name in MOUSE_HANDLERS { handlers.push(name.clone()) }
+    }
+    for n in c.all(.JSXOpeningElement) {
+        if !c.a11y_handles(n, handlers) { continue }
+        let tag = c.tag(n)
+        if !a11y_is_html(tag) { continue }
+        let fixed = c.a11y_static(tag, n)
+        if !fixed && c.a11y_interactive(tag, n) || c.a11y_says(c.attr(n, "contentEditable"), "true") { continue }
+        let kind = c.a11y_role_kind(tag, n)
+        if kind is .Exempt | .Interactive || !fixed && kind != .Static { continue }
+        let active = false
+        for name in handlers {
+            for attr in c.list(c.n(n).b) {
+                if c.kind(attr) != .JSXAttribute || !same_ignoring_case(c.attr_name(attr), name) { continue }
+                if a11y_lists(o, tag, c.attr_name(attr), A11Y_HANDLED) { continue }
+                let e = c.a11y_bare(attr)
+                if e == 0 || !c.a11y_nothing(e) { active = true }
+                break
+            }
+            if active { break }
+        }
+        if !active || c.a11y_hidden(n) { continue }
+        out.node(c.n(c.n(n).a), "Non-interactive elements should not be assigned mouse or keyboard event listeners.")
+        out.help("Move the handler to an interactive element, or use an appropriate interactive role.")
+    }
+}
+
+/// Whether a `tabIndex` lets the keyboard reach its element, or might.
+priv fn Cx.a11y_reachable(c: Cx, attr: u32, any_expression: bool) -> bool {
+    if c.a11y_number(attr) is .Some(x) { return x >= 0.0 && x - x == 0.0 && x.trunc() == x }
+    let e = c.attr_expr(attr)
+    if any_expression || e == 0 { return false }
+    !(c.kind(e) is .NullLit | .BoolLit | .StringLit) && !c.is_id(e, "undefined") && !c.is_static_template(e)
+}
+
+pub fn jsx_a11y_no_noninteractive_tabindex(c: Cx, o: Opts, mut out: Out) {
+    if c.all(.JSXOpeningElement).len() == 0 { return }
+    let expressions = o.flag("allowExpressionValues", true)
+    let tags = o.names("tags")
+    let roles = a11y_names(o, "roles", ["tabpanel"])
+    for n in c.all(.JSXOpeningElement) {
+        let attr = c.attr_any_case(n, "tabIndex")
+        if attr == 0 || !c.a11y_reachable(attr, expressions) { continue }
+        let tag = c.tag(n)
+        if one_of(tag, tags) || !a11y_is_html(tag) || c.a11y_interactive(tag, n) { continue }
+        let role = c.a11y_first_role(n)
+        if role.len() > 0 && (in_sorted(INTERACTIVE_ROLES, role) || one_of(role, roles)) { continue }
+        let own = c.attr_any_case(n, "role")
+        if expressions && own != 0 && c.kind(c.n(own).b) == .JSXExpressionContainer { continue }
+        out.node(c.n(attr), "`tabIndex` should only be declared on interactive elements.")
+        out.help("The `tabIndex` attribute should be removed.")
+    }
+}
+
+/// An attribute's value as a plain string or a string in braces.
+priv fn Cx.a11y_either(c: Cx, attr: u32) -> Option<Vec<u8>> {
+    if c.a11y_plain(attr) is .Some(s) { return .Some(to_vec(s)) }
+    let e = c.a11y_bare(attr)
+    if e != 0 && c.kind(e) == .StringLit { .Some(c.str_value(e)) } else { .None }
+}
+
+/// The role in a list that reads `role` in any case, or nothing.
+priv fn a11y_pick(role: [u8], names: [str]) -> str {
+    for name in names { if same_ignoring_case(role, name) { return name.clone() } }
+    ""
+}
+
+priv fn Cx.a11y_input_role(c: Cx, open: u32, role: [u8]) -> str {
+    let kind = c.a11y_either(c.attr_any_case(open, "type")) ?? to_vec("text")
+    if a11y_any_case(kind, ["button", "image", "reset", "submit"]) { return a11y_pick(role, ["button"]) }
+    if a11y_any_case(kind, ["checkbox"]) { return a11y_pick(role, ["checkbox"]) }
+    if a11y_any_case(kind, ["radio"]) { return a11y_pick(role, ["radio"]) }
+    if a11y_any_case(kind, ["range"]) { return a11y_pick(role, ["slider"]) }
+    if a11y_any_case(kind, ["number"]) { return a11y_pick(role, ["spinbutton"]) }
+    let own = if a11y_any_case(kind, ["search"]) { "searchbox" } else if a11y_any_case(kind, ["email", "tel", "url", "text", ""]) { "textbox" } else { return "" }
+    let found = a11y_pick(role, [own])
+    if found.len() == 0 && c.attr_any_case(open, "list") != 0 { a11y_pick(role, ["combobox"]) } else { found }
+}
+
+/// Whether a `<select>` shows more than one option.
+priv fn Cx.a11y_is_list(c: Cx, open: u32) -> bool {
+    let multiple = c.attr_any_case(open, "multiple")
+    if multiple != 0 {
+        if c.n(multiple).b == 0 { return true }
+        if c.a11y_plain(multiple) is .Some(s) && s.len() > 0 { return true }
+        let e = c.a11y_bare(multiple)
+        if e != 0 && c.kind(e) is .BoolLit | .StringLit | .NumberLit && c.is_truthy(e) { return true }
+    }
+    (c.a11y_number(c.attr_any_case(open, "size")) ?? 0.0) > 1.0
+}
+
+/// The role an element already has when it's the same as `role`, or nothing.
+priv fn Cx.a11y_same_role(c: Cx, tag: [u8], open: u32, role: [u8]) -> str {
+    // What these are depends on the elements around them.
+    if one_of(tag, ["header", "footer", "main", "address"]) { return "" }
+    if one_of(tag, ["a", "area"]) { return if c.attr_any_case(open, "href") != 0 { a11y_pick(role, ["link"]) } else { "" } }
+    if same(tag, "body") { return a11y_pick(role, ["document"]) }
+    if same(tag, "input") { return c.a11y_input_role(open, role) }
+    if same(tag, "select") { return if c.a11y_is_list(open) { a11y_pick(role, ["listbox"]) } else { a11y_pick(role, ["combobox"]) } }
+    if same(tag, "img") {
+        if !same_ignoring_case(role, "img") || c.a11y_says(c.attr_any_case(open, "alt"), "") { return "" }
+        let .Some(src) = c.a11y_either(c.attr_any_case(open, "src")) else { return "img" }
+        return if show(src).contains(".svg") { "" } else { "img" }
+    }
+    for own in TAG_ROLES { if same(own.tag, tag) && same_ignoring_case(own.role, role) { return own.role.clone() } }
+    ""
+}
+
+pub fn jsx_a11y_no_redundant_roles(c: Cx, o: Opts, mut out: Out) {
+    for n in c.all(.JSXOpeningElement) {
+        let attr = c.attr_any_case(n, "role")
+        let .Some(roles) = c.a11y_plain(attr) else { continue }
+        let at: u64 = 0
+        let role = a11y_word(roles, mut at)
+        while role.len() > 0 && !in_sorted(ARIA_ROLES, role) && !a11y_any_case(role, ARIA_ROLES) { role = a11y_word(roles, mut at) }
+        if role.len() == 0 { continue }
+        let tag = c.tag(n)
+        let own = c.a11y_same_role(tag, n, role)
+        if own.len() == 0 { continue }
+        // Options replace the exceptions of the elements they name, and leave the others alone.
+        let listed = o.v.at_view(0) is .Some(x) && x.is_object() && x.get_view(show(tag)) is .Some(_)
+        if listed && a11y_lists(o, tag, own, []) { continue }
+        if !listed && same(tag, "nav") && own == "navigation" { continue }
+        let name = show(tag)
+        out.node(c.n(attr), "The `$name` element has an implicit role of `$own`. Defining this explicitly is redundant and should be avoided.")
+        out.help("Remove the redundant role `$own` from the element `$name`.")
+    }
+}
+
+pub fn jsx_a11y_no_static_element_interactions(c: Cx, o: Opts, mut out: Out) {
+    if c.all(.JSXOpeningElement).len() == 0 { return }
+    let handlers = a11y_names(o, "handlers", ["onClick", "onMouseDown", "onMouseUp", "onKeyPress", "onKeyDown", "onKeyUp"])
+    let expressions = o.flag("allowExpressionValues", false)
+    for n in c.all(.JSXOpeningElement) {
+        if !c.a11y_handles(n, handlers) { continue }
+        let active = false
+        for name in handlers {
+            let attr = c.attr_any_case(n, name)
+            if attr == 0 || c.n(attr).b == 0 { continue }
+            let e = c.a11y_bare(attr)
+            if e == 0 || c.kind(e) != .NullLit { active = true; break }
+        }
+        if !active { continue }
+        let tag = c.tag(n)
+        if !a11y_is_html(tag) || c.a11y_interactive(tag, n) || c.a11y_static(tag, n) { continue }
+        if c.a11y_plain(c.attr(n, "role")) is .Some(role) && (one_of(role, ["presentation", "none"]) || in_sorted(ABSTRACT_ROLES, role)) { continue }
+        let role = c.a11y_first_role(n)
+        if a11y_any_case(role, INTERACTIVE_ROLES) || a11y_any_case(role, CONTENT_ROLES) || c.a11y_hidden(n) { continue }
+        let own = c.attr_any_case(n, "role")
+        if expressions && own != 0 && c.kind(c.n(own).b) == .JSXExpressionContainer { continue }
+        out.node(c.n(c.n(n).a), "Static HTML elements with event handlers require a role.")
+        out.help("Add a role attribute to this element, or use a semantic HTML element instead.")
+    }
+}
+
+pub fn jsx_a11y_prefer_tag_over_role(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.JSXOpeningElement) {
+        let attr = c.attr_any_case(n, "role")
+        let .Some(roles) = c.a11y_plain(attr) else { continue }
+        let tag = c.tag(n)
+        let at: u64 = 0
+        loop {
+            let role = a11y_word(roles, mut at)
+            if role.len() == 0 { break }
+            // An `<img>` can't hold what an inline `<svg>` does.
+            if same(role, "img") && same(tag, "svg") { continue }
+            let tags = ""
+            let already = false
+            for own in TAG_ROLES {
+                if !same(own.role, role) { continue }
+                if same(own.tag, tag) { already = true; break }
+                if tags.len() > 0 { tags.push(", ") }
+                tags.push(own.tag)
+            }
+            if already || tags.len() == 0 { continue }
+            let text = show(role)
+            out.node(c.n(attr), "Prefer `$tags` over `role` attribute `$text`.")
+            out.help("Replace HTML elements with `role` attribute `$text` to corresponding semantic HTML tag `$tags`.")
+        }
+    }
+}
+
+pub fn jsx_a11y_role_has_required_aria_props(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.JSXOpeningElement) {
+        let attr = c.attr_any_case(n, "role")
+        let .Some(roles) = c.a11y_plain(attr) else { continue }
+        let at: u64 = 0
+        loop {
+            let role = a11y_word(roles, mut at)
+            if role.len() == 0 { break }
+            for own in ROLE_NEEDS {
+                if !same(own.role, role) { continue }
+                let missing = ""
+                let next: u64 = 0
+                loop {
+                    let prop = a11y_word(own.props, mut next)
+                    if prop.len() == 0 { break }
+                    if c.attr_any_case(n, prop) != 0 { continue }
+                    if missing.len() > 0 { missing.push(", ") }
+                    missing.push("`${show(prop)}`")
+                }
+                if missing.len() == 0 { break }
+                out.node(c.n(attr), "`${own.role}` role is missing required aria props $missing.")
+                out.help("Add missing aria props $missing to the element with `${own.role}` role.")
+                break
+            }
+        }
+    }
+}
+
+priv fn Cx.a11y_shown(c: Cx, attr: u32) -> str { if c.a11y_plain(attr) is .Some(s) { show(s) } else { "" } }
+
+/// The role an element without a `role` is taken to have, or nothing.
+priv fn Cx.a11y_own_role(c: Cx, tag: [u8], open: u32) -> str {
+    let kind = c.a11y_shown(c.attr_any_case(open, "type"))
+    match show(tag) {
+        "a" | "area" | "link" => if c.attr_any_case(open, "href") != 0 { "link" } else { "" },
+        "article" => "article",
+        "aside" => "complementary",
+        "body" => "document",
+        "button" => "button",
+        "datalist" | "select" => "listbox",
+        "details" => "group",
+        "dialog" => "dialog",
+        "form" => "form",
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => "heading",
+        "hr" => "separator",
+        "img" => if c.a11y_says(c.attr_any_case(open, "alt"), "") { "" } else { "img" },
+        "input" => match kind {
+            "button" | "image" | "reset" | "submit" => "button",
+            "checkbox" => "checkbox",
+            "radio" => "radio",
+            "range" => "slider",
+            _ => "textbox",
+        },
+        "li" => "listitem",
+        "menu" => if kind == "toolbar" { "toolbar" } else { "" },
+        "menuitem" => match kind {
+            "checkbox" => "menuitemcheckbox",
+            "command" => "menuitem",
+            "radio" => "menuitemradio",
+            _ => "",
+        },
+        "meter" | "progress" => "progressbar",
+        "nav" => "navigation",
+        "ol" | "ul" => "list",
+        "option" => "option",
+        "output" => "status",
+        "section" => "region",
+        "tbody" | "tfoot" | "thead" => "rowgroup",
+        "textarea" => "textbox",
+        _ => "",
+    }
+}
+
+/// The properties a role supports, as bits over `ARIA_PROPS`; all of them when it isn't known.
+priv fn a11y_supports(role: [u8]) -> u64 {
+    let lo: u64 = 0
+    let hi = ROLE_PROPS.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let at: [u8] = ROLE_PROPS[mid].role
+        match at.cmp(role) {
+            .Less => { lo = mid + 1 },
+            .Greater => { hi = mid },
+            .Equal => return ROLE_PROPS[mid].props,
+        }
+    }
+    ~0u64
+}
+
+pub fn jsx_a11y_role_supports_aria_props(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.JSXOpeningElement) {
+        let tag = c.tag(n)
+        let given = c.attr_any_case(n, "role")
+        let role = ""
+        let supported = ~0u64
+        for attr in c.list(c.n(n).b) {
+            if c.kind(attr) != .JSXAttribute { continue }
+            let at = a11y_prop(c.attr_name(attr))
+            if at == ARIA_PROPS.len() { continue }
+            if role.len() == 0 {
+                role = if given == 0 { c.a11y_own_role(tag, n) } else { c.a11y_shown(given) }
+                if role.len() == 0 { break }
+                supported = a11y_supports(role)
+            }
+            if supported >> at & 1 == 1 { continue }
+            let e = c.a11y_bare(attr)
+            if e != 0 && c.a11y_nothing(e) { continue }
+            let name = ARIA_PROPS[at].name
+            let where_from = if given == 0 { " This role is implicit on the element `${show(tag)}`." } else { "" }
+            out.node(c.n(attr), "The attribute `$name` is not supported by the role `$role`.$where_from")
+            out.help("Try to remove invalid attribute `$name`.")
+        }
+    }
+}

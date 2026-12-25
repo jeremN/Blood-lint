@@ -1,0 +1,516 @@
+/// Rules from oxlint's nextjs plugin.
+namespace bloodlint
+
+/// Whether a file is in a folder called `app`.
+priv fn nextjs_in_app(path: [u8]) -> bool {
+    let from: u64 = 0
+    for i in 0..path.len() + 1 {
+        if i < path.len() && path[i] != '/' && path[i] != '\\' { continue }
+        if path[from..i].eq("app") { return true }
+        from = i + 1
+    }
+    false
+}
+
+/// Whether a file is `pages/_document`, or in a folder of that name.
+priv fn nextjs_is_document(path: [u8]) -> bool {
+    let from: u64 = 0
+    for i in 0..path.len() { if path[i..].starts_with("pages") { from = i + 5 } }
+    path[from..].starts_with("/_document") || path[from..].starts_with("\\_document")
+}
+
+/// A path's last part and the folder's name before it.
+priv fn nextjs_file(path: [u8]) -> ([u8], [u8]) {
+    let at = path.len()
+    while at > 0 && path[at - 1] != '/' { at -= 1 }
+    if at == 0 { return (path, path[..0]) }
+    let from = at - 1
+    while from > 0 && path[from - 1] != '/' { from -= 1 }
+    (path[at..], path[from..at - 1])
+}
+
+/// The value of a query parameter in a URL.
+priv fn nextjs_query(url: [u8], key: [u8]) -> Option<[u8]> {
+    if !url.starts_with("http://") && !url.starts_with("https://") { return .None }
+    let at: u64 = 0
+    while at < url.len() && url[at] != '?' { at += 1 }
+    while at < url.len() {
+        // What follows a second `?` isn't looked at.
+        let from = at + 1
+        let to = from
+        while to < url.len() && url[to] != '&' && url[to] != '?' { to += 1 }
+        let pair = url[from..to]
+        if pair.len() > key.len() && pair.starts_with(key) && pair[key.len()] == '=' { return .Some(pair[key.len() + 1..]) }
+        if to < url.len() && url[to] == '?' { break }
+        at = to
+    }
+    .None
+}
+
+/// Whether an import comes from `module`.
+priv fn Cx.nextjs_from(c: Cx, declaration: u32, module: [u8]) -> bool {
+    let source = c.n(declaration).b
+    c.kind(source) == .StringLit && same(c.str_value(source), module)
+}
+
+/// The JSX elements whose tag is a name an import specifier brings in.
+priv fn Cx.nextjs_uses(c: Cx, specifier: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for v in c.declared(specifier) {
+        for r in c.refs(v) {
+            let ident = c.ref_at(r).ident
+            let open = c.up(ident)
+            if c.kind(open) == .JSXOpeningElement && c.n(open).a == ident { out.push(c.up(open)) }
+        }
+    }
+    out
+}
+
+/// Whether a file's name says it's the custom document.
+priv fn Cx.nextjs_named_document(c: Cx) -> bool { nextjs_file(c.path).0.starts_with("_document.") }
+
+pub fn nextjs_google_font_display(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.JSXOpeningElement) {
+        if !same(c.element_name(n), "link") { continue }
+        let attr = c.attr_any_case(n, "href")
+        let .Some(href) = c.a11y_plain(attr) else { continue }
+        if !href.starts_with("https://fonts.googleapis.com/css") { continue }
+        if nextjs_query(href, "display") is .Some(value) {
+            if !one_of(value, ["auto", "block", "fallback"]) { continue }
+            out.node(c.n(attr), "`${show(value)}` is not a recommended font-display value.")
+        } else {
+            out.node(c.n(c.n(n).a), "A font-display parameter is missing (adding `&display=optional` is recommended).")
+        }
+        out.help("See https://nextjs.org/docs/messages/google-font-display")
+    }
+}
+
+pub fn nextjs_google_font_preconnect(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.JSXOpeningElement) {
+        if !same(c.element_name(n), "link") { continue }
+        let .Some(href) = c.a11y_plain(c.attr_any_case(n, "href")) else { continue }
+        if !href.starts_with("https://fonts.gstatic.com") || c.a11y_says(c.attr_any_case(n, "rel"), "preconnect") { continue }
+        out.node(c.n(c.n(n).a), "`rel=\"preconnect\"` is missing from Google Font.")
+        out.help("See: https://nextjs.org/docs/messages/google-font-preconnect")
+    }
+}
+
+/// Whether an inline script has an `id`, or could be given one by what's spread into it.
+priv fn Cx.nextjs_may_have_id(c: Cx, element: u32) -> bool {
+    let x = c.n(element)
+    let inline = c.len(x.b) > 0
+    let id = false
+    for attr in c.list(c.n(x.a).b) {
+        if c.kind(attr) == .JSXAttribute {
+            if same(c.attr_name(attr), "id") { id = true }
+            if same(c.attr_name(attr), "dangerouslySetInnerHTML") { inline = true }
+            continue
+        }
+        let object = c.n(attr).a
+        if c.kind(object) != .ObjectExpression { return true }
+        for prop in c.list(c.n(object).a) {
+            let y = c.n(prop)
+            if y.kind != .Property || y.flags & COMPUTED != 0 { continue }
+            if c.is_id(y.a, "id") { id = true }
+            if c.is_id(y.a, "dangerouslySetInnerHTML") { inline = true }
+        }
+    }
+    id || !inline
+}
+
+pub fn nextjs_inline_script_id(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.ImportDefaultSpecifier) {
+        if !c.nextjs_from(c.up(n), "next/script") { continue }
+        for element in c.nextjs_uses(n) {
+            if c.nextjs_may_have_id(element) { continue }
+            out.node(c.n(c.n(c.n(element).a).a), "`next/script` components with inline content must specify an `id` attribute.")
+            out.help("See https://nextjs.org/docs/messages/inline-script-id")
+        }
+    }
+}
+
+/// Whether a script loads Google Analytics, by its address or in its own text.
+priv fn Cx.nextjs_is_analytics(c: Cx, open: u32) -> bool {
+    if c.a11y_plain(c.attr_any_case(open, "src")) is .Some(src) {
+        let text = show(src)
+        if text.contains("www.google-analytics.com/analytics.js") || text.contains("www.googletagmanager.com/gtag/js") { return true }
+    }
+    let object = c.a11y_bare(c.attr_any_case(open, "dangerouslySetInnerHTML"))
+    if object == 0 || c.kind(object) != .ObjectExpression { return false }
+    for prop in c.list(c.n(object).a) {
+        let x = c.n(prop)
+        if x.kind != .Property || x.flags & COMPUTED != 0 || !c.is_id(x.a, "__html") { continue }
+        if c.kind(x.b) != .TemplateLiteral || c.parens(x.b) != 0 { return false }
+        let text = show(c.chunk(c.item(c.n(x.b).a, 0)))
+        return text.contains("www.google-analytics.com/analytics.js") || text.contains("www.googletagmanager.com/gtm.js")
+    }
+    false
+}
+
+pub fn nextjs_next_script_for_ga(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.JSXOpeningElement) {
+        if !same(c.element_name(n), "script") || !c.nextjs_is_analytics(n) { continue }
+        out.node(c.n(c.n(n).a), "Prefer `next/script` component when using the inline script for Google Analytics.")
+        out.help("See https://nextjs.org/docs/messages/next-script-for-ga")
+    }
+}
+
+/// Reports a name where it's declared, without the type that may follow it.
+priv fn Cx.nextjs_name(c: Cx, id: u32, msg: str, mut out: Out) {
+    let start = c.n(id).start
+    out.span(start, start + c.t.name_raw(id).len().to_u32(), msg)
+}
+
+pub fn nextjs_no_assign_module_variable(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.VariableDeclarator) {
+        let id = c.n(n).a
+        if !c.is_id(id, "module") { continue }
+        c.nextjs_name(id, "Do not assign to the variable `module`.", mut out)
+        out.help("See https://nextjs.org/docs/messages/no-assign-module-variable")
+    }
+}
+
+/// The name of an async function that a component's name is given, or 0.
+priv fn Cx.nextjs_async_component(c: Cx, n: u32) -> u32 {
+    let x = c.n(n)
+    let function = if x.kind == .VariableDeclarator { x.b } else { n }
+    let wanted: K = if x.kind == .VariableDeclarator { .ArrowFunctionExpression } else { .FunctionDeclaration }
+    if function == 0 || c.kind(function) != wanted || c.n(function).flags & ASYNC == 0 { return 0 }
+    if function != n && c.parens(function) != 0 { return 0 }
+    if x.a != 0 && c.kind(x.a) == .Identifier && is_upper_start(c.name(x.a)) { x.a } else { 0 }
+}
+
+pub fn nextjs_no_async_client_component(c: Cx, _o: Opts, mut out: Out) {
+    let client = false
+    for n in c.list(c.n(c.t.root).a) {
+        if !c.is_directive(n) { break }
+        let raw = c.text(c.n(n).a)
+        if raw.len() > 2 && same(raw[1..raw.len() - 1], "use client") { client = true }
+    }
+    if !client { return }
+    for n in c.all(.ExportDefaultDeclaration) {
+        let what = c.n(n).a
+        if c.kind(what) == .Identifier {
+            let v = if c.parens(what) == 0 { c.var_of(what) } else { NO }
+            if v == NO || c.defs(v).len() == 0 { continue }
+            what = c.def(c.defs(v)[0]).node
+        }
+        let id = c.nextjs_async_component(what)
+        if id == 0 { continue }
+        c.nextjs_name(id, "Prevent client components from being async functions.", mut out)
+        out.help("See: https://nextjs.org/docs/messages/no-async-client-component")
+    }
+}
+
+/// The first name imported from `next/script`, or nothing.
+priv fn Cx.nextjs_script_name(c: Cx) -> Vec<u8> {
+    for n in c.all(.ImportDeclaration) {
+        let x = c.n(n)
+        if c.len(x.a) == 0 || !c.nextjs_from(n, "next/script") { continue }
+        let first = c.n(c.item(x.a, 0))
+        return c.name(if first.kind == .ImportSpecifier { first.b } else { first.a })
+    }
+    []
+}
+
+pub fn nextjs_no_before_interactive_script_outside_document(c: Cx, _o: Opts, mut out: Out) {
+    if c.all(.JSXOpeningElement).len() == 0 || nextjs_in_app(c.path) || nextjs_is_document(c.path) { return }
+    let script = c.nextjs_script_name()
+    if script.len() == 0 { return }
+    for n in c.all(.JSXOpeningElement) {
+        if !same(c.element_name(n), script) { continue }
+        let attr = c.attr(n, "strategy")
+        if !c.a11y_says(attr, "beforeInteractive") { continue }
+        out.node(c.n(attr), "next/script's `beforeInteractive` strategy should not be used outside of `pages/_document.js`")
+        out.help("See https://nextjs.org/docs/messages/no-before-interactive-script-outside-document")
+    }
+}
+
+/// The last attribute with a name, or 0.
+priv fn Cx.nextjs_last(c: Cx, open: u32, name: [u8]) -> u32 {
+    let found: u32 = 0
+    for attr in c.list(c.n(open).b) { if c.kind(attr) == .JSXAttribute && same(c.attr_name(attr), name) { found = attr } }
+    found
+}
+
+pub fn nextjs_no_css_tags(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.JSXOpeningElement) {
+        if !same(c.element_name(n), "link") || !c.a11y_says(c.nextjs_last(n, "rel"), "stylesheet") { continue }
+        let .Some(href) = c.a11y_plain(c.nextjs_last(n, "href")) else { continue }
+        if href.starts_with("https://") || href.starts_with("http://") { continue }
+        out.node(c.n(c.n(n).a), "Do not include stylesheets manually.")
+        out.help("See https://nextjs.org/docs/messages/no-css-tags")
+    }
+}
+
+pub fn nextjs_no_document_import_in_page(c: Cx, _o: Opts, mut out: Out) {
+    if nextjs_is_document(c.path) { return }
+    for n in c.all(.ImportDeclaration) {
+        if !c.nextjs_from(n, "next/document") { continue }
+        out.node(c.n(n), "`<Document />` from `next/document` should not be imported outside of `pages/_document.js`. See: https://nextjs.org/docs/messages/no-document-import-in-page")
+        out.help("Prevent importing `next/document` outside of `pages/_document.js`.")
+    }
+}
+
+pub fn nextjs_no_duplicate_head(c: Cx, _o: Opts, mut out: Out) {
+    if c.all(.JSXOpeningElement).len() < 2 { return }
+    for n in c.all(.ImportDeclaration) {
+        for specifier in c.list(c.n(n).a) {
+            let x = c.n(specifier)
+            if !same(c.name(if x.kind == .ImportSpecifier { x.b } else { x.a }), "Head") { continue }
+            let heads = c.nextjs_uses(specifier)
+            if heads.len() < 2 { break }
+            let first = heads[0]
+            for head in heads { if c.n(head).start < c.n(first).start { first = head } }
+            out.node(c.n(c.n(c.n(first).a).a), "Do not include multiple instances of `<Head/>`")
+            out.help("Only use a single `<Head />` component in your custom document in `pages/_document.js`. See: https://nextjs.org/docs/messages/no-duplicate-head")
+            break
+        }
+    }
+}
+
+pub fn nextjs_no_head_element(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.JSXOpeningElement) {
+        if !same(c.element_name(n), "head") { continue }
+        if nextjs_in_app(c.path) { return }
+        out.node(c.n(n), "Do not use `<head>` element. Use `<Head />` from `next/head` instead.")
+        out.help("See https://nextjs.org/docs/messages/no-head-element")
+    }
+}
+
+pub fn nextjs_no_head_import_in_document(c: Cx, _o: Opts, mut out: Out) {
+    let (file, folder) = nextjs_file(c.path)
+    if !file.starts_with("_document.") && !(file.starts_with("index") && folder.starts_with("_document")) { return }
+    for n in c.all(.ImportDeclaration) {
+        if !c.nextjs_from(n, "next/head") { continue }
+        out.node(c.n(n), "Prevent usage of `next/head` in `pages/_document.js`.")
+        out.help("See https://nextjs.org/docs/messages/no-head-import-in-document")
+    }
+}
+
+/// Whether an address leads to a page of the same site.
+priv fn nextjs_is_internal(href: [u8]) -> bool {
+    if href.len() == 0 || href[0] == '#' || href.starts_with("//") { return false }
+    // A `:` before the first `/` ends a protocol.
+    for b in href {
+        if b == '/' { return true }
+        if b == ':' { return false }
+    }
+    true
+}
+
+pub fn nextjs_no_html_link_for_pages(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.JSXOpeningElement) {
+        if !same(c.element_name(n), "a") { continue }
+        let .Some(href) = c.a11y_plain(c.attr(n, "href")) else { continue }
+        if !nextjs_is_internal(href) || c.attr(n, "download") != 0 { continue }
+        let elsewhere = false
+        for attr in c.list(c.n(n).b) {
+            if c.kind(attr) == .JSXAttribute && same(c.attr_name(attr), "target") && c.a11y_says(attr, "_blank") { elsewhere = true }
+        }
+        if elsewhere { continue }
+        out.node(c.n(n), "Do not use `<a>` elements to navigate between Next.js pages.")
+        out.help("Use `<Link />` from `next/link` instead for internal navigation. See https://nextjs.org/docs/messages/no-html-link-for-pages")
+    }
+}
+
+pub fn nextjs_no_img_element(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.JSXOpeningElement) {
+        if !same(c.element_name(n), "img") { continue }
+        let around = c.n(c.up(c.up(n)))
+        if around.kind == .JSXElement && same(c.element_name(around.a), "picture") { continue }
+        out.node(c.n(c.n(n).a), "Using `<img>` could result in slower LCP and higher bandwidth.")
+        out.help("Consider using `<Image />` from `next/image` or a custom image loader to automatically optimize images.")
+    }
+}
+
+/// Whether a node is in the file's default export, or in a function or class exported by name as the default.
+priv fn Cx.nextjs_in_default_export(c: Cx, n: u32) -> bool {
+    let exported: u32 = 0
+    for e in c.all(.ExportDefaultDeclaration) {
+        let what = c.n(e).a
+        if c.kind(what) == .Identifier && c.parens(what) == 0 { exported = what }
+    }
+    let up = c.up(n)
+    while up != 0 {
+        let x = c.n(up)
+        if x.kind == .ExportDefaultDeclaration { return true }
+        if exported != 0 && (is_function(x.kind) || x.kind is .ClassDeclaration | .ClassExpression) {
+            let id = if x.kind == .ArrowFunctionExpression { 0u32 } else { x.a }
+            if id == 0 && c.kind(x.parent) == .VariableDeclarator && c.parens(up) == 0 { id = c.n(x.parent).a }
+            if id != 0 && c.kind(id) == .Identifier && c.same_name(id, exported) { return true }
+        }
+        up = x.parent
+    }
+    false
+}
+
+pub fn nextjs_no_page_custom_font(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.JSXOpeningElement) {
+        if !same(c.element_name(n), "link") { continue }
+        let custom = false
+        for attr in c.list(c.n(n).b) {
+            if c.kind(attr) != .JSXAttribute || !same(c.attr_name(attr), "href") { continue }
+            if c.a11y_plain(attr) is .Some(href) && href.starts_with("https://fonts.googleapis.com/css") { custom = true }
+        }
+        if !custom { continue }
+        let element = c.n(c.up(n))
+        if !c.nextjs_named_document() {
+            out.node(element, "Custom fonts not added in `pages/_document.js` will only load for a single page. This is discouraged.")
+            out.help("See: https://nextjs.org/docs/messages/no-page-custom-font")
+        } else if !c.nextjs_in_default_export(n) {
+            out.node(element, "Using `<link />` outside of `<Head>` will disable automatic font optimization. This is discouraged.")
+            out.help("See: 'https://nextjs.org/docs/messages/no-page-custom-font")
+        }
+    }
+}
+
+/// Reports an imported element for each of its children with a tag.
+priv fn Cx.nextjs_with_child(c: Cx, specifier: u32, tag: [u8], msg: str, help: str, mut out: Out) {
+    for element in c.nextjs_uses(specifier) {
+        for child in c.list(c.n(element).b) {
+            if c.kind(child) != .JSXElement || !same(c.element_name(c.n(child).a), tag) { continue }
+            out.node(c.n(c.n(c.n(element).a).a), msg)
+            out.help(help)
+        }
+    }
+}
+
+pub fn nextjs_no_script_component_in_head(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.ImportDefaultSpecifier) {
+        if !c.nextjs_from(c.up(n), "next/head") { continue }
+        c.nextjs_with_child(n, "Script", "Prevent usage of `next/script` in `next/head` component.",
+            "See https://nextjs.org/docs/messages/no-script-component-in-head", mut out)
+    }
+}
+
+pub fn nextjs_no_styled_jsx_in_document(c: Cx, _o: Opts, mut out: Out) {
+    if !c.nextjs_named_document() { return }
+    for n in c.all(.JSXOpeningElement) {
+        if !same(c.element_name(n), "style") || c.attr(n, "jsx") == 0 { continue }
+        out.node(c.n(n), "`styled-jsx` should not be used in `pages/_document.js`")
+        out.help("Possible to fix it please see: https://nextjs.org/docs/messages/no-styled-jsx-in-document#possible-ways-to-fix-it")
+    }
+}
+
+pub fn nextjs_no_sync_scripts(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.JSXOpeningElement) {
+        if !same(c.element_name(n), "script") || c.attr(n, "src") == 0 || c.attr(n, "async") != 0 || c.attr(n, "defer") != 0 { continue }
+        out.node(c.n(c.n(n).a), "Prevent synchronous scripts.")
+        out.help("See https://nextjs.org/docs/messages/no-sync-scripts")
+    }
+}
+
+pub fn nextjs_no_title_in_document_head(c: Cx, _o: Opts, mut out: Out) {
+    for n in c.all(.ImportDeclaration) {
+        if !c.nextjs_from(n, "next/document") { continue }
+        for specifier in c.list(c.n(n).a) {
+            if c.kind(specifier) != .ImportSpecifier { continue }
+            // Only the first import is looked at, whichever component it is.
+            c.nextjs_with_child(specifier, "title", "Prevent usage of `<title>` with `Head` component from `next/document`.",
+                "See https://nextjs.org/docs/messages/no-title-in-document-head", mut out)
+            break
+        }
+    }
+}
+
+/// Whether a file is a page: the first thing in the first folder called `pages` isn't `api`.
+priv fn nextjs_is_page(path: [u8]) -> bool {
+    let from: u64 = 0
+    let found = false
+    for i in 0..path.len() + 1 {
+        if i < path.len() && path[i] != '/' { continue }
+        let part = path[from..i]
+        from = i + 1
+        if part.len() == 0 || part.eq(".") { continue }
+        if found { return !part.eq("api") }
+        found = part.eq("pages")
+    }
+    false
+}
+
+/// How many characters to change, add or take away to turn one name into another: 0, 1, or 2 for more.
+priv fn nextjs_distance(a: [u8], b: [u8]) -> u32 {
+    let from: u64 = 0
+    while from < a.len() && from < b.len() && a[from] == b[from] { from += 1 }
+    let x = a[from..]
+    let y = b[from..]
+    while x.len() > 0 && y.len() > 0 && x[x.len() - 1] == y[y.len() - 1] {
+        x = x[..x.len() - 1]
+        y = y[..y.len() - 1]
+    }
+    let longest = nextjs_chars(x)
+    if nextjs_chars(y) > longest { longest = nextjs_chars(y) }
+    if longest > 2 { 2 } else { longest }
+}
+
+priv fn nextjs_chars(s: [u8]) -> u32 {
+    let count: u32 = 0
+    for b in s { if b & 0xC0 != 0x80 { count += 1 } }
+    count
+}
+
+priv fn Cx.nextjs_check_name(c: Cx, id: u32, mut out: Out) {
+    if id == 0 || c.kind(id) != .Identifier { return }
+    let name = c.name(id)
+    let meant = ""
+    for known in ["getStaticProps", "getStaticPaths", "getServerSideProps"] {
+        let distance = nextjs_distance(name, known)
+        if distance == 0 { return }
+        if distance == 1 && meant.len() == 0 { meant = known.clone() }
+    }
+    if meant.len() == 0 { return }
+    let typo = show(name)
+    c.nextjs_name(id, "`$typo` may be a typo. Did you mean `$meant`?", mut out)
+    out.help("Change `$typo` to `$meant`")
+}
+
+pub fn nextjs_no_typos(c: Cx, _o: Opts, mut out: Out) {
+    if !nextjs_is_page(c.path) { return }
+    for n in c.all(.ExportNamedDeclaration) {
+        let what = c.n(n).a
+        if what == 0 { continue }
+        let x = c.n(what)
+        if x.kind == .VariableDeclaration {
+            for d in c.list(x.a) { c.nextjs_check_name(c.n(d).a, mut out) }
+        } else if x.kind is .FunctionDeclaration | .TSDeclareFunction { c.nextjs_check_name(x.a, mut out) }
+    }
+}
+
+pub fn nextjs_no_unwanted_polyfillio(c: Cx, _o: Opts, mut out: Out) {
+    if c.all(.JSXOpeningElement).len() == 0 { return }
+    let script = c.nextjs_script_name()
+    for n in c.all(.JSXOpeningElement) {
+        let name = c.element_name(n)
+        if !same(name, "script") && (script.len() == 0 || !same(name, script)) { continue }
+        let attr = c.attr(n, "src")
+        let .Some(src) = c.a11y_plain(attr) else { continue }
+        if src.starts_with("https://cdn.polyfill.io/v2/") || src.starts_with("https://polyfill.io/v3/") {
+            out.node(c.n(attr), "Using polyfill.io is a security risk due to a supply chain attack in 2024.")
+            out.help("Replace with a safe alternative like https://cdnjs.cloudflare.com/polyfill/ or use modern browser features directly. See: https://blog.cloudflare.com/polyfill-io-now-available-on-cdnjs-reduce-your-supply-chain-risk")
+            continue
+        }
+        if !src.starts_with("https://polyfill-fastly.net/") && !src.starts_with("https://polyfill-fastly.io/")
+            && !src.starts_with("https://cdnjs.cloudflare.com/polyfill/") { continue }
+        let .Some(features) = nextjs_query(src, "features") else { continue }
+        let found = ""
+        let count: u32 = 0
+        let from: u64 = 0
+        let at: u64 = 0
+        while at <= features.len() {
+            let coded = features[at..].starts_with("%2C")
+            if at < features.len() && features[at] != ',' && !coded { at += 1; continue }
+            if in_sorted(NEXT_POLYFILLS, features[from..at]) {
+                if count > 0 { found.push(", ") }
+                found.push(show(features[from..at]))
+                count += 1
+            }
+            at += if coded { 3 } else { 1 }
+            from = at
+        }
+        if count == 0 { continue }
+        let verb = if count > 1 { "are" } else { "is" }
+        out.node(c.n(attr), "No duplicate polyfills from Polyfill.io are allowed. $found $verb already shipped with Next.js.")
+        out.help("See https://nextjs.org/docs/messages/no-unwanted-polyfillio")
+    }
+}
