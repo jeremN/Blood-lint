@@ -302,6 +302,16 @@ pub fn line_starts(src: [u8]) -> Vec<u32> {
     out.push(0)
     let i: u64 = 0
     while i < src.len() {
+        // Skip ahead 32 bytes at a time to the next byte that could end a line.
+        if i + 32 <= src.len() {
+            let v = std.simd.u8x32.load_slice(src, i)
+            let hits = (v == 10u8).bitmask() | (v == 13u8).bitmask() | (v == 0xE2u8).bitmask()
+            if hits == 0 {
+                i += 32
+                continue
+            }
+            i += hits.trailing_zeros().to_u64()
+        }
         let b = src[i]
         i += 1
         if b == '\n' {

@@ -30,7 +30,7 @@ pub fn totals(m: Vec<Message>) -> Totals {
     t
 }
 
-priv fn name_of(m: Message) -> str { if m.rule == NO { "" } else { RULES[m.rule.to_u64()].name.clone() } }
+priv fn name_of(m: Message) -> str { if m.name != "" { m.name.clone() } else if m.rule == NO { "" } else { RULES[m.rule.to_u64()].name.clone() } }
 
 pub fn write_format(kind: str, files: Vec<Checked>, cwd: str, color: bool, mut out: std.bytes.Bytes) {
     match kind {
@@ -145,7 +145,7 @@ priv fn write_json(files: Vec<Checked>, cwd: str, mut out: std.bytes.Bytes) {
             out.push_str("{\"ruleId\":")
             let name = name_of(m)
             if name == "" { out.push_str("null") } else { push_json(mut out, name) }
-            if m.rule == NO && m.msg.starts_with("Parsing error") {
+            if name == "" && m.msg.starts_with("Parsing error") {
                 fatal += 1
                 out.push_str(",\"fatal\":true")
             }

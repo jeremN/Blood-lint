@@ -14,6 +14,9 @@ pub struct Message {
     /// Byte offsets into the file.
     pub fix: Option<Fix>
     pub at: u32
+    /// The name to print when it isn't the rule's own: a plugin prefix as the configuration spells it, or a rule that
+    /// Node ran.
+    pub name: str = ""
 }
 
 /// A script inside a file, or the whole file.
@@ -263,10 +266,15 @@ priv fn Linter.run(l: Linter, c: Cx, set: Ruleset, part: bool, mut out: Vec<Mess
         }
         if hidden { continue }
         let (end_line, end_col): (u32, u32) = if r.end == NO { (0, 0) } else { position(c.t.src, c.lines, r.end) }
-        out.push(Message { rule: r.rule, level: level[r.rule.to_u64()], line, col, end_line, end_col, msg: r.msg.clone(), fix: r.fix.clone(), at: r.start })
+        out.push(Message { rule: r.rule, level: level[r.rule.to_u64()], line, col, end_line, end_col, msg: r.msg.clone(), fix: r.fix.clone(), at: r.start, name: set.shown.lookup(r.rule) ?? "" })
     }
     let extra = bad.len() > 0
-    for m in move bad { out.push(move m) }
+    for m in move bad {
+        // A bare `eslint-disable` hides these too.
+        let last = NO
+        for i in 0..toggles.len() { if toggles[i].at <= m.at && toggles[i].rule == NO { last = if toggles[i].on { NO } else { i.to_u32() } } }
+        if last == NO { out.push(move m) } else { toggles[last.to_u64()].used = true }
+    }
     if set.report_unused != OFF {
         let was = out.len()
         c.report_unused(toggles, line_offs, set.report_unused, mut out)

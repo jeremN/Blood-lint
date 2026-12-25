@@ -32,6 +32,8 @@ Output
       --color, --no-color
       --rules            list the rules
       --stdin-filename F lint standard input as if it were this file
+      --list-files       print the files that would be linted
+      --merge FILE       add problems from a JSON file: [{path, messages: [ESLint messages]}]
   -h, --help
   -V, --version
 
@@ -60,6 +62,10 @@ struct Args {
     color: str = "auto"
     list: bool = false
     stdin: str = ""
+    /// Print the files that would be linted, and stop.
+    files_only: bool = false
+    /// A JSON file of problems found elsewhere, to report with ours.
+    merge: str = ""
 }
 
 priv fn parse_args(words: Vec<str>) -> Args fails { Stop } {
@@ -89,7 +95,7 @@ priv fn parse_args(words: Vec<str>) -> Args fails { Stop } {
             word = word[..2].clone()
         }
         let takes = match word {
-            "-c" | "--config" | "--flat-config" | "--env" | "--ignore-pattern" | "-A" | "--allow" | "-W" | "--warn" | "-D" | "--deny" | "-f" | "--format" | "--max-warnings" | "--stdin-filename" => true,
+            "-c" | "--config" | "--flat-config" | "--env" | "--ignore-pattern" | "-A" | "--allow" | "-W" | "--warn" | "-D" | "--deny" | "-f" | "--format" | "--max-warnings" | "--stdin-filename" | "--merge" => true,
             _ => false,
         }
         if !takes && given is .Some(_) { fail Stop { msg: "$word doesn't take a value" } }
@@ -134,6 +140,8 @@ priv fn parse_args(words: Vec<str>) -> Args fails { Stop } {
             "--no-color" => { a.color = "never" },
             "--rules" => { a.list = true },
             "--stdin-filename" => { a.stdin = value },
+            "--list-files" => { a.files_only = true },
+            "--merge" => { a.merge = value },
             _ => fail Stop { msg: "unknown option '$word'; see --help" },
         }
     }
@@ -308,10 +316,50 @@ priv fn run_cli(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sy
         }
         for e in w.all_errors() { failed.push(Checked { path: e.clone(), messages: [], fixed: false, failed: "can't read it" }) }
     }
+    if a.files_only {
+        let out = std.bytes.Bytes.new()
+        for j in jobs { out.push_str("${full_path(cwd, j.path)}\n") }
+        std.sys.Stdio.write_out(out.view_of())?
+        return 0
+    }
     let done = std.tasks.par_map_dynamic(jobs.view_of(), 1, |j: Job| -> Checked { check_file(a, l, sets, j) })
+    if a.merge != "" { add_merged(read_json(a.merge)?, cwd, mut done) }
     for f in move failed { done.push(move f) }
     report(a, l, done, cwd)?
 }
+
+/// Adds the problems of another run to the files they belong to.
+priv fn add_merged(v: std.json.Value, cwd: str, mut files: Vec<Checked>) {
+    let at: Map<str, u64> = []
+    for i in 0..files.len() { at.insert(full_path(cwd, files[i].path), i) }
+    for i in 0..v.len() {
+        let .Some(f) = v.at_view(i) else { continue }
+        let path = text_of(f, "path")
+        let .Some(k) = at.lookup(path) else { continue }
+        let .Some(list) = f.get_view("messages") else { continue }
+        let broken = files[k].messages.len() > 0 && files[k].messages[0].rule == NO && files[k].messages[0].msg.starts_with("Parsing error")
+        for j in 0..list.len() {
+            let .Some(m) = list.at_view(j) else { continue }
+            // One report of a file that doesn't parse is enough.
+            if broken && text_of(m, "ruleId") == "" { continue }
+            let fix: Option<Fix> = .None
+            if m.get_view("fix") is .Some(x) {
+                if x.get_view("range") is .Some(r) {
+                    fix = .Some(Fix { start: (r.at(0) ?? std.json.Value.Null).as_u64().unwrap_or(0).to_u32(), end: (r.at(1) ?? std.json.Value.Null).as_u64().unwrap_or(0).to_u32(), text: text_of(x, "text") })
+                }
+            }
+            files[k].messages.push(Message {
+                rule: NO, level: if num_of(m, "severity") == 2 { ERROR } else { WARN }, line: num_of(m, "line"), col: num_of(m, "column"),
+                end_line: num_of(m, "endLine"), end_col: num_of(m, "endColumn"), msg: text_of(m, "message"), fix: move fix, at: 0, name: text_of(m, "ruleId"),
+            })
+        }
+        files[k].messages.sort_by { a, b => a.line.cmp(b.line).then(a.col.cmp(b.col)) }
+    }
+}
+
+priv fn text_of(v: std.json.Value, key: str) -> str { if v.get_view(key) is .Some(x) { x.as_str() ?? "" } else { "" } }
+
+priv fn num_of(v: std.json.Value, key: str) -> u32 { if v.get_view(key) is .Some(x) { (x.as_u64() ?? 0).to_u32() } else { 0 } }
 
 priv fn has(names: Vec<str>, name: str) -> bool {
     for n in names { if n == name { return true } }

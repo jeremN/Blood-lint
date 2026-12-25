@@ -167,6 +167,8 @@ pub struct Ast {
     pub toks: Vec<Tok>
     pub comments: Vec<Comment>
     pub root: u32
+    /// Every node reachable from the root, in source order; `link` fills it.
+    pub order: Vec<u32> = []
 }
 
 /// Which of a kind's four slots hold lists, as bits 0 to 3; the rest hold nodes.
@@ -218,14 +220,36 @@ pub fn Ast.children(t: Ast, n: u32, mut out: Vec<u32>) {
     }
 }
 
-/// Fills in every node's parent, starting at the root.
+/// Fills in every node's parent and the order of the nodes, starting at the root.
 pub fn Ast.link(mut t: Ast) {
     let stack: Vec<u32> = [t.root]
-    let kids: Vec<u32> = []
+    let order: Vec<u32> = Vec.with_capacity(t.nodes.len())
     while (try stack.pop()).ok() is .Some(n) {
-        kids.clear()
-        t.children(n, mut kids)
-        for k in kids {
+        order.push(n)
+        let x = t.nodes[n.to_u64()]
+        let lists = list_slots(x.kind)
+        // Last slot first, so the first child is the next to come off the stack.
+        t.link_slot(n, x.d, lists & 8 != 0, mut stack)
+        t.link_slot(n, x.c, lists & 4 != 0, mut stack)
+        t.link_slot(n, x.b, lists & 2 != 0, mut stack)
+        t.link_slot(n, x.a, lists & 1 != 0, mut stack)
+    }
+    t.order = move order
+}
+
+@inline(always)
+priv fn Ast.link_slot(mut t: Ast, n: u32, v: u32, list: bool, mut stack: Vec<u32>) {
+    if v == 0 { return }
+    if !list {
+        t.nodes[v.to_u64()].parent = n
+        stack.push(v)
+        return
+    }
+    let i = t.len_of(v)
+    while i > 0 {
+        i -= 1
+        let k = t.item(v, i)
+        if k != 0 {
             t.nodes[k.to_u64()].parent = n
             stack.push(k)
         }

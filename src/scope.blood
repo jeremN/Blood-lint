@@ -698,11 +698,19 @@ priv fn Binder.visit(mut b: Binder, n: u32) {
         .TSAsExpression if b.is_const_assertion(x.b) => b.visit(x.a),
         .TSTypeAssertion if b.is_const_assertion(x.a) => b.visit(x.b),
         _ => {
-            let kids: Vec<u32> = []
-            b.t.children(n, mut kids)
-            for k in kids { b.visit(k) }
+            let lists = list_slots(x.kind)
+            b.visit_slot(x.a, lists & 1 != 0)
+            b.visit_slot(x.b, lists & 2 != 0)
+            b.visit_slot(x.c, lists & 4 != 0)
+            b.visit_slot(x.d, lists & 8 != 0)
         }
     }
+}
+
+@inline(always)
+priv fn Binder.visit_slot(mut b: Binder, v: u32, list: bool) {
+    if v == 0 { return }
+    if !list { b.visit(v) } else { for i in 0..b.t.len_of(v) { b.visit(b.t.item(v, i)) } }
 }
 
 priv fn Binder.is_const_assertion(b: Binder, ty: u32) -> bool {

@@ -36,6 +36,8 @@ pub struct Config {
     pub flat: bool = false
     /// Rules the configuration names that bloodlint doesn't have.
     pub unknown: Vec<str> = []
+    /// Rules the configuration names with another plugin prefix than bloodlint does.
+    pub shown: Map<u32, str> = []
 }
 
 /// A rule that's on for a file.
@@ -50,6 +52,7 @@ pub struct Ruleset {
     pub jsx: Option<bool>
     pub settings: std.json.Value
     pub report_unused: u8
+    pub shown: Map<u32, str>
 }
 
 /// A rule's name the way bloodlint spells it, whichever plugin prefix it's written with.
@@ -167,6 +170,7 @@ pub fn Config.add(mut cfg: Config, v: std.json.Value, index: Map<str, u32>, base
                 if l != OFF { cfg.unknown.push(keys[i].clone()) }
                 continue
             }
+            if name != keys[i] { cfg.shown.insert(rule, keys[i].clone()) }
             e.rules.push(Setting { rule, level: l, opts: move opts })
         }
     }
@@ -217,7 +221,7 @@ pub fn Config.resolve(cfg: Config, hit: Vec<bool>, rule_count: u64) -> Ruleset {
     let opts: Vec<Option<std.json.Value>> = []
     for i in 0..rule_count { opts.push(.None) }
     let out = Ruleset {
-        active: [], globals: [], envs: 0, ecma: 2026, source_type: .None, jsx: .None, settings: std.json.Value.Null, report_unused: OFF,
+        active: [], globals: [], envs: 0, ecma: 2026, source_type: .None, jsx: .None, settings: std.json.Value.Null, report_unused: OFF, shown: cfg.shown.clone(),
     }
     for i in 0..cfg.entries.len() {
         if !hit[i] { continue }

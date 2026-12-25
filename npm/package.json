@@ -1,0 +1,14 @@
+{
+	"name": "bloodlint",
+	"version": "0.1.0",
+	"description": "A fast JavaScript and TypeScript linter that runs ESLint and oxlint rules natively",
+	"type": "module",
+	"license": "MIT",
+	"bin": { "bloodlint": "bin/bloodlint.mjs" },
+	"exports": { ".": { "types": "./lib/index.d.ts", "default": "./lib/index.mjs" } },
+	"files": ["bin", "lib", "native"],
+	"engines": { "node": ">=20" },
+	"scripts": { "build": "node build.mjs", "test": "node --test test/*.test.mjs" },
+	"peerDependencies": { "eslint": ">=9" },
+	"peerDependenciesMeta": { "eslint": { "optional": true } }
+}

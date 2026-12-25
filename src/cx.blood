@@ -140,25 +140,12 @@ pub fn builtin_since(name: [u8]) -> u32 {
 
 pub fn Cx.new(move t: Ast, move s: Scopes, lang: Lang) -> Cx {
     let n = t.nodes.len()
-    let order: Vec<u32> = Vec.with_capacity(n)
     let kind_at: Vec<u32> = Vec.filled<u32>(KINDS + 1, 0)
-    let stack: Vec<u32> = [t.root]
-    let kids: Vec<u32> = []
-    while (try stack.pop()).ok() is .Some(x) {
-        order.push(x)
-        kind_at[t.nodes[x.to_u64()].kind.index() + 1] += 1
-        kids.clear()
-        t.children(x, mut kids)
-        let i = kids.len()
-        while i > 0 {
-            i -= 1
-            stack.push(kids[i])
-        }
-    }
+    for x in t.order { kind_at[t.nodes[x.to_u64()].kind.index() + 1] += 1 }
     for k in 0..KINDS { kind_at[k + 1] += kind_at[k] }
     let fill = kind_at.clone()
-    let by_kind: Vec<u32> = Vec.filled<u32>(order.len(), 0)
-    for x in order {
+    let by_kind: Vec<u32> = Vec.filled<u32>(t.order.len(), 0)
+    for x in t.order {
         let k = t.nodes[x.to_u64()].kind.index()
         by_kind[fill[k].to_u64()] = x
         fill[k] += 1
