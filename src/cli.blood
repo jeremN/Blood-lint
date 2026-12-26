@@ -413,7 +413,7 @@ priv fn run_cli(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sy
             while top.len() > 1 && top.ends_with("/") { top = top[..top.len() - 1].clone() }
             while top.starts_with("./") && top.len() > 2 { top = top[2..].clone() }
             top = dir_path(top)
-            let kind = try { std.sys.Fs.stat(top)?.kind } catch { std.sys.IoError { .. } => fail Stop { msg: "no such file or directory: $p" } }
+            let kind = try { walk.root_stat(top)?.kind } catch { std.sys.IoError { .. } => fail Stop { msg: "no such file or directory: $p" } }
             if kind is .Dir { roots.push(top) } else { files.push((top, true)) }
         }
     }
@@ -439,30 +439,44 @@ priv fn run_cli(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sy
             }
         }
     }
-    if roots.len() > 0 {
-        let o = walk.Options.new(roots)
-        o.no_ignore = a.no_ignore
-        o.gitignore = .Always
-        o.hidden = true
-        let w = walk.Walk.new(o)
-        while w.next() is .Some(e) {
-            if !(e.kind is .File) { continue }
-            let path = tidy_path(if e.path.starts_with("./") || e.path.starts_with(".\\") && std.os.windows() { e.path[2..].clone() } else { e.path.clone() })
-            if a.launched && one_of(e.name, FLAT_CONFIGS) && !has_text("/$path", "/node_modules/") { return 77 }
-            if nested && one_of(e.name, names) {
-                let dir = dir_of(full_path(cwd, path))
-                if near.lookup(dir) is .None && !has_text("$dir/", "/node_modules/") { note_config(mut found, names, dir, e.name) }
+    {
+        // ESLint lints the files that links lead to, but doesn't go into directories through them.
+        let deep = sources[0].cfg.oxlint || path == ""
+        for r in roots {
+            // As for oxlint, what Git ignores stays out even when a directory in it is named, and `.ignore` means nothing.
+            if deep && !a.no_ignore && git_ignores(full_path(cwd, r)) { continue }
+            provide { std.sys.Fs.Linked(r, root, cwd, deep, "") } {
+            let o = walk.Options.new([r.clone()])
+            o.ignore.no_ignore_dot = deep
+            o.no_ignore = a.no_ignore
+            o.gitignore = .Always
+            o.hidden = true
+            let w = walk.Walk.new(o)
+            while w.next() is .Some(e) {
+                if !(e.kind is .File) { continue }
+                let path = tidy_path(if e.path.starts_with("./") || e.path.starts_with(".\\") && std.os.windows() { e.path[2..].clone() } else { e.path.clone() })
+                if a.launched && one_of(e.name, FLAT_CONFIGS) && !has_text("/$path", "/node_modules/") { return 77 }
+                if nested && one_of(e.name, names) {
+                    let dir = dir_of(full_path(cwd, path))
+                    if near.lookup(dir) is .None && !has_text("$dir/", "/node_modules/") { note_config(mut found, names, dir, e.name) }
+                }
+                if !can_lint(e.name) { continue }
+                files.push((move path, false))
             }
-            if !can_lint(e.name) { continue }
-            files.push((move path, false))
-        }
-        for e in w.all_errors() { failed.push(Checked { path: e.clone(), messages: [], fixed: false, failed: "can't read it" }) }
+            for e in w.all_errors() { failed.push(Checked { path: e.clone(), messages: [], fixed: false, failed: "can't read it" }) }
+        } }
     }
 
     let jobs: Vec<Job> = []
     let used: Vec<str> = []
+    // What's named twice, or named and then found in a directory, counts once.
+    let met: Map<str, bool> = []
     for f in files {
         let full = full_path(cwd, f.0)
+        if a.paths.len() > 1 {
+            if met.lookup(full) is .Some(_) { continue }
+            met.insert(full.clone(), true)
+        }
         let dir = dir_of(full)
         let passed: Vec<str> = []
         let at: u64 = 0
@@ -582,13 +596,29 @@ priv fn run_cli(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sy
     let kept = Vec.new_linear<std.sync.Mutex<Option<Parsed>>>()
     for t in move trees { kept.push_linear(std.sync.Mutex.new(move t)) }
     let locks = kept.view_linear()
-    let done = std.tasks.par_map_dynamic(jobs.view_of(), 1, |j: Job| -> Checked {
-        let at = l.graph.file(j.path).to_u64()
-        let tree: Option<Parsed> = if at < locks.len() { locks[at].with { mut t => std.mem.replace(mut t, .None) } } else { .None }
-        let f = check_file(a, l, sets, j, cwd, cache, if graphs[j.set] { modules } else { 0 }, move tree)
-        if a.merge == "" { a.shape(mut f, cwd, color) }
-        f
-    })
+    let waves: Vec<Vec<Job>> = []
+    if a.fix && !a.dry {
+        // Two paths can lead to one file through links; one is done with it before the next begins.
+        let real = std.tasks.par_map_dynamic(jobs.view_of(), 64, |j: Job| -> str { real_path(j.path) })
+        let times: Map<str, u64> = []
+        for i in 0..jobs.len() {
+            let n = times.lookup(real[i]) ?? 0
+            times.insert(real[i].clone(), n + 1)
+            if n == waves.len() { waves.push([]) }
+            waves[n].push(jobs[i].clone())
+        }
+    } else { waves.push(move jobs) }
+    let done: Vec<Checked> = []
+    for wave in waves {
+        let some = std.tasks.par_map_dynamic(wave.view_of(), 1, |j: Job| -> Checked {
+            let at = l.graph.file(j.path).to_u64()
+            let tree: Option<Parsed> = if at < locks.len() { locks[at].with { mut t => std.mem.replace(mut t, .None) } } else { .None }
+            let f = check_file(a, l, sets, j, cwd, cache, if graphs[j.set] { modules } else { 0 }, move tree)
+            if a.merge == "" { a.shape(mut f, cwd, color) }
+            f
+        })
+        if done.len() == 0 { done = move some } else { for f in move some { done.push(move f) } }
+    }
     kept.drain_with { move m => { let _ = std.sync.Mutex.into_inner(move m) } }
     if cache.on {
         let fresh: Map<str, Fresh> = []

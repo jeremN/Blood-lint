@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, sep } from 'node:path';
@@ -350,6 +350,52 @@ test('a comment with wrong options is reported, and the configuration stays', ()
 	const [{ messages: found }] = JSON.parse(cli(dir, ['-f', 'json', 'a.js']).out);
 	assert.deepEqual(found.map((m) => `${m.line} ${m.ruleId}`), ['1 eqeqeq', '2 eqeqeq']);
 	assert.match(found[0].message, /^Inline configuration for rule "eqeqeq" is invalid:\n\tValue "alwayz" should be equal to one of the allowed values\.\n/);
+});
+
+/** Links `{path: target}`, a target relative to the project; `false` where this user may not make links. */
+function link(dir, links) {
+	try {
+		for (const [path, target] of Object.entries(links)) symlinkSync(relative(dirname(join(dir, path)), join(dir, target)), join(dir, path), /\.\w+$/.test(path) ? 'file' : 'dir');
+		return true;
+	} catch (e) {
+		if (e.code === 'EPERM') return false;
+		throw e;
+	}
+}
+const found = (dir, ...args) => cli(dir, ['-f', 'unix', ...args]).out.split('\n').filter((l) => l.includes('no-debugger')).map((l) => inside(dir, l.replace(/:\d+:\d+: .*/, ''))).sort();
+
+test('links are followed as in the tool whose configuration it is', (t) => {
+	const files = { 'app/src/a.js': 'debugger;\n', 'lib/b.js': 'debugger;\n', 'lib/deep/c.js': 'debugger;\n', 'app/node_modules/x.txt': '' };
+	const links = { 'app/src/lib': 'lib', 'app/src/one.js': 'lib/b.js', 'app/src/up': 'app', 'app/src/gone.js': 'app/nowhere.js', 'app/node_modules/lib': 'lib' };
+	const ox = project({ ...files, 'app/.oxlintrc.json': { rules: { 'no-debugger': 'error' } } });
+	if (!link(ox, links)) return t.skip('this user may not make links');
+	const app = join(ox, 'app');
+	const all = ['src/a.js', 'src/lib/b.js', 'src/lib/deep/c.js', 'src/one.js'];
+	assert.deepEqual(found(app), all);
+	assert.deepEqual(found(app, 'src/lib'), all.slice(1, 3));
+	assert.deepEqual(found(join(app, 'src'), '.'), ['a.js', 'lib/b.js', 'lib/deep/c.js', 'one.js', ...all.map((p) => `up/${p}`)].sort());
+	const es = project({ ...files, 'app/.eslintrc.json': { root: true, rules: { 'no-debugger': 'error' } } });
+	link(es, links);
+	assert.deepEqual(found(join(es, 'app')), ['src/a.js', 'src/one.js']);
+	assert.deepEqual(found(join(es, 'app'), 'src/lib'), all.slice(1, 3));
+});
+
+test('--fix through several links leaves a file whole', (t) => {
+	const dir = project({ '.oxlintrc.json': { rules: { eqeqeq: 'error' } }, 'src/a.js': 'f(typeof b == "x");\n'.repeat(500) });
+	if (!link(dir, { one: 'src', two: 'src', 'src/b.js': 'src/a.js' })) return t.skip('this user may not make links');
+	assert.equal(cli(dir, ['--fix']).code, 0);
+	assert.equal(readFileSync(join(dir, 'src/a.js'), 'utf8'), 'f(typeof b === "x");\n'.repeat(500));
+	assert.ok(lstatSync(join(dir, 'src/b.js')).isSymbolicLink());
+});
+
+test('a file named twice is linted once, and Git\'s ignored directories stay out in oxlint\'s format', () => {
+	const files = { 'src/a.js': 'debugger;\n', 'out/b.js': 'debugger;\n', 'out/in/c.js': 'debugger;\n', '.gitignore': 'out/\n' };
+	const dir = project({ ...files, '.oxlintrc.json': { rules: { 'no-debugger': 'error' } } });
+	assert.deepEqual(found(dir, 'src', 'src/a.js', join(dir, 'src')), ['src/a.js']);
+	assert.deepEqual(found(dir, 'out', 'out/in', 'src'), ['src/a.js']);
+	assert.deepEqual(found(dir, 'out/b.js'), ['out/b.js']);
+	assert.deepEqual(found(dir, '--no-ignore', 'out/in'), ['out/in/c.js']);
+	assert.deepEqual(found(project({ ...files, '.eslintrc.json': { root: true, rules: { 'no-debugger': 'error' } } }), 'out/in'), ['out/in/c.js']);
 });
 
 test("a plugin's rule takes what the plugin says", () => {

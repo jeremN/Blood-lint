@@ -51,6 +51,8 @@ With ESLint 9 installed, one `eslint.config` file applies to the whole run, as i
 
 `eslint-disable` and `oxlint-disable` comments work too. They follow the rules of the tool whose configuration format you use. In oxlint's format, for example, `// eslint-disable` works as a line comment, and `/* eslint no-var: 0 */` does nothing.
 
+Symbolic links are followed as each tool does. Without a configuration or with one in oxlint's format, links to files and to directories both are; with ESLint's, a linked directory is only looked into when you name it. Links in `node_modules` aren't followed, and neither are those that lead back up. When two paths lead to the same file, both are reported, and `--fix` works on them one after the other.
+
 The rules do too: oxlint has its own version of 186 of ESLint's rules, and in its format they report what oxlint reports, in the same places and words. `plugins`, `categories`, `extends` and `overrides` add up as they do there. Minified files (`*.min.js`) are left out. In Svelte, Vue and Astro files, oxlint reads each script alone; with ESLint's configuration, bloodlint also looks at the markup, and so it finds unused variables there.
 
 A rule with a wrong level or wrong options stops the run, and the message lists all of them:
