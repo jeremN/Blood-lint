@@ -6,8 +6,8 @@ pub fn typescript_no_dynamic_delete(c: Cx, _o: Opts, mut out: Out) {
         let x = c.n(n)
         if x.op != .Delete || c.kind(x.a) != .MemberExpression || c.n(x.a).flags & COMPUTED == 0 || c.parens(x.a) != 0 { continue }
         let key = c.inner(c.n(x.a).b)
-        if c.kind(key) is .StringLit | .NumberLit { continue }
-        if c.kind(key) == .UnaryExpression && c.n(key).op == .Minus && c.kind(c.n(key).a) == .NumberLit && c.parens(c.n(key).a) == 0 { continue }
+        if c.kind(key) is .StringLit | .NumberLit | .BigIntLit | .TemplateLiteral { continue }
+        if c.kind(key) == .UnaryExpression && c.n(key).op == .Minus && c.kind(c.n(key).a) is .NumberLit | .BigIntLit && c.parens(c.n(key).a) == 0 { continue }
         out.node(x, "Do not delete dynamically computed property keys.")
         out.help("Use a static property key, or use a Map/Set for dynamic keys.")
     }

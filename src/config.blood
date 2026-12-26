@@ -81,6 +81,8 @@ pub struct Ruleset {
     pub known: Option<Map<str, bool>> = .None
     /// What's wrong with the options of the rules that are on.
     pub bad: Vec<str> = []
+    /// oxlint follows imports only when a configuration's own `plugins` have `import`.
+    pub follows: bool = true
     /// A hash of everything these settings come from.
     pub print: u64 = 0
 }
@@ -350,8 +352,12 @@ pub fn Config.resolve(cfg: Config, hit: Vec<bool>, rule_count: u64) -> Ruleset {
         if e.settings is .Some(x) { out.settings = merged(out.settings, x) }
         if e.report_unused is .Some(x) { out.report_unused = x }
     }
+    let asked: Vec<u32> = []
+    for e in cfg.entries { if e.command_line { for s in e.rules { asked.push(s.rule) } } }
+    out.follows = !cfg.oxlint || cfg.plugins & plugin_bit("import") != 0
     for i in 0..rule_count {
         if level[i] == OFF { continue }
+        if RULES[i].graph && asked.contains(i.to_u32()) { out.follows = true }
         if !cfg.oxlint { if opts[i] is .Some(o) {
             let name = RULES[i].name
             note_wrong(mut out.bad, cfg.shown.lookup(i.to_u32()) ?? name, wrong_options(name, name, o, false, cfg.own.lookup(i.to_u32()), true))

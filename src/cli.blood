@@ -303,6 +303,13 @@ priv fn flat_source(v: std.json.Value, cwd: str, l: Linter) -> Source fails { St
     Source { dir, cfg: move cfg, file }
 }
 
+priv fn is_minified(path: str) -> bool {
+    let from = path.len()
+    while from > 0 && path.byte(from - 1) != '/' { from -= 1 }
+    let name = path[from..]
+    has_text(name, ".min.") || has_text(name, "-min.") || has_text(name, "_min.")
+}
+
 /// Adds what the command line says to a configuration, and names the rules nobody can run.
 priv fn Config.finish(mut cfg: Config, a: Args, last: Entry, mut unknown: Vec<str>) {
     cfg.entries.push(last.clone())
@@ -484,6 +491,8 @@ priv fn run_cli(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sy
         }
         for d in move passed { near.insert(move d, at) }
         let rel = rel_path(sources[at].dir, cwd, full)
+        // oxlint passes over minified files, even those it's told to lint.
+        if a.stdin == "" && sources[at].cfg.oxlint && is_minified(full) { continue }
         if a.stdin == "" && !a.no_ignore {
             if !f.1 && has_text("/$rel", "/node_modules/") || ignored_by(sources[at].cfg.ignores, rel) { continue }
             if at != 0 && !a.flat && ignored_by(sources[0].cfg.ignores, rel_path(root, cwd, full)) { continue }
@@ -521,7 +530,7 @@ priv fn run_cli(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sy
         let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
         let src = to_vec(input.view_of())
         let messages: Vec<Message> = []
-        if jobs.len() > 0 && sets[jobs[0].set].needs_graph() {
+        if jobs.len() > 0 && sets[jobs[0].set].follows && sets[jobs[0].set].needs_graph() {
             let trees: Vec<Option<Parsed>> = []
             l.graph = Graph.of([a.stdin.clone()], cwd, .Some(src.clone()), sets[jobs[0].set].jsx ?? false, mut trees)
         }
@@ -549,7 +558,10 @@ priv fn run_cli(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sy
         jobs.sort_by { x, y => y.size.cmp(x.size) }
     }
     let graphs: Vec<bool> = []
-    for s in sets { graphs.push(s.needs_graph()) }
+    // As in oxlint, one configuration that follows imports is enough for all of them.
+    let follows = false
+    for s in sets { if s.follows { follows = true } }
+    for s in sets { graphs.push(follows && s.needs_graph()) }
     let linked: Vec<str> = []
     let jsx = false
     for j in jobs {

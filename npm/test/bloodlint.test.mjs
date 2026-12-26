@@ -93,6 +93,16 @@ test('a configuration in oxlint\'s format extends others the way oxlint does', a
 	assert.deepEqual(messages(b), ['1:16 react/no-danger-with-children', '1:19 react/no-children-prop', '1:32 react/no-danger']);
 });
 
+test('minified files are left out in oxlint\'s format', async () => {
+	const files = { 'a.min.js': 'debugger;\n', 'a.min/b.js': 'debugger;\n', 'c-min.js': 'debugger;\n' };
+	const linted = async (config) => {
+		const dir = project({ ...config, ...files });
+		return (await lintFiles(['.', 'a.min.js'], { cwd: dir })).map((r) => inside(dir, r.filePath)).filter((f) => !f.includes('config'));
+	};
+	assert.deepEqual(await linted({ '.oxlintrc.json': {} }), ['a.min/b.js']);
+	assert.deepEqual([...new Set(await linted({ 'eslint.config.mjs': 'export default [];' }))].sort(), ['a.min.js', 'a.min/b.js', 'c-min.js']);
+});
+
 test('text can be linted and fixed with a configuration given as an object', async () => {
 	const config = { rules: { 'no-useless-rename': 'error', eqeqeq: 'error' } };
 	const r = await lintText('let { a: a } = c;\nif (a == b) a = 2;\n', { config });

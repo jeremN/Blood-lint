@@ -51,7 +51,7 @@ With ESLint 9 installed, one `eslint.config` file applies to the whole run, as i
 
 `eslint-disable` and `oxlint-disable` comments work too. They follow the rules of the tool whose configuration format you use. In oxlint's format, for example, `// eslint-disable` works as a line comment, and `/* eslint no-var: 0 */` does nothing.
 
-The rules do too: oxlint has its own version of 186 of ESLint's rules, and in its format they report what oxlint reports, in the same places and words. `plugins`, `categories`, `extends` and `overrides` add up as they do there. In Svelte, Vue and Astro files, oxlint reads each script alone; with ESLint's configuration, bloodlint also looks at the markup, and so it finds unused variables there.
+The rules do too: oxlint has its own version of 186 of ESLint's rules, and in its format they report what oxlint reports, in the same places and words. `plugins`, `categories`, `extends` and `overrides` add up as they do there. Minified files (`*.min.js`) are left out. In Svelte, Vue and Astro files, oxlint reads each script alone; with ESLint's configuration, bloodlint also looks at the markup, and so it finds unused variables there.
 
 A rule with a wrong level or wrong options stops the run, and the message lists all of them:
 
@@ -79,20 +79,20 @@ When a configuration names rules of the last three kinds, `npx bloodlint` starts
 
 ## Speed
 
-Wall time in milliseconds on a 4-core Linux machine. bloodlint and oxlint 1.99 both start from Node and print one line per problem; each figure is the median of 11 runs.
+Wall time in milliseconds on a 4-core Linux machine. bloodlint and oxlint 1.99 both start from Node and print one line per problem; each figure is the median of 11 runs (3 for the last one of oxlint).
 
 | Linted | bloodlint | oxlint |
 | --- | --- | --- |
-| 6,902 JavaScript files, default rules | 309 | 336 |
-| The same files, 137 of ESLint's rules | 519 | 960 |
-| The same files, every rule both have | 1474 | 1903 |
-| 583 TypeScript files, default rules | 56 | 73 |
-| A project of 102 files, default rules | 30 | 43 |
-| One file of 1,640 lines, default rules | 32 | 50 |
-| One file of 9 MB, default rules | 282 | 351 |
-| The same file, every rule both have | 782 | 4495 |
+| 6,902 JavaScript files, default rules | 313 | 330 |
+| The same files, 137 of ESLint's rules | 631 | 947 |
+| The same files, every rule both have | 1329 | 1978 |
+| 583 TypeScript files, default rules | 57 | 74 |
+| A project of 102 files, default rules | 35 | 45 |
+| One file of 1,640 lines, default rules | 29 | 41 |
+| One file of 9 MB, default rules | 291 | 325 |
+| The same file, every rule both have | 736 | 4020 |
 
-With `--cache`, linting the 6,902 files again when nothing changed takes 68 ms with the default rules, and 651 ms with every rule both have.
+With `--cache`, linting the 6,902 files again when nothing changed takes 78 ms with the default rules, and 424 ms with every rule both have.
 
 ESLint 10.17 takes 2.36 s for the 390 files of its own `lib/` with those 137 rules, where bloodlint takes 0.07 s and reports the same 11,798 problems.
 
@@ -129,7 +129,7 @@ On real code, bloodlint gives the same messages as ESLint, with all of ESLint's 
 - `import/no-duplicates`, `import/export` and the two `prefer-importing-*-globals` rules may report another of several equal places than oxlint, whose choice depends on the order of its hash tables.
 - ESLint's suggestions (the fixes an editor offers but `--fix` doesn't apply) aren't reported.
 - In oxlint's format, a list where a rule wants an object isn't noticed. In `.eslintrc.json`, neither are wrong options for the rules of plugins.
-- oxlint finds some mistakes in code that ESLint's parsers accept, such as a function signature without its body. bloodlint accepts that code too.
+- oxlint finds some mistakes in code that ESLint's parsers accept, such as a function signature without its body. bloodlint accepts that code too. It also accepts `function a() {} { var a }`, which is right but which oxlint refuses.
 - Half of a surrogate pair in a message (`"\ud83d"` in a string, say) prints as `�`.
 - Code nested more than 1,200 levels deep is a syntax error.
 
