@@ -40,7 +40,9 @@ try {
 		const env = { ...process.env, ...(cc && { BLOOD_CC: cc, BLOOD_RELEASE_CC: cc }) };
 		// These also stand in where the processor is too old for the regular ones.
 		if (platform.endsWith('-musl')) env.BLOOD_CPU = 'generic';
-		build([...(platform === here ? [] : ['--target', TARGETS[platform]]), ...profile, '-o', out], env);
+		// Blood 0.0.23 can't make this one in parts: "unsupported relocation with subtraction expression".
+		const whole = platform === 'darwin-x64' ? ['--lto', 'full'] : [];
+		build([...(platform === here ? [] : ['--target', TARGETS[platform]]), ...whole, ...profile, '-o', out], env);
 	}
 } finally {
 	rmSync(temp, { recursive: true });
