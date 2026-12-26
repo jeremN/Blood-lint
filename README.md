@@ -119,6 +119,7 @@ On real code, bloodlint gives the same messages as ESLint, with all of ESLint's 
 You need Blood 0.0.23.
 
 ```sh
+blood pkg fetch                                # the two packages it uses, once
 blood build bloodlint.main -o dist/bloodlint   # the program alone
 blood test                                     # its unit tests
 cd npm && npm run build                        # the program for this machine, inside the npm package

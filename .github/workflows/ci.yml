@@ -56,7 +56,7 @@ jobs:
           curl -fsSL --retry 3 -o "blood.${{ matrix.blood }}" "$BLOOD-${{ matrix.blood }}"
           echo "${{ matrix.sha256 }}  blood.${{ matrix.blood }}" > sum
           if [ "$RUNNER_OS" = macOS ]; then shasum -a 256 -c sum; else sha256sum -c sum; fi
-          case "${{ matrix.blood }}" in *.zip) unzip -q blood.*.zip ;; *) tar xzf blood.*.gz ;; esac
+          case "${{ matrix.blood }}" in *.zip) 7z x -y blood.*.zip > /dev/null ;; *) tar xzf blood.*.gz ;; esac
           rm "blood.${{ matrix.blood }}"
           for dir in "$PWD" "$PWD/bin"; do
             if [ "$RUNNER_OS" = Windows ]; then cygpath -w "$dir"; else echo "$dir"; fi >> "$GITHUB_PATH"
@@ -80,6 +80,8 @@ jobs:
           "$env:ProgramFiles\LLVM\bin" >> $env:GITHUB_PATH
       - name: Versions
         run: blood --version; ${BLOOD_CC:-clang} --version | head -1
+      - name: Fetch Blood's packages
+        run: blood pkg fetch
       - name: Unit tests
         run: blood test
       - name: Build
