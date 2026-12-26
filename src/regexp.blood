@@ -155,27 +155,16 @@ priv fn has_word(table: str, w: [u8]) -> bool {
     false
 }
 
-/// Whether a table of base-36 distances puts a code point in one of its ranges.
-pub fn in_ranges(table: str, cp: u32) -> bool {
-    let at: u32 = 0
-    let step: u32 = 0
-    let inside = false
-    let digits = false
-    let t: [u8] = table
-    for b in t {
-        if !is_blank(b) {
-            step = step * 36 + if is_digit(b) { b - '0' } else { b - 'a' + 10 }.to_u32()
-            digits = true
-        } else if digits {
-            at += step
-            if inside && cp <= at { return true }
-            if !inside && cp < at { return false }
-            inside = !inside
-            step = 0
-            digits = false
-        }
+/// Whether a code point is in one of the ranges, given as each one's first and last in order.
+pub fn in_ranges(bounds: [u32], cp: u32) -> bool {
+    // How many bounds are below it.
+    let lo: u64 = 0
+    let hi = bounds.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if bounds[mid] < cp { lo = mid + 1 } else { hi = mid }
     }
-    false
+    lo < bounds.len() && (lo % 2 == 1 || bounds[lo] == cp)
 }
 
 priv fn starts_name(cp: u32) -> bool {

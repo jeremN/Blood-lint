@@ -12,8 +12,9 @@ priv fn Cx.global_uses(c: Cx, name: [u8], known: bool) -> Vec<u32> {
         for r in c.refs(own) { out.push(c.ref_at(r).ident) }
         return out
     }
-    for r in c.s.refs {
-        if r.var == NO && c.s.sym_of[r.ident.to_u64()] == sym { out.push(r.ident) }
+    for i in c.s.loose {
+        let id = c.ref_at(i).ident
+        if c.s.sym_of[id.to_u64()] == sym { out.push(id) }
     }
     out
 }
@@ -385,7 +386,7 @@ priv fn track_global(c: Cx, name: str, what: u64, mut seen: Vec<u32>, mut out: O
     if c.declares_global(name) { return }
     let sym = c.sym(name)
     if sym == 0 || c.global(name) == 0 { return }
-    for r in c.s.refs { if r.var == NO && r.flags & WRITE != 0 && c.s.sym_of[r.ident.to_u64()] == sym { return } }
+    for i in c.s.loose { if c.ref_at(i).flags & WRITE != 0 && c.s.sym_of[c.ref_at(i).ident.to_u64()] == sym { return } }
     track_reads(c, NO, sym, what, mut seen, mut out)
 }
 
@@ -398,8 +399,9 @@ priv fn track_reads(c: Cx, v: u32, sym: u32, what: u64, mut seen: Vec<u32>, mut 
     if v != NO {
         for r in c.refs(v) { if c.ref_at(r).flags & READ != 0 { track_value(c, c.ref_at(r).ident, what, mut seen, mut out) } }
     } else {
-        for r in c.s.refs {
-            if r.var == NO && r.flags & READ != 0 && c.s.sym_of[r.ident.to_u64()] == sym { track_value(c, r.ident, what, mut seen, mut out) }
+        for i in c.s.loose {
+            let r = c.ref_at(i)
+            if r.flags & READ != 0 && c.s.sym_of[r.ident.to_u64()] == sym { track_value(c, r.ident, what, mut seen, mut out) }
         }
     }
     seen.truncate(seen.len() - 1)

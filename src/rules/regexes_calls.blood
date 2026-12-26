@@ -16,6 +16,7 @@ const GLOBAL_NAME: u32 = 0x80000000
 /// through variables it was assigned to.
 pub fn Cx.global_calls(c: Cx, path: [str], constructs: bool) -> Vec<u32> {
     let t = CallTrace { path: [], constructs }
+    if !c.spells(path[0]) { return [] }
     for name in path { t.path.push(name.clone()) }
     if c.all(.CallExpression).len() > 0 || constructs && c.all(.NewExpression).len() > 0 {
         c.trace_global(path[0], 1, mut t)
@@ -28,8 +29,8 @@ pub fn Cx.global_calls(c: Cx, path: [str], constructs: bool) -> Vec<u32> {
 priv fn Cx.trace_global(c: Cx, name: str, depth: u64, mut t: CallTrace) {
     let sym = c.sym(name)
     if sym == 0 || c.global(name) == 0 || c.var_in(0, sym) != NO { return }
-    for r in c.s.refs {
-        if r.var == NO && r.flags & WRITE != 0 && c.s.sym_of[r.ident.to_u64()] == sym { return }
+    for i in c.s.loose {
+        if c.ref_at(i).flags & WRITE != 0 && c.s.sym_of[c.ref_at(i).ident.to_u64()] == sym { return }
     }
     c.trace_name(sym, depth, mut t)
 }
@@ -38,8 +39,9 @@ priv fn Cx.trace_global(c: Cx, name: str, depth: u64, mut t: CallTrace) {
 priv fn Cx.trace_name(c: Cx, sym: u32, depth: u64, mut t: CallTrace) {
     if t.open.contains(GLOBAL_NAME | sym) { return }
     t.open.push(GLOBAL_NAME | sym)
-    for r in c.s.refs {
-        if r.var == NO && r.flags & READ != 0 && c.s.sym_of[r.ident.to_u64()] == sym { c.trace_value(r.ident, depth, mut t) }
+    for i in c.s.loose {
+        let r = c.ref_at(i)
+        if r.flags & READ != 0 && c.s.sym_of[r.ident.to_u64()] == sym { c.trace_value(r.ident, depth, mut t) }
     }
     let _ = t.open.try_pop()
 }

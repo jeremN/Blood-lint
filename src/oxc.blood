@@ -94,6 +94,7 @@ priv fn Cx.same_inner(c: Cx, a: u32, b: u32) -> bool {
     let r = c.skip_chain(b)
     let x = c.n(l)
     let y = c.n(r)
+    if x.kind == .StringLit && y.kind == .StringLit && (x.flags | y.flags) & BACKSLASH == 0 { return c.src(x.start + 1, x.end - 1).eq(c.src(y.start + 1, y.end - 1)) }
     if (x.kind == .StringLit || c.is_static_template(l)) && (y.kind == .StringLit || c.is_static_template(r)) {
         return c.static_str(l) is .Some(p) && c.static_str(r) is .Some(q) && p.eq(q)
     }

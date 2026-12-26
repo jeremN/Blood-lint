@@ -92,6 +92,14 @@ pub fn no_dupe_keys(c: Cx, o: Opts, mut out: Out) {
     }
 }
 
+/// Whether the source of two nodes starts and ends alike.
+priv fn Cx.may_match(c: Cx, a: u32, b: u32) -> bool {
+    let x = c.n(a)
+    let y = c.n(b)
+    let src: [u8] = c.t.src
+    src[x.start.to_u64()] == src[y.start.to_u64()] && src[x.end.to_u64() - 1] == src[y.end.to_u64() - 1]
+}
+
 pub fn no_duplicate_case(c: Cx, o: Opts, mut out: Out) {
     for i in c.all(.SwitchStatement) {
         let cases = c.list(c.n(i).b)
@@ -100,7 +108,7 @@ pub fn no_duplicate_case(c: Cx, o: Opts, mut out: Out) {
             if label == 0 { continue }
             for k in 0..j {
                 let other = c.n(cases[k]).a
-                if other != 0 && c.kind(other) == c.kind(label) && c.same_tokens(other, label) {
+                if other != 0 && c.kind(other) == c.kind(label) && c.may_match(other, label) && c.same_tokens(other, label) {
                     out.node(c.n(cases[j]), "Duplicate case label.")
                     break
                 }
@@ -368,22 +376,26 @@ priv fn reassigned(c: Cx, n: u32, before: str, after: str, mut out: Out) {
 }
 
 pub fn no_ex_assign(c: Cx, o: Opts, mut out: Out) {
+    if !c.rewrites(.CatchClause) { return }
     for i in c.all(.CatchClause) { reassigned(c, i, "Do not assign to the exception parameter.", "", mut out) }
 }
 
 pub fn no_class_assign(c: Cx, o: Opts, mut out: Out) {
+    if !c.rewrites(.ClassName) { return }
     for k in [K.ClassDeclaration, K.ClassExpression] {
         for i in c.all(k) { reassigned(c, i, "'", "' is a class.", mut out) }
     }
 }
 
 pub fn no_const_assign(c: Cx, o: Opts, mut out: Out) {
+    if !c.rewrites(.Variable) { return }
     for i in c.all(.VariableDeclaration) {
         if c.n(i).flags & (CONST | USING) != 0 { reassigned(c, i, "'", "' is constant.", mut out) }
     }
 }
 
 pub fn no_func_assign(c: Cx, o: Opts, mut out: Out) {
+    if !c.rewrites(.FunctionName) { return }
     for k in [K.FunctionDeclaration, K.FunctionExpression] {
         for i in c.all(k) {
             for v in c.declared(i) {
@@ -410,9 +422,15 @@ pub fn no_global_assign(c: Cx, o: Opts, mut out: Out) {
 
 pub fn no_shadow_restricted_names(c: Cx, o: Opts, mut out: Out) {
     let global_this = o.flag("reportGlobalThis", true)
+    let syms: Vec<u32> = []
+    for name in ["undefined", "NaN", "Infinity", "arguments", "eval", "globalThis"] {
+        let sym = c.sym(name)
+        if sym != 0 { syms.push(sym) }
+    }
+    if syms.len() == 0 { return }
     for v in 0..c.s.vars.len().to_u32() {
         let x = c.var(v)
-        if x.defs == 0 { continue }
+        if x.defs == 0 || !syms.contains(x.sym) { continue }
         let name = c.var_name(v)
         if !(one_of(name, ["undefined", "NaN", "Infinity", "arguments", "eval"]) || global_this && same(name, "globalThis")) { continue }
         if same(name, "undefined") {
@@ -539,6 +557,7 @@ priv fn Cx.generator_around(c: Cx, n: u32) -> u32 {
 }
 
 pub fn use_isnan(c: Cx, o: Opts, mut out: Out) {
+    if !c.spells("NaN") { return }
     for i in c.all(.BinaryExpression) {
         let x = c.n(i)
         if x.op is .Lt | .Gt | .Le | .Ge | .EqEq | .EqEqEq | .NotEq | .NotEqEq && (is_nan(c, x.a) || is_nan(c, x.b)) {

@@ -337,7 +337,30 @@ pub fn is_assign_op(k: T) -> bool {
     }
 }
 
+/// Whether the current token is a plain name, a string or a number, and what follows shows that the expression ends with it.
+/// Many are that short, so there's no need to ask every kind of expression in turn.
+@inline(always)
+pub fn Parser.at_lone_operand(p: Parser) -> bool {
+    let next = peek(p.src, p.tok.end.to_u64())
+    (next == ',' || next == ')' || next == ';' || next == ']')
+        && (p.tok.kind == .Name && p.w == .None && !p.tok.flag || p.tok.kind == .Str || p.tok.kind == .Num)
+}
+
+pub fn Parser.lone_operand(mut p: Parser) -> u32 fails { SyntaxError } {
+    let s = p.tok.start
+    p.maybe_pattern = true
+    match p.tok.kind {
+        .Name => {
+            p.arrow_at = s
+            p.word_name()?
+        }
+        .Str => p.string()?,
+        _ => { p.advance()?; p.leaf(.NumberLit, s) }
+    }
+}
+
 pub fn Parser.assign(mut p: Parser) -> u32 fails { SyntaxError } {
+    if p.at_lone_operand() { return p.lone_operand()? }
     if !p.opts.ts { return p.js_assign(true)? }
     let s = p.tok.start
     if p.w == .Yield && (p.cx.in_generator || p.takes_operand()?) { return p.yield_expr()? }

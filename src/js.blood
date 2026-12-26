@@ -5,6 +5,7 @@ namespace bloodlint
 /// An assignment expression. With `own` its errors are raised at the end; otherwise they stay in
 /// `p.pending`, because the expression around it may become a pattern.
 pub fn Parser.js_assign(mut p: Parser, own: bool) -> u32 fails { SyntaxError } {
+    if p.at_lone_operand() { return p.lone_operand()? }
     if own {
         let was = p.pending
         p.pending = Pending {}

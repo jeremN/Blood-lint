@@ -39,6 +39,8 @@ pub struct Var {
     pub defs: u32 = 0
     pub ref_at: u32 = 0
     pub refs: u32 = 0
+    /// Something but its declaration writes to it.
+    pub rewritten: bool = false
     pub is_type: bool = false
     pub is_value: bool = false
     /// Something declares it that can hold types: a namespace, an enum or an import.
@@ -75,6 +77,8 @@ pub struct Scopes {
     /// come after its parameters.
     pub defs_by_var: Vec<u32>
     pub refs_by_var: Vec<u32>
+    /// The references to no variable of the file, in the order of `refs`.
+    pub loose: Vec<u32> = []
     /// Every distinct identifier name, and each node's index into it (0 for nodes that aren't names).
     pub names: NameTable
     pub sym_of: Vec<u32>
@@ -258,7 +262,20 @@ priv fn VarIndex.insert(mut x: VarIndex, key: u64, v: u32) {
     x = move bigger
 }
 
+@inline
 priv fn name_hash(text: [u8]) -> u64 {
+    let n = text.len()
+    if n > 16 { return long_name_hash(text) }
+    // Two loads that may overlap cover all of it.
+    let (a, b): (u64, u64) = if n >= 8 { (std.bytes.load_u64_le(text, 0), std.bytes.load_u64_le(text, n - 8)) }
+        else if n >= 4 { (std.bytes.load_u32_le(text, 0).to_u64(), std.bytes.load_u32_le(text, n - 4).to_u64()) }
+        else if n > 0 { (text[0].to_u64() | text[n / 2].to_u64() << 8 | text[n - 1].to_u64() << 16, 0) } else { (0, 0) }
+    let h = (a ^ n).wrapping_mul(0x9E3779B97F4A7C15) ^ b.wrapping_mul(0xC2B2AE3D27D4EB4F)
+    let mixed = (h ^ h >> 32).wrapping_mul(0x9E3779B97F4A7C15)
+    mixed ^ mixed >> 32
+}
+
+priv fn long_name_hash(text: [u8]) -> u64 {
     let h: u64 = text.len()
     let i: u64 = 0
     while i + 8 <= text.len() {
@@ -266,12 +283,7 @@ priv fn name_hash(text: [u8]) -> u64 {
         h ^= h >> 32
         i += 8
     }
-    let rest: u64 = 0
-    while i < text.len() {
-        rest = rest << 8 | text[i].to_u64()
-        i += 1
-    }
-    h = (h ^ rest).wrapping_mul(0x9E3779B97F4A7C15)
+    h = (h ^ std.bytes.load_u64_le(text, text.len() - 8)).wrapping_mul(0x9E3779B97F4A7C15)
     h ^ h >> 32
 }
 
@@ -930,7 +942,7 @@ pub fn bind(move t: Ast, opts: Options) -> (Ast, Scopes) {
     let b = Binder {
         t: move t,
         s: Scopes {
-            scopes: [], vars: [], defs: [], refs: [], defs_by_var: [], refs_by_var: [], names: NameTable.new(),
+            scopes: Vec.with_capacity(n / 32 + 8), vars: Vec.with_capacity(n / 24 + 8), defs: Vec.with_capacity(n / 24 + 8), refs: Vec.with_capacity(n / 5 + 8), defs_by_var: [], refs_by_var: [], names: NameTable.new(),
             sym_of: Vec.filled<u32>(n, 0), index: VarIndex.new(), tops: [],
         },
         cur: 0, ts: opts.ts, es5: opts.es5, defaults: [], pragma_done: false, body_at: [0],
@@ -962,6 +974,17 @@ priv fn Binder.resolve(mut b: Binder) {
         let k = b.s.vars[i].sym.to_u64()
         only[k] = if only[k] == 0 { i.to_u32() + 1 } else { NO_VAR }
     }
+    // The last scope inside each one. Scopes are numbered from the outside in, so those between are all inside it too.
+    let last: Vec<u32> = Vec.filled<u32>(b.s.scopes.len(), 0)
+    let plain = true
+    let n = b.s.scopes.len()
+    while n > 0 {
+        n -= 1
+        let up = b.s.scopes[n].up.to_u64()
+        if last[n] == 0 { last[n] = n.to_u32() }
+        if last[up] < last[n] { last[up] = last[n] }
+        if b.s.scopes[n].kind == .With { plain = b.ts }
+    }
     for i in 0..nrefs {
         let r = b.s.refs[i]
         let sym = b.s.sym_of[r.ident.to_u64()].to_u64()
@@ -969,24 +992,32 @@ priv fn Binder.resolve(mut b: Binder) {
         let s = r.scope
         let found = NO_VAR
         let one = only[sym]
-        if one == 0 { continue }
+        if one == 0 {
+            b.s.loose.push(i.to_u32())
+            continue
+        }
         let home = if one == NO_VAR { NO_VAR } else { b.s.vars[one.to_u64() - 1].scope }
-        loop {
-            let here: Option<u32> = if home == NO_VAR { b.s.index.lookup(s.to_u64() << 32 | sym) } else if s == home { .Some(one - 1) } else { .None }
-            if here is .Some(v) {
-                if b.reaches(r, at, s, v) {
-                    found = v
-                    break
+        if home != NO_VAR && plain {
+            if s >= home && s <= last[home.to_u64()] && b.reaches(r, at, home, one - 1) { found = one - 1 }
+        } else {
+            loop {
+                let here: Option<u32> = if home == NO_VAR { b.s.index.lookup(s.to_u64() << 32 | sym) } else if s == home { .Some(one - 1) } else { .None }
+                if here is .Some(v) {
+                    if b.reaches(r, at, s, v) {
+                        found = v
+                        break
+                    }
                 }
+                if s == 0 { break }
+                // `with` hides what an outer name means, but ESLint still matches globals by name; typescript-eslint sees through it.
+                s = if !b.ts && b.s.scopes[s.to_u64()].kind == .With { 0 } else { b.s.scopes[s.to_u64()].up }
             }
-            if s == 0 { break }
-            // `with` hides what an outer name means, but ESLint still matches globals by name; typescript-eslint sees through it.
-            s = if !b.ts && b.s.scopes[s.to_u64()].kind == .With { 0 } else { b.s.scopes[s.to_u64()].up }
         }
         if found != NO_VAR {
             b.s.refs[i].var = found
             b.s.vars[found.to_u64()].refs += 1
-        }
+            if r.flags & (WRITE | INIT) == WRITE { b.s.vars[found.to_u64()].rewritten = true }
+        } else { b.s.loose.push(i.to_u32()) }
     }
     for d in b.s.defs { b.s.vars[d.var.to_u64()].defs += 1 }
     let (da, ra): (u32, u32) = (0, 0)

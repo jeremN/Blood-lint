@@ -202,10 +202,14 @@ const TOK_BLOCK: u64 = 32
 
 pub fn Cx.new(move t: Ast, move s: Scopes, lang: Lang) -> Cx {
     let n = t.nodes.len()
+    // As long as a byte can count, so that nothing needs checking.
+    let fill: [u32; 256] = [0; 256]
+    for k in t.kinds { fill[k.to_u64()] += 1 }
     let kind_at: Vec<u32> = Vec.filled<u32>(KINDS + 1, 0)
-    for k in t.kinds { kind_at[k.to_u64() + 1] += 1 }
-    for k in 0..KINDS { kind_at[k + 1] += kind_at[k] }
-    let fill = kind_at.clone()
+    for k in 0..KINDS {
+        kind_at[k + 1] = kind_at[k] + fill[k]
+        fill[k] = kind_at[k]
+    }
     let by_kind: Vec<u32> = Vec.filled<u32>(t.order.len(), 0)
     for i in 0..t.kinds.len() {
         let k = t.kinds[i].to_u64()
@@ -586,6 +590,14 @@ pub fn Cx.is_strict(c: Cx, n: u32) -> bool { c.ecma >= 5 && c.s.scopes[c.scope_o
 
 /// The scope a node opens, or `NO`.
 pub fn Cx.scope_opened(c: Cx, n: u32) -> u32 { c.inner_scope[n.to_u64()].wrapping_sub(1) }
+
+/// Whether a definition of this kind has a variable that something else writes to.
+pub fn Cx.rewrites(c: Cx, kind: DK) -> bool {
+    for v in c.s.vars {
+        if v.rewritten { for d in c.s.defs_by_var[v.def_at.to_u64()..(v.def_at + v.defs).to_u64()] { if c.def(d).kind == kind { return true } } }
+    }
+    false
+}
 
 /// The index of a name some identifier in the file spells, or 0.
 pub fn Cx.sym(c: Cx, name: [u8]) -> u32 { c.s.names.find(name) }
