@@ -1,0 +1,23 @@
+/// How glibc's allocator gets its memory.
+namespace bloodlint
+
+pub extern service Glibc {
+    fn find(from: u64, name: std.ffi.CStr) -> u64 = "dlsym";
+    @indirect fn mallopt(f: u64, option: i32, value: i32) -> i32;
+}
+
+const TRIM_THRESHOLD: i32 = -1
+const TOP_PAD: i32 = -2
+const MMAP_THRESHOLD: i32 = -3
+
+/// Makes each thread's heap grow by a lot at once and keep what it has. Otherwise every small step stops all the threads
+/// for a moment, as the processors must agree on what's mapped. Memory that isn't touched costs nothing.
+pub fn grow_in_large_steps() needs { Glibc } {
+    if !std.os.linux() { return }
+    // Other C libraries don't have it.
+    let f = Glibc.find(0, c"mallopt")
+    if f == 0 { return }
+    let _ = Glibc.mallopt(f, TOP_PAD, 64 << 20)
+    let _ = Glibc.mallopt(f, TRIM_THRESHOLD, 1 << 30)
+    let _ = Glibc.mallopt(f, MMAP_THRESHOLD, 32 << 20)
+}

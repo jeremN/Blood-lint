@@ -38,7 +38,7 @@ priv fn run_case(line: [u8], mut out: std.bytes.Bytes) {
         }
         out.push_str("null")
     } catch {
-        SyntaxError { at, msg } => out.push_str("\"syntax error at $at: $msg\""),
+        SyntaxError { why } => out.push_str("\"syntax error at ${why.view().at}: ${why.view().msg}\""),
         std.json.Bad { .. } | NotFound { .. } => out.push_str("\"bad case\""),
     }
 }

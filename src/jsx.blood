@@ -216,7 +216,7 @@ priv fn Parser.jsx_attribute(mut p: Parser) -> u32 fails { SyntaxError } {
     let v: u32 = 0
     if q == '"' || q == '\'' {
         let close = p.src.view_of().find_byte(i + 1, p.src.len(), q)
-        if close >= p.src.len() { fail SyntaxError { at: i.to_u32(), msg: "Unterminated string constant" } }
+        if close >= p.src.len() { fail syntax_error(i.to_u32(), "Unterminated string constant") }
         p.tok = Tok { kind: .Str, start: i.to_u32(), end: (close + 1).to_u32(), nl }
         p.lx.at = close + 1
         p.advance()?

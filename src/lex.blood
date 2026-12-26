@@ -33,10 +33,16 @@ pub struct Comment {
     pub block: bool
 }
 
-pub struct SyntaxError {
+pub struct Fault {
     pub at: u32
     pub msg: str
 }
+
+/// No bigger than a pointer, so that what the parser's functions return fits in registers.
+pub struct SyntaxError { pub why: std.Box<Fault> }
+
+@inline(never)
+pub fn syntax_error(at: u32, msg: str) -> SyntaxError { SyntaxError { why: std.Box.new(Fault { at, msg: msg.clone() }) } }
 
 pub struct Lexer {
     pub at: u64
@@ -88,7 +94,7 @@ pub fn is_word_at(src: [u8], i: u64) -> bool {
     is_id_part(c) && (c < 0xC2 || wide_space(src, i).0 == 0)
 }
 
-priv fn err(at: u64, msg: str) -> SyntaxError { SyntaxError { at: at.to_u32(), msg: msg.clone() } }
+priv fn err(at: u64, msg: str) -> SyntaxError { syntax_error(at.to_u32(), msg) }
 
 /// Skips spaces and comments, and answers whether a line break was among them.
 pub fn Lexer.trivia(mut lx: Lexer, src: [u8]) -> bool fails { SyntaxError } {

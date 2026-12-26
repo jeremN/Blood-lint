@@ -484,9 +484,10 @@ pub fn Linter.lint_parsed(l: Linter, src: Vec<u8>, path: str, set: Ruleset, move
                 if m.fix is .Some(f) { m.fix = .Some(Fix { start: f.start + s.start, end: f.end + s.start, text: f.text.clone() }) }
             }
         } catch {
-            SyntaxError { at, msg } => {
+            SyntaxError { why } => {
+                let at = why.view().at
                 let (line, col) = position(src, line_starts(src), Units.few(), at + s.start)
-                out.push(Message { rule: NO, level: ERROR, line, col, end_line: 0, end_col: 0, msg: "Parsing error: $msg", fix: .None, at: at + s.start })
+                out.push(Message { rule: NO, level: ERROR, line, col, end_line: 0, end_col: 0, msg: "Parsing error: ${why.view().msg}", fix: .None, at: at + s.start })
             },
         }
     }

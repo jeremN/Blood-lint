@@ -176,7 +176,7 @@ priv fn Names.cut(mut t: Names, len: u64) {
     }
 }
 
-pub fn Parser.raise(p: Parser, at: u32, msg: str) -> SyntaxError { SyntaxError { at, msg: msg.clone() } }
+pub fn Parser.raise(p: Parser, at: u32, msg: str) -> SyntaxError { syntax_error(at, msg) }
 
 /// The error for a token the grammar has no place for, worded as espree does.
 pub fn Parser.unexpected(p: Parser) -> SyntaxError { p.unexpected_token(p.tok) }

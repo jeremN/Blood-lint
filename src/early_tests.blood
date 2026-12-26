@@ -2,7 +2,7 @@ namespace bloodlint
 
 /// The error in `text` as `offset message`, or "" when it parses.
 priv fn error(text: str, opts: Options) -> str {
-    try { let _ = parse(std.bytes.of_str(text), opts)?; "" } catch { SyntaxError { at, msg } => "$at $msg" }
+    try { let _ = parse(std.bytes.of_str(text), opts)?; "" } catch { SyntaxError { why } => "${why.view().at} ${why.view().msg}" }
 }
 
 priv const MODULE: Options = Options { ts: false, jsx: true, module: true, commonjs: false }

@@ -995,6 +995,6 @@ priv fn Parser.export(mut p: Parser, move decos: Vec<u32>) -> u32 fails { Syntax
         decl = p.statement(.Plain)?
     }
     let k = p.kind(decl)
-    if k == .ExpressionStatement || k == .BlockStatement || k == .EmptyStatement || k == .ImportDeclaration { fail SyntaxError { at: es, msg: "Unexpected token" } }
+    if k == .ExpressionStatement || k == .BlockStatement || k == .EmptyStatement || k == .ImportDeclaration { fail syntax_error(es, "Unexpected token") }
     p.add(.ExportNamedDeclaration, es, a: decl, flags: p.nodes[decl.to_u64()].flags & DECLARE)
 }

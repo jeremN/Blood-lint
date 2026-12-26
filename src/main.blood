@@ -23,7 +23,7 @@ priv fn dump(scopes: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
                 dump_tree(t, mut out)
             }
         } catch {
-            SyntaxError { at, msg } => { out.push_str("!$at $msg\n") }
+            SyntaxError { why } => { out.push_str("!${why.view().at} ${why.view().msg}\n") }
         }
         out.push_str("=\n")
     }
@@ -69,6 +69,7 @@ priv fn dump_scopes(t: Ast, s: Scopes, mut out: std.bytes.Bytes) {
 }
 
 pub fn main() -> u8 {
+    provide { std.Unsafe } { provide { Glibc } { grow_in_large_steps() } }
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess, std.sys.FsSys, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
         std.sys.Process.ignore_sigpipe()
         let args = std.os.args()

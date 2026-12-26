@@ -76,7 +76,7 @@ pub struct Mark { at: u64, tok: Tok, w: W, prev_end: u32, nodes: u64, lists: u64
 pub const MAX_DEPTH: u32 = 4800
 pub const NESTED: u32 = 4
 
-pub fn Parser.fault(p: Parser, msg: str) -> SyntaxError { SyntaxError { at: p.tok.start, msg: msg.clone() } }
+pub fn Parser.fault(p: Parser, msg: str) -> SyntaxError { syntax_error(p.tok.start, msg) }
 
 pub fn Parser.mark(p: Parser) -> Mark {
     Mark {
@@ -159,7 +159,7 @@ pub fn Parser.peek_from(mut p: Parser, from: u32) -> (Tok, W) fails { SyntaxErro
     let at = p.lx.at
     let n = p.lx.comments.len()
     p.lx.at = from.to_u64()
-    let t: Tok = try { p.lx.next(p.src)? } catch { SyntaxError { at, .. } => Tok { kind: .Eof, start: at, end: at } }
+    let t: Tok = try { p.lx.next(p.src)? } catch { SyntaxError { why } => Tok { kind: .Eof, start: why.view().at, end: why.view().at } }
     p.lx.at = at
     p.lx.comments.truncate(n)
     let w: W = if t.kind == .Name && !t.flag { word(p.src[t.start.to_u64()..t.end.to_u64()]) } else { .None }
@@ -444,7 +444,7 @@ pub fn Parser.to_pattern(mut p: Parser, n: u32, binding: bool) fails { SyntaxErr
             }
         }
         .Property => {
-            if x.flags & (GET | SET | METHOD) != 0 { fail SyntaxError { at: x.start, msg: "Unexpected token" } }
+            if x.flags & (GET | SET | METHOD) != 0 { fail syntax_error(x.start, "Unexpected token") }
             p.check_element(x.b, binding)?
             p.to_pattern(x.b, binding)?
         }
@@ -456,13 +456,13 @@ pub fn Parser.to_pattern(mut p: Parser, n: u32, binding: bool) fails { SyntaxErr
             if binding && p.kind(x.a) == .AssignmentPattern { p.nodes[n.to_u64()].a = p.nodes[x.a.to_u64()].a }
         }
         .AssignmentExpression => {
-            if x.op != .Eq { fail SyntaxError { at: x.start, msg: "Unexpected token" } }
+            if x.op != .Eq { fail syntax_error(x.start, "Unexpected token") }
             p.nodes[n.to_u64()].kind = .AssignmentPattern
             p.nodes[n.to_u64()].op = .Eof
             if p.nodes[x.a.to_u64()].start != x.start && (binding || !p.is_reference(x.a)) { fail p.raise(x.start, BAD_TARGET) }
             p.to_pattern(x.a, binding)?
         }
-        _ => fail SyntaxError { at: x.start, msg: "Assigning to rvalue" },
+        _ => fail syntax_error(x.start, "Assigning to rvalue"),
     }
 }
 
@@ -931,11 +931,11 @@ pub fn Parser.check_chunk(p: Parser, tagged: bool) fails { SyntaxError } {
     let from = p.tok.start.to_u64() + 1
     let end = p.tok.end.to_u64()
     if end > p.src.len() {
-        fail SyntaxError { at: from.to_u32(), msg: if from == p.src.len() { "Unterminated template literal" } else { "Unterminated template" } }
+        fail syntax_error(from.to_u32(), if from == p.src.len() { "Unterminated template literal" } else { "Unterminated template" })
     }
     if tagged || p.src.view_of().find_byte(from, end, '\\') >= end { return }
     let to = end - if p.tok.flag { 1 } else { 2 }
-    if cook(p.src[from..to], true) is .None { fail SyntaxError { at: from.to_u32(), msg: "Bad escape sequence in untagged template literal" } }
+    if cook(p.src[from..to], true) is .None { fail syntax_error(from.to_u32(), "Bad escape sequence in untagged template literal") }
 }
 
 pub fn Parser.resume_template(mut p: Parser) fails { SyntaxError } {
