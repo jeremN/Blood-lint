@@ -138,6 +138,13 @@ priv fn stylish_end(sum: Totals, color: bool, mut out: std.bytes.Bytes) {
 }
 
 /// The message, and the advice when there is any.
+priv fn push_told(m: Message, mut out: std.bytes.Bytes) {
+    out.push_str(m.msg)
+    if m.help == "" { return }
+    out.push_str(if m.msg.ends_with(".") { " " } else { ". " })
+    out.push_str(m.help)
+}
+
 priv fn told(m: Message) -> str {
     if m.help == "" { return m.msg.clone() }
     if m.msg.ends_with(".") { "${m.msg} ${m.help}" } else { "${m.msg}. ${m.help}" }
@@ -203,8 +210,16 @@ priv fn unix_file(f: Checked, path: str, mut out: std.bytes.Bytes) {
     for m in f.messages {
         let level = if m.level == ERROR { "Error" } else { "Warning" }
         let name = name_of(m)
-        let tail = if name == "" { "" } else { "/$name" }
-        out.push_str("$path:${m.line}:${m.col}: ${told(m)} [$level$tail]\n")
+        out.push_str(path)
+        out.push_str(":${m.line}:${m.col}: ")
+        push_told(m, mut out)
+        out.push_str(" [")
+        out.push_str(level)
+        if name != "" {
+            out.push_byte('/')
+            out.push_str(name)
+        }
+        out.push_str("]\n")
     }
 }
 

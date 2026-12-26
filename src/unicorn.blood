@@ -264,6 +264,11 @@ pub fn trim_wide(b: [u8]) -> [u8] {
         from += n
     }
     while to > from {
+        if b[to - 1] < 128 {
+            if space_at(b, to - 1) == 0 { break }
+            to -= 1
+            continue
+        }
         let n: u64 = 0
         for w in [1u64, 2, 3] { if to >= from + w && space_at(b, to - w) == w { n = w } }
         if n == 0 { break }

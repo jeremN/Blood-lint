@@ -325,7 +325,10 @@ pub fn Cx.name(c: Cx, i: u32) -> Vec<u8> {
 pub fn Cx.is_id(c: Cx, i: u32, name: [u8]) -> bool {
     let x = c.n(i)
     if x.kind != .Identifier { return false }
-    if x.flags & ESCAPED != 0 { same(decode_name(c.t.name_raw(i)), name) } else { c.t.name_raw(i).eq(name) }
+    if x.flags & ESCAPED != 0 { return same(decode_name(c.t.name_raw(i)), name) }
+    // Most names already differ here.
+    if name.len() == 0 || c.t.src[x.start.to_u64()] != name[0] { return false }
+    c.t.name_raw(i).eq(name)
 }
 
 pub fn Cx.same_name(c: Cx, a: u32, b: u32) -> bool {

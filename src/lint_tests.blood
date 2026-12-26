@@ -1,7 +1,7 @@
 /// Which version of a rule a configuration's names select.
 namespace bloodlint
 
-priv fn lint_found(config: str, eslintrc: bool, path: str, code: str) -> str {
+priv fn lint_found(config: str, eslintrc: bool, path: str, code: str) -> str needs { std.tasks.Tasks } {
     let l = Linter.new()
     let cfg = Config {}
     cfg.add_rc(try { std.json.Value.parse_bytes(to_vec(config))? } catch { _ => std.json.Value.Null }, l.index, eslintrc)
@@ -12,27 +12,46 @@ priv fn lint_found(config: str, eslintrc: bool, path: str, code: str) -> str {
 }
 
 test "oxlint's names mean typescript-eslint's rules in TypeScript, and either name works" {
-    // Only typescript-eslint's version accepts the overloads.
-    let code = "export class A { m(a: string): void; m(b: Foo): void; m(c: unknown) { return c } }\nconst x = 1\n"
-    let both = r#"{"categories": {}, "rules": {"no-unused-vars": 1, "@typescript-eslint/no-unused-vars": 1, "no-undef": 1}}"#
-    assert lint_found(both, false, "a.ts", code) == "2:no-unused-vars"
-    assert lint_found(both, false, "a.ts", "// eslint-disable-next-line typescript/no-unused-vars\nconst x = 1") == ""
-    assert lint_found(both, false, "a.ts", "// eslint-disable-next-line no-unused-vars\nconst x = 1") == ""
-    assert lint_found(both, false, "a.ts", "/* eslint typescript/no-unused-vars: 0 */ const x = 1") == "1:no-unused-vars"
-    assert lint_found(both, true, "a.ts", code) == "1:no-unused-vars 1:no-unused-vars 1:no-undef 2:no-unused-vars 2:@typescript-eslint/no-unused-vars"
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        // Only typescript-eslint's version accepts the overloads.
+        let code = "export class A { m(a: string): void; m(b: Foo): void; m(c: unknown) { return c } }\nconst x = 1\n"
+        let both = r#"{"categories": {}, "rules": {"no-unused-vars": 1, "@typescript-eslint/no-unused-vars": 1, "no-undef": 1}}"#
+        assert lint_found(both, false, "a.ts", code) == "2:no-unused-vars"
+        assert lint_found(both, false, "a.ts", "// eslint-disable-next-line typescript/no-unused-vars\nconst x = 1") == ""
+        assert lint_found(both, false, "a.ts", "// eslint-disable-next-line no-unused-vars\nconst x = 1") == ""
+        assert lint_found(both, false, "a.ts", "/* eslint typescript/no-unused-vars: 0 */ const x = 1") == "1:no-unused-vars"
+        assert lint_found(both, true, "a.ts", code) == "1:no-unused-vars 1:no-unused-vars 1:no-undef 2:no-unused-vars 2:@typescript-eslint/no-unused-vars"
+    }
 }
 
 test "disable comments follow the tool whose configuration it is" {
-    let rules = r#"{"categories": {"correctness": "off"}, "rules": {"no-debugger": 2, "no-var": 2}}"#
-    let line = "// eslint-disable no-debugger no-var\ndebugger; var a"
-    assert lint_found(rules, false, "a.js", line) == ""
-    assert lint_found(rules, true, "a.js", line) == "2:no-debugger 2:no-var"
-    let partly = "/* eslint-disable */\ndebugger\n/* eslint-enable no-debugger */\ndebugger; var a"
-    assert lint_found(rules, false, "a.js", partly) == ""
-    assert lint_found(rules, true, "a.js", partly) == "4:no-debugger"
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let rules = r#"{"categories": {"correctness": "off"}, "rules": {"no-debugger": 2, "no-var": 2}}"#
+        let line = "// eslint-disable no-debugger no-var\ndebugger; var a"
+        assert lint_found(rules, false, "a.js", line) == ""
+        assert lint_found(rules, true, "a.js", line) == "2:no-debugger 2:no-var"
+        let partly = "/* eslint-disable */\ndebugger\n/* eslint-enable no-debugger */\ndebugger; var a"
+        assert lint_found(rules, false, "a.js", partly) == ""
+        assert lint_found(rules, true, "a.js", partly) == "4:no-debugger"
+    }
 }
 
 test "a file that isn't a module is read as a script, as oxlint does" {
-    let rules = r#"{"categories": {"correctness": "off"}, "rules": {"no-with": 2}}"#
-    assert lint_found(rules, false, "a.js", "with (a) b()") == "1:no-with"
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let rules = r#"{"categories": {"correctness": "off"}, "rules": {"no-with": 2}}"#
+        assert lint_found(rules, false, "a.js", "with (a) b()") == "1:no-with"
+    }
+}
+
+test "a huge file's rules share the threads and report in the same order" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let rules = r#"{"categories": {"correctness": "off"}, "rules": {"no-debugger": 2, "no-var": 2, "no-empty": 2}}"#
+        let code = std.bytes.Bytes.new()
+        let expected: Vec<str> = []
+        for i in 1..20001 {
+            code.push_str("debugger; var a = 1; {}\n")
+            expected.push("$i:no-debugger $i:no-var $i:no-empty")
+        }
+        assert lint_found(rules, true, "a.js", show(code.view_of())) == std.text.join(expected, " ")
+    }
 }

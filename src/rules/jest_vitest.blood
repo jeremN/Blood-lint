@@ -24,13 +24,26 @@ priv fn file_pattern(text: str) -> str {
     if end == 0 { text.clone() } else { show(b[1..end]) }
 }
 
+const ANY_TEST_FILE: str = r".*\.(test|spec)\.[tj]sx?$"
+const TEST_FILE: str = r".*\.test\.[tj]sx?$"
+
+/// Whether a path matches an option's pattern, or `.None` when that isn't one. Every file's path is asked about, so the default ones aren't compiled each time.
+priv fn file_matches(path: str, pattern: str) -> Option<bool> {
+    if pattern != ANY_TEST_FILE && pattern != TEST_FILE {
+        let .Some(re) = (try js_regex(pattern, "")).ok() else { return .None }
+        return .Some(re.test(path))
+    }
+    let b: [u8] = path
+    if b.ends_with("x") { b = b[..b.len() - 1] }
+    if !b.ends_with(".js") && !b.ends_with(".ts") { return .Some(false) }
+    b = b[..b.len() - 3]
+    .Some(b.ends_with(".test") || pattern == ANY_TEST_FILE && b.ends_with(".spec"))
+}
+
 pub fn vitest_consistent_test_filename(c: Cx, o: Opts, mut out: Out) {
-    let all = file_pattern(o.text("allTestPattern", r".*\.(test|spec)\.[tj]sx?$"))
-    let wanted = file_pattern(o.text("pattern", r".*\.test\.[tj]sx?$"))
-    let .Some(tests) = (try js_regex(all, "")).ok() else { return }
-    if !tests.test(c.path) { return }
-    let .Some(re) = (try js_regex(wanted, "")).ok() else { return }
-    if re.test(c.path) { return }
+    let all = file_pattern(o.text("allTestPattern", ANY_TEST_FILE))
+    let wanted = file_pattern(o.text("pattern", TEST_FILE))
+    if !(file_matches(c.path, all) ?? false) || (file_matches(c.path, wanted) ?? true) { return }
     let from = c.path.len()
     while from > 0 && c.path.byte(from - 1) != '/' { from -= 1 }
     out.span(0, 0, "The file ${c.path[from..]} is a test file, but its name does not match the expected pattern.")

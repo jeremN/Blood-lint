@@ -8,6 +8,14 @@ priv struct ParamTag {
     kind: str
 }
 
+/// The types whose properties need no `@param`: those a pattern matches, or the usual ones.
+priv struct PlainTypes { own: Option<JsRegex> = .None }
+
+priv fn PlainTypes.has(p: PlainTypes, kind: str) -> bool {
+    if p.own is .Some(re) { return re.test(kind) }
+    one_of(kind, ["Object", "object", "Array", "array", "PlainObject", "GenericObject", "GenericArray"])
+}
+
 /// The names of tags an option lists, or `@inheritdoc`.
 pub fn doc_exempted_by(o: Opts) -> Vec<str> {
     let out: Vec<str> = []
@@ -18,8 +26,14 @@ pub fn doc_exempted_by(o: Opts) -> Vec<str> {
 
 pub fn jsdoc_require_param(c: Cx, o: Opts, mut out: Out) {
     if c.docs.all.len() == 0 { return }
-    let pattern = o.text("checkTypesPattern", "^(?:[oO]bject|[aA]rray|PlainObject|Generic(?:Object|Array))$$")
-    let .Some(plain) = option_regex(pattern, "u", mut out) else { return }
+    // The usual pattern isn't compiled for every file.
+    let usual = "^(?:[oO]bject|[aA]rray|PlainObject|Generic(?:Object|Array))$$"
+    let pattern = o.text("checkTypesPattern", usual)
+    let plain = PlainTypes {}
+    if pattern != usual {
+        plain.own = option_regex(pattern, "u", mut out)
+        if plain.own is .None { return }
+    }
     let skip = c.doc_filter()
     let exempting = c.doc_exempting(doc_exempted_by(o))
     let param = c.doc_name("param")
@@ -88,7 +102,7 @@ priv fn Cx.annotation_of(c: Cx, p: u32) -> u32 {
 }
 
 /// The first parameter or property of one that no tag describes, or an empty range.
-priv fn Cx.missing_param(c: Cx, f: u32, tags: Vec<ParamTag>, plain: JsRegex, o: Opts) -> (u32, u32) {
+priv fn Cx.missing_param(c: Cx, f: u32, tags: Vec<ParamTag>, plain: PlainTypes, o: Opts) -> (u32, u32) {
     let shallow: Vec<u64> = []
     for i in 0..tags.len() { if !has_byte(tags[i].name, '.') { shallow.push(i) } }
     let at: u64 = 0
@@ -105,7 +119,7 @@ priv fn Cx.missing_param(c: Cx, f: u32, tags: Vec<ParamTag>, plain: JsRegex, o: 
         let root = ""
         if i < shallow.len() {
             let t = tags[shallow[i]]
-            if t.typed && !plain.test(t.kind) { continue }
+            if t.typed && !plain.has(t.kind) { continue }
             root = t.name.clone()
         }
         if !o.flag("checkDestructured", true) { continue }
@@ -118,7 +132,7 @@ priv fn Cx.missing_param(c: Cx, f: u32, tags: Vec<ParamTag>, plain: JsRegex, o: 
             for t in tags {
                 if !is_same_unquoted(t.name, full) { continue }
                 found = true
-                if t.typed && !plain.test(t.kind) { opaque.push(t.name.clone()) }
+                if t.typed && !plain.has(t.kind) { opaque.push(t.name.clone()) }
             }
             if found { continue }
             for name in opaque { if full.starts_with(name) { found = true } }

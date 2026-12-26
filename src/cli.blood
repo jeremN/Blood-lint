@@ -618,7 +618,7 @@ priv fn Config.set_for(cfg: Config, source: u64, rel: str, l: Linter, mut sets: 
     .Some(at)
 }
 
-priv fn check_file(a: Args, l: Linter, sets: Vec<Ruleset>, j: Job, cwd: str, cache: Cache, modules: u64, move tree: Option<Parsed>) -> Checked needs { std.sys.Fs } {
+priv fn check_file(a: Args, l: Linter, sets: Vec<Ruleset>, j: Job, cwd: str, cache: Cache, modules: u64, move tree: Option<Parsed>) -> Checked needs { std.sys.Fs, std.tasks.Tasks } {
     let out = Checked { path: j.path.clone(), messages: [], fixed: false, failed: "" }
     let src = try { std.sys.Fs.read(j.path)? } catch {
         std.sys.IoError { .. } => {

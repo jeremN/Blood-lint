@@ -418,10 +418,10 @@ priv fn parse_either(text: Vec<u8>, mut opts: Options) -> Ast fails { SyntaxErro
 }
 
 /// Runs a ruleset over a file's text.
-pub fn Linter.lint(l: Linter, src: Vec<u8>, path: str, set: Ruleset) -> Vec<Message> { l.lint_parsed(src, path, set, .None) }
+pub fn Linter.lint(l: Linter, src: Vec<u8>, path: str, set: Ruleset) -> Vec<Message> needs { std.tasks.Tasks } { l.lint_parsed(src, path, set, .None) }
 
 /// Lints a file that may have been parsed already; a tree of another text or other options isn't used.
-pub fn Linter.lint_parsed(l: Linter, src: Vec<u8>, path: str, set: Ruleset, move ready: Option<Parsed>) -> Vec<Message> {
+pub fn Linter.lint_parsed(l: Linter, src: Vec<u8>, path: str, set: Ruleset, move ready: Option<Parsed>) -> Vec<Message> needs { std.tasks.Tasks } {
     let ext = ext_of(path)
     let scripts = scripts_of(src, ext)
     let part = ext == "svelte" || ext == "vue" || ext == "astro"
@@ -498,7 +498,15 @@ pub fn Linter.lint_parsed(l: Linter, src: Vec<u8>, path: str, set: Ruleset, move
 /// Rules that can't judge a component's script alone, because its markup also writes to variables.
 priv fn blind_in_components(name: str) -> bool { name == "prefer-const" || name == "no-unassigned-vars" || name == "no-useless-assignment" }
 
-priv fn Linter.run(l: Linter, mut c: Cx, set: Ruleset, part: bool, mut out: Vec<Message>) {
+/// From how many nodes on a file's rules are shared between the threads. Smaller files are better shared whole.
+const SPLIT_FROM: u64 = 60_000
+
+priv fn Linter.run_active(l: Linter, c: Cx, a: Active, mut out: Out) {
+    out.rule = a.rule
+    run_rule(l.version_of(c, a.rule), c, a.opts, l.graph, mut out)
+}
+
+priv fn Linter.run(l: Linter, mut c: Cx, set: Ruleset, part: bool, mut out: Vec<Message>) needs { std.tasks.Tasks } {
     let rep = Out {}
     let toggles: Vec<Toggle> = []
     let line_offs: Vec<LineOff> = []
@@ -524,7 +532,10 @@ priv fn Linter.run(l: Linter, mut c: Cx, set: Ruleset, part: bool, mut out: Vec<
     if docs { c.docs = c.read_docs() }
     if tests { c.jest = c.find_jest() }
     let level: Vec<u8> = Vec.filled<u8>(RULES.len(), OFF)
-    for a in set.active {
+    // Where the active rules to run are.
+    let runs: Vec<u32> = []
+    for i in 0..set.active.len() {
+        let a = set.active[i]
         level[a.rule.to_u64()] = a.level
         if off.len() + inline.len() > 0 {
             let replaced = false
@@ -533,8 +544,18 @@ priv fn Linter.run(l: Linter, mut c: Cx, set: Ruleset, part: bool, mut out: Vec<
             if replaced { continue }
         }
         if part && blind_in_components(RULES[a.rule.to_u64()].name) { continue }
-        rep.rule = a.rule
-        run_rule(l.version_of(c, a.rule), c, a.opts, l.graph, mut rep)
+        runs.push(i.to_u32())
+    }
+    if c.t.nodes.len() < SPLIT_FROM {
+        for i in runs { l.run_active(c, set.active[i.to_u64()], mut rep) }
+    } else {
+        let shared: Cx = c
+        let found = std.tasks.par_map_dynamic(runs.view_of(), 2, |i: u32| -> Out {
+            let some = Out {}
+            l.run_active(shared, set.active[i.to_u64()], mut some)
+            some
+        })
+        for x in move found { for r in x.list { rep.list.push(r.clone()) } }
     }
     for a in inline {
         rep.rule = a.rule
@@ -801,7 +822,7 @@ pub fn apply_fixes(src: [u8], messages: Vec<Message>) -> Option<Vec<u8>> {
 }
 
 /// Lints and fixes until nothing more changes, ten rounds at most; gives the last text and what's left to report.
-pub fn Linter.fix(l: Linter, move src: Vec<u8>, path: str, set: Ruleset) -> (Vec<u8>, Vec<Message>) {
+pub fn Linter.fix(l: Linter, move src: Vec<u8>, path: str, set: Ruleset) -> (Vec<u8>, Vec<Message>) needs { std.tasks.Tasks } {
     let text = move src
     let messages = l.lint(text, path, set)
     for round in 0..10u32 {

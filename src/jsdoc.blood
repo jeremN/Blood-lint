@@ -402,9 +402,12 @@ pub fn Cx.read_docs(c: Cx) -> Docs {
     }
     if ahead.len() == 0 { return docs }
     let left = ahead.len()
+    // Few nodes start where one is wanted, so rule out most of them by the low bits of where they start.
+    let wanted: [bool; 4096] = [false; 4096]
+    for (at, _) in ahead.entries() { wanted[at.to_u64() % 4096] = true }
     for n in c.t.order {
         let x = c.n(n)
-        if !c.takes_docs(n, x) { continue }
+        if !wanted[x.start.to_u64() % 4096] || !c.takes_docs(n, x) { continue }
         if ahead.lookup(x.start) is .Some(last) && last != 0 {
             docs.on.insert(n, last)
             docs.all[last.to_u64() - 1].node = n

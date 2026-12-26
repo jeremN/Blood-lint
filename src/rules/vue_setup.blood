@@ -3,8 +3,9 @@ namespace bloodlint
 
 pub fn vue_no_dupe_keys(c: Cx, o: Opts, mut out: Out) {
     let extra = o.names("groups")
+    let marks = c.has_component_mark()
     for n in c.all(.ObjectExpression) {
-        if c.vue_object(n) == .None && !is_marked_component(c, n) { continue }
+        if c.vue_object(n) == .None && !(marks && is_marked_component(c, n)) { continue }
         let seen: Map<Vec<u8>, bool> = []
         for p in c.list(c.n(n).a) {
             let .Some(group) = named_key(c, p) else { continue }
@@ -18,8 +19,6 @@ pub fn vue_no_dupe_keys(c: Cx, o: Opts, mut out: Out) {
 
 /// Whether a `@vue/component` comment stands right before the statement an object literal is in.
 priv fn is_marked_component(c: Cx, n: u32) -> bool {
-    if c.t.comments.len() == 0 { return false }
-    if !c.has_component_mark() { return false }
     let start = c.with_parens(n).0
     let at = c.up(n)
     while at != 0 {

@@ -171,7 +171,10 @@ priv fn u3_indent(c: Cx, at: u32) -> Option<str> {
         if end > 0 && c.t.src[end - 1] == '\r' { end -= 1 }
     }
     let from = end
-    while from > 0 && c.t.src[from - 1] != '\n' { from -= 1 }
+    while from > 0 && c.t.src[from - 1] != '\n' {
+        from -= 1
+        if c.t.src[from] < 128 && space_at(c.t.src, from) == 0 { return .None }
+    }
     let line = c.t.src[from..end]
     if at == 0 || trim_wide(line).len() != 0 { .None } else { .Some(show(line)) }
 }

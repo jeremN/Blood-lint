@@ -160,6 +160,7 @@ pub fn Cx.is_create_element(c: Cx, call: u32) -> bool {
     if c.parens(f) != 0 { return false }
     if c.kind(f) == .Identifier { return c.is_id(f, "createElement") }
     if c.kind(f) != .MemberExpression || c.inner_is(c.n(f).a, "document") { return false }
+    if c.n(f).flags & COMPUTED == 0 { return c.is_id(c.n(f).b, "createElement") }
     if c.member_name(f) is .Some(name) { same(name, "createElement") } else { false }
 }
 
