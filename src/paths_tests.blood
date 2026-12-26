@@ -1,0 +1,24 @@
+namespace bloodlint
+
+test "Windows' paths have one form inside" {
+    assert tidy_windows("c:\\a\\b.js") == "C:/a/b.js"
+    assert tidy_windows("C:\\") == "C:"
+    assert tidy_windows("\\\\?\\d:\\x") == "D:/x"
+    assert tidy_windows("..\\a/b") == "../a/b"
+    assert native_windows("C:/a/b.js") == "C:\\a\\b.js"
+    assert native_windows("C:") == "C:\\"
+}
+
+test "paths are joined within their drive" {
+    assert join_path("C:/a/b", "../c/./d.js", true) == "C:/a/c/d.js"
+    assert join_path("C:/a", "../../../b", true) == "C:/b"
+    assert join_path("C:/a", "..", true) == "C:"
+    assert join_path("C:/a", "D:/b//c", true) == "D:/b/c"
+    assert join_path("C:/a", "/b", true) == "C:/b"
+    assert join_path("/a/b", "../../../c", false) == "/c"
+    assert join_path("/a", "/b", false) == "/b"
+    assert join_path("/", "a", false) == "/a"
+    // Elsewhere this is a name like any other.
+    assert join_path("/a", "C:/b", false) == "/a/C:/b"
+    assert join_path("/a", "..", false) == "/"
+}

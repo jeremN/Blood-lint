@@ -5,11 +5,16 @@ import { pathToFileURL } from 'node:url';
 /** Opens the projects' own ESLint with just the rules bloodlint doesn't have; takes the results of `split`. */
 export async function openEslint(parts) {
 	const sides = [];
-	for (const { node, rules, native } of parts) sides.push({ base: native.base, run: node && (await openOne(node, rules, native.base)) });
+	// The directory `/` or `C:\` ends in a separator; the others don't.
+	for (const { node, rules, native } of parts) {
+		// The native program gives drives a capital letter.
+		const base = process.platform === 'win32' ? native.base.replace(/^[a-z]:/, (drive) => drive.toUpperCase()) : native.base;
+		sides.push({ base: base.replace(/[\\/]$/, ''), run: node && (await openOne(node, rules, base)) });
+	}
+	const [first] = sides;
 	// The configuration nearest to a file is the one with the longest directory.
 	sides.sort((a, b) => b.base.length - a.base.length);
-	const root = parts[0].native.base;
-	const side = (file) => sides.find((s) => s.base === '/' || file.startsWith(s.base + sep)) ?? sides.find((s) => s.base === root);
+	const side = (file) => sides.find((s) => file.startsWith(s.base + sep)) ?? first;
 	const groups = (files) => {
 		const by = new Map();
 		for (const f of files) {

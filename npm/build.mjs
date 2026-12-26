@@ -1,5 +1,5 @@
 // Builds the native program into native/<platform>-<arch>/: for this machine, or for the platforms given.
-// usage: node build.mjs [--train=DIR] [linux-x64] [linux-arm64] [linux-x64-musl] [linux-arm64-musl]
+// usage: node build.mjs [--train=DIR] [linux-x64] [linux-arm64] [linux-x64-musl] [linux-arm64-musl] [darwin-x64]
 // With `--train`, a first build lints the JavaScript and TypeScript in DIR, and the programs are then compiled for what it
 // spent its time on, which makes them about 10% faster. That needs `llvm-profdata` and clang's profiling runtime.
 // The regular Linux programs need glibc 2.34; the slower `-musl` ones run on any Linux and processor. The README says what each needs to build.
@@ -14,6 +14,8 @@ const TARGETS = {
 	'linux-arm64': 'linux-arm64',
 	'linux-x64-musl': 'x86_64-unknown-linux-musl',
 	'linux-arm64-musl': 'aarch64-unknown-linux-musl',
+	// Only from another Mac, for Apple's libraries.
+	...(process.platform === 'darwin' && { 'darwin-x64': 'macos-x64' }),
 };
 const here = `${process.platform}-${process.arch}`;
 const args = process.argv.slice(2);

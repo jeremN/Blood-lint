@@ -57,45 +57,6 @@ pub struct Resolver {
     pub for_config: bool = false
 }
 
-pub fn path_dir(path: str) -> str {
-    let i = path.len()
-    while i > 1 {
-        i -= 1
-        if path.byte(i) == '/' { return path[..i].clone() }
-    }
-    "/"
-}
-
-pub fn path_name(path: str) -> str {
-    let i = path.len()
-    while i > 0 && path.byte(i - 1) != '/' { i -= 1 }
-    path[i..].clone()
-}
-
-/// A path seen from a directory, without `.`, `..` or doubled slashes.
-pub fn path_in(base: str, sub: str) -> str {
-    let out: Vec<u8> = if sub.starts_with("/") || base == "/" { [] } else { to_vec(base) }
-    let b: [u8] = sub
-    let i: u64 = 0
-    while i < b.len() {
-        let end = i
-        while end < b.len() && b[end] != '/' { end += 1 }
-        let part = b[i..end]
-        i = end + 1
-        if part.len() == 0 || part.eq(".") { continue }
-        if part.eq("..") {
-            while out.len() > 0 && out[out.len() - 1] != '/' { out.truncate(out.len() - 1) }
-            if out.len() > 0 { out.truncate(out.len() - 1) }
-            continue
-        }
-        out.push('/')
-        out.push_bytes(part)
-    }
-    if out.len() == 0 { "/" } else { show(out) }
-}
-
-priv fn join_name(dir: str, name: str) -> str { if dir == "/" { "/$name" } else { "$dir/$name" } }
-
 /// The path in a specifier, without its `?query` and `#fragment`.
 priv fn spec_path(spec: str) -> (str, bool, bool) {
     let b: [u8] = spec
@@ -136,7 +97,7 @@ priv fn split_package(spec: str) -> (str, str) {
 priv fn list_dir(path: str) -> (bool, Map<str, EntryKind>) needs { std.sys.Fs } {
     let names: Map<str, EntryKind> = []
     try {
-        for e in std.sys.Fs.list(path)? {
+        for e in std.sys.Fs.list(dir_path(path))? {
             names.insert(e.name.clone(), match e.kind {
                 .File => .File,
                 .Dir => .Dir,
@@ -151,7 +112,7 @@ priv fn list_dir(path: str) -> (bool, Map<str, EntryKind>) needs { std.sys.Fs } 
 /// What a path is once links are followed.
 priv fn kind_behind(path: str) -> EntryKind needs { std.sys.Fs } {
     try {
-        match std.sys.Fs.stat(std.sys.Fs.resolve(path)?)?.kind {
+        match std.sys.Fs.stat(std.sys.Fs.resolve(dir_path(path))?)?.kind {
             .File => .File,
             .Dir => .Dir,
             _ => .Other,
@@ -162,7 +123,7 @@ priv fn kind_behind(path: str) -> EntryKind needs { std.sys.Fs } {
 pub fn Resolver.dir(mut r: Resolver, path: str) -> u32 needs { std.sys.Fs } {
     if r.dir_at.lookup(path) is .Some(id) { return id }
     let name = path_name(path)
-    let parent = if path == "/" { NO } else { r.dir(path_dir(path)) }
+    let parent = if is_root(path) { NO } else { r.dir(path_dir(path)) }
     let vendored = name == "node_modules"
     let there = true
     if parent != NO {
@@ -206,7 +167,7 @@ pub fn Resolver.real_dir(mut r: Resolver, dir: u32) -> str needs { std.sys.Fs } 
     let d = r.dirs[dir.to_u64()]
     if d.real != "" { return d.real.clone() }
     let path = d.path.clone()
-    let real = if d.parent == NO { "/" } else {
+    let real = if d.parent == NO { path } else {
         let parent = d.parent
         let base = r.real_dir(parent)
         let at = join_name(base, path_name(path))
@@ -214,7 +175,7 @@ pub fn Resolver.real_dir(mut r: Resolver, dir: u32) -> str needs { std.sys.Fs } 
             .Some(k) => k == .Link,
             .None => true,
         }
-        if link { try { std.sys.Fs.resolve(at)? } catch { std.sys.IoError { .. } => at } } else { at }
+        if link { try { tidy_path(std.sys.Fs.resolve(at)?) } catch { std.sys.IoError { .. } => at } } else { at }
     }
     r.dirs[dir.to_u64()].real = real.clone()
     real
@@ -225,7 +186,7 @@ pub fn Resolver.real_path(mut r: Resolver, path: str) -> str needs { std.sys.Fs 
     let dir = r.dir(path_dir(path))
     let at = join_name(r.real_dir(dir), name)
     if !(r.dirs[dir.to_u64()].names.lookup(name) is .Some(.Link)) { return at }
-    try { std.sys.Fs.resolve(at)? } catch { std.sys.IoError { .. } => at }
+    try { tidy_path(std.sys.Fs.resolve(at)?) } catch { std.sys.IoError { .. } => at }
 }
 
 /// The nearest `package.json` at or above a directory, or `NO`.
@@ -325,9 +286,9 @@ priv fn Resolver.require(mut r: Resolver, dir: u32, spec: str, whole: str, confi
     if spec.starts_with("file://") {
         let path = file_url_path(spec)
         if path == "" { fail Unresolved {} }
-        return r.at_path(path_in("/", path), path)?
+        return r.at_path(path_in(here, path), path)?
     }
-    if spec.starts_with("/") { return r.at_path(path_in("/", spec), spec)? }
+    if is_absolute(spec) { return r.at_path(path_in(here, spec), spec)? }
     if spec == "." || spec == ".." || spec.starts_with("./") || spec.starts_with("../") {
         return r.at_path(path_in(here, spec), if spec == "." { "./" } else { spec })?
     }
@@ -340,6 +301,8 @@ priv fn file_url_path(url: str) -> str {
     let rest = url[7..].clone()
     if rest.starts_with("localhost/") { rest = rest[9..].clone() }
     if !rest.starts_with("/") { return "" }
+    // `/C:/dir` has the drive's own slash after it.
+    if std.os.windows() && is_absolute(rest[1..].clone()) { rest = rest[1..].clone() }
     let out: Vec<u8> = []
     let b: [u8] = rest
     let i: u64 = 0
@@ -386,7 +349,7 @@ priv fn Resolver.exact(mut r: Resolver, dir: u32, name: str) -> Option<str> need
 }
 
 priv fn Resolver.as_file(mut r: Resolver, path: str) -> Option<str> needs { std.sys.Fs } {
-    if path == "/" { return .None }
+    if is_root(path) { return .None }
     let dir = r.dir(path_dir(path))
     let name = path_name(path)
     if r.for_config {

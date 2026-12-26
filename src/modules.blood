@@ -78,7 +78,7 @@ pub fn Graph.build(files: Vec<str>, text: Option<Vec<u8>>, jsx: bool, mut trees:
     let shards = Vec.new_linear<std.sync.Mutex<Resolver>>()
     let extra = if text is .Some(_) && files.len() > 0 { files[0].clone() } else { "" }
     let globals: Vec<str> = []
-    for p in split_paths(std.sys.Env.var("NODE_PATH") ?? "") { if p.starts_with("/") { globals.push(p.clone()) } }
+    for p in split_paths(std.sys.Env.var("NODE_PATH") ?? "") { if is_absolute(tidy_path(p.clone())) { globals.push(tidy_path(p.clone())) } }
     for _ in 0..SHARDS { shards.push_linear(std.sync.Mutex.new(Resolver { extra: extra.clone(), globals: globals.clone() })) }
     for f in files { g.add(f) }
     let room = std.sync.Mutex.new(KEEP_BYTES)

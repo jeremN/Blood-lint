@@ -225,7 +225,7 @@ priv fn find_config(cwd: str) -> str needs { std.sys.Fs } {
             let path = if dir == "/" { "/$name" } else { "$dir/$name" }
             if exists(path) { return path }
         }
-        if dir == "/" || dir == "." { return "" }
+        if is_root(dir) || dir == "." { return "" }
         dir = dir_of(dir)
     }
 }
@@ -239,10 +239,11 @@ priv fn load(mut cfg: Config, path: str, l: Linter, depth: u64) needs { std.sys.
         let names: Vec<str> = if x.as_str() is .Some(s) { [s] } else { strings(x) }
         for n in names {
             if n.starts_with("eslint:") { continue }
-            if !(n.starts_with(".") || n.starts_with("/")) {
+            let n = tidy_path(n.clone())
+            if !(n.starts_with(".") || is_absolute(n)) {
                 fail Stop { msg: "$path extends the package '$n': run bloodlint through Node (`npx bloodlint`), which resolves packages" }
             }
-            load(mut cfg, if n.starts_with("/") { n.clone() } else { "${dir_of(path)}/$n" }, l, depth + 1)?
+            load(mut cfg, if is_absolute(n) { n.clone() } else { "${dir_of(path)}/$n" }, l, depth + 1)?
         }
     }
     cfg.add_rc(v, l.index, eslintrc)
@@ -253,7 +254,7 @@ priv fn load(mut cfg: Config, path: str, l: Linter, depth: u64) needs { std.sys.
 /// Reads the launcher's `{"base": DIR, "entries": [..], "known": [..]}`.
 priv fn flat_source(v: std.json.Value, cwd: str, l: Linter) -> Source {
     let cfg = Config { flat: true, print: std.hash.wyhash(std.json.encode(v), 1) }
-    let dir = if v.get_view("base") is .Some(b) { b.as_str() ?? cwd } else { cwd.clone() }
+    let dir = if v.get_view("base") is .Some(b) { tidy_path((b.as_str() ?? cwd).clone()) } else { cwd.clone() }
     if v.get_view("known") is .Some(list) { for n in strings(list) { cfg.known.insert(n.clone(), true) } }
     if v.get_view("entries") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(x) { cfg.add(x, l.index, false) } } }
     Source { dir, cfg: move cfg }
@@ -272,7 +273,7 @@ priv fn Config.finish(mut cfg: Config, a: Args, last: Entry, mut unknown: Vec<st
 /// One file to lint, the path its configuration sees, and its ruleset's index.
 struct Job { path: str, set: u64, size: u64 = 0 }
 
-pub fn cli(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
+pub fn cli(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc, std.tasks.Tasks } fails { std.sys.IoError } {
     for w in words {
         if w == "--" { break }
         if w == "-h" || w == "--help" {
@@ -293,11 +294,14 @@ pub fn cli(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sys.Env
     }
 }
 
-priv fn run_cli(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { Stop, std.sys.IoError } {
+priv fn run_cli(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc, std.tasks.Tasks } fails { Stop, std.sys.IoError } {
     let a = parse_args(words)?
     let l = Linter.new()
     if a.list { return list_rules(l)? }
-    let cwd = std.sys.cwd()?
+    let cwd = tidy_path(std.sys.cwd()?)
+    a.config = tidy_path(a.config)
+    a.stdin = tidy_path(a.stdin)
+    a.cache_at = tidy_path(a.cache_at)
     let sources: Vec<Source> = []
     let path = if a.config != "" { a.config.clone() } else if a.no_config { "" } else { find_config(cwd) }
     if path == "" {
@@ -359,9 +363,10 @@ priv fn run_cli(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sy
         let paths = a.paths.clone()
         if paths.len() == 0 { paths.push(".") }
         for p in paths {
-            let top = p.clone()
+            let top = tidy_path(p.clone())
             while top.len() > 1 && top.ends_with("/") { top = top[..top.len() - 1].clone() }
             while top.starts_with("./") && top.len() > 2 { top = top[2..].clone() }
+            top = dir_path(top)
             let kind = try { std.sys.Fs.stat(top)?.kind } catch { std.sys.IoError { .. } => fail Stop { msg: "no such file or directory: $p" } }
             if kind is .Dir { roots.push(top) } else { files.push((top, true)) }
         }
@@ -383,7 +388,7 @@ priv fn run_cli(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sy
                         break
                     }
                 }
-                if dir == "/" { break }
+                if is_root(dir) { break }
                 dir = dir_of(dir)
             }
         }
@@ -396,7 +401,7 @@ priv fn run_cli(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sy
         let w = walk.Walk.new(o)
         while w.next() is .Some(e) {
             if !(e.kind is .File) { continue }
-            let path = if e.path.starts_with("./") { e.path[2..].clone() } else { e.path.clone() }
+            let path = tidy_path(if e.path.starts_with("./") || e.path.starts_with(".\\") && std.os.windows() { e.path[2..].clone() } else { e.path.clone() })
             if a.launched && one_of(e.name, FLAT_CONFIGS) && !has_text("/$path", "/node_modules/") { return 77 }
             if nested && one_of(e.name, names) {
                 let dir = dir_of(full_path(cwd, path))
@@ -435,7 +440,7 @@ priv fn run_cli(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sy
                 }
             }
             passed.push(dir.clone())
-            if dir == "/" || dir == "." { break }
+            if is_root(dir) || dir == "." { break }
             dir = dir_of(dir)
         }
         for d in move passed { near.insert(move d, at) }
@@ -447,14 +452,14 @@ priv fn run_cli(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sy
         if sources[at].cfg.set_for(at, rel, l, mut sets, mut seen) is .Some(set) { jobs.push(Job { path: f.0.clone(), set }) }
     }
     if a.find {
-        for u in used { std.sys.Stdio.write_out("$u\n")? }
+        for u in used { std.sys.Stdio.write_out("${native_path(u)}\n")? }
         return 0
     }
     if a.configs {
         let out = std.bytes.Bytes.new()
         for i in 0..sources.len() {
             out.push_str(if i == 0 { "[{\"base\":" } else { ",{\"base\":" })
-            out.push_str(std.json.encode(sources[i].dir))
+            out.push_str(std.json.encode(native_path(sources[i].dir)))
             for j in 0..sources[i].cfg.docs.len() {
                 out.push_str(if j == 0 { ",\"docs\":[" } else { "," })
                 out.push_str(std.json.encode(sources[i].cfg.docs[j]))
@@ -491,7 +496,7 @@ priv fn run_cli(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sy
     }
     if a.files_only {
         let out = std.bytes.Bytes.new()
-        for j in jobs { out.push_str("${full_path(cwd, j.path)}\n") }
+        for j in jobs { out.push_str("${native_path(full_path(cwd, j.path))}\n") }
         std.sys.Stdio.write_out(out.view_of())?
         return 0
     }
@@ -514,7 +519,7 @@ priv fn run_cli(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sy
     if a.cache || a.cache_at != "" {
         let at = if a.cache_at == "" { CACHE_FILE } else { a.cache_at.clone() }
         let dir = try { std.sys.Fs.stat(at)?.kind is .Dir } catch { std.sys.IoError { .. } => at.ends_with("/") }
-        cache = try { Cache.open(if dir { "$at/$CACHE_FILE" } else { at })? } catch { std.sys.IoError { .. } => fail Stop { msg: "the cache only works on Linux so far" } }
+        cache = try { Cache.open(if dir { "$at/$CACHE_FILE" } else { at })? } catch { std.sys.IoError { .. } => fail Stop { msg: "can't read this program's own file, which the cache needs" } }
     }
     let trees: Vec<Option<Parsed>> = []
     l.graph = Graph.of(linked, cwd, .None, jsx, mut trees)
@@ -550,7 +555,7 @@ priv fn add_merged(v: std.json.Value, cwd: str, mut files: Vec<Checked>) {
     for i in 0..files.len() { at.insert(full_path(cwd, files[i].path), i) }
     for i in 0..v.len() {
         let .Some(f) = v.at_view(i) else { continue }
-        let path = text_of(f, "path")
+        let path = tidy_path(text_of(f, "path"))
         let .Some(k) = at.lookup(path) else { continue }
         let .Some(list) = f.get_view("messages") else { continue }
         let broken = files[k].messages.len() > 0 && files[k].messages[0].rule == NO && files[k].messages[0].msg.starts_with("Parsing error")
@@ -587,7 +592,7 @@ priv fn rel_path(base: str, cwd: str, path: str) -> str {
     let full = full_path(cwd, path)
     if base == "/" { return full[1..].clone() }
     if full.starts_with(base) && full.len() > base.len() && full.byte(base.len()) == '/' { return full[base.len() + 1..].clone() }
-    std.path.relative(base, full)
+    tidy_path(std.path.relative(base, full))
 }
 
 /// The ruleset for a path, sharing it between files the same entries apply to; `.None` when nothing covers the file.

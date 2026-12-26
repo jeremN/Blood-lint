@@ -192,7 +192,7 @@ priv fn Tsconfig.build(mut t: Tsconfig) {
 
 /// The file a tsconfig's path stands for: itself, `tsconfig.json` in it, or with `.json` after it.
 priv fn Resolver.config_file(mut r: Resolver, path: str) -> str needs { std.sys.Fs } {
-    if path == "/" { return "/tsconfig.json" }
+    if is_root(path) { return join_name(path, "tsconfig.json") }
     if r.has_file(r.dir(path_dir(path)), path_name(path)) { return path.clone() }
     if r.is_dir(path) { path_in(path, "tsconfig.json") } else { "$path.json" }
 }
@@ -233,7 +233,7 @@ priv fn Resolver.raw_config(mut r: Resolver, path: str, mut above: Vec<str>) -> 
 /// Where an `extends` leads, or `""`.
 priv fn Resolver.extended_path(mut r: Resolver, dir: str, spec: str) -> str needs { std.sys.Fs } {
     if spec == "" { return "" }
-    if spec.starts_with("/") || spec.starts_with(".") { return path_in(dir, spec) }
+    if is_absolute(spec) || spec.starts_with(".") { return path_in(dir, spec) }
     let conditions = r.conditions.clone()
     let suffixes = r.suffixes.clone()
     r.for_config = true

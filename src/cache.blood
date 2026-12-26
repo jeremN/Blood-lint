@@ -26,8 +26,8 @@ pub struct Fresh { key: u64, size: u32, count: u32, text: std.bytes.Bytes }
 pub fn cache_key(set: Ruleset, modules: u64, path: str, src: [u8]) -> u64 { std.hash.wyhash(src, std.hash.wyhash(path, set.print ^ modules)) }
 
 /// Reads the cache; one that's missing, damaged or from another build is empty.
-pub fn Cache.open(path: str) -> Cache needs { std.sys.Fs } fails { std.sys.IoError } {
-    let c = Cache { on: true, path: path.clone(), stamp: std.hash.wyhash(std.sys.Fs.read("/proc/self/exe")?, 0) }
+pub fn Cache.open(path: str) -> Cache needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let c = Cache { on: true, path: path.clone(), stamp: std.hash.wyhash(std.sys.Fs.read(std.sys.Process.self_path()?)?, 0) }
     let text = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => { return c } }
     if text.len() < CACHE_HEAD || std.bytes.load_u64_le(text, 0) != CACHE_MARK || std.bytes.load_u64_le(text, 8) != c.stamp { return c }
     if std.bytes.load_u64_le(text, 16) != std.hash.wyhash(text[CACHE_HEAD..], c.stamp) { return c }

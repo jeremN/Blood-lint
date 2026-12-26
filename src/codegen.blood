@@ -314,8 +314,10 @@ pub fn short_number(x: f64) -> str {
     if exp != 0 && power.len() < best.len() { best = power }
     // From 2^68 on, hexadecimal is never shortest.
     if x.floor() == x && x < 295147905179352825856.0 {
-        let low = (x % 256.0).to_i64().to_u64()
-        let high = (x / 256.0).floor().to_i64().to_u64()
+        let rest = (x / 256.0).floor()
+        // Exact, and `%` would call the C library's `fmod`, whose version ties the program to a recent glibc.
+        let low = (x - rest * 256.0).to_i64().to_u64()
+        let high = rest.to_i64().to_u64()
         let hex_text: Vec<u8> = []
         hex_text.push("0123456789abcdef".byte(low % 16))
         hex_text.push("0123456789abcdef".byte(low / 16))

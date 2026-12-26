@@ -41,7 +41,7 @@ priv fn name_of(m: Message) -> str { if m.name != "" { m.name.clone() } else if 
 /// Turns a file's messages into the text a format has for them, so that threads can share that work.
 pub fn Checked.shape(mut f: Checked, kind: str, cwd: str, color: bool) {
     f.sum = totals(f.messages)
-    let path = full_path(cwd, f.path)
+    let path = native_path(full_path(cwd, f.path))
     match kind {
         "json" => json_file(f, path, mut f.text),
         "unix" => unix_file(f, path, mut f.text),
@@ -76,6 +76,7 @@ pub fn format_end(kind: str, sum: Totals, color: bool, mut out: std.bytes.Bytes)
 }
 
 pub fn full_path(cwd: str, path: str) -> str {
+    if std.os.windows() { return path_in(cwd, path) }
     let full = if path.starts_with("/") { path.clone() } else { "$cwd/$path" }
     if full.contains("/.") || full.contains("//") { std.path.normalize(full) } else { full }
 }

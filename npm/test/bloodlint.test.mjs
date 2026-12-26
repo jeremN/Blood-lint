@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -14,7 +14,8 @@ after(() => dirs.forEach((d) => rmSync(d, { recursive: true, force: true })));
 
 /** Makes a project directory from `{path: text}`. */
 function project(files) {
-	const dir = mkdtempSync(join(tmpdir(), 'bloodlint-test-'));
+	// The temporary directory is behind a link on macOS and may have a short name on Windows; reports have the real one.
+	const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'bloodlint-test-')));
 	dirs.push(dir);
 	for (const [path, text] of Object.entries(files)) {
 		mkdirSync(dirname(join(dir, path)), { recursive: true });

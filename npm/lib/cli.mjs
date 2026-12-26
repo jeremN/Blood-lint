@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { capture } from './native.mjs';
@@ -13,6 +13,8 @@ const { findConfig, isFlat, isNative, run, take } = start;
  * With `inherit` the output goes to this process's own. `input` stands in for standard input.
  */
 export async function lint(args, { cwd = process.cwd(), input, inherit = false } = {}) {
+	// The native program sees the directory without links, where the system does; ESLint has to name files the same way.
+	cwd = process.platform === 'win32' ? resolve(cwd) : realpathSync(cwd);
 	const go = (a, text = input) => (inherit ? run(a, { cwd, input: text }) : capture(a, { cwd, input: text }));
 	if (isNative(args, cwd) === true) return go(args);
 	const { value: config, rest } = take(args, ['-c', '--config']);

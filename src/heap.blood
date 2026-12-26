@@ -2,8 +2,8 @@
 namespace bloodlint
 
 pub extern service Glibc {
-    fn find(from: u64, name: std.ffi.CStr) -> u64 = "dlsym";
-    @indirect fn mallopt(f: u64, option: i32, value: i32) -> i32;
+    @target(os: "linux", os: "macos") fn find(from: u64, name: std.ffi.CStr) -> u64 = "dlsym";
+    @target(os: "linux", os: "macos") @indirect fn mallopt(f: u64, option: i32, value: i32) -> i32;
 }
 
 const TRIM_THRESHOLD: i32 = -1

@@ -1,0 +1,92 @@
+/// Paths, which have `/` between their parts here on every system: Windows' `c:\dir\file` is `C:/dir/file`, and `C:\` is `C:`.
+/// What goes to the disk may have either slash there; what is printed gets the system's own.
+namespace bloodlint
+
+/// Whether a path starts with a drive, as `C:` or `C:/dir` do.
+priv fn has_drive(p: [u8]) -> bool { p.len() > 1 && p[1] == ':' && is_letter(p[0]) && (p.len() == 2 || p[2] == '/') }
+
+priv fn is_letter(b: u8) -> bool { (b | 32) >= 'a' && (b | 32) <= 'z' }
+
+/// A path from outside, as this program writes it.
+pub fn tidy_path(move p: str) -> str { if std.os.windows() { tidy_windows(p) } else { p } }
+
+priv fn tidy_windows(p: str) -> str {
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str(p) { out.push(if b == '\\' { '/' } else { b }) }
+    // The long form of a path.
+    if out.view_of().starts_with("//?/") && has_drive(out[4..]) { out = to_vec(out[4..]) }
+    if has_drive(out) {
+        out[0] = out[0] & 0xDF
+        if out.len() == 3 { out.truncate(2) }
+    }
+    show(out)
+}
+
+/// A path as the system writes it.
+pub fn native_path(p: str) -> str { if std.os.windows() { native_windows(p) } else { p.clone() } }
+
+priv fn native_windows(p: str) -> str {
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str(p) { out.push(if b == '/' { '\\' } else { b }) }
+    if out.len() == 2 && has_drive(out) { out.push('\\') }
+    show(out)
+}
+
+pub fn is_absolute(p: str) -> bool { p.starts_with("/") || std.os.windows() && has_drive(p) }
+
+/// Whether nothing is above a directory.
+pub fn is_root(p: str) -> bool { p == "/" || std.os.windows() && p.len() == 2 && has_drive(p) }
+
+/// A directory to look in: `C:` alone would be the drive's current one.
+pub fn dir_path(p: str) -> str { if p != "/" && is_root(p) { "$p/" } else { p.clone() } }
+
+pub fn path_dir(path: str) -> str {
+    let i = path.len()
+    while i > 1 {
+        i -= 1
+        if path.byte(i) == '/' { return path[..i].clone() }
+    }
+    "/"
+}
+
+pub fn path_name(path: str) -> str {
+    let i = path.len()
+    while i > 0 && path.byte(i - 1) != '/' { i -= 1 }
+    path[i..].clone()
+}
+
+/// A path seen from a directory, without `.`, `..` or doubled slashes.
+pub fn path_in(base: str, sub: str) -> str { join_path(base, sub, std.os.windows()) }
+
+priv fn join_path(base: str, sub: str, windows: bool) -> str {
+    let b: [u8] = sub
+    let i: u64 = 0
+    // The drive, which `..` doesn't leave.
+    let root: u64 = 0
+    let out: Vec<u8> = []
+    if windows && has_drive(b) {
+        root = 2
+        i = 2
+        out = to_vec(b[..2])
+    } else {
+        if windows && has_drive(base) { root = 2 }
+        if sub.starts_with("/") { out = to_vec(base[..root]) } else if base != "/" { out = to_vec(base) }
+    }
+    while i < b.len() {
+        let end = i
+        while end < b.len() && b[end] != '/' { end += 1 }
+        let part = b[i..end]
+        i = end + 1
+        if part.len() == 0 || part.eq(".") { continue }
+        if part.eq("..") {
+            while out.len() > root && out[out.len() - 1] != '/' { out.truncate(out.len() - 1) }
+            if out.len() > root { out.truncate(out.len() - 1) }
+            continue
+        }
+        out.push('/')
+        out.push_bytes(part)
+    }
+    if out.len() == 0 { "/" } else { show(out) }
+}
+
+pub fn join_name(dir: str, name: str) -> str { if dir == "/" { "/$name" } else { "$dir/$name" } }
