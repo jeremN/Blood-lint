@@ -115,64 +115,55 @@ jobs:
       - name: Lint real code with the program for any Linux
         if: runner.os == 'Linux'
         run: BLOODLINT=npm/native/${{ matrix.platform }}-musl/bloodlint node test/digest.mjs digest/${{ matrix.platform }}-musl.txt
+      - name: Test on older and smaller Linux systems
+        if: runner.os == 'Linux'
+        run: |
+          for image in bookworm-slim alpine; do
+            echo "== $image"
+            docker run --rm -v "$PWD:/work" -w /work/npm -e NODE_PATH=/work/test/packages/node_modules "node:22-$image" \
+              sh -c "npm test && node ../test/digest.mjs ../digest/${{ matrix.platform }}-$image.txt"
+          done
       - uses: actions/upload-artifact@v7
-        if: always()
         with:
           name: digest-${{ matrix.platform }}
           path: digest/
+          if-no-files-found: error
 
-  # The programs that were built elsewhere, or that should run on older systems.
-  run:
-    name: ${{ matrix.name }}
+  # The program for Intel Macs is built on the other kind.
+  darwin-x64:
     needs: build
-    runs-on: ${{ matrix.runner }}
+    runs-on: macos-15-intel
     timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: darwin-x64
-            runner: macos-15-intel
-            native: native-darwin-arm64
-          - name: debian-12
-            runner: ubuntu-24.04
-            native: native-linux-x64
-            image: node:22-bookworm-slim
-          - name: alpine
-            runner: ubuntu-24.04
-            native: native-linux-x64
-            image: node:22-alpine
-    container: ${{ matrix.image }}
-    defaults:
-      run:
-        shell: sh
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
-        if: ${{ !matrix.image }}
         with:
           node-version: 22
       - uses: actions/download-artifact@v8
         with:
-          name: ${{ matrix.native }}
+          name: native-darwin-arm64
           path: npm/native/
       - run: chmod +x npm/native/*/bloodlint
       - run: npm ci --ignore-scripts --no-audit --no-fund
         working-directory: test/packages
       - name: Package tests
-        run: NODE_PATH="$PWD/../test/packages/node_modules" npm test
+        run: npm test
         working-directory: npm
+        env:
+          NODE_PATH: ${{ github.workspace }}/test/packages/node_modules
       - name: Lint real code
-        run: mkdir digest && node test/digest.mjs digest/${{ matrix.name }}.txt
+        run: mkdir digest && node test/digest.mjs digest/darwin-x64.txt
       - uses: actions/upload-artifact@v7
-        if: always()
         with:
-          name: digest-${{ matrix.name }}
+          name: digest-darwin-x64
           path: digest/
+          if-no-files-found: error
 
   compare:
     name: Same reports everywhere
-    needs: [build, run]
+    needs: [build, darwin-x64]
+    # What there is gets compared even when a machine was missing, which makes the run fail anyway.
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -182,8 +173,7 @@ jobs:
           path: digest
           merge-multiple: true
       - run: |
-          cd digest && ls
-          [ "$(ls | wc -l)" = 9 ]
+          cd digest
           same=true
           for file in *; do
             echo "== $file"
