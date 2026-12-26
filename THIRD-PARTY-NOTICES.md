@@ -1,6 +1,6 @@
 # Third-party notices
 
-bloodlint's rules, their messages and some of its tables are ported from the projects below.
+bloodlint's rules, their messages and some of its tables are ported from the projects below. The recorded cases in `test/cases` come from the tests of ESLint and oxc.
 
 ## ESLint
 

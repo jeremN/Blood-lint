@@ -29,6 +29,15 @@ test "comments and line breaks" {
     assert lx.comments.len() == 2 && lx.comments[0].block && !lx.comments[1].block
 }
 
+test "a script's `-->` comment may start the file" {
+    for src in ["--> x", "  --> x", "\u{feff}--> x", "\u{feff} \t--> x", " /* a */ --> x", "\n--> x"] {
+        let lx = Lexer.new()
+        lx.html = true
+        assert lx.next(src)?.kind is .Eof
+        assert lx.comments.len() > 0
+    }
+}
+
 test "strings, templates and private names" {
     assert kinds(r"'a\'b' `x${ #p ''")? == "Str Template Private Str"
 }

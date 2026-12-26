@@ -88,12 +88,14 @@ Rules that ESLint runs for you take as long as they do in ESLint.
 
 ## How it's checked
 
-`test/` holds the scripts that compare bloodlint with the originals, on their own test cases:
+`test/` holds the scripts that compare bloodlint with the originals, on their own test cases. `node test/all.mjs` runs them all in a few seconds, after `npm ci` in `test/packages`:
 
 - `conform.mjs`: every case from ESLint's rule tests: messages, positions and fixes
 - `ox.mjs`: the same for oxlint's plugin rules
 - `syntax-diff.mjs`: which programs are syntax errors, against espree, on Test262's parser tests
 - `ast-diff.mjs`, `scope-diff.mjs`: syntax trees and scopes, against espree, typescript-eslint and eslint-scope
+
+`test/cases/` keeps the recorded cases, and `known.txt` lists the few that differ: a comparison fails when another one does. `extract-eslint.mjs` and `extract-oxlint.mjs` record them again from a newer version.
 
 Every push is also built and tested on Linux, macOS and Windows (`.github/workflows/ci.yml`). `digest.mjs` lints the same 4,567 files on each, and the reports have to be identical. The programs of each run can be downloaded from its page under [Actions](https://github.com/jeremN/Blood-lint/actions).
 

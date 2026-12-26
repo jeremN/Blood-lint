@@ -7,7 +7,7 @@ pub fn conform(ox: bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tas
     let data = input.view_of()
     let out = std.bytes.Bytes.with_capacity(1 << 20)
     let l = Linter.new()
-    let fixtures = std.sys.Env.var("BLOODLINT_FIXTURES") ?? ""
+    let fixtures = tidy_path(std.sys.Env.var("BLOODLINT_FIXTURES") ?? "")
     let at: u64 = 0
     while at < data.len() {
         let end = at

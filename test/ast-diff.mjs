@@ -1,11 +1,11 @@
 // Compares bloodlint's syntax trees, tokens and comments with espree's and typescript-eslint's.
 // usage: node test/ast-diff.mjs CASES.jsonl [--show N]   (NODE_PATH must reach both parsers)
-import {createRequire} from 'module'; import {execFileSync} from 'child_process'; import fs from 'fs';
+import {createRequire} from 'module'; import {execFileSync} from 'child_process'; import {idOf,judge,readText} from './cases.mjs';
 const req=createRequire(process.env.PARSERS_FROM||import.meta.url), tsReq=createRequire(process.env.TS_FROM||import.meta.url);
 const espree=req('espree'), espreeKeys=req('eslint-visitor-keys').KEYS, tsp=tsReq('@typescript-eslint/parser');
 const show=+(process.argv[process.argv.indexOf('--show')+1]||0)||12;
 const seen=new Map();
-for(const l of fs.readFileSync(process.argv[2],'utf8').split('\n')){ if(!l)continue; const c=JSON.parse(l); if(!c.code.isWellFormed())continue;
+for(const l of readText(process.argv[2]).split('\n')){ if(!l)continue; const c=JSON.parse(l); if(!c.code.isWellFormed())continue;
   const st=c.lo?.sourceType||'module', jsx=!!(c.jsx||c.lo?.ecmaFeatures?.jsx), ret=st==='commonjs'||!!c.lo?.ecmaFeatures?.globalReturn;
   const k=[c.lang,st,jsx,ret,c.code].join('\0'); if(!seen.has(k))seen.set(k,{code:c.code,ts:c.lang==='ts',st,jsx,ret,rule:c.rule}); }
 const cases=[...seen.values()];
@@ -29,4 +29,4 @@ cases.forEach((c,i)=>{ let e; try{e=expected(c)}catch{ if(out[i].startsWith('!')
 console.log(`${cases.length} programs: ${ok} identical, ${bad.length} different, ${bothFail} rejected by both, ${theyFail} accepted only by us; ${ms.toFixed(0)} ms for all of ours`);
 console.log(Object.entries(why).sort((a,b)=>b[1]-a[1]).slice(0,25));
 for(const [c,w] of bad.slice(0,show))console.log('---',c.rule,c.ts?'ts':'js',c.st,c.jsx?'jsx':'','\n'+c.code.slice(0,220)+'\n  =>',w.slice(0,300));
-if(bad.length)process.exitCode=1;
+judge(process.env.SUITE||'ast',bad.map(([c])=>({name:c.ts?'ts':'js',code:c.code,id:idOf(c.code,c.st,c.jsx)})));

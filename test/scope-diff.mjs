@@ -1,11 +1,11 @@
 // Compares bloodlint's scopes, variables and references with eslint-scope's and typescript-eslint's.
 // usage: node test/scope-diff.mjs CASES.jsonl [--show N]
-import {createRequire} from 'module'; import {execFileSync} from 'child_process'; import fs from 'fs';
-const req=createRequire(process.env.PARSERS_FROM), tsReq=createRequire(process.env.TS_FROM);
+import {createRequire} from 'module'; import {execFileSync} from 'child_process'; import {idOf,judge,readText} from './cases.mjs';
+const req=createRequire(process.env.PARSERS_FROM||import.meta.url), tsReq=createRequire(process.env.TS_FROM||import.meta.url);
 const espree=req('espree'), keys=req('eslint-visitor-keys').KEYS, escope=req('eslint-scope'), tsp=tsReq('@typescript-eslint/parser');
 const show=process.argv.includes('--show')?+process.argv[process.argv.indexOf('--show')+1]:12;
 const seen=new Map();
-for(const l of fs.readFileSync(process.argv[2],'utf8').split('\n')){ if(!l)continue; const c=JSON.parse(l); if(!c.code.isWellFormed())continue;
+for(const l of readText(process.argv[2]).split('\n')){ if(!l)continue; const c=JSON.parse(l); if(!c.code.isWellFormed())continue;
   const st=c.lo?.sourceType||'module', jsx=!!(c.jsx||c.lo?.ecmaFeatures?.jsx), ret=st==='commonjs'||!!c.lo?.ecmaFeatures?.globalReturn;
   const k=[c.lang,st,jsx,ret,c.code].join('\0'); if(!seen.has(k))seen.set(k,{code:c.code,ts:c.lang==='ts',st,jsx,ret,rule:c.rule}); }
 const cases=[...seen.values()];
@@ -32,4 +32,4 @@ cases.forEach((c,i)=>{ let e; try{e=expected(c)}catch(x){skip++;return} if(out[i
 console.log(`${cases.length} programs: ${ok} identical, ${bad.length} different, ${skip} skipped; ${ms.toFixed(0)} ms for all of ours`);
 console.log(Object.entries(why).sort((a,b)=>b[1]-a[1]).slice(0,25)); const per={};
 for(const [c,m,x,k] of bad.sort((a,b)=>a[0].code.length-b[0].code.length)){ if((per[k]=(per[k]||0)+1)>2||Object.keys(per).length>show)continue; console.log('---',String(c.rule).split('node_modules').pop(),c.ts?'ts':'js',c.st,c.jsx?'jsx':'','\n'+c.code.slice(0,300)+'\n  missing',m,'\n  extra  ',x);}
-if(bad.length)process.exitCode=1;
+judge(process.env.SUITE||'scope',bad.map(([c])=>({name:c.ts?'ts':'js',code:c.code,id:idOf(c.code,c.st,c.jsx)})));

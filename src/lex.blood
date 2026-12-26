@@ -96,12 +96,18 @@ pub fn is_word_at(src: [u8], i: u64) -> bool {
 
 priv fn err(at: u64, msg: str) -> SyntaxError { syntax_error(at.to_u32(), msg) }
 
+/// Whether only a byte order mark and the first space, which `scan` skips itself, come before a place near the start.
+priv fn nothing_before(src: [u8], i: u64) -> bool {
+    let start: u64 = if i >= 3 && has_bom(src) { 3 } else { 0 }
+    i == start || i == start + 1 && src[start] == ' '
+}
+
 /// Skips spaces and comments, and answers whether a line break was among them.
 pub fn Lexer.trivia(mut lx: Lexer, src: [u8]) -> bool fails { SyntaxError } {
     let nl = false
     let i = lx.at
     let n = src.len()
-    let fresh = i == 0
+    let fresh = i <= 4 && nothing_before(src, i)
     while i < n {
         let c = src[i]
         if c == ' ' || c == '\t' || c == 11 || c == 12 {

@@ -12,3 +12,4 @@ cases.forEach((c,i)=>{let e=null;try{espree.parse(c.s.replace(/^#!/,"//"),{ecmaV
  if(!!e===!!r){ok++; if(e){rej++; const at=Buffer.byteLength(c.s.slice(0,e.index)); if(at==r[1])pos++; else if(process.env.POS)bad.push(`${c.n} pos ${r[1]}/${at} ${e.message} | ${r[2]} | ${JSON.stringify(c.s.slice(0,80))}`); if(e.message===r[2])msg++;else if(process.env.MSG)bad.push(`${c.n} msg ${e.message} | ${r[2]} | ${JSON.stringify(c.s.slice(0,80))}`)}}
  else bad.push(`${c.n} ${e?'espree rejects: '+e.message:'only mine rejects: '+r[2]} | ${JSON.stringify(c.s.slice(0,90))}`)});
 console.log(bad.slice(0,+process.env.N||60).join('\n')); console.log(`${ok}/${cases.length} same verdict; of ${rej} rejected by both, ${pos} same place, ${msg} same message`);
+if(out.status||bad.length||pos!==rej||msg!==rej)process.exitCode=1;

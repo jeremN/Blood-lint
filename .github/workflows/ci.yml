@@ -108,6 +108,8 @@ jobs:
         working-directory: npm
         env:
           NODE_PATH: ${{ github.workspace }}/test/packages/node_modules
+      - name: Compare with ESLint, oxlint and their parsers
+        run: node test/all.mjs
       - name: Lint real code
         run: |
           mkdir digest
@@ -151,6 +153,8 @@ jobs:
         working-directory: npm
         env:
           NODE_PATH: ${{ github.workspace }}/test/packages/node_modules
+      - name: Compare with ESLint, oxlint and their parsers
+        run: node test/all.mjs
       - name: Lint real code
         run: mkdir digest && node test/digest.mjs digest/darwin-x64.txt
       - uses: actions/upload-artifact@v7

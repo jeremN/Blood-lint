@@ -1,8 +1,11 @@
 // Compares bloodlint's reports and fixes with the ones oxlint gave for the same cases, rule by rule.
-// usage: node test/ox.mjs CASES.jsonl [RULE...] [--show N]
-import {spawnSync} from 'child_process'; import fs from 'fs';
-const args=process.argv.slice(3), at=args.indexOf('--show'), show=at<0?3:+args.splice(at,2)[1], only=new Set(args);
-const lines=fs.readFileSync(process.argv[2],'utf8').split('\n').filter(l=>l&&(!only.size||only.has(l.slice(9,l.indexOf('"',9)))));
+// usage: node test/ox.mjs [CASES.jsonl] [RULE...] [--show N] [--write-known]
+// Without a file it takes test/cases/oxlint.jsonl.br, and fails when a case differs that test/cases/known.txt doesn't list.
+import {spawnSync} from 'child_process'; import {CASES,idOf,judge,readText,unpackFixtures} from './cases.mjs';
+const args=process.argv.slice(2), at=args.indexOf('--show'), show=at<0?3:+args.splice(at,2)[1];
+const given=/\.jsonl(\.br)?$/.test(args[0]??'')?args.shift():'', only=new Set(args.filter(a=>!a.startsWith('--')));
+const lines=readText(given||CASES+'oxlint.jsonl.br').split('\n').filter(l=>l&&(!only.size||only.has(l.slice(9,l.indexOf('"',9)))));
+process.env.BLOODLINT_FIXTURES??=unpackFixtures();
 const cases=lines.map(l=>JSON.parse(l)); const t0=performance.now();
 const lint=l=>spawnSync(process.env.BLOODLINT||'dist/bloodlint',['--conform-ox'],{input:l.join('\n')+'\n',maxBuffer:1<<30,timeout:60000});
 const run=lint(lines), ms=performance.now()-t0; if(run.error&&run.error.code!=='ETIMEDOUT')throw run.error;
@@ -19,4 +22,5 @@ let done=0,all=0,pass=0,total=0; for(const[r,s]of Object.entries(stat).sort()){ 
     if((b.g.fixed??null)!==(fixed??null))console.log('  want fixed',j(fixed??null).slice(0,600),'\n  got fixed ',j(b.g.fixed??null).slice(0,600));} }
 const have=Object.values(stat).filter(s=>!s.none).length;
 console.log(`\n${done}/${have} rules agree with oxlint on every case; ${pass}/${total} cases; ${all-have} rules missing; ${skipped} skipped, oxlint can't parse them; ${ms.toFixed(0)} ms`);
-if(pass!==total)process.exitCode=1;
+if(given){if(pass!==total)process.exitCode=1}
+else judge('oxlint',Object.entries(stat).flatMap(([name,s])=>s.none?[{name,id:'missing'}]:s.bad.map(({c})=>({name,code:c.code,id:idOf(c.code,c.options,c.file,c.settings,c.env,c.globals)}))),n=>n in stat);
