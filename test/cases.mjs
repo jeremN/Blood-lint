@@ -1,7 +1,7 @@
 // What the comparisons share: the recorded cases in test/cases, and the list of the ones that are known to differ.
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -37,7 +37,8 @@ export function npmInstall(dir, ...args) {
 
 /** Unpacks the files that some of oxlint's cases import, and gives their directory; it's deleted when the process ends. */
 export function unpackFixtures() {
-	const dir = mkdtempSync(join(tmpdir(), 'bloodlint-fixtures-'));
+	// macOS has its temporary directory behind a link, and neither program sees that an import leads back to a file named through one.
+	const dir = mkdtempSync(join(realpathSync(tmpdir()), 'bloodlint-fixtures-'));
 	process.on('exit', () => rmSync(dir, { recursive: true, force: true }));
 	for (const [path, data] of Object.entries(JSON.parse(readText(join(CASES, 'fixtures.json.br'))))) {
 		mkdirSync(dirname(join(dir, path)), { recursive: true });

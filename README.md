@@ -110,7 +110,7 @@ Rules that ESLint runs for you take as long as they do in ESLint.
 
 `test/cases/` keeps the recorded cases, and `known.txt` lists the few that differ: a comparison fails when another one does. `extract-eslint.mjs`, `extract-oxlint.mjs` and `extract-options.mjs` record them again from a newer version, and `gen/schemas.mjs` reads which options the rules take.
 
-Every push is also built and tested on Linux, macOS and Windows (`.github/workflows/ci.yml`). `digest.mjs` lints the same 4,567 files on each, and the reports have to be identical. The programs of each run can be downloaded from its page under [Actions](https://github.com/jeremN/Blood-lint/actions).
+Every push is also built and tested on Linux, macOS and Windows (`.github/workflows/ci.yml`). `digest.mjs` lints the same 4,564 files on each, and the reports have to be identical. The programs of each run can be downloaded from its page under [Actions](https://github.com/jeremN/Blood-lint/actions).
 
 | Compared with | Result |
 | --- | --- |
