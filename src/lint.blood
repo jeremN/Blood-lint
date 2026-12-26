@@ -259,7 +259,7 @@ priv fn names_of_scripts(src: [u8], scripts: Vec<Script>, ecma: u32) -> Vec<Scri
         let opts = Options { ts: s.ts, jsx: s.jsx, module: true, commonjs: false, implied_strict: false, es5: ecma <= 5, es2015: ecma <= 2015, global_return: false }
         try {
             let (tree, scopes) = bind(parse(to_vec(src[s.start.to_u64()..s.end.to_u64()]), opts)?, opts)
-            for v in scopes.vars { if scopes.scopes[v.scope.to_u64()].kind is .Global | .Module { names.push(scopes.names[v.sym.to_u64()].clone()) } }
+            for v in scopes.vars { if scopes.scopes[v.scope.to_u64()].kind is .Global | .Module { names.push(scopes.names.all[v.sym.to_u64()].clone()) } }
             options = default_options(move tree, move scopes, opts)
         } catch { SyntaxError { .. } => {} }
         out.push(ScriptNames { names: move names, options: move options })

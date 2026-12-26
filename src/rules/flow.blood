@@ -220,7 +220,9 @@ priv fn leaving_paths(c: Cx) -> Vec<u32> {
             if k is .ReturnStatement | .ThrowStatement | .BreakStatement | .ContinueStatement {
                 // The last statement of a function has nothing after it.
                 let list = c.n(up)
-                if list.kind == .BlockStatement && is_function(c.kind(list.parent)) && c.item(list.a, c.len(list.a) - 1) == i { continue }
+                let last = list.kind == .BlockStatement && c.item(list.a, c.len(list.a) - 1) == i
+                if last && is_function(c.kind(list.parent)) { continue }
+                if last && may_skip(c, list.parent, up) || may_skip(c, up, i) { continue }
             } else if !is_endless(c, i) { continue }
             let root = c.path_of(i)
             if !seen.contains(root) {
@@ -230,6 +232,14 @@ priv fn leaving_paths(c: Cx) -> Vec<u32> {
         }
     }
     out
+}
+
+/// Whether `n` is a branch of an `if` that may run neither its first branch nor another, so that what comes next can be reached.
+priv fn may_skip(c: Cx, at: u32, n: u32) -> bool {
+    let x = c.n(at)
+    if x.kind != .IfStatement { return false }
+    while x.c != 0 && x.c != n && c.kind(x.c) == .IfStatement { x = c.n(x.c) }
+    x.c == 0
 }
 
 /// Whether a loop's test never ends it.

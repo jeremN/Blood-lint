@@ -267,7 +267,7 @@ priv fn unused_inline_globals(c: Cx, ts: bool, mut out: Out) {
     let names = vars_inline_globals(c)
     if names.len() == 0 { return }
     // Each name's place in `names`, plus one, by symbol.
-    let slot: Vec<u32> = Vec.filled<u32>(c.s.names.len(), 0)
+    let slot: Vec<u32> = Vec.filled<u32>(c.s.names.all.len(), 0)
     let uses: Vec<Vec<u32>> = []
     for i in 0..names.len() {
         uses.push([])

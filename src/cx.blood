@@ -203,17 +203,12 @@ const TOK_BLOCK: u64 = 32
 pub fn Cx.new(move t: Ast, move s: Scopes, lang: Lang) -> Cx {
     let n = t.nodes.len()
     let kind_at: Vec<u32> = Vec.filled<u32>(KINDS + 1, 0)
-    let kinds: Vec<u8> = Vec.with_capacity(t.order.len())
-    for x in t.order {
-        let k = t.nodes[x.to_u64()].kind.index()
-        kinds.push(k.to_u8())
-        kind_at[k + 1] += 1
-    }
+    for k in t.kinds { kind_at[k.to_u64() + 1] += 1 }
     for k in 0..KINDS { kind_at[k + 1] += kind_at[k] }
     let fill = kind_at.clone()
     let by_kind: Vec<u32> = Vec.filled<u32>(t.order.len(), 0)
-    for i in 0..kinds.len() {
-        let k = kinds[i].to_u64()
+    for i in 0..t.kinds.len() {
+        let k = t.kinds[i].to_u64()
         by_kind[fill[k].to_u64()] = t.order[i]
         fill[k] += 1
     }
@@ -587,9 +582,7 @@ pub fn Cx.is_strict(c: Cx, n: u32) -> bool { c.ecma >= 5 && c.s.scopes[c.scope_o
 pub fn Cx.scope_opened(c: Cx, n: u32) -> u32 { c.inner_scope[n.to_u64()].wrapping_sub(1) }
 
 /// The index of a name some identifier in the file spells, or 0.
-pub fn Cx.sym(c: Cx, name: [u8]) -> u32 {
-    if (try c.s.syms.index_of_slice(name)).ok() is .Some(i) { i.to_u32() + 1 } else { 0 }
-}
+pub fn Cx.sym(c: Cx, name: [u8]) -> u32 { c.s.names.find(name) }
 
 /// The variable of a name in one scope, or `NO`.
 pub fn Cx.var_in(c: Cx, scope: u32, sym: u32) -> u32 { c.s.index.lookup(scope.to_u64() << 32 | sym.to_u64()) ?? NO }
@@ -652,7 +645,7 @@ pub fn Cx.lookup(c: Cx, n: u32, name: [u8]) -> u32 {
 
 pub fn Cx.var(c: Cx, v: u32) -> Var { c.s.vars[v.to_u64()] }
 
-pub fn Cx.var_name(c: Cx, v: u32) -> [u8] { c.s.names[c.s.vars[v.to_u64()].sym.to_u64()] }
+pub fn Cx.var_name(c: Cx, v: u32) -> [u8] { c.s.names.all[c.s.vars[v.to_u64()].sym.to_u64()] }
 
 /// A variable's definitions and references, as indices into `s.defs` and `s.refs`.
 pub fn Cx.defs(c: Cx, v: u32) -> [u32] {

@@ -56,10 +56,26 @@ pub fn no_empty(c: Cx, o: Opts, mut out: Out) {
     }
 }
 
+/// Whether a few plain keys are seen to differ without working out what each one is.
+priv fn are_distinct(c: Cx, props: [u32]) -> bool {
+    if props.len() > 24 { return false }
+    for i in 0..props.len() {
+        let x = c.n(props[i])
+        if x.kind != .Property || x.flags & COMPUTED != 0 || c.kind(x.a) != .Identifier || c.n(x.a).flags & ESCAPED != 0 { return false }
+        let name = c.t.name_raw(x.a)
+        for j in 0..i {
+            let y = c.n(c.n(props[j]).a)
+            // Names that start alike may be the same.
+            if c.t.src[y.start.to_u64()] == name[0] && peek(c.t.src, y.start.to_u64() + name.len() - 1) == name[name.len() - 1] && c.t.src[y.start.to_u64()..].starts_with(name) { return false }
+        }
+    }
+    true
+}
+
 pub fn no_dupe_keys(c: Cx, o: Opts, mut out: Out) {
     for i in c.all(.ObjectExpression) {
         let props = c.list(c.n(i).a)
-        if props.len() < 2 { continue }
+        if props.len() < 2 || are_distinct(c, props) { continue }
         // Which accessors each name already has: 1 get, 2 set, 3 both, as a plain value has.
         let seen: Map<Vec<u8>, u32> = []
         for p in props {

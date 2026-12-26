@@ -1,8 +1,12 @@
 // Builds the native program into native/<platform>-<arch>/: for this machine, or for the platforms given.
-// usage: node build.mjs [linux-x64] [linux-arm64] [linux-x64-musl] [linux-arm64-musl]
+// usage: node build.mjs [--train=DIR] [linux-x64] [linux-arm64] [linux-x64-musl] [linux-arm64-musl]
+// With `--train`, a first build lints the JavaScript and TypeScript in DIR, and the programs are then compiled for what it
+// spent its time on, which makes them about 10% faster. That needs `llvm-profdata` and clang's profiling runtime.
 // The regular Linux programs need glibc 2.34; the slower `-musl` ones run on any Linux. The README says what each needs to build.
 import { execFileSync } from 'node:child_process';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const TARGETS = {
@@ -12,14 +16,50 @@ const TARGETS = {
 	'linux-arm64-musl': 'aarch64-unknown-linux-musl',
 };
 const here = `${process.platform}-${process.arch}`;
-const platforms = process.argv.slice(2);
+const args = process.argv.slice(2);
+const train = args.find((a) => a.startsWith('--train='))?.slice('--train='.length);
+const platforms = args.filter((a) => !a.startsWith('--train='));
 if (!platforms.length) platforms.push(here);
 const unknown = platforms.find((p) => p !== here && !TARGETS[p]);
 if (unknown) throw new Error(`can't build for ${unknown} from here; run "npm run build" on such a machine`);
-for (const platform of platforms) {
-	const dir = fileURLToPath(new URL(`native/${platform}/`, import.meta.url));
-	mkdirSync(dir, { recursive: true });
-	const out = dir + (platform.startsWith('win32') ? 'bloodlint.exe' : 'bloodlint');
-	const target = platform === here ? [] : ['--target', TARGETS[platform]];
-	execFileSync('blood', ['build', 'bloodlint.main', ...target, '-o', out], { cwd: fileURLToPath(new URL('..', import.meta.url)), stdio: 'inherit' });
+const root = fileURLToPath(new URL('..', import.meta.url));
+const build = (...more) => execFileSync('blood', ['build', 'bloodlint.main', ...more], { cwd: root, stdio: 'inherit' });
+const temp = mkdtempSync(join(tmpdir(), 'bloodlint-'));
+try {
+	const profile = train ? ['--pgo', `use=${learn(resolve(train))}`] : [];
+	for (const platform of platforms) {
+		const dir = fileURLToPath(new URL(`native/${platform}/`, import.meta.url));
+		mkdirSync(dir, { recursive: true });
+		const out = dir + (platform.startsWith('win32') ? 'bloodlint.exe' : 'bloodlint');
+		build(...(platform === here ? [] : ['--target', TARGETS[platform]]), ...profile, '-o', out);
+	}
+} finally {
+	rmSync(temp, { recursive: true });
+}
+
+/** Lints a folder with a program that counts what it runs, and returns the file with the counts. */
+function learn(folder) {
+	const program = join(temp, 'counting');
+	build('--pgo', `generate=${temp}`, '-o', program);
+	const all = ['correctness', 'suspicious', 'pedantic', 'perf', 'style', 'restriction'];
+	const configs = [
+		{ categories: { correctness: 'off' } },
+		{ categories: { correctness: 'error' } },
+		{ categories: Object.fromEntries(all.map((name) => [name, 'error'])) },
+	];
+	for (const [i, config] of configs.entries()) {
+		const file = join(temp, `${i}.json`);
+		writeFileSync(file, JSON.stringify(config));
+		const env = { ...process.env, BLOOD_THREADS: '1', LLVM_PROFILE_FILE: join(temp, `${i}.profraw`) };
+		try {
+			execFileSync(program, ['-c', file, '--no-ignore', '-f', 'unix', folder], { env, stdio: ['ignore', 'ignore', 'inherit'], maxBuffer: Infinity });
+		} catch (e) {
+			// 1 says that it found problems.
+			if (e.status !== 1) throw e;
+		}
+	}
+	const counts = readdirSync(temp).filter((name) => name.endsWith('.profraw')).map((name) => join(temp, name));
+	const merged = join(temp, 'merged.profdata');
+	execFileSync(process.env.LLVM_PROFDATA ?? 'llvm-profdata', ['merge', '-o', merged, ...counts], { stdio: 'inherit' });
+	return merged;
 }

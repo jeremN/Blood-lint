@@ -76,9 +76,7 @@ pub struct Scopes {
     pub defs_by_var: Vec<u32>
     pub refs_by_var: Vec<u32>
     /// Every distinct identifier name, and each node's index into it (0 for nodes that aren't names).
-    pub names: Vec<Vec<u8>>
-    /// Each name's index into `names`, less one.
-    pub syms: Map<Vec<u8>, u32>
+    pub names: NameTable
     pub sym_of: Vec<u32>
     /// `scope << 32 | sym` to variable.
     pub index: Map<u64, u32>
@@ -159,23 +157,79 @@ priv fn Binder.sym(mut b: Binder, n: u32) -> u32 {
     let raw = b.t.name_raw(n)
     let id: u32 = 0
     if x.flags & ESCAPED != 0 {
-        id = intern(mut b.s.syms, mut b.s.names, decode_name(raw))
+        id = b.s.names.intern(decode_name(raw))
     } else {
-        id = intern(mut b.s.syms, mut b.s.names, raw)
+        id = b.s.names.intern(raw)
     }
     b.s.sym_of[n.to_u64()] = id
     id
 }
 
-priv fn intern(mut syms: Map<Vec<u8>, u32>, mut names: Vec<Vec<u8>>, text: [u8]) -> u32 {
-    if (try syms.index_of_slice(text)).ok() is .Some(i) { return i.to_u32() + 1 }
-    let id = names.len().to_u32()
+/// The distinct names of a file, found by their text. Name 0 is none.
+pub struct NameTable {
+    pub all: Vec<Vec<u8>>
+    /// Indices into `all` by hash, 0 where free; a power of two long, and never more than half full.
+    slots: Vec<u32>
+}
+
+pub fn NameTable.new() -> NameTable { NameTable { all: [[]], slots: Vec.filled<u32>(256, 0) } }
+
+/// The slot that holds a name, or the free one where it belongs.
+priv fn NameTable.slot(t: NameTable, text: [u8]) -> u64 {
+    let mask = t.slots.len() - 1
+    let i = name_hash(text) & mask
+    loop {
+        let at = t.slots[i]
+        if at == 0 || std.bytes.eq(t.all[at.to_u64()], text) { return i }
+        i = (i + 1) & mask
+    }
+}
+
+/// The index of a name, or 0.
+pub fn NameTable.find(t: NameTable, text: [u8]) -> u32 { t.slots[t.slot(text)] }
+
+/// The index of a name, which is added when it's new.
+pub fn NameTable.intern(mut t: NameTable, text: [u8]) -> u32 {
+    let i = t.slot(text)
+    if t.slots[i] != 0 { return t.slots[i] }
+    let id = t.all.len().to_u32()
     let copy = std.bytes.Bytes.with_capacity(text.len())
     copy.push_bytes(text)
-    let own = copy.into_vec()
-    names.push(own.clone())
-    syms.insert(move own, id)
+    t.all.push(copy.into_vec())
+    t.slots[i] = id
+    if t.all.len() * 2 > t.slots.len() {
+        t.slots = Vec.filled<u32>(t.slots.len() * 2, 0)
+        for k in 1..t.all.len() {
+            let to = t.slot(t.all[k])
+            t.slots[to] = k.to_u32()
+        }
+    }
     id
+}
+
+priv fn name_hash(text: [u8]) -> u64 {
+    let h: u64 = text.len()
+    let i: u64 = 0
+    while i + 8 <= text.len() {
+        h = (h ^ std.bytes.load_u64_le(text, i)).wrapping_mul(0x9E3779B97F4A7C15)
+        h ^= h >> 32
+        i += 8
+    }
+    let rest: u64 = 0
+    while i < text.len() {
+        rest = rest << 8 | text[i].to_u64()
+        i += 1
+    }
+    h = (h ^ rest).wrapping_mul(0x9E3779B97F4A7C15)
+    h ^ h >> 32
+}
+
+test "names are found by their text" {
+    let t = NameTable.new()
+    for i in 0..5000 { assert t.intern("name$i") == i.to_u32() + 1 }
+    for i in 0..5000 { assert t.find("name$i") == i.to_u32() + 1 }
+    assert t.find("other") == 0
+    assert t.intern("name7") == 8
 }
 
 priv fn Binder.open(mut b: Binder, kind: SK, node: u32) -> u32 {
@@ -349,7 +403,7 @@ priv fn Binder.function(mut b: Binder, n: u32) {
         if body.kind == .BlockStatement && b.has_use_strict(body.a) { b.s.scopes[f.to_u64()].strict = true }
     }
     if x.kind != .ArrowFunctionExpression {
-        let a = intern(mut b.s.syms, mut b.s.names, b"arguments")
+        let a = b.s.names.intern(b"arguments")
         let v = b.var_in(f, a)
         b.s.vars[v.to_u64()].is_value = true
         b.s.vars[v.to_u64()].is_type = b.ts
@@ -454,7 +508,7 @@ priv fn Binder.jsx_name(mut b: Binder, n: u32) {
 /// TypeScript's classic JSX compiles to `React.createElement`, so JSX uses an imported `React`.
 priv fn Binder.jsx_pragma(mut b: Binder) {
     if !b.ts || b.pragma_done { return }
-    let sym = intern(mut b.s.syms, mut b.s.names, b"React")
+    let sym = b.s.names.intern(b"React")
     let s = b.cur
     loop {
         if b.s.index.lookup(s.to_u64() << 32 | sym.to_u64()) is .Some(v) {
@@ -825,7 +879,7 @@ pub fn bind(move t: Ast, opts: Options) -> (Ast, Scopes) {
     let b = Binder {
         t: move t,
         s: Scopes {
-            scopes: [], vars: [], defs: [], refs: [], defs_by_var: [], refs_by_var: [], names: [[]], syms: [],
+            scopes: [], vars: [], defs: [], refs: [], defs_by_var: [], refs_by_var: [], names: NameTable.new(),
             sym_of: Vec.filled<u32>(n, 0), index: [], tops: [],
         },
         cur: 0, ts: opts.ts, es5: opts.es5, defaults: [], pragma_done: false, body_at: [0],
@@ -835,7 +889,7 @@ pub fn bind(move t: Ast, opts: Options) -> (Ast, Scopes) {
     b.s.scopes.push(Scope { kind: .Global, node: root, up: 0, strict: opts.implied_strict || b.has_use_strict(body) && !opts.commonjs })
     if opts.commonjs {
         let _ = b.open(.Function, root)
-        let a = intern(mut b.s.syms, mut b.s.names, b"arguments")
+        let a = b.s.names.intern(b"arguments")
         let v = b.var_in(b.cur, a)
         b.s.vars[v.to_u64()].is_value = true
         if b.has_use_strict(body) { b.s.scopes[1].strict = true }
@@ -852,7 +906,7 @@ pub fn bind(move t: Ast, opts: Options) -> (Ast, Scopes) {
 priv fn Binder.resolve(mut b: Binder) {
     let nrefs = b.s.refs.len()
     // Most names have one variable or none: `only` has it plus 1, or `NO_VAR` for several.
-    let only: Vec<u32> = Vec.filled<u32>(b.s.names.len(), 0)
+    let only: Vec<u32> = Vec.filled<u32>(b.s.names.all.len(), 0)
     for i in 0..b.s.vars.len() {
         let k = b.s.vars[i].sym.to_u64()
         only[k] = if only[k] == 0 { i.to_u32() + 1 } else { NO_VAR }

@@ -221,4 +221,5 @@ priv fn RegExp.misled_run(r: RegExp, all: [u32], kept: [u32], mut out: Vec<Misle
 
 const ZWJ: str = "Unexpected joined character sequence in character class."
 
-priv fn is_combining(v: u32) -> bool { v >= 0x300 && in_ranges(MARK_RANGES, v) }
+/// Most text that isn't Latin sits between U+309B and U+A66E or U+ABEE and U+FB1D, where there are no marks.
+priv fn is_combining(v: u32) -> bool { v >= 0x300 && !(v >= 0x309B && v < 0xA66F) && !(v >= 0xABEE && v < 0xFB1E) && in_ranges(MARK_RANGES, v) }

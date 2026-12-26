@@ -170,6 +170,8 @@ pub struct Ast {
     pub root: u32
     /// Every node reachable from the root, in source order; `link` fills it.
     pub order: Vec<u32> = []
+    /// The kind of each node in `order`.
+    pub kinds: Vec<u8> = []
 }
 
 /// Which of a kind's four slots hold lists, as bits 0 to 3; the rest hold nodes.
@@ -236,9 +238,11 @@ pub fn Ast.children(t: Ast, n: u32, mut out: Vec<u32>) {
 pub fn Ast.link(mut t: Ast) {
     let stack: Vec<u32> = [t.root]
     let order: Vec<u32> = Vec.with_capacity(t.nodes.len())
+    let kinds: Vec<u8> = Vec.with_capacity(t.nodes.len())
     while (try stack.pop()).ok() is .Some(n) {
         order.push(n)
         let x = t.nodes[n.to_u64()]
+        kinds.push(x.kind.index().to_u8())
         let lists = list_slots(x.kind)
         // Last slot first, so the first child is the next to come off the stack.
         t.link_slot(n, x.d, lists & 8 != 0, mut stack)
@@ -247,6 +251,7 @@ pub fn Ast.link(mut t: Ast) {
         t.link_slot(n, x.a, lists & 1 != 0, mut stack)
     }
     t.order = move order
+    t.kinds = move kinds
 }
 
 @inline(always)
