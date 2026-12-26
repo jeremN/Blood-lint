@@ -69,11 +69,16 @@ Wall time in milliseconds on a 4-core Linux machine. bloodlint and oxlint 1.99 b
 
 | Linted | bloodlint | oxlint |
 | --- | --- | --- |
-| 6,902 JavaScript files, default rules | 338 | 294 |
-| The same files, 137 of ESLint's rules | 559 | 902 |
-| The same files, every rule both have | 1763 | 1836 |
-| 583 TypeScript files, default rules | 64 | 65 |
-| A project of 102 files, default rules | 40 | 41 |
+| 6,902 JavaScript files, default rules | 309 | 336 |
+| The same files, 137 of ESLint's rules | 519 | 960 |
+| The same files, every rule both have | 1474 | 1903 |
+| 583 TypeScript files, default rules | 56 | 73 |
+| A project of 102 files, default rules | 30 | 43 |
+| One file of 1,640 lines, default rules | 32 | 50 |
+| One file of 9 MB, default rules | 282 | 351 |
+| The same file, every rule both have | 782 | 4495 |
+
+With `--cache`, linting the 6,902 files again when nothing changed takes 68 ms with the default rules, and 651 ms with every rule both have.
 
 ESLint 10.17 takes 2.36 s for the 390 files of its own `lib/` with those 137 rules, where bloodlint takes 0.07 s and reports the same 11,798 problems.
 
