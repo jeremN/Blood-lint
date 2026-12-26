@@ -1,51 +1,51 @@
-accessor-pairs accessor_pairs
+accessor-pairs accessor_pairs ox=ox_accessor_pairs
 array-bracket-newline array_bracket_newline
 array-bracket-spacing array_bracket_spacing
-array-callback-return array_callback_return
+array-callback-return array_callback_return ox=ox_array_callback_return
 array-element-newline array_element_newline
-arrow-body-style arrow_body_style
+arrow-body-style arrow_body_style ox=ox_arrow_body_style
 arrow-parens arrow_parens
 arrow-spacing arrow_spacing
-block-scoped-var block_scoped_var
+block-scoped-var block_scoped_var ox=ox_block_scoped_var
 block-spacing block_spacing
 brace-style brace_style
 callback-return callback_return
 camelcase camelcase
-capitalized-comments capitalized_comments
-class-methods-use-this class_methods_use_this
+capitalized-comments capitalized_comments ox=ox_capitalized_comments
+class-methods-use-this class_methods_use_this ox=ox_class_methods_use_this
 comma-dangle comma_dangle
 comma-spacing comma_spacing
 comma-style comma_style
-complexity complexity
+complexity complexity ox=ox_complexity
 computed-property-spacing computed_property_spacing
 consistent-return consistent_return
 consistent-this consistent_this
-constructor-super constructor_super recommended
-curly curly
-default-case default_case
+constructor-super constructor_super recommended ox=ox_constructor_super
+curly curly ox=ox_curly
+default-case default_case ox=ox_default_case
 default-case-last default_case_last
 default-param-last default_param_last
 dot-location dot_location
 dot-notation dot_notation
 eol-last eol_last
-eqeqeq eqeqeq
-for-direction for_direction recommended
+eqeqeq eqeqeq ox=ox_eqeqeq
+for-direction for_direction recommended ox=ox_for_direction
 func-call-spacing func_call_spacing
-func-name-matching func_name_matching
-func-names func_names
-func-style func_style
+func-name-matching func_name_matching ox=ox_func_name_matching
+func-names func_names ox=ox_func_names
+func-style func_style ox=ox_func_style
 function-call-argument-newline function_call_argument_newline
 function-paren-newline function_paren_newline
 generator-star-spacing generator_star_spacing
-getter-return getter_return recommended
+getter-return getter_return recommended ox=ox_getter_return
 global-require global_require
-grouped-accessor-pairs grouped_accessor_pairs
+grouped-accessor-pairs grouped_accessor_pairs ox=ox_grouped_accessor_pairs
 guard-for-in guard_for_in
 handle-callback-err handle_callback_err
 id-blacklist id_blacklist
-id-denylist id_denylist
-id-length id_length
-id-match id_match
+id-denylist id_denylist ox=ox_id_denylist
+id-length id_length ox=ox_id_length
+id-match id_match ox=ox_id_match
 implicit-arrow-linebreak implicit_arrow_linebreak
 import/consistent-type-specifier-style import_consistent_type_specifier_style
 import/default import_default graph
@@ -82,7 +82,7 @@ import/prefer-default-export import_prefer_default_export
 import/unambiguous import_unambiguous
 indent indent
 indent-legacy indent_legacy
-init-declarations init_declarations
+init-declarations init_declarations ox=ox_init_declarations
 jest/consistent-test-it jest_consistent_test_it
 jest/expect-expect jest_expect_expect
 jest/max-expects jest_max_expects
@@ -220,19 +220,19 @@ linebreak-style linebreak_style
 lines-around-comment lines_around_comment
 lines-around-directive lines_around_directive
 lines-between-class-members lines_between_class_members
-logical-assignment-operators logical_assignment_operators
-max-classes-per-file max_classes_per_file
-max-depth max_depth
+logical-assignment-operators logical_assignment_operators ox=ox_logical_assignment_operators
+max-classes-per-file max_classes_per_file ox=ox_max_classes_per_file
+max-depth max_depth ox=ox_max_depth
 max-len max_len
-max-lines max_lines
-max-lines-per-function max_lines_per_function
-max-nested-callbacks max_nested_callbacks
-max-params max_params
-max-statements max_statements
+max-lines max_lines ox=ox_max_lines
+max-lines-per-function max_lines_per_function ox=ox_max_lines_per_function
+max-nested-callbacks max_nested_callbacks ox=ox_max_nested_callbacks
+max-params max_params ox=ox_max_params
+max-statements max_statements ox=ox_max_statements
 max-statements-per-line max_statements_per_line
 multiline-comment-style multiline_comment_style
 multiline-ternary multiline_ternary
-new-cap new_cap
+new-cap new_cap ox=ox_new_cap
 new-parens new_parens
 newline-after-var newline_after_var
 newline-before-return newline_before_return
@@ -258,72 +258,72 @@ nextjs/no-sync-scripts nextjs_no_sync_scripts
 nextjs/no-title-in-document-head nextjs_no_title_in_document_head
 nextjs/no-typos nextjs_no_typos
 nextjs/no-unwanted-polyfillio nextjs_no_unwanted_polyfillio
-no-alert no_alert
-no-array-constructor no_array_constructor
-no-async-promise-executor no_async_promise_executor recommended
+no-alert no_alert ox=ox_no_alert
+no-array-constructor no_array_constructor ox=ox_no_array_constructor
+no-async-promise-executor no_async_promise_executor recommended ox=ox_no_async_promise_executor
 no-await-in-loop no_await_in_loop
 no-bitwise no_bitwise
 no-buffer-constructor no_buffer_constructor
-no-caller no_caller
-no-case-declarations no_case_declarations recommended
+no-caller no_caller ox=ox_no_caller
+no-case-declarations no_case_declarations recommended ox=ox_no_case_declarations
 no-catch-shadow no_catch_shadow
-no-class-assign no_class_assign recommended
-no-compare-neg-zero no_compare_neg_zero recommended
-no-cond-assign no_cond_assign recommended
+no-class-assign no_class_assign recommended ox=ox_no_class_assign
+no-compare-neg-zero no_compare_neg_zero recommended ox=ox_no_compare_neg_zero
+no-cond-assign no_cond_assign recommended ox=ox_no_cond_assign
 no-confusing-arrow no_confusing_arrow
-no-console no_console
-no-const-assign no_const_assign recommended
-no-constant-binary-expression no_constant_binary_expression recommended
+no-console no_console ox=ox_no_console
+no-const-assign no_const_assign recommended ox=ox_no_const_assign
+no-constant-binary-expression no_constant_binary_expression recommended ox=ox_no_constant_binary_expression
 no-constant-condition no_constant_condition recommended
 no-constructor-return no_constructor_return
 no-continue no_continue
-no-control-regex no_control_regex recommended
+no-control-regex no_control_regex recommended ox=ox_no_control_regex
 no-debugger no_debugger recommended
 no-delete-var no_delete_var recommended
 no-div-regex no_div_regex
 no-dupe-args no_dupe_args recommended
-no-dupe-class-members no_dupe_class_members recommended
-no-dupe-else-if no_dupe_else_if recommended
-no-dupe-keys no_dupe_keys recommended
-no-duplicate-case no_duplicate_case recommended
-no-duplicate-imports no_duplicate_imports
-no-else-return no_else_return
-no-empty no_empty recommended
-no-empty-character-class no_empty_character_class recommended
-no-empty-function no_empty_function
-no-empty-pattern no_empty_pattern recommended
+no-dupe-class-members no_dupe_class_members recommended ox=ox_no_dupe_class_members
+no-dupe-else-if no_dupe_else_if recommended ox=ox_no_dupe_else_if
+no-dupe-keys no_dupe_keys recommended ox=ox_no_dupe_keys
+no-duplicate-case no_duplicate_case recommended ox=ox_no_duplicate_case
+no-duplicate-imports no_duplicate_imports ox=ox_no_duplicate_imports
+no-else-return no_else_return ox=ox_no_else_return
+no-empty no_empty recommended ox=ox_no_empty
+no-empty-character-class no_empty_character_class recommended ox=ox_no_empty_character_class
+no-empty-function no_empty_function ox=ox_no_empty_function
+no-empty-pattern no_empty_pattern recommended ox=ox_no_empty_pattern
 no-empty-static-block no_empty_static_block recommended
 no-eq-null no_eq_null
-no-eval no_eval
+no-eval no_eval ox=ox_no_eval
 no-ex-assign no_ex_assign recommended
-no-extend-native no_extend_native
-no-extra-bind no_extra_bind
-no-extra-boolean-cast no_extra_boolean_cast recommended
+no-extend-native no_extend_native ox=ox_no_extend_native
+no-extra-bind no_extra_bind ox=ox_no_extra_bind
+no-extra-boolean-cast no_extra_boolean_cast recommended ox=ox_no_extra_boolean_cast
 no-extra-label no_extra_label
 no-extra-parens no_extra_parens
 no-extra-semi no_extra_semi
-no-fallthrough no_fallthrough recommended
+no-fallthrough no_fallthrough recommended ox=ox_no_fallthrough
 no-floating-decimal no_floating_decimal
-no-func-assign no_func_assign recommended
-no-global-assign no_global_assign recommended
-no-implicit-coercion no_implicit_coercion
-no-implicit-globals no_implicit_globals
-no-implied-eval no_implied_eval
-no-import-assign no_import_assign recommended
-no-inline-comments no_inline_comments
-no-inner-declarations no_inner_declarations
-no-invalid-regexp no_invalid_regexp recommended
-no-invalid-this no_invalid_this
+no-func-assign no_func_assign recommended ox=ox_no_func_assign
+no-global-assign no_global_assign recommended ox=ox_no_global_assign
+no-implicit-coercion no_implicit_coercion ox=ox_no_implicit_coercion
+no-implicit-globals no_implicit_globals ox=ox_no_implicit_globals
+no-implied-eval no_implied_eval ox=ox_no_implied_eval
+no-import-assign no_import_assign recommended ox=ox_no_import_assign
+no-inline-comments no_inline_comments ox=ox_no_inline_comments
+no-inner-declarations no_inner_declarations ox=ox_no_inner_declarations
+no-invalid-regexp no_invalid_regexp recommended ox=ox_no_invalid_regexp
+no-invalid-this no_invalid_this ox=typescript_no_invalid_this
 no-irregular-whitespace no_irregular_whitespace recommended
 no-iterator no_iterator
-no-label-var no_label_var
+no-label-var no_label_var ox=ox_no_label_var
 no-labels no_labels
-no-lone-blocks no_lone_blocks
-no-lonely-if no_lonely_if
-no-loop-func no_loop_func
+no-lone-blocks no_lone_blocks ox=ox_no_lone_blocks
+no-lonely-if no_lonely_if ox=ox_no_lonely_if
+no-loop-func no_loop_func ox=ox_no_loop_func
 no-loss-of-precision no_loss_of_precision recommended
-no-magic-numbers no_magic_numbers
-no-misleading-character-class no_misleading_character_class recommended
+no-magic-numbers no_magic_numbers ox=ox_no_magic_numbers
+no-misleading-character-class no_misleading_character_class recommended ox=ox_no_misleading_character_class
 no-mixed-operators no_mixed_operators
 no-mixed-requires no_mixed_requires
 no-mixed-spaces-and-tabs no_mixed_spaces_and_tabs
@@ -332,86 +332,86 @@ no-multi-spaces no_multi_spaces
 no-multi-str no_multi_str
 no-multiple-empty-lines no_multiple_empty_lines
 no-native-reassign no_global_assign
-no-negated-condition no_negated_condition
+no-negated-condition no_negated_condition ox=unicorn_no_negated_condition
 no-negated-in-lhs no_negated_in_lhs
 no-nested-ternary no_nested_ternary
 no-new no_new
-no-new-func no_new_func
-no-new-native-nonconstructor no_new_native_nonconstructor recommended
+no-new-func no_new_func ox=ox_no_new_func
+no-new-native-nonconstructor no_new_native_nonconstructor recommended ox=ox_no_new_native_nonconstructor
 no-new-object no_new_object
 no-new-require no_new_require
 no-new-symbol no_new_symbol
-no-new-wrappers no_new_wrappers
+no-new-wrappers no_new_wrappers ox=ox_no_new_wrappers
 no-nonoctal-decimal-escape no_nonoctal_decimal_escape recommended
-no-obj-calls no_obj_calls recommended
+no-obj-calls no_obj_calls recommended ox=ox_no_obj_calls
 no-object-constructor no_object_constructor
 no-octal no_octal recommended
 no-octal-escape no_octal_escape
-no-param-reassign no_param_reassign
+no-param-reassign no_param_reassign ox=ox_no_param_reassign
 no-path-concat no_path_concat
-no-plusplus no_plusplus
+no-plusplus no_plusplus ox=ox_no_plusplus
 no-process-env no_process_env
 no-process-exit no_process_exit
 no-promise-executor-return no_promise_executor_return
 no-proto no_proto
 no-prototype-builtins no_prototype_builtins recommended
-no-redeclare no_redeclare recommended
-no-regex-spaces no_regex_spaces recommended
-no-restricted-exports no_restricted_exports
-no-restricted-globals no_restricted_globals
-no-restricted-imports no_restricted_imports
+no-redeclare no_redeclare recommended ox=ox_no_redeclare
+no-regex-spaces no_regex_spaces recommended ox=ox_no_regex_spaces
+no-restricted-exports no_restricted_exports ox=ox_no_restricted_exports
+no-restricted-globals no_restricted_globals ox=ox_no_restricted_globals
+no-restricted-imports no_restricted_imports ox=ox_no_restricted_imports
 no-restricted-modules no_restricted_modules
-no-restricted-properties no_restricted_properties
+no-restricted-properties no_restricted_properties ox=ox_no_restricted_properties
 no-restricted-syntax no_restricted_syntax
-no-return-assign no_return_assign
+no-return-assign no_return_assign ox=ox_no_return_assign
 no-return-await no_return_await
-no-script-url no_script_url
-no-self-assign no_self_assign recommended
+no-script-url no_script_url ox=ox_no_script_url
+no-self-assign no_self_assign recommended ox=ox_no_self_assign
 no-self-compare no_self_compare
 no-sequences no_sequences
-no-setter-return no_setter_return recommended
-no-shadow no_shadow
-no-shadow-restricted-names no_shadow_restricted_names recommended
+no-setter-return no_setter_return recommended ox=ox_no_setter_return
+no-shadow no_shadow ox=ox_no_shadow
+no-shadow-restricted-names no_shadow_restricted_names recommended ox=ox_no_shadow_restricted_names
 no-spaced-func no_spaced_func
-no-sparse-arrays no_sparse_arrays recommended
+no-sparse-arrays no_sparse_arrays recommended ox=ox_no_sparse_arrays
 no-sync no_sync
 no-tabs no_tabs
 no-template-curly-in-string no_template_curly_in_string
 no-ternary no_ternary
-no-this-before-super no_this_before_super recommended
-no-throw-literal no_throw_literal
+no-this-before-super no_this_before_super recommended ox=ox_no_this_before_super
+no-throw-literal no_throw_literal ox=ox_no_throw_literal
 no-trailing-spaces no_trailing_spaces
-no-unassigned-vars no_unassigned_vars recommended
-no-undef no_undef recommended
+no-unassigned-vars no_unassigned_vars recommended ox=ox_no_unassigned_vars
+no-undef no_undef recommended ox=ox_no_undef
 no-undef-init no_undef_init
-no-undefined no_undefined
-no-underscore-dangle no_underscore_dangle
-no-unexpected-multiline no_unexpected_multiline recommended
-no-unmodified-loop-condition no_unmodified_loop_condition
+no-undefined no_undefined ox=ox_no_undefined
+no-underscore-dangle no_underscore_dangle ox=ox_no_underscore_dangle
+no-unexpected-multiline no_unexpected_multiline recommended ox=ox_no_unexpected_multiline
+no-unmodified-loop-condition no_unmodified_loop_condition ox=ox_no_unmodified_loop_condition
 no-unneeded-ternary no_unneeded_ternary
-no-unreachable no_unreachable recommended
-no-unreachable-loop no_unreachable_loop
-no-unsafe-finally no_unsafe_finally recommended
-no-unsafe-negation no_unsafe_negation recommended
-no-unsafe-optional-chaining no_unsafe_optional_chaining recommended
-no-unused-expressions no_unused_expressions
+no-unreachable no_unreachable recommended ox=ox_no_unreachable
+no-unreachable-loop no_unreachable_loop ox=ox_no_unreachable_loop
+no-unsafe-finally no_unsafe_finally recommended ox=ox_no_unsafe_finally
+no-unsafe-negation no_unsafe_negation recommended ox=ox_no_unsafe_negation
+no-unsafe-optional-chaining no_unsafe_optional_chaining recommended ox=ox_no_unsafe_optional_chaining
+no-unused-expressions no_unused_expressions ox=typescript_no_unused_expressions
 no-unused-labels no_unused_labels recommended
-no-unused-private-class-members no_unused_private_class_members recommended
-no-unused-vars no_unused_vars recommended
-no-use-before-define no_use_before_define
-no-useless-assignment no_useless_assignment recommended
-no-useless-backreference no_useless_backreference recommended
-no-useless-call no_useless_call
+no-unused-private-class-members no_unused_private_class_members recommended ox=ox_no_unused_private_class_members
+no-unused-vars no_unused_vars recommended ox=ox_no_unused_vars
+no-use-before-define no_use_before_define ox=ox_no_use_before_define
+no-useless-assignment no_useless_assignment recommended ox=ox_no_useless_assignment
+no-useless-backreference no_useless_backreference recommended ox=ox_no_useless_backreference
+no-useless-call no_useless_call ox=ox_no_useless_call
 no-useless-catch no_useless_catch recommended
 no-useless-computed-key no_useless_computed_key
 no-useless-concat no_useless_concat
-no-useless-constructor no_useless_constructor
-no-useless-escape no_useless_escape recommended
-no-useless-rename no_useless_rename
-no-useless-return no_useless_return
-no-var no_var
+no-useless-constructor no_useless_constructor ox=ox_no_useless_constructor
+no-useless-escape no_useless_escape recommended ox=ox_no_useless_escape
+no-useless-rename no_useless_rename ox=ox_no_useless_rename
+no-useless-return no_useless_return ox=ox_no_useless_return
+no-var no_var ox=ox_no_var
 no-void no_void
-no-warning-comments no_warning_comments
+no-warning-comments no_warning_comments ox=ox_no_warning_comments
 no-whitespace-before-property no_whitespace_before_property
 no-with no_with recommended
 node/callback-return node_callback_return
@@ -429,10 +429,10 @@ nonblock-statement-body-position nonblock_statement_body_position
 object-curly-newline object_curly_newline
 object-curly-spacing object_curly_spacing
 object-property-newline object_property_newline
-object-shorthand object_shorthand
-one-var one_var
+object-shorthand object_shorthand ox=ox_object_shorthand
+one-var one_var ox=ox_one_var
 one-var-declaration-per-line one_var_declaration_per_line
-operator-assignment operator_assignment
+operator-assignment operator_assignment ox=ox_operator_assignment
 operator-linebreak operator_linebreak
 oxc/approx-constant oxc_approx_constant
 oxc/bad-array-method-on-arguments oxc_bad_array_method_on_arguments
@@ -463,21 +463,21 @@ oxc/only-used-in-recursion oxc_only_used_in_recursion
 oxc/uninvoked-array-callback oxc_uninvoked_array_callback
 padded-blocks padded_blocks
 padding-line-between-statements padding_line_between_statements
-prefer-arrow-callback prefer_arrow_callback
-prefer-const prefer_const
-prefer-destructuring prefer_destructuring
-prefer-exponentiation-operator prefer_exponentiation_operator
-prefer-named-capture-group prefer_named_capture_group
-prefer-numeric-literals prefer_numeric_literals
-prefer-object-has-own prefer_object_has_own
-prefer-object-spread prefer_object_spread
-prefer-promise-reject-errors prefer_promise_reject_errors
+prefer-arrow-callback prefer_arrow_callback ox=ox_prefer_arrow_callback
+prefer-const prefer_const ox=ox_prefer_const
+prefer-destructuring prefer_destructuring ox=ox_prefer_destructuring
+prefer-exponentiation-operator prefer_exponentiation_operator ox=ox_prefer_exponentiation_operator
+prefer-named-capture-group prefer_named_capture_group ox=ox_prefer_named_capture_group
+prefer-numeric-literals prefer_numeric_literals ox=ox_prefer_numeric_literals
+prefer-object-has-own prefer_object_has_own ox=ox_prefer_object_has_own
+prefer-object-spread prefer_object_spread ox=ox_prefer_object_spread
+prefer-promise-reject-errors prefer_promise_reject_errors ox=ox_prefer_promise_reject_errors
 prefer-reflect prefer_reflect
-prefer-regex-literals prefer_regex_literals
-prefer-rest-params prefer_rest_params
-prefer-spread prefer_spread
-prefer-template prefer_template
-preserve-caught-error preserve_caught_error recommended
+prefer-regex-literals prefer_regex_literals ox=ox_prefer_regex_literals
+prefer-rest-params prefer_rest_params ox=ox_prefer_rest_params
+prefer-spread prefer_spread ox=ox_prefer_spread
+prefer-template prefer_template ox=ox_prefer_template
+preserve-caught-error preserve_caught_error recommended ox=ox_preserve_caught_error
 promise/always-return promise_always_return
 promise/avoid-new promise_avoid_new
 promise/catch-or-return promise_catch_or_return
@@ -496,7 +496,7 @@ promise/spec-only promise_spec_only
 promise/valid-params promise_valid_params
 quote-props quote_props
 quotes quotes
-radix radix
+radix radix ox=ox_radix
 react-perf/jsx-no-jsx-as-prop react_perf_jsx_no_jsx_as_prop
 react-perf/jsx-no-new-array-as-prop react_perf_jsx_no_new_array_as_prop
 react-perf/jsx-no-new-function-as-prop react_perf_jsx_no_new_function_as_prop
@@ -565,16 +565,16 @@ react/state-in-constructor react_state_in_constructor
 react/style-prop-object react_style_prop_object
 react/void-dom-elements-no-children react_void_dom_elements_no_children
 require-atomic-updates require_atomic_updates
-require-await require_await
-require-unicode-regexp require_unicode_regexp
-require-yield require_yield recommended
+require-await require_await ox=ox_require_await
+require-unicode-regexp require_unicode_regexp ox=ox_require_unicode_regexp
+require-yield require_yield recommended ox=ox_require_yield
 rest-spread-spacing rest_spread_spacing
 semi semi
 semi-spacing semi_spacing
 semi-style semi_style
-sort-imports sort_imports
-sort-keys sort_keys
-sort-vars sort_vars
+sort-imports sort_imports ox=ox_sort_imports
+sort-keys sort_keys ox=ox_sort_keys
+sort-vars sort_vars ox=ox_sort_vars
 space-before-blocks space_before_blocks
 space-before-function-paren space_before_function_paren
 space-in-parens space_in_parens
@@ -795,9 +795,9 @@ unicorn/switch-case-braces unicorn_switch_case_braces
 unicorn/switch-case-break-position unicorn_switch_case_break_position
 unicorn/text-encoding-identifier-case unicorn_text_encoding_identifier_case
 unicorn/throw-new-error unicorn_throw_new_error
-use-isnan use_isnan recommended
-valid-typeof valid_typeof recommended
-vars-on-top vars_on_top
+use-isnan use_isnan recommended ox=ox_use_isnan
+valid-typeof valid_typeof recommended ox=ox_valid_typeof
+vars-on-top vars_on_top ox=ox_vars_on_top
 vitest/consistent-each-for vitest_consistent_each_for
 vitest/consistent-test-filename vitest_consistent_test_filename
 vitest/consistent-test-it jest_consistent_test_it
@@ -926,4 +926,4 @@ vue/valid-next-tick vue_valid_next_tick
 wrap-iife wrap_iife
 wrap-regex wrap_regex
 yield-star-spacing yield_star_spacing
-yoda yoda
+yoda yoda ox=ox_yoda

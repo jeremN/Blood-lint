@@ -345,7 +345,7 @@ pub fn Cx.is_doc_comment(c: Cx, x: Comment) -> bool {
 }
 
 /// Whether oxc keeps a comment for the code after it, wherever it stands.
-priv fn Cx.leads_code(c: Cx, x: Comment) -> bool {
+pub fn Cx.leads_code(c: Cx, x: Comment) -> bool {
     let b = c.src(x.start + 2, if x.block { x.end - 2 } else { x.end })
     if b.starts_with("!") { return true }
     if !has_byte(b, '@') && !has_byte(b, '#') { return false }
@@ -356,7 +356,7 @@ priv fn Cx.leads_code(c: Cx, x: Comment) -> bool {
     t[1..].starts_with("__PURE__") || t[1..].starts_with("__NO_SIDE_EFFECTS__") || one_of(t[1..], ["__KEY__", "__NOINLINE__"])
 }
 
-priv fn Cx.breaks_line(c: Cx, start: u32, end: u32) -> bool {
+pub fn Cx.breaks_line(c: Cx, start: u32, end: u32) -> bool {
     let b = c.src(start, end)
     for i in 0..b.len() { if doc_break(b, i) > 0 { return true } }
     false

@@ -230,11 +230,17 @@ priv fn find_config(cwd: str) -> str needs { std.sys.Fs } {
     }
 }
 
-/// Adds a configuration file after the ones it extends.
+/// Adds a configuration file and the ones it extends.
 priv fn load(mut cfg: Config, path: str, l: Linter, depth: u64) needs { std.sys.Fs } fails { Stop } {
+    if (std.path.file_name(path) ?? "") != ".eslintrc.json" {
+        let v = load_ox(mut cfg, path, l, depth)?
+        cfg.add_rc(v, l.index, false)
+        refuse(path, cfg.bad)?
+        cfg.docs.push(move v)
+        return
+    }
     if depth > 16 { fail Stop { msg: "$path extends itself" } }
     let v = read_json(path)?
-    let eslintrc = (std.path.file_name(path) ?? "") == ".eslintrc.json"
     if v.get_view("extends") is .Some(x) {
         let names: Vec<str> = if x.as_str() is .Some(s) { [s] } else { strings(x) }
         for n in names {
@@ -246,10 +252,33 @@ priv fn load(mut cfg: Config, path: str, l: Linter, depth: u64) needs { std.sys.
             load(mut cfg, if is_absolute(n) { n.clone() } else { "${dir_of(path)}/$n" }, l, depth + 1)?
         }
     }
-    cfg.add_rc(v, l.index, eslintrc)
+    cfg.add_rc(v, l.index, true)
     refuse(path, cfg.bad)?
-    cfg.print = std.hash.wyhash("$eslintrc ${std.json.encode(v)}", cfg.print)
+    cfg.print = std.hash.wyhash("true ${std.json.encode(v)}", cfg.print)
     cfg.docs.push(move v)
+}
+
+/// Reads a file in oxlint's format and makes one configuration of it and the files it extends.
+priv fn load_ox(mut cfg: Config, path: str, l: Linter, depth: u64) -> std.json.Value needs { std.sys.Fs } fails { Stop } {
+    if depth > 16 { fail Stop { msg: "$path extends itself" } }
+    let v = read_json(path)?
+    let alone = Config {}
+    alone.add_rc(v, l.index, false)
+    refuse(path, alone.bad)?
+    let base: std.json.Value = std.json.Value.Null
+    if v.get_view("extends") is .Some(x) {
+        let names: Vec<str> = if x.as_str() is .Some(s) { [s] } else { strings(x) }
+        for n in names {
+            let n = tidy_path(n.clone())
+            if !(n.starts_with(".") || is_absolute(n)) {
+                fail Stop { msg: "$path extends the package '$n': run bloodlint through Node (`npx bloodlint`), which resolves packages" }
+            }
+            let next = load_ox(mut cfg, if is_absolute(n) { n.clone() } else { "${dir_of(path)}/$n" }, l, depth + 1)?
+            base = if base.is_object() { extended(next, base) } else { move next }
+        }
+    }
+    cfg.print = std.hash.wyhash("false ${std.json.encode(v)}", cfg.print)
+    if base.is_object() { extended(v, base) } else { move v }
 }
 
 /// Ends the run when a configuration has something wrong in it.
@@ -331,7 +360,7 @@ priv fn run_cli(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sy
         load(mut cfg, full_path(cwd, path), l, 0)?
         sources.push(Source { dir: dir_of(full_path(cwd, path)), cfg: move cfg, file: full_path(cwd, path) })
     }
-    let last = Entry {}
+    let last = Entry { command_line: true }
     for e in a.envs {
         let found = false
         for j in 0..ENVS.len() {
@@ -342,15 +371,11 @@ priv fn run_cli(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sy
         }
         if !found && !e.starts_with("es") { fail Stop { msg: "unknown environment '$e'" } }
     }
-    let every: Vec<str> = []
-    for r in RULES { every.push(plugin_of(r.name)) }
     for x in a.levels {
         let is_category = x.1 == "all"
         for c in CATEGORIES { if c == x.1 { is_category = true } }
         if is_category {
-            let plugins: Vec<str> = []
-            for p in every { if !has(plugins, p) { plugins.push(p.clone()) } }
-            last.set_category(x.1, plugins, x.0)
+            last.set_category(x.1, ~0, x.0)
         } else if rule_named(l.index, x.1, sources[0].cfg.oxlint) is .Some(r) {
             last.rules.push(Setting { rule: r, level: x.0, opts: .None })
         } else { fail Stop { msg: "unknown rule or category '${x.1}'" } }

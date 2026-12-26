@@ -1,0 +1,365 @@
+/// oxlint's versions of the rules about the names functions have, and the names its tree gives to properties.
+namespace bloodlint
+
+const OX_RESERVED: [str; 46] = ["let", "static", "implements", "interface", "package", "private", "protected", "public", "await", "break", "case", "catch",
+    "class", "const", "continue", "debugger", "default", "delete", "do", "else", "enum", "export", "extends", "false", "finally", "for", "function", "if",
+    "import", "in", "instanceof", "new", "null", "return", "super", "switch", "this", "throw", "true", "try", "typeof", "var", "void", "while", "with", "yield"]
+
+/// Whether text is spelled like a name; it may be a keyword.
+pub fn ox_is_name(b: [u8]) -> bool {
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] < 128 {
+            if !is_id_part(b[i]) || i == 0 && is_digit(b[i]) { return false }
+            i += 1
+        } else {
+            let (cp, len) = scalar_at(b, i)
+            if !is_id_char(cp, i > 0) { return false }
+            i += len
+        }
+    }
+    b.len() > 0
+}
+
+/// Whether text is a name that no keyword has.
+priv fn ox_is_free_name(b: [u8]) -> bool { ox_is_name(b) && !one_of(b, OX_RESERVED) }
+
+/// The name of a member access: `a.b`, `a["b"]`, `` a[`b`] `` or `a[/b/]`.
+pub fn ox_member_name(c: Cx, n: u32) -> Option<Vec<u8>> {
+    let x = c.n(n)
+    if x.kind != .MemberExpression { return .None }
+    match c.kind(x.b) {
+        .Identifier => if x.flags & COMPUTED == 0 { .Some(c.name(x.b)) } else { .None },
+        .StringLit | .TemplateLiteral | .RegExpLit => {
+            if c.parens(x.b) > 0 { return .None }
+            if c.kind(x.b) == .RegExpLit { .Some(to_vec(c.text(x.b))) } else { c.static_str(x.b) }
+        },
+        _ => .None,
+    }
+}
+
+/// The name a property's or class member's key is known to have; private names aren't.
+pub fn ox_key_name(c: Cx, n: u32) -> Option<Vec<u8>> {
+    let x = c.n(n)
+    match c.kind(x.a) {
+        .Identifier => if x.flags & COMPUTED == 0 { .Some(c.name(x.a)) } else { .None },
+        .StringLit | .TemplateLiteral | .RegExpLit | .NumberLit | .BigIntLit | .NullLit =>
+            if x.flags & COMPUTED != 0 && c.parens(x.a) > 0 { .None } else { c.static_str(x.a) },
+        _ => .None,
+    }
+}
+
+/// Whether an expression, without what TypeScript and parentheses put around it, is this name.
+pub fn ox_is_named(c: Cx, n: u32, name: [u8]) -> bool { c.is_id(c.inner(n), name) }
+
+/// Whether an expression reads `object.property`.
+pub fn ox_is_access(c: Cx, n: u32, object: [u8], property: [u8]) -> bool {
+    let at = c.skip_chain(c.inner(n))
+    c.kind(at) == .MemberExpression && ox_is_named(c, c.n(at).a, object) && ox_member_name(c, at) is .Some(s) && same(s, property)
+}
+
+/// Whether a pattern, or a part of one, is assigned to instead of declaring names.
+pub fn ox_is_assigned_pattern(c: Cx, n: u32) -> bool {
+    let at = n
+    loop {
+        let up = c.up(at)
+        let p = c.n(up)
+        match p.kind {
+            .ObjectPattern | .ArrayPattern | .RestElement => {},
+            .AssignmentPattern => if p.a != at { return false },
+            .Property => if c.kind(p.parent) != .ObjectPattern || p.b != at { return false },
+            .AssignmentExpression | .ForInStatement | .ForOfStatement => return p.a == at,
+            _ => return false,
+        }
+        at = up
+    }
+}
+
+// func-name-matching
+
+/// What a property descriptor describes: a property with a name, one whose name isn't known, or it's no descriptor.
+priv enum OxDescribed { Named(Vec<u8>), Unknown, Nothing }
+
+priv fn ox_described(c: Cx, property: u32) -> OxDescribed {
+    let object = c.up(property)
+    if c.kind(object) != .ObjectExpression || c.parens(object) > 0 { return .Nothing }
+    let up = c.up(object)
+    let p = c.n(up)
+    if p.kind == .CallExpression {
+        if !ox_is_access(c, p.a, "Object", "defineProperty") && !ox_is_access(c, p.a, "Reflect", "defineProperty") { return .Nothing }
+        if c.len(p.b) < 2 { return .Unknown }
+        let name = c.item(p.b, 1)
+        return if c.kind(name) == .StringLit { .Named(c.str_value(name)) } else { .Unknown }
+    }
+    if p.kind != .Property || p.flags & (METHOD | GET | SET) != 0 || c.kind(p.parent) != .ObjectExpression { return .Nothing }
+    if c.kind(p.a) != .Identifier || p.flags & COMPUTED != 0 { return .Unknown }
+    if c.parens(p.parent) > 0 { return .Nothing }
+    let call = c.n(c.up(p.parent))
+    if call.kind != .CallExpression || !(ox_is_access(c, call.a, "Object", "defineProperties") || ox_is_access(c, call.a, "Object", "create")) { return .Nothing }
+    .Named(c.name(p.a))
+}
+
+pub fn ox_func_name_matching(c: Cx, o: Opts, mut out: Out) {
+    let never = o.mode(0, "always") == "never"
+    let descriptors = o.flag("considerPropertyDescriptor", false)
+    let exports = o.flag("includeCommonJSModuleExports", false)
+    for f in c.all(.FunctionExpression) {
+        if c.n(f).a == 0 { continue }
+        let up = c.up(f)
+        let p = c.n(up)
+        if p.b != f { continue }
+        let is_property = p.kind != .VariableDeclarator
+        let name: Vec<u8> = []
+        match p.kind {
+            .VariableDeclarator => {
+                if c.kind(p.a) != .Identifier { continue }
+                name = c.name(p.a)
+            },
+            .AssignmentExpression => {
+                if c.kind(p.a) == .Identifier {
+                    name = c.name(p.a)
+                    is_property = false
+                } else {
+                    let .Some(s) = ox_member_name(c, p.a) else { continue }
+                    if !ox_is_free_name(s) || !exports && same(s, "exports") && ox_is_named(c, c.n(p.a).a, "module") { continue }
+                    name = move s
+                }
+            },
+            .Property | .PropertyDefinition => {
+                if p.flags & (METHOD | GET | SET) != 0 { continue }
+                if c.kind(p.a) == .Identifier && p.flags & COMPUTED == 0 {
+                    name = c.name(p.a)
+                    if descriptors && p.kind == .Property && same(name, "value") {
+                        match ox_described(c, up) {
+                            .Named(s) => { name = move s },
+                            .Unknown => continue,
+                            .Nothing => {},
+                        }
+                    }
+                } else {
+                    if c.kind(p.a) != .StringLit || p.flags & COMPUTED != 0 && c.parens(p.a) > 0 { continue }
+                    name = c.str_value(p.a)
+                    if !ox_is_free_name(name) { continue }
+                }
+            },
+            _ => continue,
+        }
+        let id = c.n(f).a
+        let own = c.name(id)
+        if name.eq(own) != never { continue }
+        out.node(c.n(id), "Function name `${show(own)}` should ${if never { "not " } else { "" }}match ${if is_property { "property" } else { "variable" }} name `${show_js(name)}`.")
+        out.help("Rename the function or the variable/property so the names satisfy this rule.")
+    }
+}
+
+// func-names
+
+/// Whether a function without a name gets one from where it sits.
+priv fn ox_gets_name(c: Cx, n: u32) -> bool {
+    let p = c.n(c.up(n))
+    match p.kind {
+        .MethodDefinition => true,
+        .VariableDeclarator | .AssignmentExpression => c.kind(p.a) == .Identifier && ox_is_unnamed(c, p.b),
+        .Property => p.flags & (METHOD | GET | SET) != 0 || c.kind(p.parent) == .ObjectExpression && ox_is_unnamed(c, p.b),
+        .PropertyDefinition => ox_is_unnamed(c, p.b),
+        // A default gives its name to a parameter's function, but not inside of a pattern that declares.
+        .AssignmentPattern => c.kind(p.a) == .Identifier && ox_is_unnamed(c, p.b)
+            && (is_function(c.kind(p.parent)) || c.kind(p.parent) == .TSParameterProperty || ox_is_assigned_pattern(c, c.up(n))),
+        _ => false,
+    }
+}
+
+priv fn ox_is_unnamed(c: Cx, n: u32) -> bool { c.kind(n) == .FunctionExpression && c.n(n).a == 0 }
+
+/// What reports call a function: `async generator function `foo`` and the like.
+priv fn ox_func_label(c: Cx, n: u32) -> str {
+    let x = c.n(n)
+    let up = c.up(n)
+    let p = c.n(up)
+    let out = ""
+    let member = p.kind == .PropertyDefinition
+    let private = member && c.kind(p.a) == .PrivateIdentifier
+    if member {
+        if private || p.flags & PRIVATE != 0 { out.push("private ") }
+        else if p.flags & PROTECTED != 0 { out.push("protected ") }
+        else if p.flags & PUBLIC != 0 { out.push("public ") }
+        if p.flags & STATIC != 0 { out.push("static ") }
+    }
+    if x.flags & ASYNC != 0 { out.push("async ") }
+    if x.flags & GENERATOR != 0 { out.push("generator ") }
+    out.push(if member { "method" } else { "function" })
+    let name: Option<Vec<u8>> = .None
+    if private {
+        name = .Some(c.name(p.a))
+    } else if member || p.kind == .Property && c.kind(p.parent) == .ObjectExpression {
+        // Strings and numbers don't count here.
+        if !(c.kind(p.a) is .StringLit | .NumberLit) { name = ox_key_name(c, up) }
+    }
+    if name is .None && x.a != 0 { name = .Some(c.name(x.a)) }
+    if name is .Some(s) { out.push(" `${show_js(s)}`") }
+    out
+}
+
+/// The name a function's surroundings suggest for it.
+priv fn ox_guessed_name(c: Cx, n: u32) -> Option<Vec<u8>> {
+    let at = c.climb(n)
+    while at != 0 {
+        let x = c.n(at)
+        let name: Option<Vec<u8>> = .None
+        if x.kind == .AssignmentExpression || x.kind == .VariableDeclarator {
+            name = if c.kind(x.a) == .Identifier { .Some(c.name(x.a)) } else if x.kind == .AssignmentExpression { ox_member_name(c, x.a) } else { .None }
+        } else if x.kind == .PropertyDefinition || x.kind == .Property && c.kind(x.parent) == .ObjectExpression {
+            name = ox_key_name(c, at)
+        } else {
+            at = c.climb(at)
+            continue
+        }
+        let .Some(s) = name else { return .None }
+        if !ox_is_free_name(s) || one_of(s, ["Infinity", "NaN", "globalThis", "undefined", "arguments", "eval", "constructor", "async"]) { return .None }
+        return .Some(move s)
+    }
+    .None
+}
+
+/// Where names nothing in the file declares are read, and names of components, by the name's index.
+priv struct OxNameUses {
+    /// The last place of each name, counted from 1, in `places`, which has with each one the place before it.
+    last: Map<u32, u32>
+    places: Vec<(u32, u32)> = []
+    ready: bool = false
+}
+
+priv fn OxNameUses.add(mut r: OxNameUses, sym: u32, n: u32) {
+    if sym == 0 { return }
+    r.places.push((n, r.last.lookup(sym) ?? 0))
+    r.last.insert(sym, r.places.len().to_u32())
+}
+
+/// Whether a reference is more than a part of a type; `typeof x` is only that.
+priv fn ox_reads_value(c: Cx, r: Ref) -> bool {
+    if r.flags & TYPE_REF != 0 && r.flags & VALUE_REF == 0 { return false }
+    let up = c.up(r.ident)
+    while c.kind(up) == .TSQualifiedName { up = c.up(up) }
+    c.kind(up) != .TSTypeQuery
+}
+
+/// Whether a function doesn't use anything of this name from outside, so that it could take the name.
+priv fn OxNameUses.allows(mut r: OxNameUses, c: Cx, f: u32, name: [u8]) -> bool {
+    let sym = c.sym(name)
+    if sym == 0 { return true }
+    if !r.ready {
+        r.ready = true
+        for i in c.s.loose { if ox_reads_value(c, c.ref_at(i)) { r.add(c.s.sym_of[c.ref_at(i).ident.to_u64()], c.ref_at(i).ident) } }
+        for n in c.all(.JSXIdentifier) { if ox_is_component(c, n) { r.add(c.sym(c.text(n)), n) } }
+    }
+    let v = c.lookup(f, name)
+    if v != NO {
+        for i in c.refs(v) {
+            let x = c.ref_at(i)
+            if x.flags & INIT == 0 && c.inside(x.ident, f) && ox_reads_value(c, x) { return false }
+        }
+    }
+    let i = r.last.lookup(sym) ?? 0
+    while i != 0 {
+        let (n, prior) = r.places[(i - 1).to_u64()]
+        if c.inside(n, f) && (c.kind(n) != .JSXIdentifier || c.lookup(n, name) == v) { return false }
+        i = prior
+    }
+    true
+}
+
+/// Whether a name in JSX reads a variable: the first part of an element's name, unless it's an HTML tag's or `this`.
+pub fn ox_is_component(c: Cx, n: u32) -> bool {
+    let p = c.n(c.up(n))
+    let text = c.text(n)
+    match p.kind {
+        .JSXMemberExpression => p.a == n && !same(text, "this"),
+        .JSXOpeningElement | .JSXClosingElement => p.a == n && (text[0] >= 128 || text[0] < 'a') && !has_byte(text, '-'),
+        _ => false,
+    }
+}
+
+pub fn ox_func_names(c: Cx, o: Opts, mut out: Out) {
+    let normal = o.mode(0, "always")
+    let generators = o.text("generators", normal)
+    let uses = OxNameUses { last: Map.new() }
+    for kind in [K.FunctionExpression, K.FunctionDeclaration, K.TSDeclareFunction] {
+        for i in c.all(kind) {
+            let x = c.n(i)
+            let named = x.a != 0
+            if named && kind != .FunctionExpression { continue }
+            let mode: [u8] = if x.flags & GENERATOR != 0 { generators } else { normal }
+            if mode.eq("never") != named { continue }
+            if named {
+                let own = c.declared(i)
+                if own.len() > 0 && c.def(c.defs(own[0])[0]).kind == .FunctionName && c.var(own[0]).refs > 0 { continue }
+            } else if mode.eq("as-needed") {
+                if ox_gets_name(c, i) { continue }
+            } else {
+                let p = c.n(x.parent)
+                if p.kind == .MethodDefinition || p.kind == .Property && p.flags & (METHOD | GET | SET) != 0 { continue }
+            }
+            let end = c.tok(c.params_paren(i)).start
+            out.span(x.start, end, "Unexpected ${if named { "named" } else { "unnamed" }} ${ox_func_label(c, i)}.")
+            out.help(if named { "Remove the name on this function expression." } else { "Consider giving this function expression a name." })
+            if named { continue }
+            let .Some(name) = ox_guessed_name(c, i) else { continue }
+            if !uses.allows(c, i, name) { continue }
+            let types = if x.d != 0 { c.item(x.d, 0) } else { 0 }
+            let at = if types != 0 { c.n(types).start } else { end }
+            out.fix(at, at, " ${show(name)}")
+        }
+    }
+}
+
+// func-style
+
+/// Whether a function is declared more than once, one of the times without a body.
+priv fn ox_is_overloaded(c: Cx, n: u32) -> bool {
+    for v in c.declared(n) { for d in c.defs(v) { if c.kind(c.def(d).node) == .TSDeclareFunction { return true } } }
+    false
+}
+
+pub fn ox_func_style(c: Cx, o: Opts, mut out: Out) {
+    let declare = o.mode(0, "expression") == "declaration"
+    let typed_ok = o.flag("allowTypeAnnotation", false)
+    let exported = ""
+    if o.get("overrides") is .Some(x) { if x.get_view("namedExports") is .Some(s) { exported = s.as_str() ?? "" } }
+    let help = "Enforce the consistent use of either `function` declarations or expressions assigned to variables"
+    if !declare || exported == "expression" {
+        let overloads = c.all(.TSDeclareFunction).len() > 0
+        for i in c.all(.FunctionDeclaration) {
+            let x = c.n(i)
+            let up = c.kind(x.parent)
+            let bad = if up == .ExportNamedDeclaration { exported == "expression" || !declare && exported == "" } else { !declare && up != .ExportDefaultDeclaration }
+            if !bad || overloads && ox_is_overloaded(c, i) { continue }
+            out.node(x, "Expected a function expression.")
+            out.help(help)
+        }
+    }
+    if !declare && exported != "declaration" { return }
+    let arrows = !o.flag("allowArrowFunctions", false)
+    let with_this: Map<u32, bool> = Map.new()
+    if arrows && c.all(.ArrowFunctionExpression).len() > 0 {
+        for kind in [K.ThisExpression, K.Super, K.JSXIdentifier] {
+            for n in c.all(kind) {
+                if kind == .JSXIdentifier && !(same(c.text(n), "this") && c.kind(c.up(n)) != .JSXAttribute) { continue }
+                let f = c.fn_around(n)
+                if f != 0 && c.kind(f) == .ArrowFunctionExpression && c.n(n).start >= c.n(c.n(f).c).start { with_this.insert(f, true) }
+            }
+        }
+    }
+    for kind in [K.FunctionExpression, K.ArrowFunctionExpression] {
+        if kind == .ArrowFunctionExpression && !arrows { break }
+        for i in c.all(kind) {
+            let up = c.up(i)
+            if c.kind(up) != .VariableDeclarator || with_this.contains(i) || c.parens(i) > 0 { continue }
+            let id = c.n(c.n(up).a)
+            if typed_ok && (if id.kind == .Identifier { id.a } else { id.b }) != 0 { continue }
+            let is_export = c.kind(c.up(c.up(up))) == .ExportNamedDeclaration
+            if !(if is_export && exported != "" { exported == "declaration" } else { declare }) { continue }
+            out.node(c.n(up), "Expected a function declaration.")
+            out.help(help)
+        }
+    }
+}

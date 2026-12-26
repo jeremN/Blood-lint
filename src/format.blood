@@ -143,12 +143,30 @@ priv fn push_told(m: Message, mut out: std.bytes.Bytes) {
     out.push_str(m.msg)
     if m.help == "" { return }
     out.push_str(if m.msg.ends_with(".") { " " } else { ". " })
-    out.push_str(m.help)
+    out.push_str(one_line(m.help))
+}
+
+/// Advice that quotes several lines of code, with a space for each line break and the indentation after it.
+priv fn one_line(text: str) -> str {
+    if !text.contains("\n") { return text.clone() }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let at: u64 = 0
+    while at < text.len() {
+        let b = text.byte(at)
+        at += 1
+        if b != '\n' && b != '\r' {
+            out.push_byte(b)
+            continue
+        }
+        while at < text.len() && (is_blank(text.byte(at)) || text.byte(at) == '\n' || text.byte(at) == '\r') { at += 1 }
+        out.push_byte(' ')
+    }
+    show(out.view_of())
 }
 
 priv fn told(m: Message) -> str {
     if m.help == "" { return m.msg.clone() }
-    if m.msg.ends_with(".") { "${m.msg} ${m.help}" } else { "${m.msg}. ${m.help}" }
+    if m.msg.ends_with(".") { "${m.msg} ${one_line(m.help)}" } else { "${m.msg}. ${one_line(m.help)}" }
 }
 
 /// ESLint drops the full stop at the end of a message here.

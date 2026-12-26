@@ -82,7 +82,8 @@ pub fn Parser.check_loop_variables(p: Parser, n: u32, of: bool) fails { SyntaxEr
     if p.lists[x.a.to_u64()] != 1 { fail p.raise(x.start, "Only a single variable declaration is allowed in a '$loop_name' statement.") }
     if !of && x.flags & USING != 0 { fail p.raise(x.start, "The left-hand side of a 'for...in' statement cannot be a 'using' declaration.") }
     let d = p.nodes[p.lists[(x.a + 1).to_u64()].to_u64()]
-    if d.b != 0 { fail p.raise(d.start, "The variable declaration of a '$loop_name' statement cannot have an initializer.") }
+    let old = p.opts.oxlint && !p.lx.strict && !of && x.flags & (USING | CONST | LET) == 0 && p.kind(d.a) == .Identifier
+    if d.b != 0 && !old { fail p.raise(d.start, "The variable declaration of a '$loop_name' statement cannot have an initializer.") }
     let id = p.nodes[d.a.to_u64()]
     if (if id.kind == .Identifier { id.a } else { id.b }) != 0 {
         fail p.raise(d.start, "The variable declaration of a '$loop_name' statement cannot have a type annotation.")

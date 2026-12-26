@@ -1,0 +1,377 @@
+/// ESLint's rules about variables that loops change, or don't, as oxlint has them.
+namespace bloodlint
+
+/// The loop whose body a function is written in, or 0; the head of a loop is part of what's around it.
+priv fn ox_loop_of(c: Cx, f: u32) -> u32 {
+    let at = f
+    loop {
+        let up = c.up(at)
+        if up == 0 { return 0 }
+        let p = c.n(up)
+        let body = match p.kind {
+            .WhileStatement => p.b,
+            .DoWhileStatement => p.a,
+            .ForStatement => p.d,
+            .ForInStatement | .ForOfStatement => p.c,
+            _ => if ox_is_func(p.kind) { return 0 } else { 0 },
+        }
+        if body == at { return up }
+        at = c.climb(at)
+    }
+}
+
+/// Whether a function can't outlive the place where it's written: it's called there, and doesn't mention its own name.
+priv fn ox_called_once(c: Cx, f: u32) -> bool {
+    let x = c.n(f)
+    if x.flags & (ASYNC | GENERATOR) != 0 || !c.is_callee(f) { return false }
+    if x.kind != .FunctionExpression || x.a == 0 { return true }
+    for v in c.declared(f) {
+        for d in c.defs(v) {
+            if c.def(d).kind != .FunctionName { continue }
+            for r in c.refs(v) { if c.ref_at(r).flags & INIT == 0 { return false } }
+        }
+    }
+    true
+}
+
+/// Where the functions start that may outlive the place where they're written, in order.
+priv fn ox_escaping(c: Cx) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for k in [K.FunctionDeclaration, K.FunctionExpression, K.ArrowFunctionExpression, K.TSDeclareFunction, K.TSEmptyBodyFunctionExpression] {
+        for f in c.all(k) { if !ox_called_once(c, f) { out.push(c.n(f).start) } }
+    }
+    out.sort()
+    out
+}
+
+/// Whether one of some offsets in order is past `from` and before `to`.
+priv fn ox_any_between(list: [u32], from: u32, to: u32) -> bool {
+    let lo: u64 = 0
+    let hi = list.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if list[mid] <= from { lo = mid + 1 } else { hi = mid }
+    }
+    lo < list.len() && list[lo] < to
+}
+
+pub fn ox_no_loop_func(c: Cx, o: Opts, mut out: Out) {
+    if c.all(.ForStatement).len() + c.all(.ForOfStatement).len() + c.all(.ForInStatement).len() + c.all(.WhileStatement).len()
+        + c.all(.DoWhileStatement).len() == 0 { return }
+    let l = LoopFns {}
+    let escaping: Option<Vec<u32>> = .None
+    let seen: Vec<u32> = []
+    for k in [K.FunctionDeclaration, K.FunctionExpression, K.ArrowFunctionExpression, K.TSDeclareFunction, K.TSEmptyBodyFunctionExpression] {
+        for f in c.all(k) {
+            let around = ox_loop_of(c, f)
+            if around == 0 { continue }
+            if ox_called_once(c, f) {
+                if escaping is .None { escaping = .Some(ox_escaping(c)) }
+                if escaping is .Some(list) { if !ox_any_between(list, c.n(f).start, c.n(f).end) { continue } }
+            }
+            let scope = c.scope_opened(f)
+            if scope == NO { continue }
+            if l.until.len() == 0 { l.index_refs(c) }
+            seen.clear()
+            for r in l.first[scope.to_u64()]..l.last[scope.to_u64()] {
+                let ref = c.ref_at(r)
+                if ref.var == NO || ref.flags & INIT != 0 || ref.scope < scope || ref.scope > l.until[scope.to_u64()] { continue }
+                let home = c.var(ref.var).scope
+                if home >= scope && home <= l.until[scope.to_u64()] || has_u32(seen, ref.var) || ox_in_type(c, ref.ident) { continue }
+                if seen.len() < 64 { seen.push(ref.var) }
+                if !l.ox_changes(c, ref.var, f, around) { continue }
+                out.node(c.n(f), "Function declared in a loop contains unsafe references to variable(s)")
+                out.help("Variables declared with 'var' are function-scoped, not block-scoped. Consider using 'let' or 'const' for block-scoped variables, or move the function outside the loop.")
+                break
+            }
+        }
+    }
+}
+
+/// Whether a name is only used for its type.
+fn ox_in_type(c: Cx, n: u32) -> bool {
+    let at = c.climb(n)
+    loop {
+        match c.kind(at) {
+            .TSTypeQuery | .TSTypeReference | .TSTypeAnnotation | .TSTypeLiteral | .TSTypeParameterInstantiation | .TSTypeParameterDeclaration
+            | .TSInterfaceDeclaration | .TSTypeAliasDeclaration | .TSClassImplements => return true,
+            .None | .FunctionDeclaration | .FunctionExpression | .ArrowFunctionExpression | .BlockStatement | .Program | .ExpressionStatement
+            | .VariableDeclaration | .ReturnStatement => return false,
+            _ => { at = c.climb(at) },
+        }
+    }
+}
+
+/// Whether a variable that a function in a loop uses may have another value by the time the function runs.
+priv fn LoopFns.ox_changes(mut l: LoopFns, c: Cx, v: u32, f: u32, around: u32) -> bool {
+    let caught = false
+    let shared = false
+    let fresh = false
+    for i in c.defs(v) {
+        let d = c.def(i)
+        match d.kind {
+            .ImportBinding => return false,
+            .CatchClause => { caught = true },
+            .Parameter => { shared = true },
+            .Variable => {
+                let flags = c.n(c.up(d.node)).flags
+                if flags & (CONST | USING) != 0 { return false }
+                if flags & LET != 0 { fresh = true } else { shared = true }
+            },
+            _ => {},
+        }
+    }
+    if !(caught || shared || fresh) { return false }
+    let first = c.def(c.defs(v)[0])
+    let decl = first.node
+    if first.kind is .Parameter | .CatchClause {
+        decl = first.name
+        while c.up(decl) != first.node && c.up(decl) != 0 { decl = c.up(decl) }
+    }
+    if c.inside(decl, f) { return false }
+    let x = c.n(around)
+    let border: u32 = 0
+    if caught || !shared {
+        if c.inside(decl, match x.kind { .WhileStatement => x.b, .DoWhileStatement => x.a, .ForStatement => x.d, _ => x.c }) { return false }
+        // The variables a loop's head declares are new for each turn.
+        let at = around
+        while at != 0 && !ox_is_func(c.kind(at)) {
+            if is_loop(c.kind(at)) && c.kind(at) is .ForStatement | .ForInStatement | .ForOfStatement && c.n(at).a != 0 && c.inside(decl, c.n(at).a) { return false }
+            at = c.up(at)
+        }
+        border = c.n(decl).end
+    } else {
+        if c.inside(decl, around) { return true }
+        let at = c.up(around)
+        while at != 0 && !ox_is_func(c.kind(at)) {
+            let y = c.n(at)
+            if (y.kind is .ForInStatement | .ForOfStatement || y.kind == .ForStatement && y.a != 0 && y.c != 0) && c.inside(decl, y.a) { return true }
+            at = c.up(at)
+        }
+    }
+    let last = l.ox_last_write(c, v)
+    if last == 0 || last == NO { return last == NO }
+    let top = around
+    let at = around
+    while at != 0 && c.n(at).start >= border {
+        top = at
+        at = ox_loop_outside(c, at)
+    }
+    last > c.n(top).start
+}
+
+/// The next loop that runs a loop anew with each turn, or 0.
+priv fn ox_loop_outside(c: Cx, n: u32) -> u32 {
+    let at = n
+    loop {
+        let up = c.up(at)
+        let p = c.n(up)
+        match p.kind {
+            .None => return 0,
+            .WhileStatement | .DoWhileStatement => return up,
+            .ForStatement => if p.a != at { return up },
+            .ForInStatement | .ForOfStatement => if p.b != at { return up },
+            _ => if ox_is_func(p.kind) { return 0 },
+        }
+        at = up
+    }
+}
+
+/// The function, static block, namespace or file a scope is in.
+priv fn ox_variable_scope(c: Cx, scope: u32) -> u32 {
+    let at = scope
+    while at != 0 && !(c.s.scopes[at.to_u64()].kind is .Global | .Module | .Function | .ClassStaticBlock | .TsModule) { at = c.s.scopes[at.to_u64()].up }
+    at
+}
+
+/// Where the last write to a variable starts, plus one; 0 for none and `NO` when another function writes to it.
+priv fn LoopFns.ox_last_write(mut l: LoopFns, c: Cx, v: u32) -> u32 {
+    if !c.var(v).rewritten { return 0 }
+    if l.writes.lookup(v) is .Some(x) { return x }
+    let home = ox_variable_scope(c, c.var(v).scope)
+    let last: u32 = 0
+    for r in c.refs(v) {
+        let w = c.ref_at(r)
+        if w.flags & WRITE == 0 || w.flags & INIT != 0 { continue }
+        if ox_variable_scope(c, w.scope) != home {
+            last = NO
+            break
+        }
+        let at = c.n(w.ident).start + 1
+        if at > last { last = at }
+    }
+    l.writes.insert(v, last)
+    last
+}
+
+/// A part of a loop's test still to look at.
+@derive(Copy)
+priv struct OxTestPart {
+    node: u32
+    /// The outermost comparison or choice it's part of, or 0; one name in that changing is enough.
+    group: u32 = 0
+    /// It's in a choice that's looked at branch by branch.
+    alone: bool = false
+    /// It's the target of a write or the link of an optional chain, of which only the object matters.
+    bare: bool = false
+}
+
+/// Who writes to variables and calls functions; every list is a range of `pool`.
+priv struct OxWrites {
+    /// An identifier and the variable of the function declaration it's in, or `NO`.
+    pool: Vec<(u32, u32)> = []
+    writes: Map<u32, (u32, u32)> = []
+    calls: Map<u32, (u32, u32)> = []
+}
+
+pub fn ox_no_unmodified_loop_condition(c: Cx, o: Opts, mut out: Out) {
+    let split = o.flag("checkConditionalExpressions", false)
+    let names: Vec<OxTestPart> = []
+    let dynamic: Vec<u32> = []
+    let parts: Vec<OxTestPart> = []
+    let kids: Vec<u32> = []
+    let writes = OxWrites {}
+    for k in [K.WhileStatement, K.DoWhileStatement, K.ForStatement] {
+        for i in c.all(k) {
+            let cond = if k == .WhileStatement { c.n(i).a } else { c.n(i).b }
+            if cond == 0 { continue }
+            names.clear()
+            dynamic.clear()
+            parts.push(OxTestPart { node: cond })
+            while (try parts.pop()).ok() is .Some(p) { ox_test_part(c, p, split, mut parts, mut kids, mut names, mut dynamic) }
+            // Which variables are known to change, or have been told about.
+            let done: Map<u32, bool> = []
+            let j: u64 = 0
+            for whole in [true, false] {
+                j = 0
+                while j < names.len() {
+                    let group = names[j].group
+                    let end = j + 1
+                    if whole != (group == 0) {
+                        j = end
+                        continue
+                    }
+                    while group != 0 && end < names.len() && names[end].group == group { end += 1 }
+                    let changes = group != 0 && has_u32(dynamic, group)
+                    for at in j..end {
+                        if changes { break }
+                        let v = c.var_of(names[at].node)
+                        if done.lookup(v) is .Some(told) { if told { continue } }
+                        changes = writes.any_in(c, v, i)
+                    }
+                    if !changes {
+                        for at in j..end {
+                            let v = c.var_of(names[at].node)
+                            if !names[at].alone {
+                                if done.contains(v) { continue }
+                                done.insert(v, true)
+                            }
+                            out.node(c.n(names[at].node), "'${show(c.name(names[at].node))}' is not modified in this loop.")
+                        }
+                    }
+                    j = end
+                }
+            }
+        }
+    }
+}
+
+/// Collects the known variables that decide a test, without those that go through a call or a property.
+priv fn ox_test_part(c: Cx, p: OxTestPart, split: bool, mut parts: Vec<OxTestPart>, mut kids: Vec<u32>, mut names: Vec<OxTestPart>, mut dynamic: Vec<u32>) {
+    let x = c.n(p.node)
+    let group = p.group
+    let alone = p.alone
+    match x.kind {
+        .Identifier | .JSXIdentifier => {
+            let v = c.var_of(p.node)
+            if v != NO && c.ref_at(c.ref_of(p.node)).flags & INIT == 0 { names.push(p) }
+            return
+        },
+        .CallExpression | .MemberExpression | .NewExpression | .TaggedTemplateExpression | .YieldExpression if !p.bare => {
+            if group != 0 && !has_u32(dynamic, group) { dynamic.push(group) }
+            return
+        },
+        .FunctionExpression | .ArrowFunctionExpression | .ClassExpression if !p.bare => return,
+        .BinaryExpression => if group == 0 && c.kind(x.a) != .PrivateIdentifier { group = p.node },
+        .ConditionalExpression => if split { alone = true } else if group == 0 { group = p.node },
+        .TSTypeAnnotation | .TSTypeParameterInstantiation | .TSTypeParameterDeclaration | .TSClassImplements => return,
+        .TSAsExpression | .TSSatisfiesExpression | .TSInstantiationExpression => {
+            parts.push(OxTestPart { node: x.a, group, alone })
+            return
+        },
+        .TSTypeAssertion => {
+            parts.push(OxTestPart { node: x.b, group, alone })
+            return
+        },
+        _ => {},
+    }
+    kids.clear()
+    c.t.children(p.node, mut kids)
+    let i = kids.len()
+    while i > 0 {
+        i -= 1
+        let k = kids[i]
+        let bare = match x.kind {
+            .ChainExpression | .UpdateExpression | .ArrayPattern | .RestElement => true,
+            .AssignmentExpression | .AssignmentPattern => k == x.a,
+            .MethodDefinition => k == x.b,
+            .Property => k == x.b && (x.flags & (METHOD | GET | SET) != 0 || c.kind(c.up(p.node)) == .ObjectPattern),
+            _ => false,
+        }
+        parts.push(OxTestPart { node: k, group, alone, bare })
+    }
+}
+
+/// The nearest function declaration around a node, as a variable, or `NO`.
+priv fn ox_declared_around(c: Cx, n: u32) -> u32 {
+    let f = c.climb(n)
+    while f != 0 && !(c.kind(f) is .FunctionDeclaration | .TSDeclareFunction) { f = c.climb(f) }
+    if f == 0 || c.n(f).a == 0 { return NO }
+    for v in c.declared(f) { for d in c.defs(v) { if c.def(d).kind == .FunctionName { return v } } }
+    NO
+}
+
+/// Whether a loop writes to a variable, itself or through a function declaration it calls.
+priv fn OxWrites.any_in(mut h: OxWrites, c: Cx, v: u32, around: u32) -> bool {
+    if !c.var(v).rewritten { return false }
+    if !h.writes.contains(v) {
+        let at = h.pool.len().to_u32()
+        for r in c.refs(v) {
+            let w = c.ref_at(r)
+            if w.flags & WRITE != 0 && w.flags & INIT == 0 { h.pool.push((w.ident, ox_declared_around(c, w.ident))) }
+        }
+        h.writes.insert(v, (at, h.pool.len().to_u32()))
+    }
+    let (from, to) = h.writes.lookup(v) ?? (0, 0)
+    let last = NO
+    for i in from..to {
+        let (ident, f) = h.pool[i.to_u64()]
+        if ox_runs_in(c, ident, around) { return true }
+        if f == NO || f == last { continue }
+        last = f
+        if !h.calls.contains(f) {
+            let at = h.pool.len().to_u32()
+            for r in c.refs(f) {
+                let n = c.ref_at(r).ident
+                let up = c.n(c.up(n))
+                if up.kind is .CallExpression | .NewExpression | .TaggedTemplateExpression && up.a == n && c.parens(n) == 0 { h.pool.push((n, NO)) }
+            }
+            h.calls.insert(f, (at, h.pool.len().to_u32()))
+        }
+        let (a, b) = h.calls.lookup(f) ?? (0, 0)
+        for j in a..b { if ox_runs_in(c, h.pool[j.to_u64()].0, around) { return true } }
+    }
+    false
+}
+
+/// Whether a loop itself runs a name in it again and again: not what a `for` does first, and no function inside.
+priv fn ox_runs_in(c: Cx, n: u32, around: u32) -> bool {
+    let x = c.n(around)
+    if !c.inside(n, around) || x.kind == .ForStatement && x.a != 0 && c.inside(n, x.a) { return false }
+    let at = n
+    while at != around && at != 0 {
+        if ox_is_func(c.kind(at)) { return false }
+        at = c.climb(at)
+    }
+    true
+}

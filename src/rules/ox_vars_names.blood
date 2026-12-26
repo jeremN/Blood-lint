@@ -1,0 +1,577 @@
+/// ESLint's rules about what names mean, as oxlint has them.
+namespace bloodlint
+
+// Names nothing declares
+
+/// Whether a function other than an arrow is around a scope, or opens it.
+priv fn ox_in_function(c: Cx, scope: u32) -> bool {
+    let s = scope
+    while s != 0 {
+        let x = c.s.scopes[s.to_u64()]
+        if x.kind == .Function && x.node != c.t.root && c.kind(x.node) != .ArrowFunctionExpression { return true }
+        s = x.up
+    }
+    false
+}
+
+pub fn ox_no_undef(c: Cx, o: Opts, mut out: Out) {
+    let with_typeof = o.flag("typeof", false)
+    let strays = ox_strays(c)
+    let arguments = c.sym("arguments")
+    let dotted = ox_dotted(c)
+    let seen = OxSeen {}
+    // What each name turned out to be: 0 not looked up yet, 1 unknown, 2 known.
+    let known: Vec<u8> = Vec.filled<u8>(c.s.names.len(), 0)
+    let last: u32 = 0
+    for i in 0..c.s.refs.len().to_u32() {
+        let r = c.ref_at(i)
+        if !ox_counts(c, r, last) { continue }
+        if r.var != NO && c.var(r.var).defs > 0 {
+            if !(c.def(c.defs(r.var)[0]).kind is .TSModuleName | .ImportBinding) || ox_reaches(c, r, seen.flags_of(c, r.var)) { continue }
+        } else if !strays.is_loose(c, i) {
+            continue
+        }
+        last = r.ident
+        let sym = c.s.sym_of[r.ident.to_u64()]
+        let name = c.s.names.text(sym)
+        let at = sym.to_u64()
+        if known[at] == 0 { known[at] = if c.global(name) != 0 || ox_builtin(name) { 2 } else { 1 } }
+        if known[at] == 2 || ox_loose_type(c, r) || sym == arguments && ox_in_function(c, r.scope) { continue }
+        let up = c.n(c.up(r.ident))
+        if !with_typeof && up.kind == .UnaryExpression && up.op == .Typeof || dotted.find(c, r, false) != 0 { continue }
+        ox_undefined_name(c, r.ident, mut out)
+        let closing = ox_closing(c, r.ident)
+        if closing != 0 { ox_undefined_name(c, closing, mut out) }
+    }
+}
+
+priv fn ox_undefined_name(c: Cx, id: u32, mut out: Out) {
+    let name = show(c.name(id))
+    out.node(c.n(id), "'$name' is not defined.")
+    out.help("Either define '$name' or remove the reference to it. If '$name' is a global variable, add it to the 'globals' configuration.")
+}
+
+pub fn ox_no_undefined(c: Cx, _o: Opts, mut out: Out) {
+    let sym = c.sym("undefined")
+    if sym == 0 { return }
+    let last: u32 = 0
+    for r in c.s.refs {
+        if c.s.sym_of[r.ident.to_u64()] != sym || !ox_counts(c, r, last) { continue }
+        last = r.ident
+        out.node(c.n(r.ident), "Unexpected use of `undefined`")
+    }
+    for d in c.s.defs {
+        if c.var(d.var).sym != sym || d.kind == .TSEnumMember || !ox_is_symbol(c, d.var) || c.kind(d.name) != .Identifier { continue }
+        let (start, end) = ox_name_at(c, d.name)
+        out.span(start, end, "Unexpected use of `undefined`")
+    }
+}
+
+pub fn ox_no_label_var(c: Cx, _o: Opts, mut out: Out) {
+    if c.all(.LabeledStatement).len() == 0 { return }
+    let strays = ox_strays(c)
+    for i in c.all(.LabeledStatement) {
+        let label = c.n(i).a
+        let sym = c.sym(c.name(label))
+        if sym == 0 { continue }
+        let v = strays.find(c, c.scope_of(i), sym)
+        if v == NO { continue }
+        let (start, end) = ox_name_at(c, ox_first_def(c, v).name)
+        out.span(start, end, "Found identifier '${show(c.name(label))}' with the same name as a label.")
+        out.help("Rename either the variable or the label to avoid confusion.")
+    }
+}
+
+pub fn ox_prefer_rest_params(c: Cx, _o: Opts, mut out: Out) {
+    let sym = c.sym("arguments")
+    if sym == 0 { return }
+    let strays = ox_strays(c)
+    let last: u32 = 0
+    for i in 0..c.s.refs.len().to_u32() {
+        let r = c.ref_at(i)
+        if c.s.sym_of[r.ident.to_u64()] != sym || !strays.is_loose(c, i) || !ox_counts(c, r, last) { continue }
+        last = r.ident
+        if !ox_in_function(c, r.scope) { continue }
+        let up = c.n(c.up(r.ident))
+        if up.kind == .MemberExpression && up.a == r.ident && up.flags & COMPUTED == 0 && c.kind(up.b) != .PrivateIdentifier && c.parens(r.ident) == 0 { continue }
+        out.node(c.n(r.ident), "Use the rest parameters instead of `arguments`.")
+        out.help("Replace `arguments` with rest parameters (`...args`).")
+    }
+}
+
+pub fn ox_no_extend_native(c: Cx, o: Opts, mut out: Out) {
+    if c.sym("prototype") == 0 && !c.spells("prototype") { return }
+    let exceptions = o.names("exceptions")
+    let strays = ox_strays(c)
+    let defines = c.sym("defineProperty") != 0 || c.sym("defineProperties") != 0 || c.spells("defineProperty") || c.spells("defineProperties")
+    for i in c.all(.MemberExpression) {
+        let id = c.n(i).a
+        if c.kind(id) != .Identifier || !c.name_is(i, "prototype") || c.parens(id) > 0 { continue }
+        let name = c.name(id)
+        if name[0] >= 'a' && name[0] <= 'z' || !ox_builtin(name) || one_of(name, exceptions) || c.ref_of(id) == NO || !strays.is_loose(c, c.ref_of(id)) { continue }
+        let proto = if c.kind(c.up(i)) == .ChainExpression { c.up(i) } else { i }
+        let hit = ox_written_around(c, proto)
+        if hit == 0 && defines {
+            let at = c.up(proto)
+            while hit == 0 && at != 0 {
+                let x = c.n(at)
+                if x.kind == .CallExpression && c.len(x.b) > 0 && c.inside(proto, c.item(x.b, 0)) && ox_defines(c, x.a) { hit = at }
+                at = x.parent
+            }
+        }
+        if hit == 0 { continue }
+        out.node(c.n(hit), "${show(name)} prototype is read-only, properties should not be added.")
+        out.help("Consider using a utility function or a class that extends the built-in object instead of defining properties on the prototype.")
+    }
+}
+
+/// Whether a callee is `Object.defineProperty` or `Object.defineProperties`.
+priv fn ox_defines(c: Cx, callee: u32) -> bool {
+    let m = c.skip_chain(callee)
+    c.kind(m) == .MemberExpression && c.is_id(c.inner(c.n(m).a), "Object") && (c.name_is(m, "defineProperty") || c.name_is(m, "defineProperties"))
+}
+
+/// The assignment, or the array pattern of one, that writes a property of `n` or of one of its properties; or 0.
+priv fn ox_written_around(c: Cx, n: u32) -> u32 {
+    let at = n
+    let pairs: u32 = 1
+    loop {
+        let up = c.up(at)
+        let x = c.n(up)
+        match x.kind {
+            .AssignmentExpression => return if x.a == at { up } else { 0 },
+            .ArrayPattern => return up,
+            .MemberExpression => { if x.a != at || c.parens(at) > pairs { return 0 } },
+            _ => return 0,
+        }
+        at = up
+        pairs = 0
+    }
+}
+
+// Variables that are never or wrongly written
+
+pub fn ox_no_unassigned_vars(c: Cx, _o: Opts, mut out: Out) {
+    if c.path.ends_with(".svelte") || c.path.ends_with(".vue") { return }
+    let strays = ox_strays(c)
+    // What's found out about variables that are declared more than once.
+    let how: Map<u32, u8> = []
+    for i in c.all(.VariableDeclarator) {
+        let x = c.n(i)
+        if x.b != 0 || c.kind(x.a) != .Identifier || c.n(x.parent).flags & (CONST | USING | DECLARE) != 0 { continue }
+        if c.kind(c.up(x.parent)) is .ForStatement | .ForInStatement | .ForOfStatement { continue }
+        let vars = c.declared(i)
+        if vars.len() == 0 { continue }
+        let v = vars[0]
+        let caught = ox_caught_by(c, Def { kind: .Variable, name: x.a, node: i, var: v })
+        if caught != NO { v = caught }
+        let any = how.lookup(v) ?? 255
+        if any == 255 {
+            any = 0
+            let flags = ox_flags(c, v)
+            for r in c.refs(v) { any |= ox_var_reads(c, flags, r) }
+            for r in strays.more(v) { any |= ox_var_reads(c, flags, r) }
+            if c.var(v).defs > 1 { how.insert(v, any) }
+        }
+        if any & (WRITE | READ) != READ || ox_in_any_module(c, i) { continue }
+        let (start, end) = ox_name_at(c, x.a)
+        let name = show(c.name(x.a))
+        out.span(start, end, "'$name' is always 'undefined' because it's never assigned.")
+        out.help("Variable declared without assignment. Either assign a value or remove the declaration.")
+    }
+}
+
+/// How a reference uses the value of a variable with these flags: `READ`, `WRITE`, both or neither.
+priv fn ox_var_reads(c: Cx, flags: u32, i: u32) -> u8 {
+    let r = c.ref_at(i)
+    if !ox_counts(c, r, 0) || ox_is_type(c, r, flags) { 0 } else { r.flags & (READ | WRITE) }
+}
+
+
+priv fn ox_in_any_module(c: Cx, n: u32) -> bool {
+    if c.all(.TSModuleDeclaration).len() == 0 { return false }
+    let at = c.up(n)
+    while at != 0 && c.kind(at) != .TSModuleDeclaration { at = c.climb(at) }
+    at != 0
+}
+
+pub fn ox_no_param_reassign(c: Cx, o: Opts, mut out: Out) {
+    let props = o.flag("props", false)
+    let ignored = o.names("ignorePropertyModificationsFor")
+    let patterns: Vec<JsRegex> = []
+    let written: Set<u32> = Set.new()
+    if props {
+        for p in o.names("ignorePropertyModificationsForRegex") {
+            if option_regex(p, "u", mut out) is .Some(m) { patterns.push(move m) }
+        }
+        for m in c.all(.MemberExpression) {
+            if !ox_is_target(c, m) { continue }
+            let id = ox_first_read(c, c.n(m).a)
+            if id != 0 { written.insert(id) }
+        }
+    }
+    let strays = ox_strays(c)
+    for v in 0..c.s.vars.len().to_u32() {
+        let x = c.var(v)
+        if x.defs == 0 || x.refs == 0 && strays.refs.len() == 0 { continue }
+        let d = ox_first_def(c, v)
+        if !ox_has_param(c, v) || !ox_is_symbol(c, v) { continue }
+        let decl = ox_decl(c, d)
+        let name = c.var_name(v)
+        let skip = !props || one_of(name, ignored)
+        for p in patterns { if !skip && p.test(name) { skip = true } }
+        let last: u32 = 0
+        for i in c.refs(v) {
+            let r = c.ref_at(i)
+            if !ox_counts(c, r, last) { continue }
+            last = r.ident
+            ox_param_write(c, r, name, decl, skip, written, mut out)
+        }
+        for i in strays.more(v) { if ox_counts(c, c.ref_at(i), 0) { ox_param_write(c, c.ref_at(i), name, decl, skip, written, mut out) } }
+    }
+}
+
+priv fn ox_has_param(c: Cx, v: u32) -> bool {
+    for d in c.defs(v) { if c.def(d).kind == .Parameter { return true } }
+    false
+}
+
+priv fn ox_param_write(c: Cx, r: Ref, name: [u8], decl: u32, skip: bool, written: Set<u32>, mut out: Out) {
+    if r.flags & WRITE == 0 && (skip || !written.contains(r.ident)) || c.inside(r.ident, decl) { return }
+    let n = show(name)
+    if r.flags & WRITE != 0 {
+        out.node(c.n(r.ident), "Assignment to function parameter '$n'.")
+        out.help("Consider using a different variable to avoid unintended side effects on the parameter.")
+    } else {
+        out.node(c.n(r.ident), "Assignment to property of function parameter '$n'.")
+        out.help("Consider using a different variable to avoid unintended side effects on the parameter's properties.")
+    }
+}
+
+/// Whether a member is assigned to, updated or deleted, through what TypeScript wraps around it too.
+priv fn ox_is_target(c: Cx, member: u32) -> bool {
+    let at = member
+    let up = c.up(at)
+    while c.kind(up) is .TSAsExpression | .TSSatisfiesExpression | .TSNonNullExpression | .TSTypeAssertion | .TSInstantiationExpression | .ChainExpression {
+        at = up
+        up = c.up(at)
+    }
+    let x = c.n(up)
+    match x.kind {
+        .AssignmentExpression | .ForInStatement | .ForOfStatement => x.a == at,
+        .UpdateExpression | .ArrayPattern | .RestElement => true,
+        .AssignmentPattern => x.a == at,
+        .Property => x.b == at && c.kind(x.parent) == .ObjectPattern,
+        .UnaryExpression => x.op == .Delete,
+        _ => false,
+    }
+}
+
+/// The first name read in the object of a member that's written, whose value is then the one that changes, or 0: tests
+/// don't count, and nothing after a member does.
+priv fn ox_first_read(c: Cx, object: u32) -> u32 {
+    let stack: Vec<u32> = [object]
+    let next: Vec<u32> = []
+    while stack.len() > 0 {
+        let n = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        let x = c.n(n)
+        match x.kind {
+            .Identifier => { if c.ref_of(n) != NO && c.ref_at(c.ref_of(n)).flags & INIT == 0 { return n } },
+            .MemberExpression => stack = [x.a],
+            .ConditionalExpression => {
+                stack.push(x.c)
+                stack.push(x.b)
+            },
+            .AssignmentExpression | .UpdateExpression | .TSTypeAnnotation | .JSXElement => return 0,
+            .UnaryExpression if x.op == .Delete => return 0,
+            .TSAsExpression | .TSSatisfiesExpression => stack.push(x.a),
+            .TSTypeAssertion => stack.push(x.b),
+            _ => {
+                next.clear()
+                c.t.children(n, mut next)
+                let k = next.len()
+                while k > 0 {
+                    k -= 1
+                    stack.push(next[k])
+                }
+            },
+        }
+    }
+    0
+}
+
+pub fn ox_no_import_assign(c: Cx, _o: Opts, mut out: Out) {
+    for i in c.all(.ImportDeclaration) {
+        for s in c.list(c.n(i).a) {
+            let vars = c.declared(s)
+            if vars.len() == 0 { continue }
+            let whole = c.kind(s) == .ImportNamespaceSpecifier
+            let last: u32 = 0
+            let flags = ox_flags(c, vars[0])
+            for k in c.refs(vars[0]) {
+                let r = c.ref_at(k)
+                if !ox_counts(c, r, last) || !ox_reaches(c, r, flags) { continue }
+                last = r.ident
+                if whole && c.kind(c.up(last)) == .MemberExpression && ox_member_written(c, last) {
+                    out.node(c.n(c.up(last)), "Do not assign to imported bindings")
+                    out.help("Imported bindings are readonly")
+                }
+                if r.flags & WRITE != 0 || whole && ox_is_mutated(c, last) {
+                    out.node(c.n(last), "Do not assign to imported bindings")
+                    out.help("Imported bindings are readonly")
+                }
+            }
+        }
+    }
+}
+
+/// Whether the member that has a name as its object is assigned to or deleted.
+priv fn ox_member_written(c: Cx, id: u32) -> bool {
+    let m = c.up(id)
+    let x = c.n(m)
+    if x.a != id || c.parens(id) > 0 || c.kind(x.b) == .PrivateIdentifier { return false }
+    let up = c.n(x.parent)
+    match up.kind {
+        .AssignmentExpression | .AssignmentPattern | .ForInStatement | .ForOfStatement => up.a == m,
+        .ArrayPattern | .RestElement | .UpdateExpression => true,
+        .Property => up.b == m && c.kind(up.parent) == .ObjectPattern,
+        .UnaryExpression => up.op == .Delete && c.parens(m) == 0 && ox_known_key(c, x),
+        .ChainExpression => c.kind(up.parent) == .UnaryExpression && c.n(up.parent).op == .Delete && c.parens(x.parent) == 0 && c.parens(m) == 0 && ox_known_key(c, x),
+        _ => false,
+    }
+}
+
+priv fn ox_known_key(c: Cx, member: Node) -> bool {
+    member.flags & COMPUTED == 0 || c.parens(member.b) == 0 && (c.kind(member.b) is .StringLit | .RegExpLit || c.is_static_template(member.b))
+}
+
+/// Whether a name is what `Object.assign` or a function like it changes.
+priv fn ox_is_mutated(c: Cx, id: u32) -> bool {
+    let x = c.n(c.up(id))
+    if x.kind != .CallExpression || c.len(x.b) == 0 || c.item(x.b, 0) != id { return false }
+    let callee = c.skip_chain(c.inner(x.a))
+    if c.kind(callee) != .MemberExpression { return false }
+    let object = c.n(callee).a
+    if c.parens(object) > 0 { return false }
+    let names: Vec<str> = if c.is_id(object, "Object") { ["assign", "defineProperty", "defineProperties", "freeze", "setPrototypeOf"] }
+        else if c.is_id(object, "Reflect") { ["defineProperty", "deleteProperty", "set", "setPrototypeOf"] } else { return false }
+    for n in names { if c.name_is(callee, n) { return c.var_of(object) == NO } }
+    false
+}
+
+// Globals
+
+pub fn ox_no_implicit_globals(c: Cx, o: Opts, mut out: Out) {
+    let lexical = o.flag("lexicalBindings", false)
+    let strays = ox_strays(c)
+    let module = ox_var_is_module(c)
+    if !module && !ox_is_commonjs(c) {
+        for v in 0..c.s.vars.len().to_u32() {
+            if !ox_is_root(c, strays.moved.lookup(v) ?? c.var(v).scope) || !ox_is_symbol(c, v) { continue }
+            let name = c.var_name(v)
+            let mode = c.global(name)
+            if mode == 2 { continue }
+            for i in c.defs(v) { ox_global_declared(c, c.def(i), mode == 1, lexical, mut out) }
+        }
+    }
+    let last: u32 = 0
+    for i in 0..c.s.refs.len().to_u32() {
+        let r = c.ref_at(i)
+        if r.flags & (READ | WRITE) != WRITE || !strays.is_loose(c, i) || !ox_counts(c, r, last) { continue }
+        last = r.ident
+        let mode = c.global(c.name(last))
+        if mode == 2 || mode == 0 && (module || ox_var_is_strict(c, r.scope)) { continue }
+        let at = c.up(last)
+        while at != 0 && !(c.kind(at) is .AssignmentExpression | .ForInStatement | .ForOfStatement) { at = c.up(at) }
+        let whole = c.n(if at == 0 { last } else { at })
+        if mode == 1 {
+            out.node(whole, "Unexpected assignment to read-only global variable.")
+        } else {
+            out.node(whole, "Global variable leak.")
+            out.help("Declare the variable if it is intended to be local.")
+        }
+    }
+}
+
+priv fn ox_global_declared(c: Cx, d: Def, readonly: bool, lexical: bool, mut out: Out) {
+    let flags = ox_def_flags(c, d)
+    let scoped = flags & (OX_FUNCTION | OX_VAR) == 0
+    if scoped && (!lexical || flags & (OX_CLASS | OX_LET) == 0) { return }
+    let kind = if flags & OX_FUNCTION != 0 { "function" } else if flags & OX_VAR != 0 { "'var'" } else if flags & OX_CLASS != 0 { "class" }
+        else if flags & OX_CONST != 0 { "'const'" } else { "'let'" }
+    let (start, end) = ox_name_at(c, d.name)
+    if readonly {
+        out.span(start, end, "Unexpected redeclaration of read-only global variable.")
+        return
+    }
+    out.span(start, end, "Unexpected $kind declaration in the global scope.")
+    out.help(if scoped { "Wrap it in a block or in an IIFE." } else { "Wrap it in an IIFE for a local variable, or assign it as a global property for a global variable." })
+}
+
+// Names declared more than once, or used outside of their block
+
+pub fn ox_no_redeclare(c: Cx, o: Opts, mut out: Out) {
+    let builtins = o.flag("builtinGlobals", true) && !ox_var_is_module(c)
+    let merges = o.flag("ignoreDeclarationMerge", true)
+    let strays = ox_strays(c)
+    // The names that namespaces with dots declare, by scope and name.
+    let names = ox_dotted(c)
+    let dotted: Map<u64, Vec<Def>> = []
+    for m in c.all(.TSModuleDeclaration) {
+        let name = c.n(m).a
+        if c.kind(name) != .TSQualifiedName { continue }
+        while c.kind(name) == .TSQualifiedName { name = c.n(name).a }
+        let sym = names.sym(c, c.name(name))
+        let key = c.s.scopes[c.scope_opened(m).to_u64()].up.to_u64() << 32 | sym.to_u64()
+        let list = dotted.remove(key) ?? []
+        list.push(Def { kind: .TSModuleName, name, node: m, var: NO })
+        dotted.insert(key, list)
+    }
+    for v in 0..c.s.vars.len().to_u32() {
+        let own = ox_own_defs(c, v)
+        if own.len() == 0 || own.len() == 1 && !builtins && strays.joined.len() == 0 && dotted.len() == 0 || !ox_is_symbol(c, v) { continue }
+        let name = c.var_name(v)
+        let builtin = builtins && ((c.globals.lookup(to_vec(name)) ?? 0) != 0 || ox_builtin(name))
+        let joined = strays.joined.lookup(v) ?? NO
+        let more: Vec<Def> = if dotted.len() == 0 { [] } else { dotted.remove(c.var(v).scope.to_u64() << 32 | c.var(v).sym.to_u64()) ?? [] }
+        if own.len() == 1 && !builtin && joined == NO && more.len() == 0 { continue }
+        let defs: Vec<Def> = move more
+        if joined != NO { for i in c.defs(joined) { defs.push(c.def(i)) } }
+        for i in own { defs.push(c.def(i)) }
+        ox_redeclared(c, name, move defs, builtin, merges, mut out)
+    }
+    for m in c.all(.TSModuleDeclaration) {
+        if dotted.len() == 0 { break }
+        let name = c.n(m).a
+        if c.kind(name) != .TSQualifiedName { continue }
+        while c.kind(name) == .TSQualifiedName { name = c.n(name).a }
+        let text = c.name(name)
+        if dotted.remove(c.s.scopes[c.scope_opened(m).to_u64()].up.to_u64() << 32 | names.sym(c, text).to_u64()) is .Some(defs) {
+            ox_redeclared(c, text, move defs, builtins && ((c.globals.lookup(text) ?? 0) != 0 || ox_builtin(text)), merges, mut out)
+        }
+    }
+}
+
+/// Reports what's defined after something else, or with a builtin's name.
+priv fn ox_redeclared(c: Cx, name: [u8], move defs: Vec<Def>, builtin: bool, merges: bool, mut out: Out) {
+    // A function's type parameters come after its parameters.
+    defs.sort_by(|a, b| c.n(a.name).start.cmp(c.n(b.name).start))
+    if builtin {
+        if ox_is_repeated_catch(c, defs[0]) { return }
+        for d in defs {
+            let (start, end) = ox_name_at(c, d.name)
+            out.span(start, end, "'${show(name)}' is already defined as a built-in global variable.")
+            out.help("Use a different variable name to avoid shadowing the built-in global.")
+        }
+        return
+    }
+    let only = NO
+    if c.opts.ts {
+        defs.retain(|d| c.kind(d.node) != .TSDeclareFunction)
+        if merges {
+            let flags: u32 = 0
+            for d in defs { flags |= ox_def_flags(c, d) & ~(OX_AMBIENT | OX_NAMESPACE | OX_TYPE_NAMESPACE) }
+            if flags & ~(OX_CLASS | OX_INTERFACE) == 0 { only = OX_CLASS } else if flags & ~OX_FUNCTION == 0 { only = OX_FUNCTION } else if flags & ~OX_ANY_ENUM == 0 { only = OX_ANY_ENUM }
+        }
+    }
+    let first = true
+    let (start, end): (u32, u32) = (0, 0)
+    for d in defs {
+        if ox_def_flags(c, d) & only == 0 { continue }
+        if !first {
+            out.span(start, end, "'${show(name)}' is already defined.")
+            out.help("Use a different variable name or remove the duplicate declaration.")
+        }
+        first = false
+        let (s, e) = ox_name_at(c, d.name)
+        start = s
+        end = e
+    }
+}
+
+/// Whether a `var` in a `catch` block repeats its parameter.
+priv fn ox_is_repeated_catch(c: Cx, d: Def) -> bool { d.kind == .CatchClause && !ox_never_redeclared(c, d.var, d) }
+
+pub fn ox_block_scoped_var(c: Cx, _o: Opts, mut out: Out) {
+    let strays = ox_strays(c)
+    // How often each declaration declares each variable, and where each variable is used.
+    let counts: Map<u64, u32> = []
+    let uses: Map<u32, Vec<u32>> = []
+    for i in c.all(.VariableDeclaration) {
+        if c.n(i).flags & (LET | CONST | USING) != 0 { continue }
+        let at = i
+        let block = c.up(i)
+        while !(c.kind(block) is .Program | .None | .BlockStatement | .ForStatement | .ForInStatement | .ForOfStatement | .SwitchCase | .WithStatement
+            | .StaticBlock | .TSModuleBlock) {
+            at = block
+            block = c.up(block)
+        }
+        // Everything that means a function's own variable is in the function.
+        if c.kind(block) is .Program | .None | .StaticBlock | .TSModuleBlock || is_function(c.kind(c.up(block))) { continue }
+        // A `switch` has a scope for its cases, and `with` for its body.
+        let (start, end) = if c.kind(block) == .SwitchCase { (c.n(c.item(c.n(c.up(block)).b, 0)).start, c.n(c.up(block)).end) }
+            else if c.kind(block) == .WithStatement { (c.n(at).start, c.n(at).end) }
+            else { (c.n(block).start, c.n(block).end) }
+        for v in c.declared(i) {
+            if !uses.contains(v) {
+                for k in c.defs(v) {
+                    if c.def(k).kind != .Variable { continue }
+                    let key = c.up(c.def(k).node).to_u64() << 32 | v.to_u64()
+                    counts.insert(key, (counts.lookup(key) ?? 0) + 1)
+                }
+                uses.insert(v, ox_uses_of(c, v, strays))
+            }
+            let .Some(at) = uses.get_view(v) else { continue }
+            for _ in 0..counts.lookup(i.to_u64() << 32 | v.to_u64()) ?? 0 {
+                let k: u64 = 0
+                while k < at.len() && c.n(at[k]).start < start {
+                    ox_out_of_block(c, at[k], mut out)
+                    k += 1
+                }
+                k = at.len()
+                while k > 0 && c.n(at[k - 1]).end > end {
+                    k -= 1
+                    if c.n(at[k]).start >= start { ox_out_of_block(c, at[k], mut out) }
+                }
+            }
+        }
+    }
+}
+
+/// The names that use a variable, in order, with the definitions that write to it.
+priv fn ox_uses_of(c: Cx, v: u32, strays: OxStrays) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for k in c.defs(v) { if ox_def_writes(c, c.def(k)) { out.push(c.def(k).name) } }
+    let last: u32 = 0
+    for k in c.refs(v) {
+        let r = c.ref_at(k)
+        if !ox_counts(c, r, last) { continue }
+        last = r.ident
+        out.push(last)
+        if ox_closing(c, last) != 0 { out.push(ox_closing(c, last)) }
+    }
+    for k in strays.more(v) { out.push(c.ref_at(k).ident) }
+    out.sort_by(|a, b| c.n(a).start.cmp(c.n(b).start))
+    out
+}
+
+priv fn ox_out_of_block(c: Cx, id: u32, mut out: Out) {
+    let (start, end) = ox_name_at(c, id)
+    let name = show(c.name(id))
+    out.span(start, end, "'$name' is used outside of binding context.")
+    out.help("Variable '$name' is used outside its declaration block. Declare it outside the block or use 'let'/'const'.")
+}
+
+/// Whether a definition also writes to its variable: a declarator with a value, or a parameter with a default.
+priv fn ox_def_writes(c: Cx, d: Def) -> bool {
+    if d.kind == .Variable { return ox_caught_by(c, d) == NO && (c.n(d.node).b != 0 || c.kind(c.up(c.up(d.node))) is .ForInStatement | .ForOfStatement) }
+    if d.kind != .Parameter { return false }
+    let at = d.name
+    let whole = ox_param(c, at)
+    while at != whole {
+        at = c.up(at)
+        if c.kind(at) == .AssignmentPattern { return true }
+    }
+    false
+}

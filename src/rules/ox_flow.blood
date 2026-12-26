@@ -1,0 +1,458 @@
+/// ESLint's rules that count things or look for `this` and `await`, as oxlint has them.
+namespace bloodlint
+
+/// The limit an option gives as a number or as `max` or `maximum`.
+fn ox_limit(o: Opts, default: u64) -> u64 {
+    let .Some(x) = o.v.at_view(0) else { return default }
+    if x.as_u64() is .Some(n) { return n }
+    if !x.is_object() { return default }
+    if x.get_view("max") is .Some(m) { return m.as_u64() ?? default }
+    if x.get_view("maximum") is .Some(m) { m.as_u64() ?? default } else { default }
+}
+
+/// Every kind of function, also those without a body.
+fn ox_is_func(k: K) -> bool { is_function(k) || k is .TSDeclareFunction | .TSEmptyBodyFunctionExpression }
+
+/// The parent, or 0 when parentheses stand between.
+fn ox_direct_up(c: Cx, n: u32) -> u32 { if c.parens(n) != 0 { 0 } else { c.up(n) } }
+
+/// How messages call a function: ``private static async method `x` ``.
+fn ox_func_name(c: Cx, f: u32) -> str {
+    let x = c.n(f)
+    let up = c.n(ox_direct_up(c, f))
+    let out = ""
+    let member = up.kind is .MethodDefinition | .PropertyDefinition
+    if member {
+        out.push(if c.kind(up.a) == .PrivateIdentifier || up.flags & PRIVATE != 0 { "private " } else if up.flags & PROTECTED != 0 { "protected " } else if up.flags & PUBLIC != 0 { "public " } else { "" })
+        if up.flags & STATIC != 0 { out.push("static ") }
+    }
+    if x.flags & ASYNC != 0 { out.push("async ") }
+    if x.flags & GENERATOR != 0 { out.push("generator ") }
+    out.push(if !member { "function" } else if up.flags & CTOR != 0 { "constructor" } else if up.flags & GET != 0 { "getter" } else if up.flags & SET != 0 { "setter" } else { "method" })
+    if member || up.kind == .Property {
+        let named = match c.kind(up.a) {
+            .Identifier => up.flags & COMPUTED == 0,
+            .PrivateIdentifier => true,
+            .NullLit | .RegExpLit | .BigIntLit | .TemplateLiteral => c.parens(up.a) == 0,
+            _ => false,
+        }
+        if named {
+            let name: Option<Vec<u8>> = if c.kind(up.a) is .Identifier | .PrivateIdentifier { .Some(c.name(up.a)) } else { c.static_str(up.a) }
+            if name is .Some(s) { return "$out `${show_js(s)}`" }
+        }
+    }
+    if x.kind != .ArrowFunctionExpression && x.a != 0 { out.push(" `${show(c.name(x.a))}`") }
+    out
+}
+
+/// Whether a default value belongs to a declared name rather than to something assigned to.
+priv fn ox_is_binding(c: Cx, n: u32) -> bool {
+    let at = c.up(n)
+    while c.kind(at) is .Property | .ObjectPattern | .ArrayPattern | .RestElement | .AssignmentPattern | .TSParameterProperty { at = c.up(at) }
+    ox_is_func(c.kind(at)) || c.kind(at) is .VariableDeclarator | .CatchClause
+}
+
+priv fn ox_branches(c: Cx, i: u32, modified: bool) -> bool {
+    let x = c.n(i)
+    match x.kind {
+        .SwitchCase => !modified && x.a != 0,
+        .SwitchStatement => modified,
+        .AssignmentExpression => x.op is .AndAndEq | .OrOrEq | .QQEq,
+        .AssignmentPattern => ox_is_binding(c, i),
+        .MemberExpression | .CallExpression => x.flags & OPTIONAL != 0,
+        _ => true,
+    }
+}
+
+const OX_BRANCHES: [K; 15] = [.CatchClause, .ConditionalExpression, .LogicalExpression, .ForStatement, .ForInStatement, .ForOfStatement, .IfStatement,
+    .WhileStatement, .DoWhileStatement, .AssignmentPattern, .SwitchCase, .SwitchStatement, .AssignmentExpression, .MemberExpression, .CallExpression]
+
+pub fn ox_complexity(c: Cx, o: Opts, mut out: Out) {
+    let max = ox_limit(o, 20)
+    let modified = o.text("variant", "classic") == "modified"
+    let total: u64 = 1
+    for k in OX_BRANCHES { for i in c.all(k) { if ox_branches(c, i, modified) { total += 1 } } }
+    if total <= max { return }
+    let count: Vec<u32> = Vec.filled<u32>(c.t.nodes.len(), 0)
+    // The function, static block or field value each node seen so far is in, so that long chains aren't climbed again and again.
+    let owners: Vec<u32> = Vec.filled<u32>(c.t.nodes.len(), NO)
+    for k in OX_BRANCHES {
+        for i in c.all(k) {
+            if !ox_branches(c, i, modified) { continue }
+            let top = i
+            while top != 0 && owners[top.to_u64()] == NO {
+                let up = c.n(c.up(top))
+                if ox_is_func(c.kind(top)) || c.kind(top) == .StaticBlock || up.kind == .PropertyDefinition && up.b == top { break }
+                top = c.up(top)
+            }
+            let owner = if top != 0 && owners[top.to_u64()] != NO { owners[top.to_u64()] } else { top }
+            let at = i
+            while at != top {
+                owners[at.to_u64()] = owner
+                at = c.up(at)
+            }
+            count[owner.to_u64()] += 1
+        }
+    }
+    for k in [K.FunctionDeclaration, K.FunctionExpression, K.ArrowFunctionExpression, K.TSDeclareFunction, K.TSEmptyBodyFunctionExpression, K.StaticBlock] {
+        for i in c.all(k) {
+            let n = count[i.to_u64()].to_u64() + 1
+            if n > max { out.node(c.n(i), "${if k == .StaticBlock { "class static block" } else { ox_func_name(c, i) }} has a complexity of $n. Maximum allowed is $max.") }
+        }
+    }
+    for i in c.all(.PropertyDefinition) {
+        let value = c.n(i).b
+        if value == 0 { continue }
+        // What a function does is counted for itself.
+        let n = if is_function(c.kind(value)) { 1 } else { count[value.to_u64()].to_u64() + 1 }
+        if n <= max { continue }
+        let (a, b) = c.with_parens(value)
+        out.span(a, b, "class field initializer has a complexity of $n. Maximum allowed is $max.")
+    }
+}
+
+pub fn ox_max_classes_per_file(c: Cx, o: Opts, mut out: Out) {
+    let max = ox_limit(o, 1)
+    let n = c.all(.ClassDeclaration).len()
+    if !o.flag("ignoreExpressions", false) { n += c.all(.ClassExpression).len() }
+    if n <= max || c.len(c.n(c.t.root).a) == 0 { return }
+    let start = c.n(c.item(c.n(c.t.root).a, 0)).start
+    out.span(start, start + 1, "File has too many classes ($n). Maximum allowed is $max")
+    out.help("Reduce the number of classes in this file")
+}
+
+/// Whether a node is an `if` directly in another one, as in `else if`, which isn't a level of its own.
+priv fn ox_goes_on(c: Cx, n: u32) -> bool { c.kind(n) == .IfStatement && c.kind(c.up(n)) == .IfStatement }
+
+pub fn ox_max_depth(c: Cx, o: Opts, mut out: Out) {
+    let max = ox_limit(o, 4)
+    for k in [K.IfStatement, K.SwitchStatement, K.TryStatement, K.DoWhileStatement, K.WhileStatement, K.WithStatement, K.ForStatement,
+        K.ForInStatement, K.ForOfStatement] {
+        for i in c.all(k) {
+            if ox_goes_on(c, i) { continue }
+            let depth: u64 = 0
+            let at = i
+            while at != 0 && !ox_is_func(c.kind(at)) && c.kind(at) != .StaticBlock {
+                let x = c.kind(at)
+                if (is_loop(x) || x is .IfStatement | .SwitchStatement | .TryStatement | .WithStatement) && !ox_goes_on(c, at) { depth += 1 }
+                at = c.climb(at)
+            }
+            if depth <= max { continue }
+            out.node(c.n(i), "Blocks are nested too deeply ($depth). Maximum allowed is $max.")
+            out.help("Consider refactoring your code.")
+        }
+    }
+}
+
+/// Whether only white space stands before a place on its line.
+priv fn ox_blank_before(src: [u8], at: u32) -> bool {
+    let i = at.to_u64()
+    while i > 0 && src[i - 1] != 10 {
+        let n: u64 = 0
+        for w in [1u64, 2, 3] { if i >= w && space_at(src, i - w) == w { n = w } }
+        if n == 0 { return false }
+        i -= n
+    }
+    true
+}
+
+/// Whether only white space stands after a place on its line.
+priv fn ox_blank_after(src: [u8], at: u32) -> bool {
+    let i = at.to_u64()
+    while i < src.len() && src[i] != 10 {
+        let n = space_at(src, i)
+        if n == 0 { return false }
+        i += n
+    }
+    true
+}
+
+/// How many lines have more than white space on them.
+priv fn ox_filled_lines(src: [u8]) -> u64 {
+    let n: u64 = 0
+    let from: u64 = 0
+    for i in 0..src.len() {
+        if src[i] != 10 { continue }
+        if !ox_blank_after(src, from.to_u32()) { n += 1 }
+        from = i + 1
+    }
+    if !ox_blank_after(src, from.to_u32()) { n + 1 } else { n }
+}
+
+priv fn ox_line_feeds(src: [u8]) -> u64 {
+    let n: u64 = 0
+    for b in src { if b == 10 { n += 1 } }
+    n
+}
+
+/// How many lines the comments in a range have to themselves; when blank lines aren't counted anyway, their own don't matter either.
+priv fn ox_comment_lines(c: Cx, start: u32, end: u32, blanks: bool) -> u64 {
+    let n: u64 = 0
+    let (from, to) = c.comments(start, end)
+    for i in from..to {
+        let x = c.comment(i)
+        if x.start == 0 && c.t.src[0] == '#' { continue }
+        let before = ox_blank_before(c.t.src, x.start)
+        if !x.block {
+            if before { n += 1 }
+            continue
+        }
+        let after = ox_blank_after(c.t.src, x.end)
+        let first = x.start
+        while first < x.end && c.t.src[first.to_u64()] != 10 { first += 1 }
+        if first == x.end {
+            if before && after { n += 1 }
+            continue
+        }
+        if before { n += 1 }
+        if after { n += 1 }
+        let last = x.end - 1
+        while c.t.src[last.to_u64()] != 10 { last -= 1 }
+        if first < last { n += if blanks { ox_filled_lines(c.src(first + 1, last)) } else { ox_line_feeds(c.src(first + 1, last)) + 1 } }
+    }
+    n
+}
+
+pub fn ox_max_lines(c: Cx, o: Opts, mut out: Out) {
+    let max = ox_limit(o, 300)
+    let src: [u8] = c.t.src
+    if c.lines.len() <= max { return }
+    let blanks = o.flag("skipBlankLines", false)
+    let n = if blanks { ox_filled_lines(src) } else { ox_line_feeds(src) + if src.len() != 0 && src[src.len() - 1] == 10 { 0 } else { 1 } }
+    if n == 0 { n = 1 }
+    if n <= max { return }
+    if o.flag("skipComments", false) {
+        let own = ox_comment_lines(c, 0, src.len().to_u32(), blanks)
+        n = if own > n { 0 } else { n - own }
+        if n <= max { return }
+    }
+    // The start of the last character, `\r\n` being one.
+    let at = src.len()
+    if at >= 2 && src[at - 1] == 10 && src[at - 2] == 13 { at -= 2 } else if at != 0 {
+        at -= 1
+        while at != 0 && src[at] & 0xC0 == 0x80 { at -= 1 }
+    }
+    out.span(at.to_u32(), at.to_u32(), "File has too many lines ($n).")
+    out.help("Maximum allowed is $max.")
+}
+
+/// The nearest node around an expression that's not just parentheses or a TypeScript wrapper.
+fn ox_outer(c: Cx, n: u32) -> u32 {
+    let at = c.up(n)
+    while is_ts_wrapper(c.kind(at)) || c.kind(at) == .TSInstantiationExpression { at = c.up(at) }
+    at
+}
+
+/// Whether a function is called right where it's written.
+fn ox_is_iife(c: Cx, f: u32) -> bool {
+    let up = ox_outer(c, f)
+    c.kind(up) == .CallExpression && c.n(up).a != 0 && c.inside(f, c.n(up).a)
+}
+
+pub fn ox_max_lines_per_function(c: Cx, o: Opts, mut out: Out) {
+    let max = ox_limit(o, 50)
+    if c.lines.len() <= max { return }
+    let iifes = o.flag("IIFEs", false)
+    let blanks = o.flag("skipBlankLines", false)
+    let comments = o.flag("skipComments", false)
+    for k in [K.FunctionDeclaration, K.FunctionExpression, K.ArrowFunctionExpression, K.TSEmptyBodyFunctionExpression] {
+        for f in c.all(k) {
+            let x = c.n(f)
+            if (c.line_of(x.end) - c.line_of(x.start)).to_u64() + 1 <= max || !iifes && ox_is_iife(c, f) { continue }
+            let code = c.src(x.start, x.end)
+            let n = if blanks { ox_filled_lines(code) } else { ox_line_feeds(code) + 1 }
+            if n <= max { continue }
+            if comments {
+                let own = ox_comment_lines(c, x.start, x.end, blanks)
+                n = if own > n { 0 } else { n - own }
+                if n <= max { continue }
+            }
+            out.node(x, "The ${ox_func_name(c, f)} has too many lines ($n). Maximum allowed is $max.")
+            out.help("Consider splitting it into smaller functions.")
+        }
+    }
+}
+
+priv fn ox_is_callback(c: Cx, n: u32) -> bool { ox_is_func(c.kind(n)) && c.kind(ox_outer(c, n)) == .CallExpression }
+
+pub fn ox_max_nested_callbacks(c: Cx, o: Opts, mut out: Out) {
+    let max = ox_limit(o, 10)
+    if c.all(.FunctionExpression).len() + c.all(.ArrowFunctionExpression).len() <= max { return }
+    // How many callbacks each node seen so far is in, itself included.
+    let depth: Vec<u32> = Vec.filled<u32>(c.t.nodes.len(), NO)
+    let climbed: Vec<u32> = []
+    for k in [K.FunctionExpression, K.ArrowFunctionExpression] {
+        for f in c.all(k) {
+            if !ox_is_callback(c, f) { continue }
+            climbed.clear()
+            let at = f
+            while at != 0 && depth[at.to_u64()] == NO {
+                climbed.push(at)
+                at = c.up(at)
+            }
+            let n: u32 = if at == 0 { 0 } else { depth[at.to_u64()] }
+            for i in 0..climbed.len() {
+                let node = climbed[climbed.len() - 1 - i]
+                if ox_is_callback(c, node) { n += 1 }
+                depth[node.to_u64()] = n
+            }
+            if n.to_u64() <= max { continue }
+            out.node(c.n(f), "Too many nested callbacks ($n). Maximum allowed is $max.")
+            out.help("Reduce nesting with promises or refactoring your code.")
+        }
+    }
+}
+
+/// The range of a function's parameters with their parentheses.
+fn ox_params_span(c: Cx, f: u32) -> (u32, u32) {
+    let x = c.n(f)
+    let types = if c.len(x.d) != 0 { c.item(x.d, 0) } else { 0 }
+    let open = if x.kind == .ArrowFunctionExpression { c.params_paren(f) } else { c.find(if types != 0 { c.after(types) } else if x.a != 0 { c.after(x.a) } else { c.first(f) }, .LParen) }
+    let n = c.len(x.b)
+    if c.tok(open).kind != .LParen { return (c.tok(open).start, c.n(c.item(x.b, 0)).end) }
+    let close = c.find(if n == 0 { open + 1 } else { c.after(c.item(x.b, n - 1)) }, .RParen)
+    (c.tok(open).start, c.tok(close).end)
+}
+
+pub fn ox_max_params(c: Cx, o: Opts, mut out: Out) {
+    let max = ox_limit(o, 3)
+    let this = o.text("countThis", if o.flag("countVoidThis", false) { "always" } else { "except-void" })
+    for k in [K.FunctionDeclaration, K.ArrowFunctionExpression, K.FunctionExpression, K.TSDeclareFunction, K.TSEmptyBodyFunctionExpression, K.TSFunctionType] {
+        for f in c.all(k) {
+            let params = c.list(c.n(f).b)
+            let n = params.len()
+            if n <= max { continue }
+            if c.is_id(params[0], "this") && this != "always" {
+                let ty = c.n(c.n(params[0]).a).a
+                if this == "never" || c.kind(ty) == .TSKeywordType && c.text(ty).eq("void") { n -= 1 }
+            }
+            if n <= max { continue }
+            let (a, b) = ox_params_span(c, f)
+            let name = if k == .ArrowFunctionExpression { "Arrow function" } else if k != .TSFunctionType && c.n(f).a != 0 { "Function '${show(c.name(c.n(f).a))}'" } else { "Function" }
+            out.span(a, b, "$name has too many parameters ($n). Maximum allowed is $max.")
+            out.help("This rule enforces a maximum number of parameters allowed in function definitions.")
+        }
+    }
+}
+
+/// The function or static block around a node, or 0.
+priv fn ox_body_around(c: Cx, n: u32) -> u32 {
+    let at = c.climb(n)
+    while at != 0 && !ox_is_func(c.kind(at)) && c.kind(at) != .StaticBlock { at = c.climb(at) }
+    at
+}
+
+pub fn ox_max_statements(c: Cx, o: Opts, mut out: Out) {
+    let max: u64 = 10
+    if o.v.at_view(0) is .Some(x) { max = x.as_u64() ?? if x.get_view("max") is .Some(m) { m.as_u64() ?? 10 } else { 10 } }
+    let skip_top = if o.v.at_view(1) is .Some(x) { if x.get_view("ignoreTopLevelFunctions") is .Some(b) { b.as_bool() ?? false } else { false } } else { false }
+    let total: u64 = 0
+    for b in c.all(.BlockStatement) { total += c.len(c.n(b).a).to_u64() }
+    if total <= max { return }
+    let count: Vec<u32> = Vec.filled<u32>(c.t.nodes.len(), 0)
+    for b in c.all(.BlockStatement) {
+        let list = c.n(b).a
+        let n = c.len(list)
+        if n == 0 { continue }
+        if ox_is_func(c.kind(c.up(b))) { for s in c.list(list) { if c.kind(s) == .ExpressionStatement && c.n(s).flags & DIRECTIVE != 0 { n -= 1 } else { break } } }
+        count[ox_body_around(c, b).to_u64()] += n
+    }
+    let kinds = [K.FunctionDeclaration, K.FunctionExpression, K.ArrowFunctionExpression, K.TSDeclareFunction, K.TSEmptyBodyFunctionExpression]
+    // A file that is one big function, such as a module wrapper, is let off.
+    let top: u32 = 0
+    if skip_top { for k in kinds { for f in c.all(k) { if ox_body_around(c, f) == 0 { top += 1 } } } }
+    for k in kinds {
+        for f in c.all(k) {
+            let n = count[f.to_u64()].to_u64()
+            if n <= max || top == 1 && ox_body_around(c, f) == 0 { continue }
+            let x = c.n(f)
+            let name = if k == .ArrowFunctionExpression || x.a == 0 { "" } else { " `${show(c.name(x.a))}`" }
+            out.node(x, "function$name has too many statements ($n). Maximum allowed is $max.")
+            out.help("Consider splitting it into smaller functions.")
+        }
+    }
+}
+
+pub fn ox_require_await(c: Cx, o: Opts, mut out: Out) {
+    let list: Vec<u32> = []
+    for k in [K.FunctionDeclaration, K.FunctionExpression, K.ArrowFunctionExpression] {
+        for f in c.all(k) {
+            let x = c.n(f)
+            if x.flags & (ASYNC | GENERATOR) != ASYNC || c.kind(x.c) == .BlockStatement && x.flags & EXPR_BODY == 0 && c.len(c.n(x.c).a) == 0 { continue }
+            list.push(f)
+        }
+    }
+    if list.len() == 0 { return }
+    let waits: Set<u32> = []
+    for i in c.all(.AwaitExpression) { waits.insert(c.fn_around(i)) }
+    for k in [K.ForOfStatement, K.VariableDeclaration] {
+        for i in c.all(k) { if is_waiting(c.n(i)) { waits.insert(c.fn_around(i)) } }
+    }
+    for f in list {
+        if waits.contains(f) { continue }
+        let x = c.n(f)
+        let at = f
+        if x.kind != .ArrowFunctionExpression {
+            let up = c.n(ox_direct_up(c, f))
+            if x.kind == .FunctionExpression && up.kind is .Property | .MethodDefinition {
+                if up.flags & COMPUTED == 0 && c.kind(up.a) == .Identifier { at = up.a }
+            } else if x.a != 0 { at = x.a }
+        }
+        out.node(c.n(at), "Async function has no `await` expression.")
+        out.help("Consider removing the `async` keyword.")
+    }
+}
+
+/// The method or arrow function in a class field whose `this` an expression is, or 0.
+priv fn ox_this_user(c: Cx, n: u32) -> u32 {
+    let at = n
+    while at != 0 {
+        let k = c.kind(at)
+        if ox_is_func(k) && k != .ArrowFunctionExpression { return at }
+        if k == .StaticBlock { return 0 }
+        let up = c.n(c.up(at))
+        if up.kind is .PropertyDefinition | .AccessorProperty {
+            if up.b == at && k == .ArrowFunctionExpression { return at }
+            if up.kind == .AccessorProperty || up.a != at { return 0 }
+        }
+        at = c.climb(at)
+    }
+    0
+}
+
+pub fn ox_class_methods_use_this(c: Cx, o: Opts, mut out: Out) {
+    if c.all(.ClassBody).len() == 0 { return }
+    let fields = o.flag("enforceForClassFields", true)
+    let except = o.names("exceptMethods")
+    let overrides = o.flag("ignoreOverrideMethods", false)
+    let implements = o.text("ignoreClassesWithImplements", "")
+    let users: Set<u32> = []
+    for k in [K.ThisExpression, K.Super] {
+        for i in c.all(k) { users.insert(ox_this_user(c, i)) }
+    }
+    if c.all(.JSXOpeningElement).len() != 0 {
+        for i in c.all(.JSXIdentifier) { if same(c.text(i), "this") && c.kind(c.up(i)) is .JSXOpeningElement | .JSXClosingElement | .JSXMemberExpression { users.insert(ox_this_user(c, i)) } }
+    }
+    for k in [K.MethodDefinition, K.PropertyDefinition, K.AccessorProperty] {
+        if k != .MethodDefinition && !fields { continue }
+        for i in c.all(k) {
+            let x = c.n(i)
+            let f = c.kind(x.b)
+            if x.flags & STATIC != 0 || k == .MethodDefinition && x.flags & CTOR != 0 || overrides && x.flags & OVERRIDE != 0 { continue }
+            if !(f == .FunctionExpression || f == .ArrowFunctionExpression && k != .MethodDefinition) || users.contains(x.b) || c.parens(x.b) != 0 { continue }
+            let private = c.kind(x.a) == .PrivateIdentifier
+            if implements != "" && has_implements(c, c.up(x.parent)) && (implements != "public-fields" || !private && x.flags & (PRIVATE | PROTECTED) == 0) { continue }
+            let known: Option<Vec<u8>> = if private { .Some(c.name(x.a)) } else if c.parens(x.a) != 0 { .None } else { c.static_name(i) }
+            let name = ""
+            if known is .Some(s) {
+                name = " `${show_js(s)}`"
+                let skip = false
+                for e in except { if e.starts_with("#") == private && same(if private { e[1..] } else { e }, s) { skip = true } }
+                if skip { continue }
+            }
+            let (a, b) = c.with_parens(x.a)
+            out.span(a, b, "Expected method$name to have this.")
+            out.help("Consider converting method$name to a static method.")
+        }
+    }
+}

@@ -390,7 +390,7 @@ pub fn Cx.is_constant(c: Cx, n: u32, boolean: bool) -> bool {
         },
         .SequenceExpression => c.is_constant(c.item(x.a, c.len(x.a) - 1), boolean),
         .SpreadElement => c.is_constant(x.a, boolean),
-        .CallExpression => c.is_id(x.a, "Boolean") && (c.len(x.b) == 0 || c.is_constant(c.item(x.b, 0), true)) && c.is_global(x.a),
+        .CallExpression => c.is_id(x.a, "Boolean") && !(c.oxlint && c.parens(x.a) != 0) && (c.len(x.b) == 0 || c.is_constant(c.item(x.b, 0), true)) && c.is_global(x.a),
         .Identifier => c.is_id(n, "undefined") && c.is_global(n),
         _ => false,
     }

@@ -94,6 +94,7 @@ priv struct Binder {
     cur: u32
     ts: bool
     es5: bool
+    oxlint: bool
     /// The defaults around the pattern being walked, outermost first; each one writes to its names.
     defaults: Vec<u32>
     pragma_done: bool
@@ -817,8 +818,10 @@ priv fn Binder.visit(mut b: Binder, n: u32) {
             b.visit(x.c)
         }
         .TSConditionalType => {
+            // For oxlint, what's checked can't see what's inferred.
+            if b.oxlint { b.visit(x.a) }
             let outer = b.open(.ConditionalType, n)
-            b.visit(x.a)
+            if !b.oxlint { b.visit(x.a) }
             b.visit(x.b)
             b.visit(x.c)
             b.cur = outer
@@ -945,7 +948,7 @@ pub fn bind(move t: Ast, opts: Options) -> (Ast, Scopes) {
             scopes: Vec.with_capacity(n / 32 + 8), vars: Vec.with_capacity(n / 24 + 8), defs: Vec.with_capacity(n / 24 + 8), refs: Vec.with_capacity(n / 5 + 8), defs_by_var: [], refs_by_var: [], names: NameTable.new(),
             sym_of: Vec.filled<u32>(n, 0), index: VarIndex.new(), tops: [],
         },
-        cur: 0, ts: opts.ts, es5: opts.es5, defaults: [], pragma_done: false, body_at: [0],
+        cur: 0, ts: opts.ts, es5: opts.es5, oxlint: opts.oxlint, defaults: [], pragma_done: false, body_at: [0],
     }
     let root = b.t.root
     let body = b.node(root).a

@@ -93,8 +93,9 @@ pub fn no_bitwise(c: Cx, o: Opts, mut out: Out) {
             if !(x.op is .Caret | .Pipe | .Amp | .Shl | .Shr | .UShr | .CaretEq | .PipeEq | .AmpEq | .ShlEq | .ShrEq | .UShrEq | .Tilde) { continue }
             let op = op_text(x.op)
             if allow.contains(op) { continue }
-            if hint && x.op == .Pipe && c.kind(x.b) == .NumberLit && c.num_value(x.b) == 0.0 { continue }
-            out.node(x, "Unexpected use of '$op'.")
+            if hint && x.op == .Pipe && c.kind(x.b) == .NumberLit && c.num_value(x.b) == 0.0 && !(c.oxlint && !c.bare(x.b)) { continue }
+            out.node(x, if c.oxlint { "Unexpected use of `\"$op\"`." } else { "Unexpected use of '$op'." })
+            if c.oxlint { out.help("bitwise operators are not allowed, maybe you mistyped `&&` or `||`?") }
         }
     }
 }
@@ -128,14 +129,21 @@ pub fn no_console(c: Cx, o: Opts, mut out: Out) {
 }
 
 pub fn no_continue(c: Cx, o: Opts, mut out: Out) {
-    for i in c.all(.ContinueStatement) { out.node(c.n(i), "Unexpected use of continue statement.") }
+    for i in c.all(.ContinueStatement) {
+        let x = c.n(i)
+        if c.oxlint {
+            out.tell(x.start, x.start + 8, "Unexpected use of `continue` statement.", "Do not use the `continue` statement.")
+        } else { out.node(x, "Unexpected use of continue statement.") }
+    }
 }
 
 pub fn no_eq_null(c: Cx, o: Opts, mut out: Out) {
     for i in c.all(.BinaryExpression) {
         let x = c.n(i)
         if x.op is .EqEq | .NotEq && (c.kind(x.a) == .NullLit || c.kind(x.b) == .NullLit) {
-            out.node(x, "Use '${op_text(x.op)}=' to compare with null.")
+            if !c.oxlint { out.node(x, "Use '${op_text(x.op)}=' to compare with null.") } else if c.is_bare(x.a, .NullLit) || c.is_bare(x.b, .NullLit) {
+                out.tell(x.start, x.end, "Do not use `null` comparisons without type-checking operators.", "Use '${op_text(x.op)}=' to compare with null")
+            }
         }
     }
 }
@@ -231,7 +239,10 @@ priv fn is_text(c: Cx, n: u32) -> bool {
 pub fn no_iterator(c: Cx, o: Opts, mut out: Out) {
     if !c.spells("__iterator__") { return }
     for i in c.all(.MemberExpression) {
-        if c.name_is(i, "__iterator__") { out.node(c.n(i), "Reserved name '__iterator__'.") }
+        if !c.name_is(i, "__iterator__") { continue }
+        if !c.oxlint { out.node(c.n(i), "Reserved name '__iterator__'.") } else if c.prop_is(i, "__iterator__") {
+            out.tell(c.n(i).start, c.n(i).end, "Reserved name `__iterator__`", "Consider using [Symbol.iterator] instead")
+        }
     }
 }
 
@@ -241,7 +252,8 @@ pub fn no_labels(c: Cx, o: Opts, mut out: Out) {
     let loops = o.flag("allowLoop", false)
     let switches = o.flag("allowSwitch", false)
     for i in labels {
-        if !label_allowed(c, i, loops, switches) { out.node(c.n(i), "Unexpected labeled statement.") }
+        if label_allowed(c, i, loops, switches) { continue }
+        if c.oxlint { ox_say_label(c, c.n(i).a, "Labeled statement", mut out) } else { out.node(c.n(i), "Unexpected labeled statement.") }
     }
     for k in [K.BreakStatement, K.ContinueStatement] {
         for i in c.all(k) {
@@ -250,9 +262,14 @@ pub fn no_labels(c: Cx, o: Opts, mut out: Out) {
             let at = c.up(i)
             while at != 0 && !(c.kind(at) == .LabeledStatement && c.same_name(c.n(at).a, label)) { at = c.up(at) }
             if at != 0 && label_allowed(c, at, loops, switches) { continue }
-            out.node(c.n(i), if k == .BreakStatement { "Unexpected label in break statement." } else { "Unexpected label in continue statement." })
+            let word = if k == .BreakStatement { "break" } else { "continue" }
+            if c.oxlint { ox_say_label(c, label, "Label in $word statement", mut out) } else { out.node(c.n(i), "Unexpected label in $word statement.") }
         }
     }
+}
+
+priv fn ox_say_label(c: Cx, label: u32, what: str, mut out: Out) {
+    out.tell(c.n(label).start, c.n(label).end, "$what is not allowed", "Consider refactoring the code to eliminate the need for labels.")
 }
 
 priv fn label_allowed(c: Cx, n: u32, loops: bool, switches: bool) -> bool {
@@ -275,7 +292,9 @@ pub fn no_extra_label(c: Cx, o: Opts, mut out: Out) {
                 if breakable && hit {
                     let word = c.tok(c.first(i))
                     let y = c.n(label)
-                    out.node(y, "This label '${show(c.name(label))}' is unnecessary.")
+                    let name = show(c.name(label))
+                    out.node(y, "This label '$name' is unnecessary${if c.oxlint { "" } else { "." }}")
+                    if c.oxlint { out.help("Remove this label. It will have the same result because the labeled statement '$name' has no nested loops or switches") }
                     if !c.has_comment(word.end, y.start) { out.fix(word.end, y.end, "") }
                 }
                 if breakable || hit { break }
@@ -312,7 +331,8 @@ pub fn no_multi_assign(c: Cx, o: Opts, mut out: Out) {
     for i in assigns {
         let up = c.n(c.up(i))
         if up.b == i && (up.kind is .VariableDeclarator | .PropertyDefinition || plain && up.kind == .AssignmentExpression) {
-            out.node(c.n(i), "Unexpected chained assignment.")
+            out.node(c.n(i), if c.oxlint { "Do not use chained assignment" } else { "Unexpected chained assignment." })
+            if c.oxlint { out.help("Separate each assignment into its own statement") }
         }
     }
 }
@@ -320,7 +340,11 @@ pub fn no_multi_assign(c: Cx, o: Opts, mut out: Out) {
 pub fn no_new(c: Cx, o: Opts, mut out: Out) {
     for i in c.all(.NewExpression) {
         let up = c.n(c.up(i))
-        if up.kind == .ExpressionStatement { out.node(up, "Do not use 'new' for side effects.") }
+        if up.kind != .ExpressionStatement { continue }
+        let msg = "Do not use 'new' for side effects."
+        if c.oxlint {
+            out.tell(c.n(i).start, c.with_parens(c.n(i).a).1, msg, "Assign the result of 'new' to a variable or compare it to a reference.")
+        } else { out.node(up, msg) }
     }
 }
 
@@ -494,8 +518,11 @@ pub fn no_object_constructor(c: Cx, o: Opts, mut out: Out) {
     for k in [K.CallExpression, K.NewExpression] {
         for i in c.all(k) {
             let x = c.n(i)
-            if c.len(x.b) == 0 && c.is_id(x.a, "Object") && c.sees_global(i, "Object") {
-                out.node(x, "The object literal notation {} is preferable.")
+            if c.len(x.b) != 0 || !c.is_id(x.a, "Object") { continue }
+            if !c.oxlint {
+                if c.sees_global(i, "Object") { out.node(x, "The object literal notation {} is preferable.") }
+            } else if x.c == 0 && c.bare(x.a) && c.is_global(x.a) {
+                out.tell(x.start, x.end, "Disallow calls to the `Object` constructor without an argument", "Use object literal notation {} instead")
             }
         }
     }
@@ -515,6 +542,13 @@ pub fn no_plusplus(c: Cx, o: Opts, mut out: Out) {
 }
 
 pub fn no_proto(c: Cx, o: Opts, mut out: Out) {
+    if c.oxlint {
+        if !c.spells("__proto__") { return }
+        for i in c.all(.MemberExpression) {
+            if c.prop_is(i, "__proto__") { out.tell(c.n(i).start, c.n(i).end, "The '__proto__' property is deprecated", "use `Object.getPrototypeOf` and `Object.setPrototypeOf` instead.") }
+        }
+        return
+    }
     for i in c.all(.MemberExpression) {
         if c.name_is(i, "__proto__") { out.node(c.n(i), "The '__proto__' property is deprecated.") }
     }
@@ -558,7 +592,7 @@ pub fn no_script_url(c: Cx, o: Opts, mut out: Out) {
 }
 
 /// Whether text opens with a lower-case word, in any case.
-priv fn starts_no_case(s: [u8], word: [u8]) -> bool {
+fn starts_no_case(s: [u8], word: [u8]) -> bool {
     if s.len() < word.len() { return false }
     for i in 0..word.len() {
         let b = if s[i] >= 'A' && s[i] <= 'Z' { s[i] | 32 } else { s[i] }
@@ -620,7 +654,8 @@ pub fn no_void(c: Cx, o: Opts, mut out: Out) {
     for i in c.all(.UnaryExpression) {
         let x = c.n(i)
         if x.op == .Void && !(statement && c.kind(x.parent) == .ExpressionStatement) {
-            out.node(x, "Expected 'undefined' and instead saw 'void'.")
+            out.node(x, if c.oxlint { "Unexpected `void` operator" } else { "Expected 'undefined' and instead saw 'void'." })
+            if c.oxlint { out.help("Use `undefined` instead") }
         }
     }
 }
@@ -699,7 +734,10 @@ pub fn guard_for_in(c: Cx, o: Opts, mut out: Out) {
                 if then.kind == .BlockStatement && c.len(then.a) == 1 && c.kind(c.item(then.a, 0)) == .ContinueStatement { continue }
             }
         }
-        out.node(c.n(i), "The body of a for-in should be wrapped in an if statement to filter unwanted properties from the prototype.")
+        let advice = "The body of a for-in should be wrapped in an if statement to filter unwanted properties from the prototype."
+        if c.oxlint {
+            out.tell(c.n(i).start, c.with_parens(c.n(i).b).1 + 1, "Require `for-in` loops to include an `if` statement", advice)
+        } else { out.node(c.n(i), advice) }
     }
 }
 
@@ -750,7 +788,10 @@ pub fn default_case_last(c: Cx, o: Opts, mut out: Out) {
         let cases = c.list(c.n(i).b)
         for j in 0..cases.len() {
             if c.n(cases[j]).a != 0 { continue }
-            if j + 1 != cases.len() { out.node(c.n(cases[j]), "Default clause should be the last clause.") }
+            let x = c.n(cases[j])
+            if j + 1 != cases.len() {
+                if c.oxlint { out.span(x.start, x.start + 7, "Enforce default clauses in switch statements to be last") } else { out.node(x, "Default clause should be the last clause.") }
+            }
             break
         }
     }
@@ -825,7 +866,7 @@ pub fn preserve_caught_error(c: Cx, o: Opts, mut out: Out) {
 }
 
 /// The catch clause a statement runs in, or 0.
-priv fn catch_around(c: Cx, n: u32) -> u32 {
+fn catch_around(c: Cx, n: u32) -> u32 {
     let at = n
     while at != 0 && c.kind(at) != .CatchClause {
         if is_function(c.kind(at)) || c.kind(at) == .StaticBlock { return 0 }
@@ -852,7 +893,11 @@ pub fn unicode_bom(c: Cx, o: Opts, mut out: Out) {
     let has = std.bytes.starts_with(c.t.src, b"\xEF\xBB\xBF")
     let want = o.mode(0, "never") == "always"
     if has == want { return }
-    if want {
+    if c.oxlint {
+        let word = if want { "Expected" } else { "Unexpected" }
+        out.tell(0, 0, "$word Unicode BOM (Byte Order Mark)", "File must ${if want { "" } else { "not " }}begin with the Unicode BOM")
+        out.fix(0, if want { 0 } else { 3 }, if want { "\u{FEFF}" } else { "" })
+    } else if want {
         out.span(0, NO, "Expected Unicode BOM (Byte Order Mark).")
         out.fix(0, 0, "\u{FEFF}")
     } else {

@@ -1,0 +1,509 @@
+/// `no-shadow` and `no-use-before-define` as oxlint has them.
+namespace bloodlint
+
+/// The variable that stands for the same symbol as `v`: outside, for the name a class declaration has inside itself.
+priv fn ox_symbol(c: Cx, v: u32) -> u32 {
+    let x = c.var(v)
+    let s = c.s.scopes[x.scope.to_u64()]
+    if ox_own_defs(c, v).len() > 0 { return v }
+    let outside = vars_find(c, s.up, x.sym)
+    if outside == NO { v } else { outside }
+}
+
+/// Whether a function is called on the spot.
+priv fn ox_var_is_iife(c: Cx, f: u32) -> bool {
+    let at = f
+    while is_ts_wrapper(c.kind(c.up(at))) || c.kind(c.up(at)) == .TSInstantiationExpression { at = c.up(at) }
+    let up = c.n(c.up(at))
+    up.kind == .CallExpression && up.a == at
+}
+
+/// Whether what's at `n` runs at another time than the code around a scope's variables.
+priv fn ox_runs_apart(c: Cx, home: u32, n: u32) -> bool {
+    let s = ox_var_scope(c, home)
+    let end = c.s.scopes[s.to_u64()].node
+    let was = n
+    let at = c.climb(n)
+    while at != 0 && at != end {
+        let x = c.n(at)
+        match x.kind {
+            .FunctionDeclaration | .FunctionExpression | .ArrowFunctionExpression | .TSDeclareFunction | .TSEmptyBodyFunctionExpression => {
+                if x.flags & (ASYNC | GENERATOR) != 0 || !ox_var_is_iife(c, at) { return true }
+            },
+            .PropertyDefinition | .AccessorProperty => { if x.flags & STATIC == 0 && x.b == was { return true } },
+            .TSModuleBlock => return true,
+            _ => (),
+        }
+        was = at
+        at = c.climb(at)
+    }
+    false
+}
+
+priv fn ox_holds(c: Cx, n: u32, at: u32) -> bool { n != 0 && c.n(n).start <= at && at <= c.n(n).end }
+
+/// Whether only expressions are between a node and one around it.
+priv fn ox_directly_in(c: Cx, n: u32, outer: u32) -> bool {
+    let at = c.up(n)
+    while at != 0 && at != outer {
+        if is_function(c.kind(at)) || c.kind(at) is .ClassDeclaration | .ClassExpression | .TSDeclareFunction | .TSEmptyBodyFunctionExpression | .CatchClause { return false }
+        at = c.up(at)
+    }
+    true
+}
+
+/// Whether a reference is in the value that the pattern around a declared name gets.
+priv fn ox_in_own_value(c: Cx, name: u32, id: u32) -> bool {
+    let end = c.n(id).end
+    let at = c.up(name)
+    while at != 0 {
+        let x = c.n(at)
+        match x.kind {
+            .VariableDeclarator => {
+                if ox_holds(c, x.b, end) { return true }
+                let loops = c.n(c.up(x.parent))
+                return loops.kind is .ForInStatement | .ForOfStatement && ox_holds(c, loops.b, end) && ox_directly_in(c, id, c.up(x.parent))
+            },
+            .AssignmentPattern => { if ox_holds(c, x.b, end) && ox_directly_in(c, id, at) { return true } },
+            .Property | .ObjectPattern | .ArrayPattern | .RestElement | .TSParameterProperty => (),
+            _ => return false,
+        }
+        at = x.parent
+    }
+    false
+}
+
+/// What `no-use-before-define` checks.
+priv struct OxEarly {
+    functions: bool
+    classes: bool
+    variables: bool
+    enums: bool
+    typedefs: bool
+    skip_types: bool
+    skip_exports: bool
+}
+
+pub fn ox_no_use_before_define(c: Cx, o: Opts, mut out: Out) {
+    let w = OxEarly {
+        functions: o.flag("functions", o.mode(0, "") != "nofunc"), classes: o.flag("classes", true), variables: o.flag("variables", true),
+        enums: o.flag("enums", true), typedefs: o.flag("typedefs", true), skip_types: o.flag("ignoreTypeReferences", true),
+        skip_exports: o.flag("allowNamedExports", false),
+    }
+    let strays = ox_strays(c)
+    let dotted = ox_dotted(c)
+    let seen = OxSeen {}
+    let last: u32 = 0
+    for i in 0..c.s.refs.len().to_u32() {
+        let r = c.ref_at(i)
+        if !ox_counts(c, r, last) { continue }
+        last = r.ident
+        let v = r.var
+        if v == NO && strays.means.len() > 0 { v = strays.means.lookup(i) ?? NO }
+        if v != NO { v = if c.var(v).defs == 0 || !ox_reaches(c, r, seen.flags_of(c, v)) { NO } else { ox_symbol(c, v) } }
+        if ox_is_early(c, r, v, r.ident, w, dotted, mut seen) { ox_used_early(c, r.ident, mut out) }
+        let closing = ox_closing(c, r.ident)
+        if closing != 0 && ox_is_early(c, r, v, closing, w, dotted, mut seen) { ox_used_early(c, closing, mut out) }
+    }
+}
+
+priv fn ox_used_early(c: Cx, id: u32, mut out: Out) {
+    out.node(c.n(id), "'${show(c.name(id))}' was used before it was defined.")
+    out.help("Move the declaration before any references to it, or remove the reference if it is not needed.")
+}
+
+/// Whether a reference at `id` to a variable (or `NO`) comes too early.
+priv fn ox_is_early(c: Cx, r: Ref, v: u32, id: u32, w: OxEarly, dotted: OxDotted, mut seen: OxSeen) -> bool {
+    let up = c.n(c.up(id))
+    let exports = up.kind == .ExportSpecifier && up.a == id
+    if v == NO {
+        let typed = ox_loose_type(c, r)
+        let name = dotted.find(c, r, typed)
+        if name == 0 { return if exports { !w.skip_exports } else { typed && !w.skip_types && ox_types_own_value(c, id) } }
+        return c.n(name).end > c.n(id).end && if exports { !w.skip_exports } else { !(w.skip_types && (typed || ox_is_query(c, id))) }
+    }
+    let d = seen.first_of(c, v)
+    let home = c.var(v).scope
+    let early = ox_name_at(c, d.name).1 > c.n(id).end
+    if exports && w.skip_exports { return false }
+    if early && dotted.any.len() > 0 {
+        // `namespace A.B {}` can have declared it before.
+        let first = dotted.any.lookup(home.to_u64() << 32 | c.var(v).sym.to_u64()) ?? 0
+        if first != 0 && c.n(first).end <= c.n(id).end { return false }
+    }
+    if !early && !ox_may_be_in(c, d, id) { return false }
+    let flags = seen.flags_of(c, v)
+    let typed = ox_is_type(c, r, flags)
+    if !early && (typed || !ox_is_initializing(c, d, home, id)) { return false }
+    if exports { return true }
+    if w.skip_types && (typed || ox_is_query(c, id)) { return false }
+    let on = if flags & OX_FUNCTION != 0 { w.functions }
+        else if flags & OX_CLASS != 0 && ox_runs_apart(c, home, id) { w.classes }
+        else if d.kind == .Variable && ox_runs_apart(c, home, id) { w.variables }
+        else if flags & OX_ANY_ENUM != 0 && ox_runs_apart(c, home, id) { w.enums }
+        else if d.kind == .Type && c.kind(d.node) != .TSMappedType { w.typedefs } else { true }
+    if !on || c.s.scopes[r.scope.to_u64()].kind == .FunctionType { return false }
+    !(flags & OX_CLASS != 0 && d.kind == .ClassName && use_in_decorator(c, id, d.node))
+}
+
+/// Whether a type that nothing declares is in the value of a variable or parameter with the same name.
+priv fn ox_types_own_value(c: Cx, id: u32) -> bool {
+    let end = c.n(id).end
+    let sym = c.s.sym_of[id.to_u64()]
+    let at = c.up(id)
+    while at != 0 {
+        let x = c.n(at)
+        match x.kind {
+            .VariableDeclarator => { if ox_binds_sym(c, x.a, sym) { return ox_holds(c, x.b, end) } },
+            .AssignmentPattern => { if ox_holds(c, x.b, end) && ox_binds_sym(c, x.a, sym) && !ox_in_assignment(c, at) { return true } },
+            .ForInStatement | .ForOfStatement => {
+                if c.kind(x.a) == .VariableDeclaration && ox_holds(c, x.b, end) { for d in c.list(c.n(x.a).a) { if ox_binds_sym(c, c.n(d).a, sym) { return true } } }
+            },
+            .FunctionDeclaration | .FunctionExpression | .TSDeclareFunction | .TSEmptyBodyFunctionExpression | .ArrowFunctionExpression | .ClassDeclaration
+            | .ClassExpression | .CatchClause | .ExportNamedDeclaration => return false,
+            _ => (),
+        }
+        at = x.parent
+    }
+    false
+}
+
+priv fn ox_binds_sym(c: Cx, pattern: u32, sym: u32) -> bool {
+    let x = c.n(pattern)
+    match x.kind {
+        .Identifier => c.s.sym_of[pattern.to_u64()] == sym,
+        .AssignmentPattern | .RestElement | .TSParameterProperty => ox_binds_sym(c, x.a, sym),
+        .Property => ox_binds_sym(c, x.b, sym),
+        .ObjectPattern | .ArrayPattern => {
+            for p in c.list(x.a) { if p != 0 && ox_binds_sym(c, p, sym) { return true } }
+            false
+        },
+        _ => false,
+    }
+}
+
+/// A quick check whether a reference can be in what declares a name.
+priv fn ox_may_be_in(c: Cx, d: Def, id: u32) -> bool {
+    match d.kind {
+        .Variable => c.inside(id, d.node) || c.kind(c.up(c.up(d.node))) is .ForInStatement | .ForOfStatement,
+        .ClassName | .Parameter | .CatchClause => c.inside(id, d.node),
+        _ => false,
+    }
+}
+
+/// Whether a reference is evaluated before what it means has its value.
+priv fn ox_is_initializing(c: Cx, d: Def, home: u32, id: u32) -> bool {
+    if d.kind == .ClassName {
+        if !c.inside(id, d.node) { return false }
+        for m in c.list(c.n(c.n(d.node).c).a) {
+            let x = c.n(m)
+            if x.kind == .StaticBlock && c.inside(id, m) { return false }
+            if x.kind is .PropertyDefinition | .AccessorProperty && x.flags & STATIC != 0 && x.b != 0 && c.inside(id, x.b) { return false }
+        }
+    } else if !ox_in_own_value(c, d.name, id) {
+        return false
+    }
+    !ox_runs_apart(c, home, id)
+}
+
+// no-shadow
+
+priv struct OxShadow {
+    builtins: bool
+    hoist: str
+    on_init: bool
+    type_value: bool
+    fn_type_names: bool
+}
+
+pub fn ox_no_shadow(c: Cx, o: Opts, mut out: Out) {
+    let allow = o.names("allow")
+    let w = OxShadow {
+        builtins: o.flag("builtinGlobals", false), hoist: o.text("hoist", "functions-and-types"), on_init: o.flag("ignoreOnInitialization", false),
+        type_value: o.flag("ignoreTypeValueShadow", true), fn_type_names: o.flag("ignoreFunctionTypeParameterNameValueShadow", true),
+    }
+    // A name only one scope declares can't shadow anything but a global.
+    let count: Vec<u32> = Vec.filled<u32>(c.s.names.len(), 0)
+    for v in c.s.vars { count[v.sym.to_u64()] += 1 }
+    let strays = ox_strays(c)
+    let dotted = ox_dotted(c)
+    let seen = OxSeen {}
+    for v in 0..c.s.vars.len().to_u32() {
+        let x = c.var(v)
+        if x.defs == 0 || count[x.sym.to_u64()] < 2 && !w.builtins && dotted.any.len() == 0 || !ox_is_symbol(c, v) || strays.joined.len() > 0 && strays.joined.contains(v) { continue }
+        let name = c.var_name(v)
+        if one_of(name, allow) { continue }
+        let d = ox_first_def(c, v)
+        if ox_shadow_skips(c, d) { continue }
+        let home = strays.moved.lookup(v) ?? x.scope
+        let outer: Option<OxOuter> = if ox_is_root(c, home) { .None } else { ox_around_scope(c, home, name, x.sym, strays, dotted, mut seen) }
+        let flags = ox_flags(c, v)
+        if outer is .Some(to) {
+            if to.v == v || ox_shadow_ok(c, home, d, flags, to, w, mut seen) { continue }
+        } else if ox_shadow_own_name(c, home, d, x.sym) {
+            ()
+        } else {
+            if !w.builtins || !c.ox_env_global(name) || w.type_value && ox_var_only_type(flags) || w.fn_type_names && ox_in_signature(c, d) || ox_static_generic(c, d) { continue }
+            let (start, end) = ox_name_at(c, d.name)
+            out.span(start, end, "'${show(name)}' is already a global variable.")
+            out.help("Consider renaming '${show(name)}' to avoid shadowing the global variable.")
+            continue
+        }
+        let (start, end) = ox_name_at(c, d.name)
+        out.span(start, end, "'${show(name)}' is already declared in the upper scope.")
+        out.help("Consider renaming '${show(name)}' to avoid shadowing the variable from the outer scope.")
+    }
+    for m in c.all(.TSModuleDeclaration) { if c.kind(c.n(m).a) == .TSQualifiedName { ox_shadow_dotted(c, m, allow, w, strays, dotted, mut seen, mut out) } }
+}
+
+/// What a name means outside of its scope: a variable, `NO` for a namespace that only a name with dots declares.
+@derive(Copy)
+priv struct OxOuter { v: u32, d: Def, flags: u32, scope: u32 }
+
+priv fn ox_var_outer(c: Cx, from: u32, name: [u8], sym: u32, strays: OxStrays, dotted: OxDotted, mut seen: OxSeen) -> Option<OxOuter> {
+    let v = strays.find(c, from, sym)
+    let home = NO
+    if v != NO {
+        v = ox_symbol(c, v)
+        home = strays.moved.lookup(v) ?? c.var(v).scope
+    }
+    let s = from
+    while dotted.any.len() > 0 {
+        let key = s.to_u64() << 32 | sym.to_u64()
+        let first = dotted.any.lookup(key) ?? 0
+        if first != 0 {
+            let d = ox_dotted_def(c, first)
+            let flags = if dotted.valued.contains(key) { OX_NAMESPACE } else { ox_def_flags(c, d) }
+            if home != s { return .Some(OxOuter { v: NO, d, flags, scope: s }) }
+            let e = seen.first_of(c, v)
+            return .Some(OxOuter { v, d: if c.n(e.name).start < c.n(first).start { e } else { d }, flags: flags | seen.flags_of(c, v), scope: s })
+        }
+        if home == s { break }
+        if ox_in_dotted(c, s, name) is .Some(to) { return .Some(to) }
+        if s == 0 { break }
+        s = c.s.scopes[s.to_u64()].up
+    }
+    if v == NO { .None } else { .Some(OxOuter { v, d: seen.first_of(c, v), flags: seen.flags_of(c, v), scope: home }) }
+}
+
+/// What a name means right outside of a scope.
+priv fn ox_around_scope(c: Cx, scope: u32, name: [u8], sym: u32, strays: OxStrays, dotted: OxDotted, mut seen: OxSeen) -> Option<OxOuter> {
+    if dotted.any.len() > 0 { if ox_in_dotted(c, scope, name) is .Some(to) { return .Some(to) } }
+    ox_var_outer(c, ox_scope_up(c, scope), name, sym, strays, dotted, mut seen)
+}
+
+/// Finds a name among those after the first in `namespace A.B {}`, which are between its scope and the one around it.
+priv fn ox_in_dotted(c: Cx, scope: u32, name: [u8]) -> Option<OxOuter> {
+    let x = c.n(c.s.scopes[scope.to_u64()].node)
+    if x.kind != .TSModuleDeclaration { return .None }
+    let at = x.a
+    while c.kind(at) == .TSQualifiedName {
+        let id = c.n(at).b
+        if same(show(name), c.name(id)) {
+            let d = ox_dotted_def(c, id)
+            return .Some(OxOuter { v: NO, d, flags: ox_def_flags(c, d), scope: NO })
+        }
+        at = c.n(at).a
+    }
+    .None
+}
+
+priv fn ox_dotted_def(c: Cx, name: u32) -> Def {
+    let at = c.up(name)
+    while c.kind(at) == .TSQualifiedName { at = c.up(at) }
+    Def { kind: .TSModuleName, name, node: at, var: NO }
+}
+
+/// Checks the names in `namespace A.B {}`, each of which is a namespace in the one before it.
+priv fn ox_shadow_dotted(c: Cx, module: u32, allow: Vec<str>, w: OxShadow, strays: OxStrays, dotted: OxDotted, mut seen: OxSeen, mut out: Out) {
+    let x = c.n(module)
+    let names: Vec<u32> = []
+    let at = x.a
+    while c.kind(at) == .TSQualifiedName {
+        names.push(c.n(at).b)
+        at = c.n(at).a
+    }
+    names.push(at)
+    names.reverse()
+    let home = c.s.scopes[c.scope_opened(module).to_u64()].up
+    for i in 0..names.len() {
+        let id = names[i]
+        let name = c.name(id)
+        let hit = false
+        for j in 1..i { if c.same_name(names[j], id) { hit = true } }
+        if one_of(name, allow) { continue }
+        let d = Def { kind: .TSModuleName, name: id, node: module, var: NO }
+        if ox_shadow_skips(c, d) { continue }
+        if !hit && (i > 0 || !ox_is_root(c, home)) {
+            let sym = dotted.sym(c, name)
+            if (if i > 0 { ox_var_outer(c, home, name, sym, strays, dotted, mut seen) } else { ox_around_scope(c, home, name, sym, strays, dotted, mut seen) }) is .Some(to) {
+                hit = !ox_shadow_ok(c, home, d, ox_def_flags(c, d), to, w, mut seen)
+            }
+        }
+        if !hit { continue }
+        out.node(c.n(id), "'${show(name)}' is already declared in the upper scope.")
+        out.help("Consider renaming '${show(name)}' to avoid shadowing the variable from the outer scope.")
+    }
+}
+
+/// The scope around one, without the one that only has a function expression's own name.
+priv fn ox_scope_up(c: Cx, s: u32) -> u32 {
+    let up = c.s.scopes[s.to_u64()].up
+    if c.s.scopes[s.to_u64()].kind == .Function && c.s.scopes[up.to_u64()].kind == .FunctionName { c.s.scopes[up.to_u64()].up } else { up }
+}
+
+/// Whether a scope is right in another. Unlike ESLint's, a `for` always has one.
+priv fn ox_right_in(c: Cx, s: u32, outer: u32) -> bool {
+    if ox_scope_up(c, s) != outer { return false }
+    let at = c.up(c.s.scopes[s.to_u64()].node)
+    while at != 0 && at != c.s.scopes[outer.to_u64()].node {
+        if c.kind(at) is .ForStatement | .ForInStatement | .ForOfStatement { return false }
+        at = c.up(at)
+    }
+    true
+}
+
+/// Whether a function or class expression around a scope has the name that `d` declares in it.
+priv fn ox_shadow_own_name(c: Cx, home: u32, d: Def, sym: u32) -> bool {
+    let node = c.s.scopes[home.to_u64()].node
+    let x = c.n(node)
+    c.s.scopes[home.to_u64()].kind is .Function | .Class && x.kind is .FunctionExpression | .TSEmptyBodyFunctionExpression | .ClassExpression
+        && x.a != 0 && x.a != d.name && c.s.sym_of[x.a.to_u64()] == sym
+}
+
+/// Whether a declaration is in `declare global`, or `declare`d in a file of declarations.
+priv fn ox_shadow_skips(c: Cx, d: Def) -> bool {
+    if !c.dts && c.all(.TSModuleDeclaration).len() == 0 { return false }
+    let at = c.up(d.node)
+    if d.kind == .Parameter { at = d.node }
+    while at != 0 {
+        let x = c.n(at)
+        if x.kind == .TSModuleDeclaration && (x.flags & GLOBAL != 0 || x.flags & DECLARE != 0 && c.is_id(x.a, "global")) { return true }
+        if c.dts && (x.kind == .TSDeclareFunction || x.flags & DECLARE != 0 && x.kind is .VariableDeclaration | .FunctionDeclaration | .ClassDeclaration
+            | .TSEnumDeclaration | .TSModuleDeclaration | .TSInterfaceDeclaration | .TSTypeAliasDeclaration) { return true }
+        at = c.climb(at)
+    }
+    false
+}
+
+priv fn ox_var_only_type(flags: u32) -> bool {
+    flags & OX_VALUE_LIKE == 0 && flags & (OX_INTERFACE | OX_TYPE_PARAM | OX_ALIAS | OX_TYPE_IMPORT | OX_TYPE_NAMESPACE) != 0
+}
+
+/// Whether a declaration is anywhere in a function type or in a function without a body.
+priv fn ox_in_signature(c: Cx, d: Def) -> bool {
+    if !c.opts.ts { return false }
+    let at = if d.kind == .Parameter { d.node } else { c.up(d.node) }
+    while at != 0 {
+        if ts_is_signature(c.kind(at)) { return true }
+        at = c.climb(at)
+    }
+    false
+}
+
+/// Whether a declaration is a type parameter of a static method.
+priv fn ox_static_generic(c: Cx, d: Def) -> bool {
+    if d.kind != .Type || !(c.kind(d.node) is .TSTypeParameter | .TSInferType | .TSMappedType) { return false }
+    let at = c.up(d.node)
+    while at != 0 && c.kind(at) != .TSTypeParameterDeclaration { at = c.up(at) }
+    let method = c.n(c.up(c.up(at)))
+    method.kind == .MethodDefinition && method.flags & STATIC != 0
+}
+
+/// Whether options or what the two names are allow a declaration in scope `home` to shadow a variable in scope `there`.
+priv fn ox_shadow_ok(c: Cx, home: u32, d: Def, flags: u32, outer: OxOuter, w: OxShadow, mut seen: OxSeen) -> bool {
+    let e = outer.d
+    let outer_flags = outer.flags
+    if ox_names_value(c, home, d, e, outer.scope) || w.on_init && ox_in_init_callback(c, home, outer.scope, e) { return true }
+    if w.hoist != "all" && ox_name_at(c, d.name).1 < c.n(e.name).start {
+        let by_type = c.kind(e.node) is .TSInterfaceDeclaration | .TSTypeAliasDeclaration
+        let by_function = c.kind(e.node) == .FunctionDeclaration && e.kind == .FunctionName
+        let hoisted = match w.hoist { "never" => false, "functions" => by_function, "types" => by_type, _ => by_function || by_type }
+        if !hoisted { return true }
+    }
+    if w.type_value && (flags & OX_VALUE_LIKE != 0) != (outer_flags & OX_TYPE_IMPORT == 0 && outer_flags & OX_VALUE_LIKE != 0) { return true }
+    if w.fn_type_names && ox_in_signature(c, d) || ox_static_generic(c, d) { return true }
+    outer_flags & OX_IMPORT != 0 && !ox_var_only_type(flags) && seen.is_typed(c, outer.v, outer_flags) || ox_augments(c, d, e, outer_flags)
+}
+
+/// Whether a variable is used, but only as a type.
+priv fn OxSeen.is_typed(mut s: OxSeen, c: Cx, v: u32, flags: u32) -> bool {
+    if s.typed.lookup(v) is .Some(b) { return b }
+    let b = ox_only_typed(c, v, flags)
+    s.typed.insert(v, b)
+    b
+}
+
+priv fn ox_only_typed(c: Cx, v: u32, flags: u32) -> bool {
+    let any = false
+    for i in c.refs(v) {
+        let r = c.ref_at(i)
+        if !ox_counts(c, r, 0) { continue }
+        if !ox_is_type(c, r, flags) { return false }
+        any = true
+    }
+    any
+}
+
+/// Whether the inner name is that of the function or class that the outer one gets: `const a = function a() {}`.
+priv fn ox_names_value(c: Cx, home: u32, d: Def, e: Def, there: u32) -> bool {
+    if !(d.kind == .FunctionName && c.kind(d.node) is .FunctionExpression | .TSEmptyBodyFunctionExpression || d.kind == .ClassName && c.kind(d.node) == .ClassExpression) { return false }
+    if e.kind == .Parameter {
+        let whole = c.n(ox_param(c, e.name))
+        if whole.kind == .TSParameterProperty { whole = c.n(whole.a) }
+        if whole.kind != .AssignmentPattern { return false }
+        let at = d.node
+        loop {
+            if at == whole.b { return true }
+            let up = c.n(c.up(at))
+            if up.kind != .LogicalExpression && (up.kind != .ConditionalExpression || up.a == at) { return false }
+            at = c.up(at)
+        }
+    }
+    if e.kind != .Variable { return false }
+    let value = c.n(e.node).b
+    let at = c.up(e.name)
+    // The outermost default counts.
+    while at != 0 && at != e.node {
+        if c.kind(at) == .AssignmentPattern { value = c.n(at).b }
+        at = c.up(at)
+    }
+    value != 0 && c.inside(d.node, value) && ox_right_in(c, home, there)
+}
+
+/// Whether the inner scope is a callback's in a call that computes the outer variable's value.
+priv fn ox_in_init_callback(c: Cx, home: u32, there: u32, e: Def) -> bool {
+    let s = c.s.scopes[home.to_u64()]
+    if !(s.kind is .Function | .FunctionName) || !(c.kind(s.node) is .FunctionExpression | .TSEmptyBodyFunctionExpression | .ArrowFunctionExpression) || !ox_right_in(c, home, there) { return false }
+    let call = c.up(s.node)
+    while call != 0 && c.kind(call) != .CallExpression { call = c.up(call) }
+    if call == 0 { return false }
+    let end = c.n(call).end
+    if e.kind == .Parameter {
+        let whole = c.n(ox_param(c, e.name))
+        if whole.kind == .TSParameterProperty { whole = c.n(whole.a) }
+        return whole.kind == .AssignmentPattern && ox_holds(c, whole.b, end)
+    }
+    if e.kind != .Variable { return false }
+    let at = c.up(e.name)
+    while at != 0 && at != e.node {
+        if c.kind(at) == .AssignmentPattern && ox_holds(c, c.n(at).b, end) { return true }
+        at = c.up(at)
+    }
+    let loops = c.n(c.up(c.up(e.node)))
+    ox_holds(c, c.n(e.node).b, end) || loops.kind is .ForInStatement | .ForOfStatement && ox_holds(c, loops.b, end)
+}
+
+/// Whether the inner name augments, in `declare module "x"`, a type that the outer one imports from `"x"`.
+priv fn ox_augments(c: Cx, d: Def, e: Def, outer_flags: u32) -> bool {
+    if outer_flags & OX_TYPE_IMPORT == 0 || !(c.kind(d.node) is .TSInterfaceDeclaration | .TSTypeAliasDeclaration) { return false }
+    let from = c.n(c.up(e.node))
+    if from.kind != .ImportDeclaration { return false }
+    let at = c.up(d.node)
+    while at != 0 {
+        let x = c.n(at)
+        if x.kind == .TSModuleDeclaration && x.flags & DECLARE != 0 && c.kind(x.a) == .StringLit { return c.str_value(from.b).eq(c.str_value(x.a)) }
+        at = x.parent
+    }
+    false
+}

@@ -3,6 +3,14 @@ namespace bloodlint
 
 // Constant conditions
 
+/// A constant condition's report. oxlint's covers the parentheses around it.
+priv fn report_constant(c: Cx, cond: u32, mut out: Out) {
+    if !c.oxlint { return out.node(c.n(cond), "Unexpected constant condition.") }
+    let (from, to) = c.with_parens(cond)
+    out.span(from, to, "Unexpected constant condition")
+    out.help("Update the condition to not be constant, or remove the condition entirely")
+}
+
 pub fn no_constant_condition(c: Cx, o: Opts, mut out: Out) {
     let loops = true
     let while_true = true
@@ -14,7 +22,7 @@ pub fn no_constant_condition(c: Cx, o: Opts, mut out: Out) {
     for k in [K.ConditionalExpression, K.IfStatement] {
         for i in c.all(k) {
             let cond = c.n(i).a
-            if c.is_constant(cond, true) { out.node(c.n(cond), "Unexpected constant condition.") }
+            if c.is_constant(cond, true) { report_constant(c, cond, mut out) }
         }
     }
     if !loops { return }
@@ -22,13 +30,13 @@ pub fn no_constant_condition(c: Cx, o: Opts, mut out: Out) {
         for i in c.all(k) {
             let x = c.n(i)
             let cond = if k == .WhileStatement { x.a } else { x.b }
-            if cond == 0 || while_true && k == .WhileStatement && c.kind(cond) == .BoolLit && c.is_truthy(cond) { continue }
+            if cond == 0 || while_true && k == .WhileStatement && c.kind(cond) == .BoolLit && c.is_truthy(cond) && !(c.oxlint && c.parens(cond) != 0) { continue }
             if !c.is_constant(cond, true) { continue }
             // A generator may leave its loop at any `yield`; one in a `for`'s first part runs before the loop does.
-            let from = if k == .ForStatement { c.n(cond).start } else { x.start }
+            let from = if k == .ForStatement { if c.oxlint { c.with_parens(cond).0 + 1 } else { c.n(cond).start } } else { x.start }
             let yields = false
-            for y in xp_within(c, .YieldExpression, from, x.end) { if c.fn_around(y) == c.fn_around(i) { yields = true } }
-            if !yields { out.node(c.n(cond), "Unexpected constant condition.") }
+            if !c.oxlint || while_true { for y in xp_within(c, .YieldExpression, from, x.end) { if c.fn_around(y) == c.fn_around(i) { yields = true } } }
+            if !yields { report_constant(c, cond, mut out) }
         }
     }
 }
@@ -388,6 +396,16 @@ pub fn no_unneeded_ternary(c: Cx, o: Opts, mut out: Out) {
     let default_assignment = o.flag("defaultAssignment", true)
     for i in c.all(.ConditionalExpression) {
         let x = c.n(i)
+        if c.oxlint {
+            if c.is_bare(x.b, .BoolLit) && c.is_bare(x.c, .BoolLit) {
+                out.node(x, "Unnecessary use of boolean literals in conditional expression")
+                out.help("Remove this ternary operator")
+            } else if !default_assignment && c.kind(c.inner(x.a)) == .Identifier && c.kind(c.inner(x.b)) == .Identifier && c.same_name(c.inner(x.a), c.inner(x.b)) {
+                out.node(x, "Unnecessary use of conditional expression for default assignment")
+                out.help("Remove this ternary operator and use the variable directly")
+            }
+            continue
+        }
         if c.kind(x.b) == .BoolLit && c.kind(x.c) == .BoolLit {
             out.node(x, "Unnecessary use of boolean literals in conditional expression.")
             if xp_loses_comment(c, i, x.a) { continue }

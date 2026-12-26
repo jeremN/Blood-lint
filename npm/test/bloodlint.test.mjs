@@ -47,7 +47,10 @@ test('exit codes and the unix format', () => {
 	const dir = project({ '.bloodlintrc.json': { rules: { 'no-var': 'error', eqeqeq: 'warn' } }, 'a.js': 'var a = 1;\n', 'b.js': 'a == b;\n', 'c.js': 'a;\n' });
 	assert.deepEqual([cli(dir, ['a.js']).code, cli(dir, ['b.js']).code, cli(dir, ['c.js']).code, cli(dir, ['nope.js']).code], [1, 0, 0, 2]);
 	assert.equal(cli(dir, ['b.js', '--max-warnings', '0']).code, 1);
-	assert.match(cli(dir, ['-f', 'unix', 'a.js']).out, /a\.js:1:1: Unexpected var, use let or const instead\. \[Error\/no-var\]/);
+	assert.match(cli(dir, ['-f', 'unix', 'a.js']).out, /a\.js:1:1: Unexpected var, use let or const instead\. Replace var with let or const \[Error\/no-var\]/);
+	// One line per problem, even when the advice quotes several lines.
+	const keys = cli(project({ 'c.json': { rules: { 'sort-keys': 'error' } }, 'a.js': 'export default {\n\tb: 1,\n\ta: 2,\n};\n' }), ['-c', 'c.json', '-f', 'unix', 'a.js']).out;
+	assert.match(keys, /^[^\n]* Replace `b: 1, a: 2` with `a: 2, b: 1`[^\n]* \[Error\/sort-keys\]\n/);
 });
 
 test('a configuration written in JavaScript applies to files, text and other directories', async () => {
@@ -75,19 +78,34 @@ test('paths are taken and given as the system writes them', async () => {
 	assert.match(cli(join(dir, 'conf'), ['-c', 'main.json', '-f', 'unix', '../src']).out, /a\.js:1:1: .*no-debugger/);
 });
 
+test('a configuration in oxlint\'s format extends others the way oxlint does', async () => {
+	const dir = project({
+		'base.json': { env: { browser: true }, globals: { mine: 'readonly' }, rules: { 'no-undef': 'error', eqeqeq: ['error', 'smart'], 'react/no-children-prop': 'error' } },
+		'.oxlintrc.json': {
+			extends: ['./base.json'], categories: { perf: 'warn' }, rules: { eqeqeq: 'error', 'react/no-danger': 'error' },
+			overrides: [{ files: ['b.jsx'], plugins: ['react'], rules: { 'react/no-danger': 'warn' } }],
+		},
+		'a.jsx': 'window;\nmine;\nif (null == null) debugger;\n',
+		'b.jsx': 'export default <p children="a" dangerouslySetInnerHTML={0} />;\n',
+	});
+	const [a, b] = await lintFiles(['a.jsx', 'b.jsx'], { cwd: dir });
+	assert.deepEqual(messages(a), ['1:1 no-undef', '1:1 no-unused-expressions', '2:1 no-undef', '2:1 no-unused-expressions', '3:5 no-constant-binary-expression', '3:5 no-constant-condition', '3:10 eqeqeq', '3:19 no-debugger']);
+	assert.deepEqual(messages(b), ['1:16 react/no-danger-with-children', '1:19 react/no-children-prop', '1:32 react/no-danger']);
+});
+
 test('text can be linted and fixed with a configuration given as an object', async () => {
-	const config = { rules: { 'no-var': 'error', eqeqeq: 'error' } };
-	const r = await lintText('var a = 1;\nif (a == b) a = 2;\n', { config });
-	assert.deepEqual(messages(r), ['1:1 no-var', '2:7 eqeqeq']);
-	const fixed = await lintText('var a = 1;\nif (a == b) a = 2;\n', { config, fix: true });
-	assert.equal(fixed.output, 'let a = 1;\nif (a == b) a = 2;\n');
+	const config = { rules: { 'no-useless-rename': 'error', eqeqeq: 'error' } };
+	const r = await lintText('let { a: a } = c;\nif (a == b) a = 2;\n', { config });
+	assert.deepEqual(messages(r), ['1:7 no-useless-rename', '2:7 eqeqeq']);
+	const fixed = await lintText('let { a: a } = c;\nif (a == b) a = 2;\n', { config, fix: true });
+	assert.equal(fixed.output, 'let { a } = c;\nif (a == b) a = 2;\n');
 	assert.deepEqual(messages(fixed), ['2:7 eqeqeq']);
 });
 
 test('--fix writes files and reports what is left', () => {
-	const dir = project({ '.bloodlintrc.json': { rules: { 'no-var': 'error', 'no-empty': 'error' } }, 'a.js': 'var a = 1;\nif (a) {}\n' });
+	const dir = project({ '.bloodlintrc.json': { rules: { 'no-useless-rename': 'error', 'no-empty': 'error' } }, 'a.js': 'let { a: a } = b;\nif (a) {}\n' });
 	const r = cli(dir, ['--fix', '-f', 'json', 'a.js']);
-	assert.equal(readFileSync(join(dir, 'a.js'), 'utf8'), 'let a = 1;\nif (a) {}\n');
+	assert.equal(readFileSync(join(dir, 'a.js'), 'utf8'), 'let { a } = b;\nif (a) {}\n');
 	assert.deepEqual(messages(JSON.parse(r.out)[0]), ['2:8 no-empty']);
 });
 
@@ -195,8 +213,8 @@ test('the React Compiler\'s rules run in ESLint', { skip: !compiler && 'eslint-p
 });
 
 test('a component\'s markup and its other script use what a script declares', async () => {
-	const dir = project({
-		'.oxlintrc.json': { categories: { correctness: 'off' }, rules: { 'no-unused-vars': 'error', 'no-undef': 'error', 'prefer-const': 'error' } },
+	const rules = { 'no-unused-vars': 'error', 'no-undef': 'error', 'prefer-const': 'error' };
+	const files = {
 		'A.svelte': `<script module lang="ts">
 export type Kind = 'a' | 'b';
 const shared = 1;
@@ -213,9 +231,17 @@ missing();
 `,
 		'B.vue': '<script setup>\nimport Foo from "./Foo.vue";\nconst bar = 1, baz = 2;\n</script>\n<template><Foo :a="bar" /></template>\n',
 		'c.svelte.ts': 'export const n = $state(0);\n$other();\n',
+	};
+	const found = async (config) => {
+		const dir = project({ ...config, ...files });
+		return Object.fromEntries((await lintFiles(['A.svelte', 'B.vue', 'c.svelte.ts'], { cwd: dir })).map((r) => [inside(dir, r.filePath), messages(r).join()]));
+	};
+	const flat = `export default [{ files: ['**/*.{svelte,vue,ts}'], languageOptions: { parser: { meta: { name: 'svelte-eslint-parser' } } }, rules: ${JSON.stringify(rules)} }];`;
+	assert.deepEqual(await found({ 'eslint.config.mjs': flat }), { 'A.svelte': '9:5 no-unused-vars,11:1 no-undef', 'B.vue': '3:16 no-unused-vars', 'c.svelte.ts': '2:1 no-undef' });
+	// oxlint reads each script alone.
+	assert.deepEqual(await found({ '.oxlintrc.json': { categories: { correctness: 'off' }, rules } }), {
+		'A.svelte': '8:32 no-undef,9:14 no-undef,10:13 no-undef,11:1 no-undef', 'B.vue': '', 'c.svelte.ts': '1:18 no-undef,2:1 no-undef',
 	});
-	const found = Object.fromEntries((await lintFiles('.', { cwd: dir })).map((r) => [inside(dir, r.filePath), messages(r).join()]));
-	assert.deepEqual(found, { 'A.svelte': '9:5 no-unused-vars,11:1 no-undef', 'B.vue': '3:16 no-unused-vars', 'c.svelte.ts': '2:1 no-undef' });
 });
 
 test('a mistake in the setup ends with exit code 2 and says why', () => {

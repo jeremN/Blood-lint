@@ -3,7 +3,8 @@ namespace bloodlint
 
 pub fn no_nonoctal_decimal_escape(c: Cx, o: Opts, mut out: Out) {
     for i in c.all(.StringLit) {
-        if c.n(i).flags & BACKSLASH == 0 { continue }
+        // JSX strings have no escapes, but oxlint looks at them all the same.
+        if c.n(i).flags & BACKSLASH == 0 && !(c.oxlint && c.kind(c.up(i)) == .JSXAttribute) { continue }
         let raw = c.text(i)
         let at = next_escape(raw, 0)
         while at < raw.len() {
@@ -11,6 +12,7 @@ pub fn no_nonoctal_decimal_escape(c: Cx, o: Opts, mut out: Out) {
             if e == '8' || e == '9' {
                 let start = c.n(i).start + at.to_u32()
                 out.span(start, start + 2, "Don't use '\\${show(raw[at + 1..at + 2])}' escape sequence.")
+                if c.oxlint { out.help("Use the actual character or a valid escape sequence instead.") }
             }
             at = next_escape(raw, at + 2)
         }
@@ -81,7 +83,21 @@ pub fn no_multi_str(c: Cx, o: Opts, mut out: Out) {
     for i in c.all(.StringLit) {
         let raw = c.text(i)
         let breaks = false
-        for k in 0..raw.len() { if raw[k] == '\n' || raw[k] == '\r' || raw[k] == 0xE2 && wide_space(raw, k).1 { breaks = true } }
+        let first: u64 = 0
+        for k in 0..raw.len() {
+            if raw[k] == '\n' || raw[k] == '\r' || raw[k] == 0xE2 && wide_space(raw, k).1 {
+                if !breaks { first = k }
+                breaks = true
+            }
+        }
+        if c.oxlint {
+            if !breaks || c.kind(c.up(i)) == .JSXAttribute { continue }
+            // The byte before the first line break: the backslash, unless it's a bare U+2028.
+            let at = c.n(i).start + first.to_u32()
+            out.span(at - 1, at, "Unexpected multi string.")
+            out.help("Multiline strings are not allowed. Use template literals or string concatenation instead.")
+            continue
+        }
         if breaks && !is_jsx(c.kind(c.up(i))) { out.node(c.n(i), "Multiline support is limited to browsers supporting ES5 only.") }
     }
 }
@@ -93,7 +109,14 @@ pub fn no_template_curly_in_string(c: Cx, o: Opts, mut out: Out) {
         let raw = c.text(i)
         if !has_byte(raw, '{') { continue }
         // JSX strings have no escapes.
-        let found = if has_byte(raw, '\\') && c.kind(c.up(i)) != .JSXAttribute { has_placeholder(c.str_value(i)) } else { has_placeholder(raw) }
+        let cooked = has_byte(raw, '\\') && c.kind(c.up(i)) != .JSXAttribute
+        if c.oxlint {
+            if !(if cooked { ox_has_placeholder(c.str_value(i)) } else { ox_has_placeholder(raw) }) { continue }
+            out.node(c.n(i), "Template placeholders will not interpolate in regular strings")
+            out.help("Did you mean to use a template string literal?")
+            continue
+        }
+        let found = if cooked { has_placeholder(c.str_value(i)) } else { has_placeholder(raw) }
         if found { out.node(c.n(i), "Unexpected template string expression.") }
     }
 }
@@ -108,7 +131,14 @@ priv fn has_placeholder(s: [u8]) -> bool {
     false
 }
 
+/// Whether a string holds `${` and later a `}`; nothing need stand between them.
+priv fn ox_has_placeholder(s: [u8]) -> bool {
+    for i in 1..s.len() { if s[i - 1] == '$' && s[i] == '{' { return has_byte(s[i + 1..], '}') } }
+    false
+}
+
 pub fn no_irregular_whitespace(c: Cx, o: Opts, mut out: Out) {
+    let ox = c.oxlint
     let src: [u8] = c.t.src
     let found: Vec<(u32, u32)> = []
     // A byte order mark isn't part of the text.
@@ -129,11 +159,13 @@ pub fn no_irregular_whitespace(c: Cx, o: Opts, mut out: Out) {
         let from = i
         let n = irregular_len(src, i)
         while n > 0 {
+            // oxlint reports each character by itself.
+            if ox { found.push((i.to_u32(), (i + n).to_u32())) }
             i += n
             n = irregular_len(src, i)
         }
         if i > from {
-            found.push((from.to_u32(), i.to_u32()))
+            if !ox { found.push((from.to_u32(), i.to_u32())) }
         } else {
             i += 1
             if b == 0xE2 && wide_space(src, from).1 {
@@ -144,11 +176,20 @@ pub fn no_irregular_whitespace(c: Cx, o: Opts, mut out: Out) {
     }
     if found.len() == 0 { return }
     if o.flag("skipStrings", true) { drop_inside(c, c.all(.StringLit), mut found) }
-    if o.flag("skipRegExps", false) { drop_inside(c, c.all(.RegExpLit), mut found) }
-    if o.flag("skipTemplates", false) { drop_inside(c, c.all(.TemplateElement), mut found) }
-    if o.flag("skipJSXText", false) { drop_inside(c, c.all(.JSXText), mut found) }
+    if o.flag("skipRegExps", ox) { drop_inside(c, c.all(.RegExpLit), mut found) }
+    if o.flag("skipTemplates", ox) {
+        drop_inside(c, c.all(.TemplateElement), mut found)
+    } else if ox {
+        // Template types are never reported.
+        for i in c.all(.TSTemplateLiteralType) { drop_inside(c, c.list(c.n(i).a), mut found) }
+    }
+    if o.flag("skipJSXText", ox) { drop_inside(c, c.all(.JSXText), mut found) }
     if o.flag("skipComments", false) { for x in c.t.comments { drop_from(x.start, x.end, mut found) } }
-    for (start, end) in found { if end != 0 { out.span(start, end, "Irregular whitespace not allowed.") } }
+    for (start, end) in found {
+        if end == 0 { continue }
+        out.span(start, end, if ox { "Unexpected irregular whitespace" } else { "Irregular whitespace not allowed." })
+        if ox { out.help("Try to remove the irregular whitespace") }
+    }
 }
 
 /// Byte length of the irregular space at `i`, or 0; line separators are counted apart.
@@ -184,12 +225,16 @@ pub fn no_loss_of_precision(c: Cx, o: Opts, mut out: Out) {
     for i in c.all(.NumberLit) {
         let raw = c.text(i)
         if raw.len() > 15 || has_byte(raw, 'e') || has_byte(raw, 'E') {
-            if loses_digits(raw) { out.node(c.n(i), "This number literal will lose precision at runtime.") }
+            if !loses_digits(raw, c.oxlint) { continue }
+            out.node(c.n(i), "This number literal will lose precision at runtime.")
+            if c.oxlint {
+                out.help("Use a number literal representable by a 64-bit floating-point number, or use a `BigInt` literal (for example, `9007199254740993n`) for exact large integers.")
+            }
         }
     }
 }
 
-fn loses_digits(raw: [u8]) -> bool {
+fn loses_digits(raw: [u8], ox: bool = true) -> bool {
     let d = digits(raw)
     if d.len() < 2 { return false }
     let bits: u64 = if d[0] != '0' { 0 } else { match d[1] | 32 { 'x' => 4, 'o' => 3, 'b' => 1, _ => 0 } }
@@ -199,7 +244,7 @@ fn loses_digits(raw: [u8]) -> bool {
         for b in d { if b < '0' || b > '7' { octal = false } }
         if octal { return loses_bits(d, 3) }
     }
-    loses_decimals(d, number(raw))
+    loses_decimals(d, number(raw), ox)
 }
 
 /// Whether an integer needs more than a double's 53 bits, or is too large for one.
@@ -221,7 +266,7 @@ priv fn loses_bits(d: [u8], bits: u64) -> bool {
 }
 
 /// Whether a decimal number differs from the double it becomes, printed with as many digits.
-priv fn loses_decimals(d: [u8], value: f64) -> bool {
+priv fn loses_decimals(d: [u8], value: f64, ox: bool) -> bool {
     // The digits of the coefficient, and the power of ten its first one stands for.
     let sig: Vec<u8> = []
     let point = NO.to_i64()
@@ -241,6 +286,14 @@ priv fn loses_decimals(d: [u8], value: f64) -> bool {
         i += 1
         let neg = peek(d, i) == '-'
         if neg || peek(d, i) == '+' { i += 1 }
+        // oxlint takes an exponent that no 64-bit number holds for a loss, even after a zero.
+        if ox {
+            let v: u64 = 0
+            for b in d[i..] {
+                v = if v < 1_000_000_000_000_000_000 { v * 10 + (b - '0').to_u64() } else { 0xFFFF_FFFF_FFFF_FFFF }
+            }
+            if v > 0x7FFF_FFFF_FFFF_FFFF + if neg { 1 } else { 0 } { return true }
+        }
         while i < d.len() {
             if exp < 1_000_000_000_000 { exp = exp * 10 + (d[i] - '0').to_i64() }
             i += 1
@@ -259,21 +312,27 @@ priv fn loses_decimals(d: [u8], value: f64) -> bool {
     let magnitude = point - lead.to_i64() - 1 + exp
     // Fifteen digits always survive among the normal doubles.
     if to - lead <= 15 && magnitude > -300 { return false }
-    !rounds_to(value, sig[lead..to], magnitude)
+    !rounds_to(value, sig[lead..to], magnitude, ox)
 }
 
 /// Whether a double, rounded half up to as many digits as `sig` has, gives `sig` with its first digit standing for
 /// `10 ** magnitude`: `toPrecision`.
-priv fn rounds_to(value: f64, sig: [u8], magnitude: i64) -> bool {
+///
+/// oxlint first writes a small number out to two digits more, half to even, unless a hundred decimals have room for all of
+/// them: then what is 0.005 short of half rounds up as well.
+priv fn rounds_to(value: f64, sig: [u8], magnitude: i64, ox: bool) -> bool {
     let bits = value.to_bits()
     let field = bits >> 52 & 0x7FF
     let fraction = bits & 0xF_FFFF_FFFF_FFFF
     let mantissa = if field == 0 { fraction } else { fraction | 1 << 52 }
     let power2 = (if field == 0 { 1 } else { field }).to_i64() - 1075
     let power10 = magnitude - sig.len().to_i64() + 1
-    // Compare twenty times each side, so half a unit in the last place, or in the next, is whole.
+    let early = ox && magnitude < 0 && sig.len().to_i64() + 1 - magnitude > 100
+    // Compare many times each side, so half a unit in the last place, or in the next, is whole.
+    let by: u32 = if early { 2000 } else { 20 }
+    let half: u32 = if early { 1010 } else { 10 }
     let twice = big_of(mantissa)
-    twice.scale(20, 1)
+    twice.scale(by, 1)
     let unit = big_of(1)
     if power2 >= 0 { twice.scale(2, power2.to_u64()) } else { unit.scale(2, (0 - power2).to_u64()) }
     if power10 >= 0 { unit.scale(10, power10.to_u64()) } else { twice.scale(10, (0 - power10).to_u64()) }
@@ -281,9 +340,9 @@ priv fn rounds_to(value: f64, sig: [u8], magnitude: i64) -> bool {
     let power = sig[0] == '1'
     for b in sig[1..] { if b != '0' { power = false } }
     let low = unit.duplicate()
-    low.times(sig, 20, if power { 1 } else { 10 }, false)
+    low.times(sig, by, if power { half / 10 } else { half }, false)
     let high = move unit
-    high.times(sig, 20, 10, true)
+    high.times(sig, by, by - half, true)
     twice.cmp(low) >= 0 && twice.cmp(high) < 0
 }
 

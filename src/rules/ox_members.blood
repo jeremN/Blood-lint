@@ -1,0 +1,843 @@
+/// ESLint's rules about keys, class members, parameters and imports as oxlint has them.
+namespace bloodlint
+
+/// Whether two trees are written the same, spacing, the spelling of literals and parentheses around the whole aside.
+fn ox_same_tree(c: Cx, a: u32, b: u32) -> bool {
+    if c.kind(a) != c.kind(b) { return false }
+    let left: Vec<u32> = [a]
+    let right: Vec<u32> = [b]
+    while (try left.pop()).ok() is .Some(l) {
+        let r = (try right.pop()).ok() ?? 0
+        if l == 0 || r == 0 {
+            if l != r { return false }
+            continue
+        }
+        let x = c.n(l)
+        let y = c.n(r)
+        if x.kind != y.kind || x.op != y.op || x.kind != .StringLit && (x.flags ^ y.flags) & ~ESCAPED != 0 || l != a && c.parens(l) != c.parens(r) { return false }
+        let leaf = match x.kind {
+            .Identifier | .PrivateIdentifier | .JSXIdentifier => c.same_name(l, r),
+            .StringLit => c.str_value(l).eq(c.str_value(r)),
+            .NumberLit => c.num_value(l) == c.num_value(r),
+            .BigIntLit => c.bigint_value(l).eq(c.bigint_value(r)),
+            .BoolLit | .RegExpLit | .TemplateElement | .JSXText | .TSKeywordType => same(c.text(l), c.text(r)),
+            _ => true,
+        }
+        if !leaf { return false }
+        let lists = list_slots(x.kind)
+        let from = [x.a, x.b, x.c, x.d]
+        let to = [y.a, y.b, y.c, y.d]
+        for i: u64 in 0..4 {
+            if lists >> i.to_u32() & 1 == 0 {
+                left.push(from[i])
+                right.push(to[i])
+                continue
+            }
+            let p = c.list(from[i])
+            let q = c.list(to[i])
+            if p.len() != q.len() { return false }
+            for j in 0..p.len() {
+                left.push(p[j])
+                right.push(q[j])
+            }
+        }
+    }
+    true
+}
+
+/// The name a property or class member has for certain, a private one's without its `#`.
+fn ox_key_name_decl(c: Cx, n: u32) -> Option<Vec<u8>> {
+    let key = c.n(n).a
+    let computed = c.n(n).flags & COMPUTED != 0
+    match c.kind(key) {
+        .PrivateIdentifier => .Some(c.name(key)),
+        .Identifier => if computed { .None } else { .Some(c.name(key)) },
+        .BoolLit if computed => .None,
+        _ => if computed && c.parens(key) != 0 { .None } else { c.static_str(key) },
+    }
+}
+
+/// The name of a property or class member when it's in the source as it is, or nothing.
+fn ox_plain_key(c: Cx, n: u32) -> [u8] {
+    let x = c.n(n)
+    let k = c.n(x.a)
+    let computed = x.flags & COMPUTED != 0
+    match k.kind {
+        .Identifier if !computed && k.flags & ESCAPED == 0 => c.t.name_raw(x.a),
+        .PrivateIdentifier if k.flags & ESCAPED == 0 => c.src(k.start + 1, k.end),
+        .StringLit if k.flags & BACKSLASH == 0 && (!computed || c.parens(x.a) == 0) => c.t.name_raw(x.a),
+        _ => c.src(0, 0),
+    }
+}
+
+/// Whether two properties or class members are certain to have the same name; a `#` makes no difference.
+fn ox_same_key(c: Cx, a: u32, b: u32) -> bool {
+    let p = ox_plain_key(c, a)
+    let q = ox_plain_key(c, b)
+    if p.len() > 0 && q.len() > 0 { return p.eq(q) }
+    if ox_key_name_decl(c, a) is .Some(s) { if ox_key_name_decl(c, b) is .Some(t) { return s.eq(t) } }
+    false
+}
+
+/// Text as Rust quotes it for debugging.
+fn ox_debug(b: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(b.len() + 8)
+    out.push_byte('"')
+    let i: u64 = 0
+    while i < b.len() {
+        let x = b[i].to_u32()
+        let n: u64 = if x < 0xC0 { 1 } else if x < 0xE0 { 2 } else if x < 0xF0 { 3 } else { 4 }
+        let v = if n == 1 { x } else if n == 2 { x & 0x1F } else if n == 3 { x & 0x0F } else { x & 7 }
+        for j in 1..n { v = v << 6 | (peek(b, i + j) & 0x3F).to_u32() }
+        let end = std.num.min(i + n, b.len())
+        if v == 0 { out.push_str(r"\0") }
+        else if v == 9 { out.push_str(r"\t") }
+        else if v == 10 { out.push_str(r"\n") }
+        else if v == 13 { out.push_str(r"\r") }
+        else if v == 34 || v == 92 {
+            out.push_byte('\\')
+            out.push_byte(b[i])
+        } else if v >= 0xD800 && v < 0xE000 {
+            out.push_str(r"\u")
+            out.push_hex(v.to_u64(), 4, .Lower)
+        } else if ox_is_unprintable(v) {
+            out.push_str(r"\u{")
+            let digits: u64 = 1
+            while digits < 6 && v >> (digits * 4).to_u32() != 0 { digits += 1 }
+            out.push_hex(v.to_u64(), digits, .Lower)
+            out.push_byte('}')
+        } else { out.push_bytes(b[i..end]) }
+        i = end
+    }
+    out.push_byte('"')
+    show(out.view_of())
+}
+
+/// Whether Rust escapes a character when debugging: controls, spaces but the plain one, marks that need a letter before
+/// them, and private use.
+priv fn ox_is_unprintable(v: u32) -> bool {
+    v < 0x20 || v >= 0x7F && v <= 0xA0 || v == 0xAD || v >= 0x300 && v < 0x370 || v == 0x1680 || v >= 0x2000 && v < 0x2010 || v >= 0x2028 && v < 0x2030
+        || v >= 0x205F && v < 0x2070 || v == 0x3000 || v >= 0xE000 && v < 0xF900 || v >= 0xFE00 && v < 0xFE10 || v == 0xFEFF
+}
+
+pub fn ox_no_useless_constructor(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.MethodDefinition) {
+        let x = c.n(i)
+        if x.flags & CTOR == 0 || x.flags & (PROTECTED | PRIVATE) != 0 || c.kind(x.b) != .FunctionExpression || c.n(x.b).c == 0 { continue }
+        let class = c.n(c.up(x.parent))
+        if x.flags & PUBLIC != 0 && class.b != 0 || class.flags & DECLARE != 0 { continue }
+        let body = c.body_of(x.b)
+        if body.len() != (if class.b == 0 { 0 } else { 1 }) { continue }
+        let params = c.list(c.n(x.b).b)
+        let plain = true
+        for p in params { if c.kind(p) == .TSParameterProperty || c.kind(p) != .RestElement && c.len(c.n(p).d) > 0 { plain = false } }
+        if !plain { continue }
+        if class.b == 0 {
+            out.node(x, "Empty constructors are unnecessary")
+            out.help("Remove the constructor or add code to it.")
+        } else if ox_passes_on(c, body[0], params) {
+            let (start, end) = c.with_parens(x.a)
+            out.span(start, end, "Redundant super call in constructor")
+            out.help("Remove this constructor or add code to it.")
+        }
+    }
+}
+
+/// Whether a statement is a `super(..)` call with the constructor's own arguments.
+priv fn ox_passes_on(c: Cx, statement: u32, params: [u32]) -> bool {
+    let e = c.n(statement).a
+    if c.kind(statement) != .ExpressionStatement || c.kind(e) != .CallExpression || c.kind(c.n(e).a) != .Super || c.parens(e) != 0 { return false }
+    for p in params { if c.kind(if c.kind(p) == .RestElement { c.n(p).a } else { p }) != .Identifier { return false } }
+    let args = c.list(c.n(e).b)
+    if args.len() == 1 && c.kind(args[0]) == .SpreadElement {
+        if c.is_id(c.inner(c.n(args[0]).a), "arguments") { return true }
+    }
+    if args.len() != params.len() { return false }
+    for i in 0..args.len() {
+        let p = params[i]
+        let a = args[i]
+        if (c.kind(p) == .RestElement) != (c.kind(a) == .SpreadElement) { return false }
+        if c.kind(p) == .RestElement {
+            p = c.n(p).a
+            a = c.n(a).a
+        }
+        if c.kind(a) != .Identifier || !c.same_name(p, a) || c.parens(a) != 0 { return false }
+    }
+    true
+}
+
+pub fn ox_prefer_spread(c: Cx, o: Opts, mut out: Out) {
+    if !c.spells("apply") { return }
+    for i in c.all(.CallExpression) {
+        let x = c.n(i)
+        if c.len(x.b) != 2 { continue }
+        let callee = c.skip_chain(x.a)
+        if c.kind(callee) != .MemberExpression || !c.prop_is(callee, "apply") { continue }
+        let this = c.item(x.b, 0)
+        let rest = c.item(x.b, 1)
+        if c.kind(this) == .SpreadElement || c.kind(rest) == .SpreadElement || c.kind(rest) == .ArrayExpression && c.parens(rest) == 0 { continue }
+        let member = ox_member_of_decl(c, c.inner(c.n(callee).a))
+        if c.is_nullish(this) && c.parens(this) == 0 {
+            if member != 0 { continue }
+        } else {
+            if member == 0 || c.parens(this) != 0 { continue }
+            let object = c.n(member).a
+            let own = ox_member_of_decl(c, this)
+            if own != 0 {
+                object = ox_member_of_decl(c, object)
+                if object == 0 { continue }
+                this = own
+            }
+            if !ox_same_tree(c, object, this) { continue }
+        }
+        out.node(x, "Use spread operators instead of `.apply()`.")
+        out.help("Replace `.apply()` with spread syntax (`...args`).")
+    }
+}
+
+/// The member expression an expression is, seen through an optional chain and the `!`s in it; 0 when it's something else.
+priv fn ox_member_of_decl(c: Cx, n: u32) -> u32 {
+    let at = n
+    while c.kind(at) == .ChainExpression {
+        at = c.n(at).a
+        if c.kind(at) != .TSNonNullExpression { break }
+        at = c.inner(at)
+    }
+    if c.kind(at) == .MemberExpression { at } else { 0 }
+}
+
+/// Reports a class member that has the same name as the last one before it with that name.
+pub fn ox_no_dupe_class_members(c: Cx, o: Opts, mut out: Out) {
+    let named: Vec<u32> = []
+    for i in c.all(.ClassBody) {
+        let members = c.list(c.n(i).a)
+        if members.len() < 2 { continue }
+        named.clear()
+        let last: Map<Vec<u8>, u32> = []
+        for m in members {
+            let x = c.n(m)
+            if !(x.kind is .MethodDefinition | .PropertyDefinition | .AccessorProperty) || x.flags & CTOR != 0 { continue }
+            if x.kind == .MethodDefinition && (c.kind(x.b) == .TSEmptyBodyFunctionExpression || c.n(x.b).c == 0) { continue }
+            let prev: u32 = 0
+            if members.len() <= 16 {
+                let j = named.len()
+                while j > 0 && prev == 0 {
+                    j -= 1
+                    if ox_same_key(c, named[j], m) { prev = named[j] }
+                }
+                named.push(m)
+            } else {
+                let .Some(name) = ox_key_name_decl(c, m) else { continue }
+                prev = last.lookup(name) ?? 0
+                last.insert(move name, m)
+            }
+            if prev == 0 { continue }
+            let y = c.n(prev)
+            let accessor = x.flags & (GET | SET)
+            let was = y.flags & (GET | SET)
+            if (x.flags ^ y.flags) & STATIC != 0 || (c.kind(x.a) == .PrivateIdentifier) != (c.kind(y.a) == .PrivateIdentifier) || accessor != 0 && was != 0 && accessor != was { continue }
+            out.node(c.n(y.a), "Duplicate class member: ${ox_debug(ox_key_name_decl(c, m) ?? [])}")
+            out.help("The last declaration overwrites previous ones, remove one of them or rename if both should be retained")
+        }
+    }
+}
+
+// Accessors
+
+pub fn ox_accessor_pairs(c: Cx, o: Opts, mut out: Out) {
+    let need_set = o.flag("getWithoutSet", false)
+    let need_get = o.flag("setWithoutGet", true)
+    if !need_set && !need_get { return }
+    for i in c.all(.ObjectExpression) { ox_lone_accessors(c, c.list(c.n(i).a), .Property, 0, need_get, need_set, mut out) }
+    if o.flag("enforceForClassMembers", true) {
+        for i in c.all(.ClassBody) { for flags in [0u32, STATIC] { ox_lone_accessors(c, c.list(c.n(i).a), .MethodDefinition, flags, need_get, need_set, mut out) } }
+    }
+    if o.flag("enforceForTSTypes", false) {
+        for k in [K.TSTypeLiteral, K.TSInterfaceBody] { for i in c.all(k) { ox_lone_accessors(c, c.list(c.n(i).a), .TSMethodSignature, 0, need_get, need_set, mut out) } }
+    }
+    if !need_get || !(c.spells("Object") || c.spells("Reflect")) { return }
+    for i in c.all(.CallExpression) {
+        let x = c.n(i)
+        let m = c.skip_chain(x.a)
+        if c.kind(m) != .MemberExpression || c.n(m).flags & COMPUTED != 0 || c.kind(c.n(m).a) != .Identifier { continue }
+        let on = c.n(m).a
+        let object = c.is_id(on, "Object")
+        if !object && !c.is_id(on, "Reflect") { continue }
+        let one = c.is_id(c.n(m).b, "defineProperty")
+        if !one && !(object && (c.is_id(c.n(m).b, "defineProperties") || c.is_id(c.n(m).b, "create"))) || c.lookup(i, c.name(on)) != NO { continue }
+        let args = c.list(x.b)
+        if one {
+            if args.len() > 2 && c.is_bare(args[2], .ObjectExpression) { ox_lone_descriptor(c, args[2], mut out) }
+        } else if args.len() > 1 && c.is_bare(args[1], .ObjectExpression) {
+            for p in c.list(c.n(args[1]).a) {
+                if c.kind(p) == .Property && c.n(p).flags & (GET | SET | METHOD) == 0 && c.is_bare(c.n(p).b, .ObjectExpression) { ox_lone_descriptor(c, c.n(p).b, mut out) }
+            }
+        }
+    }
+}
+
+/// Reports the `set` of a property descriptor without a `get`.
+priv fn ox_lone_descriptor(c: Cx, n: u32, mut out: Out) {
+    let set: u32 = 0
+    for p in c.list(c.n(n).a) {
+        if c.kind(p) != .Property { continue }
+        let .Some(name) = ox_key_name_decl(c, p) else { continue }
+        if same(name, "get") { return }
+        if same(name, "set") { set = p }
+    }
+    if set != 0 { ox_lone_accessor(c, set, false, mut out) }
+}
+
+priv fn ox_lone_accessor(c: Cx, n: u32, get: bool, mut out: Out) {
+    let (start, end) = c.with_parens(c.n(n).a)
+    out.span(start, end, if get { "Getter is defined without a setter" } else { "Setter is defined without a getter" })
+    out.help("Define a ${if get { "setter" } else { "getter" }} for this property")
+}
+
+/// The getters and setters of one kind among some members.
+priv fn ox_accessors(c: Cx, items: [u32], kind: K, flags: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for p in items {
+        let x = c.n(p)
+        if x.kind == kind && x.flags & (GET | SET) != 0 && x.flags & STATIC == flags { out.push(p) }
+    }
+    out
+}
+
+/// Reports setters without a getter and getters without a setter; of several with one name, the last.
+priv fn ox_lone_accessors(c: Cx, items: [u32], kind: K, flags: u32, need_get: bool, need_set: bool, mut out: Out) {
+    let list = ox_accessors(c, items, kind, flags)
+    if list.len() == 0 { return }
+    // The last getter and setter with each name.
+    let at: Map<Vec<u8>, u64> = []
+    let named: Vec<(u32, u32)> = []
+    let computed: Vec<u32> = []
+    for p in list {
+        let get = c.n(p).flags & GET != 0
+        let .Some(name) = ox_key_name_decl(c, p) else {
+            computed.push(p)
+            continue
+        }
+        if c.kind(c.n(p).a) == .PrivateIdentifier { name.push('#') } else { name.push('.') }
+        let slot = at.lookup(name) ?? named.len()
+        if slot == named.len() {
+            at.insert(move name, slot)
+            named.push((0, 0))
+        }
+        if get { named[slot].0 = p } else { named[slot].1 = p }
+    }
+    // Private accessors are each reported for themselves.
+    for p in list {
+        let get = c.n(p).flags & GET != 0
+        if c.kind(c.n(p).a) != .PrivateIdentifier || !(if get { need_set } else { need_get }) { continue }
+        let name = ox_key_name_decl(c, p) ?? []
+        name.push('#')
+        let pair = named[at.lookup(name) ?? 0]
+        if (if get { pair.1 } else { pair.0 }) == 0 { ox_lone_accessor(c, p, get, mut out) }
+    }
+    for pair in named {
+        let (get, set) = pair
+        let only = if get == 0 { set } else { get }
+        if get != 0 && set != 0 || c.kind(c.n(only).a) == .PrivateIdentifier || !(if get == 0 { need_get } else { need_set }) { continue }
+        ox_lone_accessor(c, only, get != 0, mut out)
+    }
+    for p in computed {
+        let get = c.n(p).flags & GET != 0
+        if !(if get { need_set } else { need_get }) { continue }
+        let paired = false
+        for q in computed {
+            if !paired && (c.n(p).flags ^ c.n(q).flags) & (GET | SET) != 0 && ox_same_tree(c, c.inner(c.n(p).a), c.inner(c.n(q).a)) { paired = true }
+        }
+        if !paired { ox_lone_accessor(c, p, get, mut out) }
+    }
+}
+
+pub fn ox_grouped_accessor_pairs(c: Cx, o: Opts, mut out: Out) {
+    let order = o.mode(0, "anyOrder")
+    for i in c.all(.ObjectExpression) { ox_accessors_apart(c, c.list(c.n(i).a), .Property, 0, order, mut out) }
+    for i in c.all(.ClassBody) { for flags in [0u32, STATIC] { ox_accessors_apart(c, c.list(c.n(i).a), .MethodDefinition, flags, order, mut out) } }
+    if o.flag("enforceForTSTypes", false) {
+        for k in [K.TSTypeLiteral, K.TSInterfaceBody] { for i in c.all(k) { ox_accessors_apart(c, c.list(c.n(i).a), .TSMethodSignature, 0, order, mut out) } }
+    }
+}
+
+/// The accessors with one name: how many there are and where the first two stand.
+@derive(Copy)
+priv struct OxPair { count: u32, first: u64, second: u64 }
+
+/// Reports a getter and setter of one property that aren't neighbours, or are in the wrong order.
+priv fn ox_accessors_apart(c: Cx, items: [u32], kind: K, flags: u32, order: str, mut out: Out) {
+    let list = ox_accessors(c, items, kind, flags)
+    if list.len() < 2 { return }
+    let at: Map<Vec<u8>, u64> = []
+    let pairs: Vec<OxPair> = []
+    for i in 0..items.len() {
+        let x = c.n(items[i])
+        if x.kind != kind || x.flags & (GET | SET) == 0 || x.flags & STATIC != flags { continue }
+        let (name, sort) = ox_access_name(c, items[i])
+        name.push(sort)
+        let slot = at.lookup(name) ?? pairs.len()
+        if slot == pairs.len() {
+            at.insert(move name, slot)
+            pairs.push(OxPair { count: 1, first: i, second: i })
+        } else {
+            if pairs[slot].count == 1 { pairs[slot].second = i }
+            pairs[slot].count += 1
+        }
+    }
+    for p in pairs {
+        if p.count != 2 || (c.n(items[p.first]).flags ^ c.n(items[p.second]).flags) & (GET | SET) == 0 { continue }
+        let get_first = c.n(items[p.first]).flags & GET != 0
+        let get = items[if get_first { p.first } else { p.second }]
+        let (_, end) = c.with_parens(c.n(get).a)
+        let getter = ox_access_label(c, get, "getter")
+        let setter = ox_access_label(c, get, "setter")
+        if p.second - p.first > 1 {
+            out.span(c.n(get).start, end, "Accessor pair $getter and $setter should be grouped.")
+            out.help("Require grouped accessor pairs in object literals and classes")
+        }
+        if order == (if get_first { "setBeforeGet" } else { "getBeforeSet" }) {
+            out.span(c.n(get).start, end, if get_first { "Expected $setter to be before $getter." } else { "Expected $getter to be before $setter." })
+            out.help("Require grouped accessor pairs in object literals and classes")
+        }
+    }
+}
+
+/// An accessor's name, or its key's source when that isn't certain, and which sort of key it is: private, computed or plain.
+priv fn ox_access_name(c: Cx, n: u32) -> (Vec<u8>, u8) {
+    let x = c.n(n)
+    let key = x.a
+    let (start, end) = c.with_parens(key)
+    let name = ox_key_name_decl(c, n) ?? to_vec(c.src(start, end))
+    let bare = c.parens(key) == 0
+    let sort: u8 = if c.kind(key) == .PrivateIdentifier { '#' } else if x.flags & COMPUTED != 0 && !(bare && (is_literal(c.kind(key)) || c.kind(key) == .TemplateLiteral)) { '[' } else { '.' }
+    (move name, sort)
+}
+
+priv fn ox_access_label(c: Cx, n: u32, word: str) -> str {
+    let (name, sort) = ox_access_name(c, n)
+    let what = if c.n(n).flags & STATIC != 0 { "static " } else { "" }
+    if sort == '[' { "$what$word" } else if sort == '#' { "${what}private $word #${show_js(name)}" } else { "$what$word '${show_js(name)}'" }
+}
+
+// Imports
+
+/// What a file has imported and exported from one module so far.
+@derive(Copy)
+priv struct OxModule {
+    /// The import statements that were first to take a default, a namespace and names, or 0.
+    default: u32 = 0,
+    whole: u32 = 0,
+    named: u32 = 0,
+    /// Whether anything was imported by an `import type`, imported otherwise, and imported or exported otherwise.
+    has_types: bool = false,
+    has_values: bool = false,
+    any_value: bool = false,
+    /// Whether the module is loaded without taking something from it, and exported as a whole.
+    loaded: bool = false,
+    star: bool = false,
+    /// The last statement that exported names, and whether there were names before it.
+    exporter: u32 = 0,
+    before: bool = false,
+    names: bool = false,
+}
+
+pub fn ox_no_duplicate_imports(c: Cx, o: Opts, mut out: Out) {
+    let exports = o.flag("includeExports", false)
+    let split_types = o.flag("allowSeparateTypeImports", false)
+    let imports = c.all(.ImportDeclaration)
+    if imports.len() + (if exports { c.all(.ExportNamedDeclaration).len() + c.all(.ExportAllDeclaration).len() } else { 0 }) < 2 { return }
+    let at: Map<Vec<u8>, u64> = []
+    let modules: Vec<OxModule> = []
+    // Imports that take nothing count only when all imports are like that.
+    let bare = true
+    for i in imports { if c.len(c.n(i).a) > 0 && c.up(i) == c.t.root { bare = false } }
+    for i in imports {
+        let x = c.n(i)
+        if x.parent != c.t.root || c.len(x.a) == 0 && !bare || ox_is_source_import(c, i) { continue }
+        let Some(slot) = ox_module_slot(c, x.b, mut at, mut modules) else { continue }
+        let m = modules[slot]
+        let typed = x.flags & TYPE_ONLY != 0
+        let specs = c.list(x.a)
+        if if bare { m.loaded } else { ox_import_merges(m, c.kind(specs[0]), typed, split_types) } {
+            out.node(c.n(x.b), "'${show(c.str_value(x.b))}' import is duplicated")
+            out.help("Merge the duplicated import into a single import statement")
+            // The other names still count.
+            if !bare { specs = specs[1..] }
+        }
+        if bare { m.loaded = true } else if specs.len() > 0 {
+            if typed { m.has_types = true } else {
+                m.has_values = true
+                m.any_value = true
+            }
+        }
+        for s in specs {
+            match c.kind(s) {
+                .ImportDefaultSpecifier => { if m.default == 0 { m.default = i } },
+                .ImportNamespaceSpecifier => { if m.whole == 0 { m.whole = i } },
+                _ => {
+                    if m.named == 0 { m.named = i }
+                    m.names = true
+                },
+            }
+        }
+        modules[slot] = m
+    }
+    if !exports { return }
+    for i in c.all(.ExportAllDeclaration) {
+        let x = c.n(i)
+        if x.a != 0 || x.parent != c.t.root { continue }
+        let Some(slot) = ox_module_slot(c, x.b, mut at, mut modules) else { continue }
+        if modules[slot].star || modules[slot].loaded {
+            ox_duplicate_export(c, x, x.b, mut out)
+            continue
+        }
+        modules[slot].star = true
+        modules[slot].any_value = true
+    }
+    for i in c.list(c.n(c.t.root).a) {
+        let x = c.n(i)
+        if x.kind == .ExportNamedDeclaration && x.c != 0 {
+            if ox_module_slot(c, x.c, mut at, mut modules) is .Some(slot) {
+                for s in c.list(x.b) { ox_export_name(c, i, s, x.c, split_types, mut modules[slot], mut out) }
+            }
+        } else if x.kind == .ExportAllDeclaration && x.a != 0 {
+            if ox_module_slot(c, x.b, mut at, mut modules) is .Some(slot) { ox_export_name(c, i, i, x.b, split_types, mut modules[slot], mut out) }
+        }
+    }
+}
+
+/// Where the notes on a module are, given the string that names it.
+priv fn ox_module_slot(c: Cx, source: u32, mut at: Map<Vec<u8>, u64>, mut modules: Vec<OxModule>) -> Option<u64> {
+    let name = c.str_value(source)
+    if has_lone_surrogate(name) { return .None }
+    if at.lookup(name) is .Some(slot) { return .Some(slot) }
+    at.insert(move name, modules.len())
+    modules.push(OxModule {})
+    .Some(modules.len() - 1)
+}
+
+/// Whether an import is an `import source x from ..`, which takes the module's source instead of loading it.
+priv fn ox_is_source_import(c: Cx, n: u32) -> bool {
+    let list = c.list(c.n(n).a)
+    list.len() == 1 && c.kind(list[0]) == .ImportDefaultSpecifier && c.n(n).flags & TYPE_ONLY == 0 && c.tok_eq(c.first(n) + 1, "source") && c.first(list[0]) > c.first(n) + 1
+}
+
+/// Whether an import whose first name is of kind `first` could be part of an earlier one.
+priv fn ox_import_merges(m: OxModule, first: K, typed: bool, split_types: bool) -> bool {
+    if typed && !m.any_value && (first == .ImportDefaultSpecifier && m.named != 0 || first == .ImportSpecifier && m.default != 0) { return false }
+    if split_types && (if typed { m.has_values && !m.has_types } else { m.has_types }) { return false }
+    match first {
+        .ImportDefaultSpecifier => m.default != 0 || m.whole != 0 || m.named != 0,
+        .ImportNamespaceSpecifier => !(m.named != 0 && m.named == m.default) && (m.whole != 0 || m.default != 0),
+        _ => m.named != 0 || m.default != 0 && m.default != m.whole,
+    }
+}
+
+/// Notes a name that the statement `n` exports from a module, the node `name`, or reports it.
+priv fn ox_export_name(c: Cx, n: u32, name: u32, source: u32, split_types: bool, mut m: OxModule, mut out: Out) {
+    if m.exporter != n {
+        m.exporter = n
+        m.before = m.names
+    }
+    let typed = c.n(n).flags & TYPE_ONLY != 0
+    let is_type = typed || c.n(name).flags & TYPE_ONLY != 0
+    let imported = m.has_types || m.has_values
+    if m.loaded { return ox_duplicate_export(c, c.n(name), source, mut out) }
+    if imported || m.star || m.names {
+        if name == n {
+            if m.default != 0 || m.whole != 0 { ox_duplicate_export(c, c.n(name), source, mut out) }
+            return
+        }
+        let apart = is_type && !m.any_value && m.default != 0 || split_types && imported && (if typed { m.has_values } else { !m.has_values })
+        if !apart && (m.before || m.default != 0) { return ox_duplicate_export(c, c.n(name), source, mut out) }
+    }
+    m.names = true
+    if !typed { m.any_value = true }
+}
+
+priv fn ox_duplicate_export(c: Cx, at: Node, source: u32, mut out: Out) {
+    out.node(at, "'${show(c.str_value(source))}' export is duplicated")
+    out.help("Merge the duplicated exports into a single export statement")
+}
+
+pub fn ox_sort_imports(c: Cx, o: Opts, mut out: Out) {
+    let fold = o.flag("ignoreCase", false)
+    let groups = o.flag("allowSeparatedGroups", false)
+    let sort_decls = !o.flag("ignoreDeclarationSort", false)
+    let sort_members = !o.flag("ignoreMemberSort", false)
+    let kinds = o.names("memberSyntaxSortOrder")
+    if kinds.len() == 0 { kinds = ["none", "all", "multiple", "single"] }
+    let prev: u32 = 0
+    for i in c.all(.ImportDeclaration) {
+        let x = c.n(i)
+        if x.parent != c.t.root { continue }
+        if sort_decls {
+            if prev != 0 && !(groups && ox_count_lines(c.src(c.n(prev).end, x.start)) > 1) {
+                let a = ox_import_rank(c, prev, kinds)
+                let b = ox_import_rank(c, i, kinds)
+                if b < a {
+                    out.node(x, "Expected '${ox_import_kind(kinds[b])}' syntax before '${ox_import_kind(kinds[a])}' syntax.")
+                } else if a == b && c.len(x.a) > 0 && c.len(c.n(prev).a) > 0
+                    && ox_id_cmp(c, import_local(c, c.item(x.a, 0)), import_local(c, c.item(c.n(prev).a, 0)), fold) == .Less {
+                    out.node(x, "Imports should be sorted alphabetically.")
+                }
+            }
+            prev = i
+        }
+        if !sort_members || c.len(x.a) < 2 { continue }
+        let last: u32 = 0
+        for s in c.list(x.a) {
+            if c.kind(s) != .ImportSpecifier { continue }
+            let id = c.n(s).b
+            if last == 0 || ox_id_cmp(c, last, id, fold) != .Greater {
+                last = id
+                continue
+            }
+            out.node(c.n(s), "Member '${show(c.name(id))}' of the import declaration should be sorted alphabetically.")
+            if !c.has_comment(x.start, x.end) {
+                let items: Vec<u32> = []
+                let names: Vec<u32> = []
+                for t in c.list(x.a) {
+                    if c.kind(t) != .ImportSpecifier { continue }
+                    items.push(t)
+                    names.push(c.n(t).b)
+                }
+                out.replace(c, c.n(items[0]).start, c.n(items[items.len() - 1]).end, ox_sorted_source(c, items, names, fold))
+            }
+            break
+        }
+    }
+}
+
+priv fn ox_count_lines(b: [u8]) -> u32 {
+    let n: u32 = 0
+    for x in b { if x == '\n' { n += 1 } }
+    n
+}
+
+priv fn ox_import_rank(c: Cx, n: u32, kinds: Vec<str>) -> u64 {
+    let list = c.list(c.n(n).a)
+    let kind = if list.len() == 0 { "none" } else if list.len() > 1 { "multiple" } else if c.kind(list[0]) == .ImportNamespaceSpecifier { "all" } else { "single" }
+    for i in 0..kinds.len() { if kinds[i] == kind { return i } }
+    0
+}
+
+priv fn ox_import_kind(s: str) -> str { match s { "none" => "None", "all" => "All", "multiple" => "Multiple", _ => "Single" } }
+
+// sort-keys
+
+priv struct OxOrder { desc: bool, fold: bool, natural: bool, groups: bool }
+
+pub fn ox_sort_keys(c: Cx, o: Opts, mut out: Out) {
+    let s = OxOrder { desc: o.mode(0, "asc") == "desc", fold: !o.flag("caseSensitive", true), natural: o.flag("natural", false), groups: o.flag("allowLineSeparatedGroups", false) }
+    let least = o.num("minKeys", 2)
+    for i in c.all(.ObjectExpression) {
+        let props = c.list(c.n(i).a)
+        if props.len() < 2 || props.len() < least || ox_keys_sorted(c, props, s) { continue }
+        out.node(c.n(i), "Object keys should be sorted")
+        if ox_sorted_object(c, i, s) is .Some(f) { out.replace(c, f.start, f.end, f.text) }
+    }
+}
+
+/// Whether a property's name is known, or it's the variable that a computed one is read from.
+priv fn ox_has_sort_key(c: Cx, p: u32) -> bool {
+    let x = c.n(p)
+    match c.kind(x.a) {
+        .Identifier => true,
+        .StringLit | .NumberLit | .BigIntLit | .RegExpLit | .NullLit => x.flags & COMPUTED == 0 || c.parens(x.a) == 0,
+        .TemplateLiteral => ox_key_name_decl(c, p) is .Some(_),
+        _ => false,
+    }
+}
+
+priv fn ox_sort_key(c: Cx, p: u32) -> Vec<u8> { if c.kind(c.n(p).a) == .Identifier { c.name(c.n(p).a) } else { ox_key_name_decl(c, p) ?? [] } }
+
+/// How two properties' names compare, before turning it around for a descending order.
+priv fn ox_props_cmp(c: Cx, a: u32, b: u32, s: OxOrder) -> Ordering {
+    let p = ox_plain_key(c, a)
+    let q = ox_plain_key(c, b)
+    if p.len() > 0 && q.len() > 0 { ox_keys_cmp(p, q, s) } else { ox_keys_cmp(ox_sort_key(c, a), ox_sort_key(c, b), s) }
+}
+
+priv fn ox_keys_cmp(a: [u8], b: [u8], s: OxOrder) -> Ordering { if s.natural { ox_natural_cmp(a, b, s.fold) } else { ox_text_cmp(a, b, s.fold) } }
+
+/// Compares as the `natural-compare` package does, `a2` before `a10`, but for a zero that doesn't start a number.
+priv fn ox_natural_cmp(a: [u8], b: [u8], fold: bool) -> Ordering {
+    let x = utf16_units(a)
+    let y = utf16_units(b)
+    let i: u64 = 0
+    let j: u64 = 0
+    loop {
+        let p = ox_unit(x, i)
+        let q = ox_unit(y, j)
+        if p == 0 || q == 0 { return std.num.min(p, 1).cmp(std.num.min(q, 1)) }
+        if p > 48 && p < 58 && q > 48 && q < 58 {
+            let order: Ordering = .Equal
+            loop {
+                let m = ox_unit(x, i)
+                let n = ox_unit(y, j)
+                let left = m >= 48 && m < 58
+                let right = n >= 48 && n < 58
+                if left != right { return if left { .Greater } else { .Less } }
+                if !left { break }
+                order = order.then(m.cmp(n))
+                i += 1
+                j += 1
+            }
+            if order != .Equal { return order }
+            continue
+        }
+        if fold {
+            if p >= 65 && p < 91 { p += 32 }
+            if q >= 65 && q < 91 { q += 32 }
+        }
+        if p != q { return natural_code([p], 0).cmp(natural_code([q], 0)) }
+        i += 1
+        j += 1
+    }
+}
+
+priv fn ox_unit(s: Vec<u32>, at: u64) -> u32 { if at < s.len() { s[at] } else { 0 } }
+
+priv fn ox_keys_sorted(c: Cx, props: [u32], s: OxOrder) -> bool {
+    let prev: u32 = 0
+    for i in 0..props.len() {
+        let p = props[i]
+        if c.kind(p) != .Property {
+            prev = 0
+            continue
+        }
+        if !ox_has_sort_key(c, p) { continue }
+        if prev != 0 && ox_props_cmp(c, prev, p, s) == (if s.desc { .Less } else { .Greater }) { return false }
+        prev = if s.groups && ox_ends_group(c, props, i) { 0 } else { p }
+    }
+    true
+}
+
+/// Whether an empty line follows a property that isn't the last.
+priv fn ox_ends_group(c: Cx, props: [u32], i: u64) -> bool {
+    if i + 1 >= props.len() { return false }
+    let b = c.src(c.n(props[i]).end, c.n(props[i + 1]).start)
+    let at: u64 = 0
+    // Where the line starts, once there was a line break.
+    let line = std.u64.MAX
+    while at < b.len() {
+        let n = doc_break(b, at)
+        if n == 0 {
+            at += 1
+            continue
+        }
+        if line == at { return true }
+        at += n
+        line = at
+    }
+    false
+}
+
+/// A property with what moves along: its JSDoc comment, and a comment on the rest of its line.
+priv struct OxProp { node: u32, start: u32, end: u32, text: str = "", nested: bool = false }
+
+/// What to replace to put an object's keys in order, with those of the objects in it, unless it's too much of a risk.
+priv fn ox_sorted_object(c: Cx, n: u32, s: OxOrder) -> Option<Fix> {
+    let x = c.n(n)
+    let props = c.list(x.a)
+    // All properties must be in one group, spreads only around it.
+    let groups: u32 = 0
+    let inside = false
+    for i in 0..props.len() {
+        if c.kind(props[i]) != .Property {
+            inside = false
+            continue
+        }
+        if ox_key_name_decl(c, props[i]) is .None { return .None }
+        if !inside { groups += 1 }
+        inside = !(s.groups && ox_ends_group(c, props, i))
+    }
+    if groups != 1 { return .None }
+    let list: Vec<OxProp> = []
+    let before = x.start
+    for i in 0..props.len() {
+        let (start, end) = ox_lifted(c, props[i], if i + 1 < props.len() { c.n(props[i + 1]).start } else { x.end })
+        // Comments between two spreads don't matter.
+        if c.has_comment(before, start) && (i == 0 || c.kind(props[i]) == .Property || c.kind(props[i - 1]) == .Property) { return .None }
+        before = end
+        if c.kind(props[i]) == .Property { list.push(OxProp { node: props[i], start, end }) }
+    }
+    if c.has_comment(before, x.end) { return .None }
+    let nested = false
+    for p in mut list {
+        let v = c.n(p.node).b
+        if c.n(p.node).flags & (METHOD | GET | SET) != 0 || !c.is_bare(v, .ObjectExpression) { continue }
+        if ox_sorted_object(c, v, s) is .Some(f) {
+            p.text = "${show(c.src(p.start, f.start))}${f.text}${show(c.src(f.end, p.end))}"
+            p.nested = true
+            if !c.src(p.start, p.end).eq(p.text) { nested = true }
+        }
+    }
+    let order: Vec<u64> = []
+    for i in 0..list.len() { order.push(i) }
+    order.sort_by { a, b =>
+        let by = ox_props_cmp(c, list[a].node, list[b].node, s)
+        (if s.desc { by.reverse() } else { by }).then(a.cmp(b))
+    }
+    let moved = false
+    for i in 0..order.len() { if order[i] != i { moved = true } }
+    if !moved && !nested { return .None }
+    let out = std.bytes.Bytes.with_capacity(64)
+    let comma = false
+    for i in 0..order.len() {
+        let p = list[order[i]]
+        if p.nested { out.push_str(p.text) } else { out.push_bytes(c.src(p.start, p.end)) }
+        comma = p.end > c.n(p.node).end
+        if i + 1 == order.len() { break }
+        if !comma { out.push_byte(',') }
+        // The space between the first two goes between all.
+        let gap = c.src(list[0].end, list[1].start)
+        let cut: u64 = 0
+        while cut < gap.len() && gap[cut] != ',' { cut += 1 }
+        out.push_bytes(gap[..cut])
+        if cut < gap.len() { out.push_bytes(gap[cut + 1..]) }
+    }
+    let last = list[list.len() - 1]
+    if last.end > c.n(last.node).end && !comma { out.push_byte(',') }
+    .Some(Fix { start: list[0].start, end: last.end, text: show(out.view_of()) })
+}
+
+/// A property's range with the comments that belong to it, `to` being where the next one starts.
+priv fn ox_lifted(c: Cx, p: u32, to: u32) -> (u32, u32) {
+    let x = c.n(p)
+    let start = x.start
+    let first = c.first(p)
+    let pos = if first == 0 { 0 } else { c.tok(first - 1).end }
+    let (from, until) = c.comments(pos, x.start)
+    if from != until {
+        // Comments that end the line of the token before belong to that.
+        let open = from
+        let saw = false
+        for k in from..until {
+            let y = c.comment(k)
+            if c.breaks_line(pos, y.start) {
+                if k > from && !saw && !c.leads_code(c.comment(k - 1)) { open = k }
+                saw = true
+            }
+            if !y.block {
+                if !saw && !c.leads_code(y) { open = k + 1 }
+                saw = true
+            }
+            pos = y.end
+        }
+        if !saw && c.breaks_line(pos, x.start) && !c.leads_code(c.comment(until - 1)) { open = until }
+        let k = open
+        while k < until && start == x.start {
+            if c.is_doc_comment(c.comment(k)) { start = c.comment(k).start }
+            k += 1
+        }
+    }
+    let (next, stop) = c.comments(x.end, to)
+    if next != stop && !c.comment(next).block {
+        let between = c.src(x.end, c.comment(next).start)
+        if has_byte(between, ',') && !has_byte(between, '\n') { return (start, c.comment(next).end) }
+    }
+    (start, x.end)
+}

@@ -1,0 +1,851 @@
+/// `no-unused-vars` as oxlint has it, which differs from ESLint's in what counts as a use.
+namespace bloodlint
+
+/// What a name looks like when it may be unused.
+priv enum OxNamePattern { None, Underscore, Matches(JsRegex, str) }
+
+/// Why a declaration needn't be used.
+@derive(Copy, Eq)
+priv enum OxIgnored { No, ByName, Otherwise }
+
+/// Whether a pattern declares a name, and if so whether where it stands makes up for not being used.
+@derive(Copy, Eq)
+priv enum OxFound { No, Yes, Ignored, IgnoredByName }
+
+priv struct OxUnused {
+    locals_only: bool = false
+    args: str = "after-used"
+    vars_pattern: OxNamePattern = OxNamePattern.Underscore
+    args_pattern: OxNamePattern = OxNamePattern.Underscore
+    /// Without options, a parameter that's just `_` still has to be used.
+    default_args: bool = true
+    caught: bool = true
+    caught_pattern: OxNamePattern = OxNamePattern.None
+    array_pattern: OxNamePattern = OxNamePattern.None
+    rest_siblings: bool = false
+    static_block: bool = false
+    using_decls: bool = false
+    report_ignored: bool = false
+    /// Being the subject of `typeof` in a type isn't a use.
+    types_unused: bool = false
+    fix_imports: bool = false
+    fix_catch: bool = false
+    strays: OxStrays = OxStrays {}
+    dotted: OxDotted = OxDotted {}
+    sequences: bool = false
+}
+
+priv fn ox_var_pattern(o: Opts, key: str, mut out: Out) -> OxNamePattern {
+    let text = o.text(key, "")
+    if text == "" { return OxNamePattern.None }
+    if text == "^_" { return OxNamePattern.Underscore }
+    if option_regex(text, "u", mut out) is .Some(m) { OxNamePattern.Matches(move m, text) } else { OxNamePattern.None }
+}
+
+priv fn OxNamePattern.fits(p: OxNamePattern, name: [u8]) -> bool {
+    match p { .None => false, .Underscore => name.len() > 0 && name[0] == '_', .Matches(m, _) => m.test(name) }
+}
+
+/// The end of a message that says how names may show that they're unused.
+priv fn OxNamePattern.advice(p: OxNamePattern, plural: str) -> str {
+    match p { .None => "", .Underscore => " Unused $plural should start with a '_'.", .Matches(_, text) => " Unused $plural should match /$text/." }
+}
+
+priv fn ox_unused_opts(c: Cx, o: Opts, mut out: Out) -> OxUnused {
+    let w = OxUnused { strays: ox_strays(c), dotted: ox_dotted(c), sequences: c.all(.SequenceExpression).len() > 0 }
+    let own = if o.v.at_view(0) is .Some(x) { x.is_object() } else { false }
+    if !own {
+        w.locals_only = o.mode(0, "all") == "local"
+        return w
+    }
+    w.locals_only = o.text("vars", "all") == "local"
+    w.args = o.text("args", "after-used")
+    w.vars_pattern = ox_var_pattern(o, "varsIgnorePattern", mut out)
+    w.args_pattern = ox_var_pattern(o, "argsIgnorePattern", mut out)
+    w.default_args = false
+    w.caught = o.text("caughtErrors", "all") == "all" && o.flag("caughtErrors", true)
+    w.caught_pattern = ox_var_pattern(o, "caughtErrorsIgnorePattern", mut out)
+    w.array_pattern = ox_var_pattern(o, "destructuredArrayIgnorePattern", mut out)
+    w.rest_siblings = o.flag("ignoreRestSiblings", false)
+    w.static_block = o.flag("ignoreClassWithStaticInitBlock", false)
+    w.using_decls = o.flag("ignoreUsingDeclarations", false)
+    w.report_ignored = o.flag("reportUsedIgnorePattern", false)
+    w.types_unused = o.flag("reportVarsOnlyUsedAsTypes", false)
+    if o.get("fix") is .Some(f) {
+        w.fix_imports = ((f.get("imports") ?? std.json.Value.Null).as_str() ?? "") == "safe-fix"
+        w.fix_catch = ((f.get("variables") ?? std.json.Value.Null).as_str() ?? "") == "safe-fix"
+    }
+    w
+}
+
+pub fn ox_no_unused_vars(c: Cx, o: Opts, mut out: Out) {
+    if c.dts || c.path.ends_with(".vue") || c.path.ends_with(".svelte") || c.path.ends_with(".astro") { return }
+    let w = ox_unused_opts(c, o, mut out)
+    let tails: Map<u32, u32> = []
+    for v in 0..c.s.vars.len().to_u32() {
+        // Most variables turn out to be used at their first reference, so that comes first.
+        if c.var(v).defs == 0 || !w.report_ignored && ox_plainly_used(c, v, w) || !ox_is_symbol(c, v) || w.strays.joined.len() > 0 && w.strays.joined.contains(v) { continue }
+        ox_unused_check(c, v, w, mut tails, mut out)
+    }
+}
+
+/// A quick yes for a constant or import with a reference outside its declaration that isn't a type's.
+priv fn ox_plainly_used(c: Cx, v: u32, w: OxUnused) -> bool {
+    let x = c.var(v)
+    if x.defs != 1 || x.refs == 0 || x.rewritten || w.sequences { return false }
+    let d = c.def(c.defs(v)[0])
+    if !(d.kind is .Variable | .ImportBinding | .Parameter) || d.kind == .ImportBinding && ox_def_flags(c, d) == OX_TYPE_IMPORT { return false }
+    let r = c.ref_at(c.refs(v)[x.refs.to_u64() - 1])
+    let node = c.n(if d.kind == .Variable { d.node } else { d.name })
+    r.flags & (INIT | WRITE | TYPE_REF) == 0 && c.n(r.ident).start >= node.end && c.kind(c.up(r.ident)) is .MemberExpression | .CallExpression | .BinaryExpression
+        && ox_first_scope(c, d, r.scope, x.scope)
+}
+
+/// Whether a function held by a variable can't be calling itself through a reference.
+priv fn ox_first_scope(c: Cx, d: Def, at: u32, home: u32) -> bool { d.kind == .ImportBinding || at == home || d.kind == .Variable && !is_function(c.kind(c.n(d.node).b)) }
+
+priv fn ox_unused_check(c: Cx, v: u32, w: OxUnused, mut tails: Map<u32, u32>, mut out: Out) {
+    let x = c.var(v)
+    let flags = ox_flags(c, v)
+    let d = ox_first_def(c, v)
+    let decl = ox_decl(c, d)
+    let name = c.var_name(v)
+    let home = w.strays.moved.lookup(v) ?? x.scope
+    if w.dotted.any.len() > 0 {
+        // A namespace's name with a dot after it isn't checked, nor what repeats it.
+        let first = w.dotted.any.lookup(home.to_u64() << 32 | x.sym.to_u64()) ?? 0
+        if first != 0 && c.n(first).start < c.n(d.name).start { return }
+    }
+    if ox_unused_skips(c, v, d, home, flags) || w.locals_only && ox_is_root(c, home) && !ox_is_commonjs(c) && !ox_var_is_module(c) { return }
+    match ox_unused_ignored(c, v, d, decl, home, w) {
+        .No => (),
+        .ByName => {
+            if w.report_ignored && ox_is_used(c, v, d, decl, home, flags, w) {
+                let what = ox_kind_of(flags).0
+                let hint = match w.vars_pattern {
+                    .None => ".",
+                    .Underscore => if name[0] == '_' { " to '${show(name[1..])}'." } else { "." },
+                    .Matches(_, text) => " to match the pattern /$text/.",
+                }
+                let (start, end) = ox_name_at(c, d.name)
+                out.span(start, end, "$what '${show(name)}' is marked as ignored but is used.")
+                out.help("Consider renaming this ${what.lower()}$hint")
+            }
+            return
+        },
+        .Otherwise => return,
+    }
+    if ox_unused_exported(c, v, decl, home) || ox_is_used(c, v, d, decl, home, flags, w) { return }
+    let (start, end) = ox_name_at(c, d.name)
+    let (what, plural) = ox_kind_of(flags)
+    let shown = show(name)
+    if d.kind == .ImportBinding && c.kind(d.node) != .TSImportEqualsDeclaration {
+        out.span(start, end, "$what '$shown' is imported but never used.")
+        out.help("Consider removing this import.")
+        if w.fix_imports { ox_remove_import(c, d.node, w, mut out) }
+        return
+    }
+    if d.kind == .Parameter {
+        if ox_unused_param_allowed(c, v, d, decl, w, mut tails) { return }
+        let advice = if w.default_args && name.eq("_") { "" } else { w.args_pattern.advice("parameters") }
+        let action = if ox_in_predicate(c, d, name) || ox_queried(c, v, w) { "only used as a type" } else { "never used" }
+        out.span(start, end, "Parameter '$shown' is declared but $action.$advice")
+        out.help("Consider removing this parameter.")
+        return
+    }
+    let advice = ""
+    if d.kind == .Variable {
+        if ox_only_tests_for_items(c, c.up(d.node)) || w.using_decls && c.n(c.up(d.node)).flags & USING != 0 { return }
+        advice = w.vars_pattern.advice(plural)
+        if ox_is_written(c, v, w) {
+            out.span(start, end, "$what '$shown' is assigned a value but never used.$advice")
+            out.help("Did you mean to use this variable?")
+            return
+        }
+        if ox_queried(c, v, w) {
+            out.span(start, end, "$what is ${if flags & OX_CATCH != 0 { "caught" } else { "declared" }} but only used as a type.$advice")
+            out.help(if flags & OX_CATCH != 0 { "Consider handling this error." } else { "Consider removing this declaration." })
+            return
+        }
+    } else if d.kind == .TSModuleName {
+        if c.n(d.node).flags & DECLARE != 0 || ox_in_ambient_module(c, home) { return }
+    } else if c.kind(d.node) is .TSInterfaceDeclaration | .TSTypeAliasDeclaration {
+        if ox_in_ambient_module(c, home) { return }
+    } else if c.kind(d.node) == .TSMappedType {
+        return
+    } else if d.kind == .Type {
+        if ox_type_param_allowed(c, d.node) { return }
+        advice = w.vars_pattern.advice(plural)
+    } else if d.kind == .CatchClause {
+        advice = w.caught_pattern.advice(plural)
+    }
+    let caught = flags & OX_CATCH != 0
+    out.span(start, end, "$what '$shown' is ${if caught { "caught" } else { "declared" }} but never used.$advice")
+    out.help(if caught { "Consider handling this error." } else { "Consider removing this declaration." })
+    if d.kind == .CatchClause && w.fix_catch && decl == d.name && x.refs == 0 && ox_never_redeclared(c, v, d) {
+        let open = c.tok(c.before(decl))
+        let close = c.tok(c.after(decl))
+        if open.kind == .LParen && close.kind == .RParen { out.fix(open.start, close.end, "") }
+    }
+}
+
+/// What a message calls a symbol, and several of its kind.
+priv fn ox_kind_of(flags: u32) -> (str, str) {
+    if flags & OX_FUNCTION != 0 { ("Function", "functions") }
+    else if flags & OX_CLASS != 0 { ("Class", "classes") }
+    else if flags & OX_INTERFACE != 0 { ("Interface", "interfaces") }
+    else if flags & OX_ALIAS != 0 { ("Type alias", "type aliases") }
+    else if flags & OX_ANY_ENUM != 0 { ("Enum", "enums") }
+    else if flags & OX_ENUM_MEMBER != 0 { ("Enum member", "enum members") }
+    else if flags & OX_TYPE_IMPORT != 0 { ("Type", "types") }
+    else if flags & OX_IMPORT != 0 { ("Identifier", "identifiers") }
+    else if flags & OX_CATCH != 0 { ("Catch parameter", "caught errors") }
+    else { ("Variable", "variables") }
+}
+
+/// Whether a symbol is never looked at: enum members, what's declared for other files, the names in function types
+/// and what JSX compiles to.
+priv fn ox_unused_skips(c: Cx, v: u32, d: Def, home: u32, flags: u32) -> bool {
+    if flags & OX_ENUM_MEMBER != 0 || flags == OX_TYPE_NAMESPACE | OX_AMBIENT { return true }
+    if d.kind == .Parameter && !(c.kind(d.node) is .FunctionDeclaration | .FunctionExpression | .ArrowFunctionExpression | .TSDeclareFunction
+        | .TSEmptyBodyFunctionExpression) { return true }
+    if flags & OX_IMPORT != 0 && (!c.opts.ts || c.opts.jsx) && one_of(c.var_name(v), ["React", "h"]) { return true }
+    if !c.opts.ts || c.all(.TSModuleDeclaration).len() == 0 { return false }
+    let s = home
+    while s != 0 {
+        let scope = c.s.scopes[s.to_u64()]
+        if scope.kind == .TsModule && c.n(scope.node).flags & GLOBAL != 0 { return true }
+        s = scope.up
+    }
+    false
+}
+
+/// Whether a scope is in a `declare`d module that doesn't say what it exports, which then exports everything.
+priv fn ox_in_ambient_module(c: Cx, home: u32) -> bool {
+    let s = home
+    while s != 0 {
+        let scope = c.s.scopes[s.to_u64()]
+        if scope.kind == .TsModule {
+            let x = c.n(scope.node)
+            if x.flags & GLOBAL != 0 || x.flags & DECLARE != 0 && (x.b == 0 || c.kind(x.a) == .TSQualifiedName || !ox_says_exports(c, x.b)) { return true }
+        }
+        s = scope.up
+    }
+    false
+}
+
+priv fn ox_says_exports(c: Cx, block: u32) -> bool {
+    for s in c.list(c.n(block).a) {
+        let x = c.n(s)
+        if x.kind is .ExportAllDeclaration | .ExportDefaultDeclaration | .TSExportAssignment || x.kind == .ExportNamedDeclaration && x.a == 0 { return true }
+    }
+    false
+}
+
+/// Whether a declaration in the file's or a namespace's own scope is exported where it's written. In the file's, one of
+/// several is enough, unless the name is imported too.
+priv fn ox_unused_exported(c: Cx, v: u32, decl: u32, home: u32) -> bool {
+    if !ox_is_root(c, home) { return c.s.scopes[home.to_u64()].kind == .TsModule && ox_is_exported(c, decl) }
+    let any = false
+    for i in c.defs(v) {
+        let d = c.def(i)
+        if d.kind == .ImportBinding && c.kind(d.node) != .TSImportEqualsDeclaration { return false }
+        if ox_is_exported(c, d.node) { any = true }
+    }
+    any
+}
+
+priv fn ox_is_exported(c: Cx, decl: u32) -> bool {
+    let at = c.up(decl)
+    while c.kind(at) is .VariableDeclaration | .ArrayExpression | .TSAsExpression | .TSSatisfiesExpression { at = c.up(at) }
+    c.kind(at) is .ExportNamedDeclaration | .ExportDefaultDeclaration
+}
+
+/// Whether a symbol's name, kind or place says that it needn't be used.
+priv fn ox_unused_ignored(c: Cx, v: u32, d: Def, decl: u32, home: u32, w: OxUnused) -> OxIgnored {
+    let name = c.var_name(v)
+    let x = c.n(d.node)
+    match d.kind {
+        .FunctionName if x.kind is .TSDeclareFunction | .TSEmptyBodyFunctionExpression || x.c == 0 => {
+            return if x.flags & DECLARE != 0 || ox_in_ambient_module(c, home) { .Otherwise } else { .No }
+        },
+        .ClassName => {
+            if x.flags & DECLARE != 0 { return .Otherwise }
+            if w.static_block { for m in c.list(c.n(x.c).a) { if c.kind(m) == .StaticBlock { return .Otherwise } } }
+        },
+        .CatchClause => {
+            if w.caught_pattern.fits(name) { return if w.caught { .ByName } else { .Otherwise } }
+            let by_place = ox_unused_by_place(c, v, d, decl, w)
+            return if by_place == .No && !w.caught { .Otherwise } else { by_place }
+        },
+        .Parameter => {
+            if w.args != "none" && !(w.default_args && name.eq("_")) && w.args_pattern.fits(name) { return .ByName }
+            return ox_unused_by_place(c, v, d, decl, w)
+        },
+        .Variable => {
+            if w.vars_pattern.fits(name) { return .ByName }
+            return ox_unused_by_place(c, v, d, c.n(decl).a, w)
+        },
+        _ => (),
+    }
+    if w.vars_pattern.fits(name) { .ByName } else { .No }
+}
+
+priv fn ox_unused_by_place(c: Cx, v: u32, d: Def, pattern: u32, w: OxUnused) -> OxIgnored {
+    if !w.rest_siblings && w.array_pattern is .None || ox_caught_by(c, d) != NO { return .No }
+    match ox_find_in(c, c.var(v).sym, pattern, false, w) { .Ignored => .Otherwise, .IgnoredByName => .ByName, _ => .No }
+}
+
+/// What a pattern does with a name. `writes` tells an assignment's pattern from a declaration's; for those, only what
+/// stands in it without a default counts, and what a nested pattern says is passed on.
+priv fn ox_find_in(c: Cx, sym: u32, pattern: u32, writes: bool, w: OxUnused) -> OxFound {
+    let x = c.n(pattern)
+    match x.kind {
+        .Identifier => if c.s.sym_of[pattern.to_u64()] == sym { .Yes } else { .No },
+        .AssignmentPattern if !writes => ox_find_in(c, sym, x.a, writes, w),
+        .TSParameterProperty => ox_find_in(c, sym, x.a, writes, w),
+        .RestElement => ox_find_in(c, sym, x.a, writes, w),
+        .ObjectPattern => {
+            let rest = c.len(x.a) > 0 && c.kind(c.item(x.a, c.len(x.a) - 1)) == .RestElement
+            for p in c.list(x.a) {
+                let y = c.n(p)
+                if y.kind == .RestElement { return ox_find_in(c, sym, y.a, writes, w) }
+                let value = y.b
+                if writes && y.flags & SHORTHAND != 0 && c.kind(value) == .AssignmentPattern { value = c.n(value).a }
+                let found = ox_find_in(c, sym, value, writes, w)
+                if found == .No { continue }
+                let named = value
+                while !writes && c.kind(named) == .AssignmentPattern { named = c.n(named).a }
+                if !(writes || c.kind(named) == .Identifier) || !w.rest_siblings || !rest { return found }
+                return if found == .Yes { .Ignored } else { found }
+            }
+            .No
+        },
+        .ArrayPattern => {
+            for p in c.list(x.a) {
+                if p == 0 { continue }
+                let y = c.n(p)
+                if y.kind == .RestElement { return if writes { .No } else { ox_find_in(c, sym, y.a, writes, w) } }
+                let found = ox_find_in(c, sym, p, writes, w)
+                if found == .No { continue }
+                return if y.kind == .Identifier && w.array_pattern.fits(c.s.names.text(sym)) { .IgnoredByName } else { found }
+            }
+            .No
+        },
+        _ => .No,
+    }
+}
+
+// What counts as a use
+
+/// The nearest node around another that isn't just a TypeScript wrapper.
+priv fn ox_around(c: Cx, n: u32) -> u32 {
+    let at = c.up(n)
+    while c.kind(at) is .TSAsExpression | .TSSatisfiesExpression | .TSInstantiationExpression | .TSNonNullExpression | .TSTypeAssertion { at = c.up(at) }
+    at
+}
+
+priv fn ox_is_used(c: Cx, v: u32, d: Def, decl: u32, home: u32, flags: u32, w: OxUnused) -> bool {
+    if c.kind(d.node) is .ClassExpression | .FunctionExpression | .TSEmptyBodyFunctionExpression && d.kind is .ClassName | .FunctionName { return true }
+    if ox_uses(c, v, d, decl, home, flags, w, c.refs(v)) { return true }
+    if flags & OX_CLASS != 0 {
+        let inside = ox_inside_class(c, v)
+        if inside != NO && ox_uses(c, v, d, decl, home, flags, w, c.refs(inside)) { return true }
+    }
+    if w.strays.refs.len() == 0 { return false }
+    if w.strays.refs.lookup(v) is .Some(more) { ox_uses(c, v, d, decl, home, flags, w, more) } else { false }
+}
+
+priv fn ox_uses(c: Cx, v: u32, d: Def, decl: u32, home: u32, flags: u32, w: OxUnused, refs: [u32]) -> bool {
+    let changes = flags & OX_VARIABLE != 0
+    let discards = w.sequences && changes && flags & (OX_CONST | OX_FUNCTION) != OX_CONST | OX_FUNCTION
+    let own_type = flags & (OX_ALIAS | OX_INTERFACE | OX_CLASS) != 0
+    let calls = flags & (OX_IMPORT | OX_TYPE_IMPORT | OX_ALIAS | OX_TYPE_PARAM | OX_INTERFACE | OX_ANY_ENUM | OX_ENUM_MEMBER | OX_TYPE_NAMESPACE | OX_NAMESPACE | OX_CATCH) == 0
+    let whole = c.n(decl)
+    let last: u32 = 0
+    for i in refs {
+        let r = c.ref_at(i)
+        if !ox_counts(c, r, last) { continue }
+        last = r.ident
+        if !ox_reaches(c, r, flags) { continue }
+        if r.flags & WRITE != 0 {
+            if changes && (ox_into_ignored(c, v, r.ident, w) || ox_only_tests_for_items(c, r.ident)) { return true }
+            if r.flags & READ == 0 { continue }
+        }
+        let id = c.n(r.ident)
+        let within = id.start >= whole.start && id.end <= whole.end
+        if ox_is_type(c, r, flags) {
+            if own_type && ox_names_itself(c, v, r.ident, flags) { continue }
+            if w.types_unused && flags & (OX_IMPORT | OX_TYPE_IMPORT) == 0 && ox_is_query(c, r.ident) { continue }
+            let around = c.n(ox_around(c, r.ident))
+            if around.start >= whole.start && around.end <= whole.end { continue }
+            return true
+        }
+        if changes && flags & (OX_FUNCTION | OX_CLASS) == 0 && !within && c.var(v).defs == 1 && !c.var(v).rewritten && w.strays.refs.len() == 0 {
+            if discards && ox_is_discarded(c, v, r.ident, w) { continue }
+            return true
+        }
+        if changes && ox_feeds_itself(c, v, r, home, w) || discards && ox_is_discarded(c, v, r.ident, w) { continue }
+        if calls && ox_var_calls_itself(c, v, r, home, flags, within, w) { continue }
+        return true
+    }
+    false
+}
+
+priv fn ox_is_written(c: Cx, v: u32, w: OxUnused) -> bool {
+    if c.var(v).rewritten { return true }
+    if w.strays.refs.len() > 0 {
+        if w.strays.refs.lookup(v) is .Some(more) { for i in more { if c.ref_at(i).flags & WRITE != 0 { return true } } }
+    }
+    false
+}
+
+/// Whether `for (x of xs) return` is all a name or declaration is for, which asks if there are any items.
+priv fn ox_only_tests_for_items(c: Cx, n: u32) -> bool {
+    let at = c.up(n)
+    while c.kind(at) == .MemberExpression { at = c.up(at) }
+    let x = c.n(at)
+    if !(x.kind is .ForInStatement | .ForOfStatement) { return false }
+    let body = c.n(x.c)
+    if body.kind == .BlockStatement && c.len(body.a) > 0 { body = c.n(c.item(body.a, 0)) }
+    body.kind == .ReturnStatement
+}
+
+/// Whether a name is written by a pattern that lets it go unused.
+priv fn ox_into_ignored(c: Cx, v: u32, id: u32, w: OxUnused) -> bool {
+    if !w.rest_siblings && w.array_pattern is .None { return false }
+    let at = id
+    loop {
+        let up = c.up(at)
+        let x = c.n(up)
+        match x.kind {
+            .MemberExpression => (),
+            // A default ends the search, but for `{ a = 1 }`.
+            .AssignmentPattern => { if c.kind(x.parent) != .Property || c.n(x.parent).flags & SHORTHAND == 0 { return false } },
+            .Property => { if c.kind(x.parent) != .ObjectPattern { return false } },
+            .ObjectPattern | .ArrayPattern => {
+                match ox_find_in(c, c.var(v).sym, up, true, w) { .Ignored | .IgnoredByName => return true, .Yes => return false, .No => () }
+            },
+            _ => return false,
+        }
+        at = up
+    }
+}
+
+/// Whether a type is only named by its own declaration.
+priv fn ox_names_itself(c: Cx, v: u32, id: u32, flags: u32) -> bool {
+    let at = ox_around(c, id)
+    while at != 0 {
+        match c.kind(at) {
+            .TSTypeAliasDeclaration => return ox_var_declares(c, at, v),
+            .TSInterfaceDeclaration => return flags & OX_INTERFACE != 0 && ox_var_declares(c, at, v),
+            .ClassDeclaration | .ClassExpression => return flags & OX_CLASS != 0 && ox_var_declares(c, at, v),
+            .CallExpression | .BinaryExpression => { if flags & OX_CLASS == 0 { return false } },
+            .TSModuleDeclaration | .VariableDeclaration | .VariableDeclarator | .ExportNamedDeclaration | .ExportDefaultDeclaration
+            | .ExportAllDeclaration | .Program | .TSTypeQuery => return false,
+            _ => (),
+        }
+        at = ox_around(c, at)
+    }
+    false
+}
+
+/// Whether a reference is in a type's `typeof`.
+priv fn ox_is_query(c: Cx, id: u32) -> bool {
+    let at = ox_around(c, id)
+    while c.kind(at) == .TSQualifiedName { at = c.up(at) }
+    c.kind(at) == .TSTypeQuery
+}
+
+priv fn ox_queried(c: Cx, v: u32, w: OxUnused) -> bool {
+    if !c.opts.ts { return false }
+    for i in c.refs(v) { if ox_counts(c, c.ref_at(i), 0) && ox_is_query(c, c.ref_at(i).ident) { return true } }
+    false
+}
+
+/// Whether a function's result type tells something about a parameter, as in `x is string`.
+priv fn ox_in_predicate(c: Cx, d: Def, name: [u8]) -> bool {
+    let types = c.n(d.node).d
+    if types == 0 || c.item(types, 1) == 0 { return false }
+    let x = c.n(c.n(c.item(types, 1)).a)
+    x.kind == .TSTypePredicate && c.kind(x.a) == .Identifier && same(c.name(x.a), name)
+}
+
+/// Whether a read only goes into the variable itself, as in `a = a + 1` and `a++`.
+priv fn ox_feeds_itself(c: Cx, v: u32, r: Ref, home: u32, w: OxUnused) -> bool {
+    let by_others = true
+    let updated = false
+    let discarded = false
+    let was = r.ident
+    let at = c.up(was)
+    while at != 0 {
+        let x = c.n(at)
+        match x.kind {
+            .VariableDeclarator | .JSXExpressionContainer | .PropertyDefinition | .NewExpression | .YieldExpression => return false,
+            .CallExpression => { if x.a != was { return false } },
+            .MemberExpression => { by_others = true },
+            .UpdateExpression => {
+                if c.kind(c.unwrap_ts(x.a)) != .MemberExpression && !ox_in_for_head(c, at) {
+                    by_others = false
+                    updated = true
+                    if ox_value_dropped(c, at) { discarded = true }
+                }
+            },
+            .AssignmentExpression => {
+                let left = c.n(x.a)
+                match left.kind {
+                    .Identifier => {
+                        if !ox_means(c, x.a, v, w) { return false }
+                        if x.a == r.ident && x.op != .Eq && !(x.op is .AndAndEq | .OrOrEq | .QQEq) && ox_value_dropped(c, at) {
+                            discarded = true
+                        } else if ox_var_scope(c, r.scope) != ox_var_scope(c, home) {
+                            return false
+                        }
+                        by_others = false
+                    },
+                    .MemberExpression => return false,
+                    .TSAsExpression | .TSSatisfiesExpression | .TSNonNullExpression => { if c.kind(left.a) == .MemberExpression { return false } },
+                    .TSTypeAssertion => { if c.kind(left.b) == .MemberExpression { return false } },
+                    _ => (),
+                }
+            },
+            .IfStatement | .SwitchStatement | .SwitchCase => { if x.a == was { return false } },
+            .WhileStatement => {
+                if x.a == was { return false }
+                break
+            },
+            .DoWhileStatement => { if x.b == was { return false } },
+            .ConditionalExpression | .LogicalExpression => { if x.a == was { by_others = true } },
+            .ForInStatement | .ForOfStatement => break,
+            .ExpressionStatement => {
+                if !discarded && ox_in_loop_body(c, at) { return false }
+                break
+            },
+            .FunctionDeclaration | .TSDeclareFunction | .FunctionExpression | .ArrowFunctionExpression | .TSEmptyBodyFunctionExpression => {
+                if updated && was != x.c && was != x.a && c.kind(was) != .RestElement && (x.d == 0 || c.item(x.d, 0) != was && c.item(x.d, 1) != was) { return ox_is_discarded(c, v, r.ident, w) }
+                if x.kind is .FunctionDeclaration | .TSDeclareFunction { break }
+                if x.flags & EXPR_BODY != 0 { return false }
+            },
+            .ReturnStatement => return ox_returned_to(c, v, at, w),
+            _ => (),
+        }
+        was = at
+        at = x.parent
+    }
+    !by_others
+}
+
+/// Whether an identifier that an expression assigns to means a variable.
+priv fn ox_means(c: Cx, id: u32, v: u32, w: OxUnused) -> bool {
+    let to = c.var_of(id)
+    if to == NO && w.strays.means.len() > 0 && c.ref_of(id) != NO { to = w.strays.means.lookup(c.ref_of(id)) ?? NO }
+    to == v
+}
+
+/// Whether an expression's value goes nowhere.
+priv fn ox_value_dropped(c: Cx, n: u32) -> bool {
+    let was = n
+    loop {
+        let up = c.up(was)
+        let x = c.n(up)
+        if x.kind == .ExpressionStatement { return true }
+        if x.kind != .SequenceExpression { return false }
+        if c.item(x.a, c.len(x.a) - 1) != was { return true }
+        was = up
+    }
+}
+
+/// Whether an expression is in the test or update of a `for`, whose statement is the nearest around it.
+priv fn ox_in_for_head(c: Cx, n: u32) -> bool {
+    let was = n
+    let at = c.up(n)
+    while at != 0 {
+        let x = c.n(at)
+        if x.kind == .ForStatement { return x.b == was || x.c == was }
+        if is_statement(x.kind) || x.kind is .VariableDeclaration | .ExportDefaultDeclaration { return false }
+        was = at
+        at = x.parent
+    }
+    false
+}
+
+/// Whether the nearest loop around a statement has it in its body.
+priv fn ox_in_loop_body(c: Cx, n: u32) -> bool {
+    let was = n
+    let at = c.up(n)
+    while at != 0 {
+        let x = c.n(at)
+        match x.kind {
+            .ForStatement => return x.d == was,
+            .ForInStatement | .ForOfStatement => return x.c == was,
+            .WhileStatement => return x.b == was,
+            .DoWhileStatement => return x.a == was,
+            .FunctionDeclaration | .FunctionExpression | .ArrowFunctionExpression => return false,
+            _ => (),
+        }
+        was = at
+        at = x.parent
+    }
+    false
+}
+
+/// Whether what a `return` gives back goes to a function that the variable itself holds.
+priv fn ox_returned_to(c: Cx, v: u32, statement: u32, w: OxUnused) -> bool {
+    let arrow = false
+    let assigned = false
+    let was = statement
+    let at = ox_around(c, statement)
+    while at != 0 {
+        let x = c.n(at)
+        match x.kind {
+            .FunctionDeclaration | .FunctionExpression => return x.a != 0 && ox_var_declares(c, at, v) && c.s.sym_of[x.a.to_u64()] == c.var(v).sym,
+            .ArrowFunctionExpression => { arrow = true },
+            .VariableDeclarator if arrow => return ox_binds(c, at, v),
+            .AssignmentExpression if arrow => {
+                if c.kind(x.a) != .Identifier || !ox_means(c, x.a, v, w) { return false }
+                assigned = true
+            },
+            .CallExpression | .NewExpression if arrow => { if x.a != was && c.unwrap_ts(x.a) != was { return false } },
+            _ => (),
+        }
+        was = at
+        at = ox_around(c, at)
+    }
+    assigned
+}
+
+/// Whether a declarator declares a variable, and by a plain name.
+priv fn ox_binds(c: Cx, declarator: u32, v: u32) -> bool {
+    let name = c.n(declarator).a
+    while c.kind(name) == .AssignmentPattern { name = c.n(name).a }
+    c.kind(name) == .Identifier && ox_var_declares(c, declarator, v)
+}
+
+/// Whether a read is thrown away by a comma, as in `(a, b)`.
+priv fn ox_is_discarded(c: Cx, v: u32, id: u32, w: OxUnused) -> bool {
+    let called = false
+    let was = id
+    let at = ox_around(c, id)
+    let first = true
+    let child: u32 = 0
+    while at != 0 {
+        let p = c.n(was)
+        let up = c.n(at)
+        if is_function(p.kind) || p.kind is .TSDeclareFunction | .TSEmptyBodyFunctionExpression || p.kind is .PropertyDefinition | .AccessorProperty && p.flags & STATIC == 0 && p.b != 0 && c.inside(id, p.b) {
+            called = false
+        }
+        if first && up.kind is .CallExpression | .NewExpression {
+            called = true
+        } else if up.kind is .CallExpression | .NewExpression || p.kind == .MemberExpression && up.kind == .UpdateExpression {
+            return false
+        } else if p.kind == .AssignmentExpression && !(c.kind(p.a) == .Identifier && ox_means(c, p.a, v, w)) {
+            return false
+        } else if p.kind is .ConditionalExpression | .LogicalExpression && c.inside(id, p.a) || p.kind == .MemberExpression {
+            return false
+        } else if p.kind == .BinaryExpression && p.op is .In | .Instanceof && c.inside(id, p.a) && c.kind(c.unwrap_ts(p.b)) == .AssignmentExpression {
+            return false
+        } else if up.kind == .SequenceExpression && !called && !(p.kind is .AwaitExpression | .YieldExpression | .ChainExpression) {
+            if !c.inside(was, c.item(up.a, c.len(up.a) - 1)) { return true }
+        }
+        first = false
+        was = at
+        at = ox_around(c, at)
+    }
+    false
+}
+
+/// Whether a function or class only mentions itself, or a variable's function is only mentioned in its own body.
+priv fn ox_var_calls_itself(c: Cx, v: u32, r: Ref, home: u32, flags: u32, within: bool, w: OxUnused) -> bool {
+    if flags & (OX_FUNCTION | OX_CLASS) != 0 {
+        if c.defs(v).len() == 1 { return within }
+        for i in c.defs(v) { if c.def(i).kind == .FunctionName && c.inside(r.ident, c.def(i).node) { return true } }
+        return false
+    }
+    if r.scope == home || ox_same_scope(c, r.scope, home) { return false }
+    let own = false
+    let was = ox_around(c, r.ident)
+    let at = ox_around(c, was)
+    while at != 0 {
+        let x = c.n(at)
+        if own {
+            match x.kind {
+                .CallExpression | .NewExpression => { if !c.inside(was, x.a) { return false } },
+                .VariableDeclarator => { if !ox_binds(c, at, v) { return false } },
+                .AssignmentExpression => { if c.kind(x.a) != .Identifier || !ox_means(c, x.a, v, w) { return false } },
+                _ => (),
+            }
+        }
+        if c.kind(was) is .FunctionExpression | .ArrowFunctionExpression {
+            if x.kind == .VariableDeclarator && ox_binds(c, at, v) || x.kind == .AssignmentExpression && c.kind(x.a) == .Identifier && ox_means(c, x.a, v, w) { own = true }
+        }
+        was = at
+        at = ox_around(c, at)
+    }
+    own
+}
+
+/// Whether two scopes are one to oxlint, which has none for a class field.
+priv fn ox_same_scope(c: Cx, a: u32, b: u32) -> bool {
+    let at = a
+    while at != b && c.s.scopes[at.to_u64()].kind == .ClassField { at = c.s.scopes[at.to_u64()].up }
+    at == b
+}
+
+// Declarations that may stay
+
+/// Whether an unused parameter is fine: its method's signature isn't up to it, or a later one is used.
+priv fn ox_unused_param_allowed(c: Cx, v: u32, d: Def, decl: u32, w: OxUnused, mut tails: Map<u32, u32>) -> bool {
+    if w.args == "none" { return true }
+    let f = c.n(d.node)
+    let up = c.n(f.parent)
+    let p = c.n(decl)
+    if p.kind == .RestElement {
+        let at = d.node
+        while at != 0 && !(c.kind(at) is .FunctionDeclaration | .FunctionExpression | .TSDeclareFunction | .TSEmptyBodyFunctionExpression) { at = c.up(at) }
+        return at != 0 && (c.kind(at) is .TSDeclareFunction | .TSEmptyBodyFunctionExpression || c.n(at).c == 0 || c.n(at).flags & DECLARE != 0)
+    }
+    if f.kind == .TSDeclareFunction { return true }
+    if up.kind == .MethodDefinition && up.b == d.node {
+        if up.flags & (SET | OVERRIDE | ABSTRACT) != 0 || f.kind == .TSEmptyBodyFunctionExpression { return true }
+        if up.flags & CTOR != 0 && p.kind == .TSParameterProperty { return true }
+    }
+    if up.kind == .Property && up.b == d.node && up.flags & SET != 0 { return true }
+    if w.args == "all" { return false }
+    let name = decl
+    while c.kind(name) is .AssignmentPattern | .TSParameterProperty { name = c.n(name).a }
+    if c.kind(name) is .ObjectPattern | .ArrayPattern { return false }
+    // Where the function's last parameter in use starts.
+    if tails.lookup(d.node) is .Some(at) { return at > p.start }
+    let list = c.list(f.b)
+    let at: u32 = 0
+    let i = list.len()
+    while i > 0 && at == 0 {
+        i -= 1
+        let q = list[i]
+        if c.kind(q) == .TSParameterProperty || ox_binds_used(c, q, c.var(v).scope, w) { at = c.n(q).start }
+    }
+    tails.insert(d.node, at)
+    at > p.start
+}
+
+/// Whether a parameter's pattern declares a name that's used.
+priv fn ox_binds_used(c: Cx, pattern: u32, scope: u32, w: OxUnused) -> bool {
+    let x = c.n(pattern)
+    match x.kind {
+        .Identifier => {
+            let v = c.var_in(scope, c.s.sym_of[pattern.to_u64()])
+            if v == NO || c.var(v).defs == 0 { return false }
+            let d = ox_first_def(c, v)
+            ox_is_used(c, v, d, ox_decl(c, d), scope, ox_flags(c, v), w)
+        },
+        .AssignmentPattern | .RestElement | .TSParameterProperty => ox_binds_used(c, x.a, scope, w),
+        .Property => ox_binds_used(c, x.b, scope, w),
+        .ObjectPattern | .ArrayPattern => {
+            for p in c.list(x.a) { if p != 0 && ox_binds_used(c, p, scope, w) { return true } }
+            false
+        },
+        _ => false,
+    }
+}
+
+/// Whether a type parameter is an interface's in a `declare`d module.
+priv fn ox_type_param_allowed(c: Cx, param: u32) -> bool {
+    let at = c.up(param)
+    if c.kind(at) == .TSTypeParameterDeclaration { at = c.up(at) }
+    if c.kind(at) != .TSInterfaceDeclaration { return false }
+    let s = c.s.scopes[c.scope_of(c.up(at)).to_u64()]
+    s.kind == .TsModule && c.n(s.node).flags & (DECLARE | GLOBAL) == DECLARE
+}
+
+/// Whether no `var` in a `catch` block repeats its parameter.
+priv fn ox_never_redeclared(c: Cx, v: u32, d: Def) -> bool {
+    for i in c.all(.VariableDeclaration) {
+        if !c.inside(i, d.node) || c.n(i).flags & (LET | CONST | USING) != 0 { continue }
+        for u in c.declared(i) { if c.var(u).sym == c.var(v).sym { return false } }
+    }
+    true
+}
+
+// The fix for imports
+
+/// Takes an unused name out of its `import`, or all of it when nothing it imports is used.
+priv fn ox_remove_import(c: Cx, specifier: u32, w: OxUnused, mut out: Out) {
+    let whole = c.up(specifier)
+    let x = c.n(whole)
+    let list = c.list(x.a)
+    if ox_all_unused(c, list, w) { return ox_delete_import(c, x, mut out) }
+    let s = c.n(specifier)
+    let named: Vec<u32> = []
+    for i in list { if c.kind(i) == .ImportSpecifier { named.push(i) } }
+    match s.kind {
+        .ImportNamespaceSpecifier => if c.kind(list[0]) == .ImportDefaultSpecifier { out.fix(c.n(list[0]).end, s.end, "") },
+        .ImportDefaultSpecifier => {
+            if list.len() < 2 { return }
+            let next = c.n(list[1])
+            out.fix(s.start, if next.kind == .ImportSpecifier { c.tok(c.find(c.after(specifier), .LBrace)).start } else { next.start }, "")
+        },
+        _ => {
+            if named.len() == 1 {
+                if c.kind(list[0]) != .ImportDefaultSpecifier { return }
+                out.fix(c.tok(c.find(c.after(list[0]), .Comma)).start, c.tok(c.find(c.after(specifier), .RBrace)).end, "")
+                return
+            }
+            ox_delete_specifier(c, specifier, named, mut out)
+        },
+    }
+}
+
+priv fn ox_all_unused(c: Cx, specifiers: [u32], w: OxUnused) -> bool {
+    for i in specifiers {
+        let v = c.declared(i)[0]
+        let d = ox_first_def(c, v)
+        let flags = ox_flags(c, v)
+        let home = c.var(v).scope
+        if ox_unused_skips(c, v, d, home, flags) || ox_unused_ignored(c, v, d, d.node, home, w) != .No || ox_is_used(c, v, d, d.node, home, flags, w) { return false }
+    }
+    true
+}
+
+/// Deletes an `import` with the blanks before it and the line break after it.
+priv fn ox_delete_import(c: Cx, x: Node, mut out: Out) {
+    let start = x.start.to_u64()
+    loop {
+        if start > 0 && is_blank(c.t.src[start - 1]) && c.t.src[start - 1] != '\n' && c.t.src[start - 1] != '\r' { start -= 1 }
+        else if start > 1 && wide_space(c.t.src, start - 2).0 == 2 { start -= 2 }
+        else if start > 2 && wide_space(c.t.src, start - 3).0 == 3 { start -= 3 }
+        else { break }
+    }
+    let end = x.end.to_u64()
+    if peek(c.t.src, end) == '\r' && peek(c.t.src, end + 1) == '\n' { end += 2 } else if peek(c.t.src, end) == '\n' || peek(c.t.src, end) == '\r' { end += 1 }
+    out.fix(start.to_u32(), end.to_u32(), "")
+}
+
+/// Deletes one of several names in braces, and a comma with it.
+priv fn ox_delete_specifier(c: Cx, specifier: u32, named: [u32], mut out: Out) {
+    let s = c.n(specifier)
+    let at: u64 = 0
+    while at < named.len() && named[at] != specifier { at += 1 }
+    // Past the blanks, and past the commas among them.
+    let blanks = s.end.to_u64()
+    let end = blanks
+    loop {
+        let n = if is_blank(peek(c.t.src, end)) { 1 } else { wide_space(c.t.src, end).0 }
+        if n == 0 {
+            if peek(c.t.src, end) != ',' { break }
+            n = 1
+        } else if end == blanks { blanks += n }
+        end += n
+    }
+    if at + 1 == named.len() && at > 0 {
+        let from = c.n(named[at - 1]).end
+        out.fix(from, if peek(c.t.src, blanks) == ',' { blanks.to_u32() } else { s.end }, "")
+        return
+    }
+    let comma = c.tok(c.after(specifier))
+    if at + 1 < named.len() && comma.kind == .Comma && comma.start.to_u64() >= end {
+        // A comment stands before the comma, and stays.
+        out.fixes(c, [Fix { start: s.start, end: s.end, text: "" }, Fix { start: comma.start, end: comma.end, text: "" }])
+        return
+    }
+    out.fix(s.start, end.to_u32(), "")
+}

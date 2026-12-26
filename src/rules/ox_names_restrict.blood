@@ -1,0 +1,882 @@
+/// oxlint's `no-restricted-exports`, `-globals`, `-properties` and `-imports`, which forbid what a configuration lists.
+namespace bloodlint
+
+// no-restricted-exports
+
+priv struct OxExportBan {
+    names: Vec<str>
+    pattern: Option<OxPattern>
+}
+
+/// Reports an exported name the configuration forbids, over the whole export.
+priv fn OxExportBan.check(b: OxExportBan, c: Cx, export: u32, name: [u8], mut out: Out) {
+    if !one_of(name, b.names) {
+        if same(name, "default") || ox_is_broken(name) { return }
+        let .Some(re) = b.pattern else { return }
+        if !re.test(name) { return }
+    }
+    out.node(c.n(export), "'${show(name)}' is restricted from being used as an exported name.")
+    out.help("Rename this export.")
+}
+
+/// The names a pattern declares, in order.
+priv fn ox_bound_names(c: Cx, pattern: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let left: Vec<u32> = [pattern]
+    while left.len() > 0 {
+        let n = left[left.len() - 1]
+        left.truncate(left.len() - 1)
+        let x = c.n(n)
+        match x.kind {
+            .Identifier => out.push(n),
+            .Property => left.push(x.b),
+            .AssignmentPattern | .RestElement => left.push(x.a),
+            .ArrayPattern | .ObjectPattern => {
+                let i = c.len(x.a)
+                while i > 0 {
+                    i -= 1
+                    if c.item(x.a, i) != 0 { left.push(c.item(x.a, i)) }
+                }
+            },
+            _ => {},
+        }
+    }
+    out
+}
+
+pub fn ox_no_restricted_exports(c: Cx, o: Opts, mut out: Out) {
+    if c.all(.ExportNamedDeclaration).len() == 0 && c.all(.ExportAllDeclaration).len() == 0 && c.all(.ExportDefaultDeclaration).len() == 0 { return }
+    let bans = OxExportBan { names: o.names("restrictedNamedExports"), pattern: ox_option_pattern(o, "restrictedNamedExportsPattern", mut out) }
+    // What `restrictDefaultExports` forbids, which a listed "default" replaces.
+    let bad: Vec<bool> = [false, false, false, false, false]
+    if !one_of("default", bans.names) {
+        if o.get("restrictDefaultExports") is .Some(d) {
+            let keys = ["direct", "named", "defaultFrom", "namedFrom", "namespaceFrom"]
+            for i in 0..5 { bad[i] = ox_flag(d, keys[i]) }
+        }
+    }
+    if bad[0] { for i in c.all(.ExportDefaultDeclaration) { ox_default_export(c, i, "Exporting 'default' is restricted.", mut out) } }
+    for i in c.all(.ExportAllDeclaration) {
+        if c.n(i).a == 0 { continue }
+        let name = module_name(c, c.n(i).a)
+        bans.check(c, i, name, mut out)
+        if bad[4] && same(name, "default") { ox_default_export(c, i, "Reexporting namespace as default is restricted.", mut out) }
+    }
+    let any = bans.names.len() > 0 || bans.pattern is .Some(_)
+    for i in c.all(.ExportNamedDeclaration) {
+        let x = c.n(i)
+        if x.a != 0 {
+            if !any { continue }
+            let d = c.n(x.a)
+            if d.kind is .FunctionDeclaration | .TSDeclareFunction | .ClassDeclaration {
+                if d.a != 0 { bans.check(c, i, c.name(d.a), mut out) }
+            } else if d.kind == .VariableDeclaration {
+                for v in c.list(d.a) { for n in ox_bound_names(c, c.n(v).a) { bans.check(c, i, c.name(n), mut out) } }
+            }
+            continue
+        }
+        // Only the first forbidden kind of default export counts.
+        let said = ""
+        for s in c.list(x.b) {
+            let name = module_name(c, c.n(s).b)
+            if any { bans.check(c, i, name, mut out) }
+            if said != "" || !same(name, "default") { continue }
+            if x.c == 0 { if bad[1] { said = "Exporting named value as default is restricted." } }
+            else if same(module_name(c, c.n(s).a), "default") { if bad[2] { said = "Reexporting 'default' export is restricted." } }
+            else if bad[3] { said = "Reexporting named export as default is restricted." }
+        }
+        if said != "" { ox_default_export(c, i, said, mut out) }
+    }
+}
+
+priv fn ox_default_export(c: Cx, n: u32, msg: str, mut out: Out) {
+    out.node(c.n(n), msg)
+    out.help("Use named export instead.")
+}
+
+/// A setting of an object in the configuration that is off unless it says `true`.
+priv fn ox_flag(x: std.json.Value, key: str) -> bool { if x.get_view(key) is .Some(v) { v.as_bool() ?? false } else { false } }
+
+priv fn ox_text(x: std.json.Value, key: str) -> Option<str> { if x.get_view(key) is .Some(v) { v.as_str() } else { .None } }
+
+/// A list of names in the configuration, where `null` is the same as nothing.
+priv fn ox_list(x: std.json.Value, key: str) -> Option<Vec<str>> {
+    let .Some(v) = x.get_view(key) else { return .None }
+    if v.is_null() { .None } else { .Some(strings(v)) }
+}
+
+// no-restricted-globals
+
+/// Whether a name nobody declares may stand for a type.
+priv fn ox_is_type_use(c: Cx, r: Ref) -> bool {
+    let up = c.up(r.ident)
+    if c.kind(up) is .ExportSpecifier | .ExportDefaultDeclaration | .TSExportAssignment { return c.parens(r.ident) == 0 }
+    while c.kind(up) == .TSQualifiedName { up = c.up(up) }
+    if c.kind(up) == .TSImportEqualsDeclaration { return true }
+    c.kind(up) != .TSTypeQuery && r.flags & TYPE_REF != 0 && r.flags & VALUE_REF == 0
+}
+
+/// Adds one restricted global, a name or `{ name, message }`.
+priv fn ox_add_global(x: std.json.Value, mut to: Map<Vec<u8>, str>) {
+    if x.as_str() is .Some(s) { to.insert(to_vec(s), "") }
+    else if x.is_object() { to.insert(to_vec(ox_text(x, "name") ?? ""), ox_text(x, "message") ?? "") }
+}
+
+priv fn ox_has(list: [u32], x: u32) -> bool {
+    for y in list { if y == x { return true } }
+    false
+}
+
+priv fn ox_restricted_global(start: u32, end: u32, name: [u8], msg: str, mut out: Out) {
+    out.span(start, end, "Unexpected use of '${show(name)}'.${restricted_suffix(msg)}")
+    out.help("Use a local variable or function parameter instead of the restricted global.")
+}
+
+pub fn ox_no_restricted_globals(c: Cx, o: Opts, mut out: Out) {
+    let names: Map<Vec<u8>, str> = Map.new()
+    let in_object = false
+    let objects: Vec<str> = []
+    for i in 0..o.v.len() {
+        let .Some(x) = o.v.at_view(i) else { continue }
+        if x.get_view("globals") is .Some(list) {
+            for j in 0..list.len() { if list.at_view(j) is .Some(g) { ox_add_global(g, mut names) } }
+            in_object = ox_flag(x, "checkGlobalObject")
+            if x.get_view("globalObjects") is .Some(l) { if l.is_array() { objects = strings(l) } }
+        } else { ox_add_global(x, mut names) }
+    }
+    if names.len() == 0 { return }
+    if in_object { for s in ["globalThis", "self", "window"] { objects.push(s.clone()) } }
+    // Most files have few of the names, and most references none.
+    let watched: Vec<u32> = []
+    for x in names.keys_view() { if c.sym(x) != 0 { watched.push(c.sym(x)) } }
+    for s in objects { if c.sym(s) != 0 { watched.push(c.sym(s)) } }
+    if watched.len() == 0 { return }
+    for i in 0..c.s.refs.len() {
+        let r = c.s.refs[i]
+        let n = r.ident
+        if !ox_has(watched, c.s.sym_of[n.to_u64()]) { continue }
+        // A target with a default has two references.
+        if c.kind(n) != .Identifier || c.ref_of(n) != i.to_u32() { continue }
+        let name = c.name(n)
+        // A function's own `arguments` counts as global.
+        if r.var != NO && !(same(name, "arguments") && c.defs(r.var).len() == 0) { continue }
+        let up = c.n(c.up(n))
+        if names.lookup(name.clone()) is .Some(msg) {
+            let is_key = in_object && up.kind == .MemberExpression && up.b == n && c.parens(n) == 0
+            if !is_key && !ox_is_type_use(c, r) { ox_restricted_global(c.n(n).start, ox_name_end(c, n), name, msg, mut out) }
+        }
+        if !in_object || !one_of(name, objects) { continue }
+        let (at, subject) = ox_reader(c, n)
+        let x = c.n(at)
+        if x.kind != .MemberExpression || x.a != subject || c.kind(x.b) == .RegExpLit || ox_is_heritage(c, at) { continue }
+        let .Some(p) = ox_member_name(c, at) else { continue }
+        if names.lookup(p.clone()) is .Some(msg) { ox_restricted_global(c.n(x.b).start, ox_name_end(c, x.b), p, msg, mut out) }
+    }
+    for n in c.all(.JSXIdentifier) {
+        let name = c.text(n)
+        if !ox_has(watched, c.sym(name)) { continue }
+        let .Some(msg) = names.lookup(to_vec(name)) else { continue }
+        if ox_is_component(c, n) && c.lookup(n, name) == NO { ox_restricted_global(c.n(n).start, c.n(n).end, name, msg, mut out) }
+    }
+}
+
+// no-restricted-properties
+
+priv struct OxPropertyBan {
+    object: Option<str>
+    property: Option<str>
+    msg: str
+    objects: Option<Vec<str>>
+    properties: Option<Vec<str>>
+}
+
+/// Where a use of a property is; `whole` and `object` are the property itself in a pattern.
+priv struct OxAccess {
+    object: Option<Vec<u8>>
+    property: Option<Vec<u8>>
+    whole: (u32, u32)
+    of: (u32, u32)
+    key: (u32, u32)
+}
+
+priv fn OxPropertyBan.says(b: OxPropertyBan) -> str {
+    let out = if b.property is .Some(p) { if b.object is .Some(o) { "'$o.$p'" } else { "'$p'" } } else { "'${b.object ?? ""}'" }
+    out.push(" is restricted from being used.")
+    if b.property is .Some(p) { if b.objects is .Some(l) { out.push(" Property '$p' is only allowed on these objects: ${std.text.join(l, ", ")}.") } }
+    if b.properties is .Some(l) { out.push(" Only these properties are allowed: ${std.text.join(l, ", ")}.") }
+    out
+}
+
+priv fn ox_check_property(bans: [OxPropertyBan], a: OxAccess, mut out: Out) {
+    for b in bans {
+        if b.object is .Some(want) {
+            let .Some(o) = a.object else { continue }
+            if !same(o, want) { continue }
+        }
+        if b.property is .Some(want) {
+            let .Some(p) = a.property else { continue }
+            if !same(p, want) { continue }
+        } else if b.properties is .Some(_) && a.property is .None { continue }
+        if b.objects is .Some(l) { if a.object is .Some(o) { if one_of(o, l) { continue } } }
+        if b.properties is .Some(l) { if a.property is .Some(p) { if one_of(p, l) { continue } } }
+        let (start, end) = if b.object is .None { a.key } else if b.property is .Some(_) { a.whole } else { a.of }
+        out.span(start, end, b.says())
+        if b.msg != "" { out.help(b.msg) }
+    }
+}
+
+/// A number the way Rust writes it, which never uses an exponent.
+priv fn ox_rust_number(x: f64) -> str {
+    let text = js_number(x)
+    if text == "Infinity" { return "inf" }
+    let b: [u8] = text
+    let e = b.len()
+    for i in 0..b.len() { if b[i] == 'e' { e = i } }
+    if e == b.len() { return text }
+    let power: u64 = 0
+    for d in b[e + 1..] { if d >= '0' && d <= '9' { power = power * 10 + (d - '0').to_u64() } }
+    let digits: Vec<u8> = []
+    for d in b[..e] { if d != '.' { digits.push(d) } }
+    let out = std.bytes.Bytes.with_capacity(power + 20)
+    if b[e + 1] == '-' {
+        out.push_str("0.")
+        for _ in 1..power { out.push_byte('0') }
+        for d in digits { out.push_byte(d) }
+    } else {
+        for d in digits { out.push_byte(d) }
+        for _ in digits.len()..power + 1 { out.push_byte('0') }
+    }
+    show(out.view_of())
+}
+
+/// The name a computed key is known to have.
+priv fn ox_literal_name(c: Cx, n: u32) -> Option<Vec<u8>> {
+    if c.parens(n) > 0 { return .None }
+    let name: Option<Vec<u8>> = match c.kind(n) {
+        .NumberLit => .Some(to_vec(ox_rust_number(c.num_value(n)))),
+        .RegExpLit => .Some(to_vec(c.text(n))),
+        .StringLit | .TemplateLiteral | .BoolLit | .NullLit | .BigIntLit => c.static_str(n),
+        _ => .None,
+    }
+    if name is .Some(b) { if ox_is_broken(b) { return .None } }
+    name
+}
+
+/// The name of an expression that is only a name, whatever TypeScript and parentheses put around it.
+priv fn ox_object_name(c: Cx, n: u32) -> Option<Vec<u8>> {
+    if n == 0 { return .None }
+    let id = c.inner(n)
+    if c.kind(id) == .Identifier { .Some(c.name(id)) } else { .None }
+}
+
+pub fn ox_no_restricted_properties(c: Cx, o: Opts, mut out: Out) {
+    if o.v.len() == 0 { return }
+    let bans: Vec<OxPropertyBan> = []
+    let by_name = true
+    for i in 0..o.v.len() {
+        let .Some(x) = o.v.at_view(i) else { continue }
+        let b = OxPropertyBan {
+            object: ox_text(x, "object"), property: ox_text(x, "property"), msg: ox_text(x, "message") ?? "",
+            objects: ox_list(x, "allowObjects"), properties: ox_list(x, "allowProperties"),
+        }
+        if b.property is .None { by_name = false }
+        bans.push(move b)
+    }
+    for i in c.all(.MemberExpression) {
+        let x = c.n(i)
+        if c.kind(x.b) == .PrivateIdentifier || ox_is_heritage(c, i) { continue }
+        if by_name && x.flags & COMPUTED == 0 && c.n(x.b).flags & ESCAPED == 0 {
+            // Most accesses have none of the names.
+            let raw = c.t.name_raw(x.b)
+            let any = false
+            for b in bans { if b.property is .Some(p) { if same(raw, p) { any = true } } }
+            if !any { continue }
+        }
+        let property: Option<Vec<u8>> = if x.flags & COMPUTED == 0 { .Some(c.name(x.b)) } else { ox_literal_name(c, x.b) }
+        let key = if x.flags & COMPUTED == 0 { (c.n(x.b).start, ox_name_end(c, x.b)) } else { c.with_parens(x.b) }
+        ox_check_property(bans, OxAccess { object: ox_object_name(c, x.a), property: move property, whole: (x.start, x.end), of: c.with_parens(x.a), key }, mut out)
+    }
+    for i in c.all(.ObjectPattern) {
+        let up = c.n(c.up(i))
+        let from: u32 = if up.a != i { 0 } else if up.kind == .VariableDeclarator || up.kind == .AssignmentExpression { up.b }
+            else if up.kind == .AssignmentPattern && !ox_is_assigned_pattern(c, i) { up.b } else { 0 }
+        let object = ox_object_name(c, from)
+        for m in c.list(c.n(i).a) {
+            if c.kind(m) != .Property { continue }
+            let k = c.n(m).a
+            let name: Option<Vec<u8>> = if c.kind(k) == .Identifier { if c.parens(k) == 0 { .Some(c.name(k)) } else { .None } } else { ox_literal_name(c, k) }
+            if name is .None { continue }
+            let at = (c.n(k).start, ox_name_end(c, k))
+            ox_check_property(bans, OxAccess { object: object.clone(), property: move name, whole: at, of: at, key: at }, mut out)
+        }
+    }
+}
+
+// no-restricted-imports
+
+/// One entry of the configuration: a module, or a group of them, and which of its names.
+priv struct OxImportBan {
+    is_path: bool
+    name: str
+    group: Vec<str>
+    any_case: bool
+    regex: Option<OxPattern>
+    names: Option<Vec<str>>
+    pattern: Option<OxPattern>
+    allowed: Option<Vec<str>>
+    allowed_pattern: Option<OxPattern>
+    /// How the two patterns are written.
+    pattern_text: str
+    allowed_text: str
+    types: bool
+    msg: str
+}
+
+/// What an import or export takes from a module.
+priv enum OxTaken { Name, Everything, Whole, Literal }
+
+/// How an entry of the configuration answers to that.
+priv enum OxVerdict { Fine, General, Everything, Name }
+
+/// One use of a module's name; `whole` is the statement.
+priv struct OxImport {
+    taken: OxTaken
+    name: Vec<u8>
+    at: (u32, u32)
+    whole: (u32, u32)
+    is_type: bool
+}
+
+priv fn ox_import_ban(x: std.json.Value, is_path: bool, mut out: Out) -> OxImportBan {
+    if x.as_str() is .Some(s) {
+        let group: Vec<str> = if is_path { [] } else { [ox_glob_text(s, true)] }
+        return OxImportBan {
+            is_path, name: s, group: move group, any_case: true, regex: .None, names: .None, pattern: .None, allowed: .None, allowed_pattern: .None,
+            pattern_text: "", allowed_text: "", types: false, msg: "",
+        }
+    }
+    let any_case = !ox_flag(x, "caseSensitive")
+    let group: Vec<str> = []
+    for s in ox_list(x, "group") ?? [] { group.push(ox_glob_text(s, any_case)) }
+    OxImportBan {
+        is_path, name: ox_text(x, "name") ?? "", group: move group, any_case, regex: ox_part_pattern(x, "regex", mut out), names: ox_list(x, "importNames"),
+        pattern: ox_part_pattern(x, "importNamePattern", mut out), allowed: ox_list(x, "allowImportNames"),
+        allowed_pattern: ox_part_pattern(x, "allowImportNamePattern", mut out), pattern_text: ox_text(x, "importNamePattern") ?? "",
+        allowed_text: ox_text(x, "allowImportNamePattern") ?? "", types: ox_flag(x, "allowTypeImports"), msg: ox_text(x, "message") ?? "",
+    }
+}
+
+priv fn ox_part_pattern(x: std.json.Value, key: str, mut out: Out) -> Option<OxPattern> {
+    if x.get_view(key) is .Some(v) { ox_value_pattern(v, mut out) } else { .None }
+}
+
+/// A pattern of a group ready to be matched: one without a `/` holds in every directory. A `!` in front stays there.
+priv fn ox_glob_text(s: str, any_case: bool) -> str {
+    let b: [u8] = s
+    let negated = b.len() > 0 && b[0] == '!'
+    let rest = if negated { b[1..] } else { b }
+    let out = std.bytes.Bytes.with_capacity(b.len() + 4)
+    if negated { out.push_byte('!') }
+    if !has_byte(rest, '/') { out.push_str("**/") }
+    for x in rest { out.push_byte(if any_case { ox_low(x) } else { x }) }
+    show(out.view_of())
+}
+
+priv fn ox_low(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b + 32 } else { b } }
+
+/// What the last matching pattern of a group says about a module: 0 nothing, 1 forbidden, 2 allowed again.
+priv fn OxImportBan.group_says(b: OxImportBan, source: [u8]) -> u32 {
+    if b.group.len() == 0 { return 0 }
+    let name = to_vec(source)
+    if b.any_case { for i in 0..name.len() { name[i] = ox_low(name[i]) } }
+    let out: u32 = 0
+    for g in b.group {
+        let glob: [u8] = g
+        let negated = glob[0] == '!'
+        if ox_fast_glob(if negated { glob[1..] } else { glob }, name) { out = if negated { 2 } else { 1 } }
+    }
+    out
+}
+
+/// Whether importing `name` is fine, forbidden with all of the module, or forbidden by itself.
+priv fn OxImportBan.name_verdict(b: OxImportBan, name: [u8]) -> OxVerdict {
+    let whole = !ox_is_broken(name)
+    if b.allowed is .Some(l) { if one_of(name, l) { return .Fine } }
+    if b.allowed_pattern is .Some(re) { if whole && re.test(name) { return .Fine } }
+    if b.names is .None && b.pattern is .None { return if b.allowed is .Some(_) || b.allowed_pattern is .Some(_) { .Name } else { .General } }
+    if b.names is .Some(l) { if one_of(name, l) { return .Name } }
+    if b.pattern is .Some(re) { if whole && re.test(name) { return .Name } }
+    .Fine
+}
+
+priv fn OxImportBan.verdict(b: OxImportBan, i: OxImport) -> OxVerdict {
+    if i.is_type && b.types { return .Fine }
+    match i.taken {
+        .Name => b.name_verdict(i.name),
+        .Everything => .Everything,
+        .Whole => if b.names is .None && b.pattern is .None { .General } else { .Fine },
+        // A name nobody would use stands for the lack of one.
+        .Literal => b.name_verdict("__<>import_name_that_cant_be_used<>__"),
+    }
+}
+
+priv fn OxImportBan.report(b: OxImportBan, v: OxVerdict, i: OxImport, source: [u8], mut out: Out) {
+    let from = show(source)
+    let list = if b.names is .Some(l) { std.text.join(l, ", ") } else { "" }
+    let allowed = if b.allowed is .Some(l) { std.text.join(l, ", ") } else { "" }
+    let by = if b.is_path { "" } else { " from being used by a pattern" }
+    let general = if b.is_path { "'$from' import is restricted from being used." } else { "'$from' import is restricted from being used by a pattern." }
+    let text = match v {
+        .Fine | .General => general,
+        .Everything => {
+            if b.names is .Some(_) { "* import is invalid because '$list' from '$from' is restricted$by." }
+            else if b.pattern is .Some(_) { "* import is invalid because import name matching '${b.pattern_text}' pattern from '$from' is restricted from being used." }
+            else if b.allowed_pattern is .Some(_) { "* import is invalid because only imports that match the pattern '${b.allowed_text}' from '$from' are allowed." }
+            else if b.allowed is .Some(_) { "* import is invalid because only '$allowed' from '$from' is/are allowed." }
+            else { general }
+        },
+        .Name => {
+            let name = show(i.name)
+            if b.allowed is .Some(_) { "'$name' import from '$from' is restricted because only $allowed import(s) is/are allowed." }
+            else if b.allowed_pattern is .Some(_) { "'$name' import from '$from' is restricted because only imports that match the pattern '${b.allowed_text}' are allowed from '$from'." }
+            else { "'$name' import from '$from' is restricted$by." }
+        },
+    }
+    let (start, end) = if v is .Name { i.at } else { i.whole }
+    out.span(start, end, text)
+    if b.msg != "" { out.help(b.msg) }
+}
+
+/// Checks all a statement takes from one module. Each entry reports the module as a whole only once, unless `each`.
+priv fn ox_check_imports(bans: [OxImportBan], source: [u8], list: [OxImport], each: bool, mut out: Out) {
+    if ox_is_broken(source) { return }
+    let relevant: Vec<u64> = []
+    let groups: Vec<u32> = []
+    let regexes: Vec<bool> = []
+    for k in 0..bans.len() {
+        let b = bans[k]
+        let group: u32 = if b.is_path { if same(source, b.name) { 1 } else { 0 } } else { b.group_says(source) }
+        let regex = if b.regex is .Some(re) { re.test(source) } else { false }
+        if group == 0 && !regex { continue }
+        relevant.push(k)
+        groups.push(group)
+        regexes.push(regex)
+    }
+    if relevant.len() == 0 { return }
+    let told = Vec.filled<bool>(relevant.len(), false)
+    for i in list {
+        let found: Vec<u64> = []
+        let whitelisted = false
+        for k in 0..relevant.len() {
+            let b = bans[relevant[k]]
+            let v = b.verdict(i)
+            if v is .Fine { continue }
+            if groups[k] == 2 {
+                whitelisted = true
+                break
+            }
+            if groups[k] == 1 {
+                if v is .General && !each {
+                    if told[k] { continue }
+                    told[k] = true
+                }
+                if b.is_path { b.report(v, i, source, mut out) } else { found.push(relevant[k]) }
+            }
+            if !regexes[k] { continue }
+            if v is .General && !each {
+                if told[k] { continue }
+                told[k] = true
+            }
+            b.report(v, i, source, mut out)
+        }
+        if whitelisted { continue }
+        for k in found { bans[k].report(bans[k].verdict(i), i, source, mut out) }
+    }
+}
+
+/// Checks an import without names. Of the groups that forbid it only the last reports.
+priv fn ox_check_bare_import(bans: [OxImportBan], source: [u8], i: OxImport, mut out: Out) {
+    let last = bans.len()
+    let whitelisted = false
+    for k in 0..bans.len() {
+        let b = bans[k]
+        if b.is_path {
+            if same(source, b.name) && b.names is .None { b.report(.General, i, source, mut out) }
+            continue
+        }
+        if whitelisted || b.types && i.is_type { continue }
+        match b.group_says(source) {
+            0 => {},
+            1 => last = k,
+            _ => {
+                whitelisted = true
+                continue
+            },
+        }
+        if b.regex is .Some(re) { if re.test(source) && !(b.name_verdict("__<>import_name_that_cant_be_used<>__") is .Fine) { b.report(.General, i, source, mut out) } }
+    }
+    if !whitelisted && last < bans.len() { bans[last].report(.General, i, source, mut out) }
+}
+
+priv fn ox_import_bans(o: Opts, mut out: Out) -> Vec<OxImportBan> {
+    let bans: Vec<OxImportBan> = []
+    let patterns: Vec<OxImportBan> = []
+    for i in 0..o.v.len() {
+        let .Some(x) = o.v.at_view(i) else { continue }
+        if x.get_view("paths") is .Some(l) { for j in 0..l.len() { if l.at_view(j) is .Some(p) { bans.push(ox_import_ban(p, true, mut out)) } } }
+        if x.get_view("patterns") is .Some(l) { for j in 0..l.len() { if l.at_view(j) is .Some(p) { patterns.push(ox_import_ban(p, false, mut out)) } } }
+        else if x.as_str() is .Some(_) || x.get_view("name") is .Some(_) { bans.push(ox_import_ban(x, true, mut out)) }
+    }
+    for p in move patterns { bans.push(p) }
+    bans
+}
+
+/// The specifiers of an import or a re-export as uses of the module; `export` ones have the name first too.
+priv fn ox_taken_names(c: Cx, n: u32, list: u32, is_type: bool) -> Vec<OxImport> {
+    let whole = (c.n(n).start, c.n(n).end)
+    let out: Vec<OxImport> = []
+    // `import source x from "y"`
+    let second = c.tok(c.first(n) + 1)
+    let source_phase = same(c.tok_text(c.first(n) + 1), "source")
+    for s in c.list(list) {
+        let x = c.n(s)
+        let only = is_type || x.flags & TYPE_ONLY != 0
+        out.push(match x.kind {
+            .ImportNamespaceSpecifier => OxImport { taken: .Everything, name: [], at: whole, whole, is_type: only },
+            .ImportDefaultSpecifier => OxImport { taken: if source_phase && x.start != second.start { .Whole } else { .Name }, name: to_vec("default"), at: (x.start, x.end), whole, is_type: only },
+            _ => OxImport { taken: .Name, name: module_name(c, x.a), at: (c.n(x.a).start, ox_name_end(c, x.a)), whole, is_type: only },
+        })
+    }
+    out
+}
+
+pub fn ox_no_restricted_imports(c: Cx, o: Opts, mut out: Out) {
+    let any = false
+    for k in [K.ImportDeclaration, K.ExportNamedDeclaration, K.ExportAllDeclaration, K.TSImportEqualsDeclaration, K.ImportExpression] { if c.all(k).len() > 0 { any = true } }
+    if !any { return }
+    let bans = ox_import_bans(o, mut out)
+    if bans.len() == 0 { return }
+    // Modules imported without names, which are reported once.
+    let bare: Map<Vec<u8>, bool> = Map.new()
+    for i in c.all(.ImportDeclaration) {
+        let x = c.n(i)
+        if c.kind(c.up(i)) != .Program { continue }
+        let source = c.str_value(x.b)
+        if ox_is_broken(source) { continue }
+        let is_type = x.flags & TYPE_ONLY != 0
+        if c.len(x.a) > 0 { ox_check_imports(bans, source, ox_taken_names(c, i, x.a, is_type), false, mut out) }
+        else if bare.lookup(source.clone()) is .None {
+            ox_check_bare_import(bans, source, OxImport { taken: .Whole, name: [], at: (x.start, x.end), whole: (x.start, x.end), is_type }, mut out)
+            bare.insert(source, true)
+        }
+    }
+    for i in c.all(.ExportNamedDeclaration) {
+        let x = c.n(i)
+        if x.c == 0 || c.kind(c.up(i)) != .Program || c.len(x.b) == 0 { continue }
+        ox_check_imports(bans, c.str_value(x.c), ox_taken_names(c, i, x.b, x.flags & TYPE_ONLY != 0), false, mut out)
+    }
+    for i in c.all(.ExportAllDeclaration) {
+        let x = c.n(i)
+        if c.kind(c.up(i)) != .Program { continue }
+        let whole = (x.start, x.end)
+        ox_check_imports(bans, c.str_value(x.b), [OxImport { taken: .Everything, name: [], at: whole, whole, is_type: x.flags & TYPE_ONLY != 0 }], false, mut out)
+    }
+    for i in c.all(.TSImportEqualsDeclaration) {
+        let from = c.n(c.n(i).b)
+        if from.kind == .TSExternalModuleReference && c.kind(from.a) == .StringLit { ox_check_literal(c, bans, i, from.a, c.n(i).flags & TYPE_ONLY != 0, mut out) }
+    }
+    if c.all(.ImportExpression).len() == 0 { return }
+    // A dynamic import takes no names, so entries about names don't apply.
+    let general: Vec<OxImportBan> = []
+    for b in move bans { if b.names is .None && b.allowed is .None && b.pattern is .None && b.allowed_pattern is .None { general.push(b) } }
+    for i in c.all(.ImportExpression) {
+        let from = c.n(i).a
+        if c.kind(from) == .StringLit && c.parens(from) == 0 { ox_check_literal(c, general, i, from, false, mut out) }
+    }
+}
+
+/// Checks a module loaded by an expression or `import x = require("y")`.
+priv fn ox_check_literal(c: Cx, bans: [OxImportBan], n: u32, literal: u32, is_type: bool, mut out: Out) {
+    let source = c.str_value(literal)
+    let at = (c.n(literal).start, c.n(literal).end)
+    ox_check_imports(bans, source, [OxImport { taken: .Literal, name: source.clone(), at, whole: (c.n(n).start, c.n(n).end), is_type }], true, mut out)
+}
+
+// Globs, a port of the `fast-glob` crate oxlint uses.
+
+priv struct OxGlobPoint {
+    glob: u64 = 0
+    path: u64 = 0
+    depth: u64 = 0
+}
+
+priv struct OxGlob {
+    path_index: u64
+    glob_index: u64
+    brace_depth: u64
+    wildcard: OxGlobPoint
+    globstar: OxGlobPoint
+}
+
+/// The braces being tried, with the branch chosen in each, and whether the pattern turned out to be wrong.
+priv struct OxBraces {
+    opened: Vec<(u64, u64)>
+    invalid: bool
+}
+
+const OX_BRACE_LIMIT: u64 = 10
+
+pub fn ox_fast_glob(glob: [u8], path: [u8]) -> bool {
+    let from: u64 = 0
+    while from < glob.len() && glob[from] == '!' { from += 1 }
+    let negated = from % 2 == 1
+    let state = OxGlob { path_index: 0, glob_index: from, brace_depth: 0, wildcard: OxGlobPoint {}, globstar: OxGlobPoint {} }
+    let braces = OxBraces { opened: [], invalid: false }
+    let matched = state.run(glob, path, from, mut braces)
+    if braces.invalid || negated && !matched && !ox_is_glob(glob[from..]) { return false }
+    negated != matched
+}
+
+/// Whether every bracket and brace of a pattern is closed.
+priv fn ox_is_glob(glob: [u8]) -> bool {
+    let i: u64 = 0
+    let open: u64 = 0
+    while i < glob.len() {
+        match glob[i] {
+            '\\' => {
+                if i + 1 >= glob.len() { return false }
+                i += 2
+            },
+            '[' => {
+                let next = ox_after_class(glob, i)
+                if next > glob.len() { return false }
+                i = next
+            },
+            '{' => {
+                if open == OX_BRACE_LIMIT { return false }
+                open += 1
+                i += 1
+            },
+            '}' => {
+                if open > 0 { open -= 1 }
+                i += 1
+            },
+            _ => i += 1,
+        }
+    }
+    open == 0
+}
+
+/// Where a `[..]` ends, or past the end of the pattern without a `]`.
+priv fn ox_after_class(glob: [u8], at: u64) -> u64 {
+    let i = at + 1
+    if i < glob.len() && (glob[i] == '^' || glob[i] == '!') { i += 1 }
+    let first = true
+    while i < glob.len() {
+        if glob[i] == ']' && !first { return i + 1 }
+        if glob[i] == '\\' { i += 1 }
+        first = false
+        i += 1
+    }
+    glob.len() + 1
+}
+
+/// The byte at the current place of the pattern, past a `\`; nothing after the last one.
+priv fn OxGlob.byte(mut s: OxGlob, glob: [u8], mut braces: OxBraces) -> Option<u8> {
+    let b = glob[s.glob_index]
+    if b != '\\' { return .Some(b) }
+    s.glob_index += 1
+    if s.glob_index >= glob.len() {
+        braces.invalid = true
+        return .None
+    }
+    .Some(match glob[s.glob_index] { 'b' => 8, 'n' => '\n', 'r' => '\r', 't' => '\t', x => x })
+}
+
+/// Treats `**/**/` as one `**/`.
+priv fn OxGlob.skip_globstars(mut s: OxGlob, glob: [u8]) {
+    let i = s.glob_index + 2
+    while i + 4 <= glob.len() && same(glob[i..i + 4], "/**/") { i += 3 }
+    if same(glob[i..], "/**") { i += 3 }
+    s.glob_index = i - 2
+}
+
+priv fn OxGlob.skip_to_separator(mut s: OxGlob, path: [u8], more: bool) {
+    if s.path_index == path.len() {
+        s.wildcard.path += 1
+        return
+    }
+    let i = s.path_index
+    while i < path.len() && path[i] != '/' { i += 1 }
+    if more || i != path.len() { i += 1 }
+    s.wildcard.path = i
+    s.globstar = s.wildcard.clone()
+}
+
+/// Goes on after the `}` of the branch just finished.
+priv fn OxGlob.skip_branch(mut s: OxGlob, glob: [u8]) {
+    let end = s.brace_depth - 1
+    while s.glob_index < glob.len() {
+        match glob[s.glob_index] {
+            '{' => s.brace_depth += 1,
+            '}' => {
+                s.brace_depth -= 1
+                if s.brace_depth == end {
+                    s.glob_index += 1
+                    return
+                }
+            },
+            '[' => {
+                s.glob_index = std.num.min<u64>(ox_after_class(glob, s.glob_index), glob.len())
+                continue
+            },
+            '\\' => s.glob_index += 1,
+            _ => {},
+        }
+        s.glob_index += 1
+    }
+}
+
+priv fn OxGlob.branch(s: OxGlob, glob: [u8], path: [u8], open: u64, from: u64, mut braces: OxBraces) -> bool {
+    if braces.opened.len() == OX_BRACE_LIMIT {
+        braces.invalid = true
+        return false
+    }
+    braces.opened.push((open, from))
+    let inner = OxGlob { path_index: s.path_index, glob_index: from, brace_depth: braces.opened.len(), wildcard: s.wildcard.clone(), globstar: s.globstar.clone() }
+    let matched = inner.run(glob, path, from, mut braces)
+    braces.opened.truncate(braces.opened.len() - 1)
+    matched
+}
+
+/// Tries every branch of the braces here together with the rest of the pattern.
+priv fn OxGlob.braces(mut s: OxGlob, glob: [u8], path: [u8], mut braces: OxBraces) -> bool {
+    let depth: u64 = 0
+    let closed = false
+    let matched = false
+    let open = s.glob_index
+    let from: u64 = 0
+    while s.glob_index < glob.len() {
+        match glob[s.glob_index] {
+            '{' => {
+                depth += 1
+                if depth == 1 { from = s.glob_index + 1 }
+            },
+            '}' => {
+                depth -= 1
+                if depth == 0 {
+                    closed = true
+                    if s.branch(glob, path, open, from, mut braces) { matched = true }
+                    break
+                }
+            },
+            ',' => {
+                if depth == 1 {
+                    if s.branch(glob, path, open, from, mut braces) { matched = true }
+                    from = s.glob_index + 1
+                }
+            },
+            '[' => {
+                s.glob_index = std.num.min<u64>(ox_after_class(glob, s.glob_index), glob.len())
+                continue
+            },
+            '\\' => s.glob_index += 1,
+            _ => {},
+        }
+        s.glob_index += 1
+    }
+    if !closed { braces.invalid = true }
+    closed && matched
+}
+
+/// Whether the `[..]` here has the byte; nothing for a pattern that is wrong.
+priv fn OxGlob.class(mut s: OxGlob, glob: [u8], b: u8, mut braces: OxBraces) -> Option<bool> {
+    s.glob_index += 1
+    let negated = s.glob_index < glob.len() && (glob[s.glob_index] == '^' || glob[s.glob_index] == '!')
+    if negated { s.glob_index += 1 }
+    let first = true
+    let found = false
+    while s.glob_index < glob.len() && (first || glob[s.glob_index] != ']') {
+        let .Some(low) = s.byte(glob, mut braces) else { return .None }
+        s.glob_index += 1
+        let high = low
+        if s.glob_index + 1 < glob.len() && glob[s.glob_index] == '-' && glob[s.glob_index + 1] != ']' {
+            s.glob_index += 1
+            let .Some(x) = s.byte(glob, mut braces) else { return .None }
+            high = x
+            s.glob_index += 1
+        }
+        if low <= b && b <= high { found = true }
+        first = false
+    }
+    if s.glob_index >= glob.len() {
+        braces.invalid = true
+        return .None
+    }
+    s.glob_index += 1
+    .Some(found != negated)
+}
+
+/// Passes a `*` or `**`, remembering where to try again.
+priv fn OxGlob.star(mut s: OxGlob, glob: [u8], path: [u8], start: u64) {
+    let double = s.glob_index + 1 < glob.len() && glob[s.glob_index + 1] == '*'
+    if double { s.skip_globstars(glob) }
+    s.wildcard = OxGlobPoint { glob: s.glob_index, path: s.path_index + 1, depth: s.brace_depth }
+    let whole = false
+    if double {
+        s.glob_index += 2
+        let more = s.glob_index != glob.len()
+        if (s.glob_index < start + 3 || glob[s.glob_index - 3] == '/') && (!more || glob[s.glob_index] == '/') {
+            if more { s.glob_index += 1 }
+            s.skip_to_separator(path, more)
+            whole = true
+        }
+    } else { s.glob_index += 1 }
+    if !whole && s.path_index < path.len() && path[s.path_index] == '/' { s.wildcard = s.globstar.clone() }
+}
+
+priv fn OxGlob.run(mut s: OxGlob, glob: [u8], path: [u8], start: u64, mut braces: OxBraces) -> bool {
+    while s.glob_index < glob.len() || s.path_index < path.len() {
+        if s.glob_index < glob.len() {
+            let b = glob[s.glob_index]
+            let more = s.path_index < path.len()
+            if b == '*' {
+                s.star(glob, path, start)
+                continue
+            } else if b == '?' && more && path[s.path_index] != '/' {
+                s.glob_index += 1
+                s.path_index += 1
+                continue
+            } else if b == '[' && more {
+                let .Some(has) = s.class(glob, path[s.path_index], mut braces) else { return false }
+                if has {
+                    s.path_index += 1
+                    continue
+                }
+            } else if b == '{' {
+                let chosen: Option<u64> = .None
+                for (open, from) in braces.opened { if open == s.glob_index && chosen is .None { chosen = .Some(from) } }
+                let .Some(from) = chosen else { return s.braces(glob, path, mut braces) }
+                s.glob_index = from
+                s.brace_depth += 1
+                continue
+            } else if (b == ',' || b == '}') && s.brace_depth > 0 {
+                s.skip_branch(glob)
+                continue
+            } else if more {
+                let .Some(x) = s.byte(glob, mut braces) else { return false }
+                if path[s.path_index] == x {
+                    s.glob_index += 1
+                    s.path_index += 1
+                    if x == '/' { s.wildcard = s.globstar.clone() }
+                    continue
+                }
+            }
+        }
+        if s.wildcard.path == 0 || s.wildcard.path > path.len() { return false }
+        s.glob_index = s.wildcard.glob
+        s.path_index = s.wildcard.path
+        s.brace_depth = s.wildcard.depth
+    }
+    true
+}

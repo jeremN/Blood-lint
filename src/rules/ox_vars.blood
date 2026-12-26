@@ -1,0 +1,455 @@
+/// Names as oxlint sees them: which variables count as one symbol, what declares each, and which mentions are uses.
+namespace bloodlint
+
+// What declares a symbol, as bits, since several declarations can share one.
+pub const OX_VAR: u32 = 1
+pub const OX_LET: u32 = 2
+pub const OX_CONST: u32 = 4
+pub const OX_CLASS: u32 = 8
+pub const OX_CATCH: u32 = 16
+pub const OX_FUNCTION: u32 = 32
+pub const OX_IMPORT: u32 = 64
+pub const OX_TYPE_IMPORT: u32 = 128
+pub const OX_ALIAS: u32 = 256
+pub const OX_INTERFACE: u32 = 512
+pub const OX_ENUM: u32 = 1024
+pub const OX_CONST_ENUM: u32 = 2048
+pub const OX_ENUM_MEMBER: u32 = 4096
+pub const OX_TYPE_PARAM: u32 = 8192
+/// A namespace that holds only types, and one that holds values too.
+pub const OX_TYPE_NAMESPACE: u32 = 0x4000
+pub const OX_NAMESPACE: u32 = 0x8000
+pub const OX_AMBIENT: u32 = 0x10000
+
+pub const OX_VARIABLE: u32 = 3
+pub const OX_ANY_ENUM: u32 = 0xC00
+pub const OX_VAR_VALUE: u32 = 0x9C2B
+/// Whatever a reference to a value can mean.
+pub const OX_VALUE_LIKE: u32 = 0x9C6B
+
+/// What one definition declares.
+pub fn ox_def_flags(c: Cx, d: Def) -> u32 {
+    let x = c.n(d.node)
+    let ambient = if x.flags & DECLARE != 0 { OX_AMBIENT } else { 0 }
+    match d.kind {
+        .Parameter => OX_VAR,
+        .Variable => {
+            let decl = c.n(x.parent).flags
+            let kind = if decl & (CONST | USING) != 0 { OX_LET | OX_CONST } else if decl & LET != 0 { OX_LET } else { OX_VAR }
+            kind | if decl & DECLARE != 0 { OX_AMBIENT } else { 0 }
+        },
+        .CatchClause => if x.a == d.name { OX_VAR | OX_CATCH } else { OX_LET | OX_CATCH },
+        .FunctionName => OX_FUNCTION | ambient,
+        .ClassName => OX_CLASS | ambient,
+        .ImportBinding => if x.kind != .TSImportEqualsDeclaration && (x.flags | c.n(x.parent).flags) & TYPE_ONLY != 0 { OX_TYPE_IMPORT } else { OX_IMPORT },
+        .Type => match x.kind {
+            .TSTypeAliasDeclaration => OX_ALIAS | ambient,
+            .TSInterfaceDeclaration => OX_INTERFACE | ambient,
+            _ => OX_TYPE_PARAM,
+        },
+        .TSEnumName => (if x.flags & CONST != 0 { OX_CONST_ENUM } else { OX_ENUM }) | ambient,
+        .TSEnumMember => OX_ENUM_MEMBER,
+        .TSModuleName => (if ox_has_values(c, d.node, 0) { OX_NAMESPACE } else { OX_TYPE_NAMESPACE }) | ambient,
+    }
+}
+
+/// What all of a variable's definitions declare.
+pub fn ox_flags(c: Cx, v: u32) -> u32 {
+    let out: u32 = 0
+    for d in ox_own_defs(c, v) { out |= ox_def_flags(c, c.def(d)) }
+    if out == 0 { for d in c.defs(v) { out |= ox_def_flags(c, c.def(d)) } }
+    out
+}
+
+/// Whether a namespace declares anything but types.
+priv fn ox_has_values(c: Cx, module: u32, depth: u32) -> bool {
+    let body = c.n(module).b
+    // A namespace can export itself.
+    if body == 0 || depth > 16 { return true }
+    for s in c.list(c.n(body).a) { if ox_is_value(c, s, depth) { return true } }
+    false
+}
+
+priv fn ox_is_value(c: Cx, statement: u32, depth: u32) -> bool {
+    let x = c.n(statement)
+    match x.kind {
+        .TSInterfaceDeclaration | .TSTypeAliasDeclaration | .TSImportEqualsDeclaration => false,
+        .TSModuleDeclaration => ox_has_values(c, statement, depth + 1),
+        .ExportDefaultDeclaration => c.kind(x.a) != .TSInterfaceDeclaration,
+        .ExportNamedDeclaration if x.a != 0 => c.kind(x.a) == .TSImportEqualsDeclaration || ox_is_value(c, x.a, depth),
+        .ExportNamedDeclaration if x.c == 0 => {
+            for s in c.list(x.b) { if ox_exports_value(c, statement, c.n(s).a, depth) { return true } }
+            false
+        },
+        _ => true,
+    }
+}
+
+/// Whether the name a namespace exports stands for a value, going by the nearest block that declares it.
+priv fn ox_exports_value(c: Cx, statement: u32, name: u32, depth: u32) -> bool {
+    if c.kind(name) != .Identifier { return true }
+    let at = c.up(statement)
+    while at != 0 {
+        if c.kind(at) is .Program | .TSModuleBlock | .BlockStatement {
+            for s in c.list(c.n(at).a) {
+                let x = c.n(s)
+                let inner = if x.kind is .ExportNamedDeclaration | .ExportDefaultDeclaration { x.a } else { s }
+                if inner == 0 { continue }
+                let y = c.n(inner)
+                if y.kind == .VariableDeclaration {
+                    for v in c.declared(inner) { if c.var_name(v).eq(c.name(name)) { return true } }
+                } else if y.kind is .FunctionDeclaration | .TSDeclareFunction | .ClassDeclaration | .TSInterfaceDeclaration | .TSTypeAliasDeclaration
+                    | .TSEnumDeclaration | .TSModuleDeclaration | .TSImportEqualsDeclaration && y.a != 0 && c.kind(y.a) == .Identifier && c.same_name(y.a, name) {
+                    return x.kind == .TSImportEqualsDeclaration || ox_is_value(c, s, depth)
+                }
+            }
+        }
+        at = c.up(at)
+    }
+    true
+}
+
+/// What declares a variable, besides the name that a class declaration has inside itself: that's the same symbol as
+/// the one outside.
+pub fn ox_own_defs(c: Cx, v: u32) -> [u32] {
+    let defs = c.defs(v)
+    let s = c.s.scopes[c.var(v).scope.to_u64()]
+    if s.kind == .Class && defs.len() > 0 && c.kind(s.node) == .ClassDeclaration && c.def(defs[0]).name == c.n(s.node).a { defs[1..] } else { defs }
+}
+
+/// Whether a variable stands for a symbol of its own, which `arguments` and a `this` parameter don't.
+pub fn ox_is_symbol(c: Cx, v: u32) -> bool {
+    ox_own_defs(c, v).len() > 0 && !(c.s.scopes[c.var(v).scope.to_u64()].kind is .Function | .FunctionType && c.var_name(v).eq("this"))
+}
+
+/// The variable that stands for a class declaration inside itself, or `NO`.
+pub fn ox_inside_class(c: Cx, v: u32) -> u32 {
+    for i in c.defs(v) {
+        let d = c.def(i)
+        if d.kind != .ClassName || c.kind(d.node) != .ClassDeclaration { continue }
+        let inside = c.var_in(c.scope_opened(d.node), c.var(v).sym)
+        if inside != v { return inside }
+    }
+    NO
+}
+
+/// The definition that comes first in the source; a function's type parameters come after its parameters in `defs`.
+pub fn ox_first_def(c: Cx, v: u32) -> Def {
+    let defs = ox_own_defs(c, v)
+    if defs.len() == 0 { defs = c.defs(v) }
+    let out = c.def(defs[0])
+    if defs.len() > 1 { for i in defs { if c.n(c.def(i).name).start < c.n(out.name).start { out = c.def(i) } } }
+    out
+}
+
+/// `ox_flags` and `ox_first_def` for a loop over references: a variable with many definitions is only looked at once.
+pub struct OxSeen {
+    flags: Map<u32, u32> = []
+    first: Map<u32, Def> = []
+    typed: Map<u32, bool> = []
+}
+
+pub fn OxSeen.flags_of(mut s: OxSeen, c: Cx, v: u32) -> u32 {
+    if c.var(v).defs == 1 && c.def(c.defs(v)[0]).kind != .TSModuleName { return ox_flags(c, v) }
+    if s.flags.lookup(v) is .Some(f) { return f }
+    let f = ox_flags(c, v)
+    s.flags.insert(v, f)
+    f
+}
+
+pub fn OxSeen.first_of(mut s: OxSeen, c: Cx, v: u32) -> Def {
+    if c.var(v).defs < 4 { return ox_first_def(c, v) }
+    if s.first.lookup(v) is .Some(d) { return d }
+    let d = ox_first_def(c, v)
+    s.first.insert(v, d)
+    d
+}
+
+/// The first of the names that namespaces with dots declare, by scope and name, as `namespace A.B {}` declares `A`.
+/// The second map only has those with values.
+pub struct OxDotted {
+    any: Map<u64, u32> = []
+    valued: Map<u64, u32> = []
+    /// Numbers past those of `Cx.sym` for the names that nothing else in the file has.
+    extra: Map<Vec<u8>, u32> = []
+}
+
+pub fn OxDotted.sym(d: OxDotted, c: Cx, name: [u8]) -> u32 {
+    let sym = c.sym(name)
+    if sym != 0 || d.extra.len() == 0 { sym } else { d.extra.lookup(to_vec(name)) ?? 0 }
+}
+
+pub fn ox_dotted(c: Cx) -> OxDotted {
+    let out = OxDotted {}
+    for m in c.all(.TSModuleDeclaration) {
+        let name = c.n(m).a
+        if c.kind(name) != .TSQualifiedName { continue }
+        while c.kind(name) == .TSQualifiedName { name = c.n(name).a }
+        let sym = out.sym(c, c.name(name))
+        if sym == 0 {
+            sym = (c.s.names.len() + out.extra.len()).to_u32()
+            out.extra.insert(c.name(name), sym)
+        }
+        let key = c.s.scopes[c.scope_opened(m).to_u64()].up.to_u64() << 32 | sym.to_u64()
+        if !out.any.contains(key) { out.any.insert(key, name) }
+        if !out.valued.contains(key) && ox_has_values(c, m, 0) { out.valued.insert(key, name) }
+    }
+    out
+}
+
+/// The name that declares what a reference means, or 0.
+pub fn OxDotted.find(d: OxDotted, c: Cx, r: Ref, typed: bool) -> u32 {
+    if d.any.len() == 0 { return 0 }
+    let sym = c.s.sym_of[r.ident.to_u64()].to_u64()
+    let s = r.scope
+    loop {
+        let key = s.to_u64() << 32 | sym
+        let hit = (if typed { d.any.lookup(key) } else { d.valued.lookup(key) }) ?? 0
+        if hit != 0 || s == 0 { return hit }
+        s = c.s.scopes[s.to_u64()].up
+    }
+}
+
+/// Whether a node declares a variable.
+pub fn ox_var_declares(c: Cx, node: u32, v: u32) -> bool {
+    // Either list can be the long one, so whichever ends first decides.
+    let own = c.def_head[node.to_u64()]
+    for d in c.defs(v) {
+        if own == 0 { return false }
+        if c.def(d).node == node || c.def(own - 1).var == v { return true }
+        own = c.next_def[(own - 1).to_u64()]
+    }
+    false
+}
+
+/// The whole parameter that a name in a parameter list belongs to.
+pub fn ox_param(c: Cx, name: u32) -> u32 {
+    let at = name
+    while c.kind(c.up(at)) is .ArrayPattern | .ObjectPattern | .Property | .RestElement | .AssignmentPattern | .TSParameterProperty { at = c.up(at) }
+    at
+}
+
+/// The node that declares a name: a declarator, a parameter, a function and so on.
+pub fn ox_decl(c: Cx, d: Def) -> u32 {
+    if d.kind == .Parameter { ox_param(c, d.name) } else if d.kind == .CatchClause { c.n(d.node).a } else { d.node }
+}
+
+/// Where a name is, without the type that follows it.
+pub fn ox_name_at(c: Cx, name: u32) -> (u32, u32) {
+    let x = c.n(name)
+    (x.start, if x.kind == .StringLit { x.end } else { x.start + c.t.name_raw(name).len().to_u32() })
+}
+
+/// Whether a reference is one to oxlint, given the name before it: neither a declaration's own write nor a second one
+/// for the same name, nor what only typescript-eslint takes for a reference.
+@inline
+pub fn ox_counts(c: Cx, r: Ref, last: u32) -> bool {
+    if r.flags & INIT != 0 || r.ident == last { return false }
+    !c.opts.ts || ox_counts_ts(c, r)
+}
+
+priv fn ox_counts_ts(c: Cx, r: Ref) -> bool {
+    let up = c.n(c.up(r.ident))
+    if up.kind == .TSTypePredicate && up.a == r.ident || up.kind == .JSXNamespacedName { return false }
+    // JSX uses `React` through its declaration.
+    !(r.flags & (TYPE_REF | VALUE_REF) == TYPE_REF | VALUE_REF && r.var != NO && c.def(c.defs(r.var)[0]).name == r.ident)
+}
+
+/// Whether a reference that means a symbol with these flags only uses its type.
+pub fn ox_is_type(c: Cx, r: Ref, flags: u32) -> bool {
+    if !c.opts.ts { return false }
+    if r.flags & VALUE_REF == 0 { return true }
+    if r.flags & TYPE_REF != 0 { return flags & OX_VALUE_LIKE == 0 }
+    ox_value_as_type(c, r.ident)
+}
+
+/// Whether a reference can mean a symbol with these flags: a value is never what's only a type.
+pub fn ox_reaches(c: Cx, r: Ref, flags: u32) -> bool {
+    !c.opts.ts || r.flags & (TYPE_REF | VALUE_REF) != VALUE_REF || flags & OX_VALUE_LIKE != 0 || ox_loose_type(c, r) || flags & OX_TYPE_IMPORT != 0 && ox_value_as_type(c, r.ident)
+}
+
+/// Whether a value is only named for its type: in `typeof x`, or as a computed key where nothing runs.
+priv fn ox_value_as_type(c: Cx, ident: u32) -> bool {
+    let at = ident
+    loop {
+        let up = c.n(c.up(at))
+        match up.kind {
+            .TSTypeQuery => return true,
+            .TSPropertySignature | .TSMethodSignature => return up.a == at && up.flags & COMPUTED != 0,
+            .MethodDefinition | .PropertyDefinition => return up.a == at && up.flags & COMPUTED != 0 && (up.flags & ABSTRACT != 0 || ox_var_is_ambient(c, c.up(at))),
+            .TSQualifiedName | .MemberExpression | .CallExpression | .ChainExpression | .BinaryExpression | .TSAsExpression | .TSNonNullExpression => {
+                if up.a != at { return false }
+                at = c.up(at)
+            },
+            _ => return false,
+        }
+    }
+}
+
+/// Whether a node is in something `declare`d.
+pub fn ox_var_is_ambient(c: Cx, n: u32) -> bool {
+    if c.dts { return true }
+    let at = n
+    while at != 0 {
+        if c.n(at).flags & DECLARE != 0 && !(c.kind(at) is .StringLit | .NumberLit) { return true }
+        at = c.climb(at)
+    }
+    false
+}
+
+/// Whether a reference to nothing in the file may be meant as a type.
+pub fn ox_loose_type(c: Cx, r: Ref) -> bool {
+    if r.flags & TYPE_REF != 0 { return true }
+    let at = c.up(r.ident)
+    if c.kind(at) is .ExportDefaultDeclaration | .TSExportAssignment { return c.parens(r.ident) == 0 }
+    while c.kind(at) == .TSQualifiedName { at = c.up(at) }
+    c.kind(at) is .ExportSpecifier | .TSImportEqualsDeclaration
+}
+
+/// The same name in the closing tag when a reference is a tag's name, or 0: oxlint counts it as one more reference.
+pub fn ox_closing(c: Cx, ident: u32) -> u32 {
+    if c.kind(ident) != .JSXIdentifier { return 0 }
+    let at = c.up(ident)
+    while c.kind(at) == .JSXMemberExpression { at = c.up(at) }
+    let element = c.n(c.up(at))
+    if c.kind(at) != .JSXOpeningElement || element.c == 0 { return 0 }
+    let name = c.n(element.c).a
+    while c.kind(name) == .JSXMemberExpression { name = c.n(name).a }
+    name
+}
+
+/// The nearest scope that a `var` in scope `s` declares into.
+pub fn ox_var_scope(c: Cx, s: u32) -> u32 {
+    let at = s
+    while at != 0 && !(c.s.scopes[at.to_u64()].kind is .Module | .Function | .ClassStaticBlock | .TsModule) { at = c.s.scopes[at.to_u64()].up }
+    at
+}
+
+/// Whether a scope is the outermost one of the file's own code.
+pub fn ox_is_root(c: Cx, s: u32) -> bool { s == 0 || c.s.scopes[s.to_u64()].node == c.t.root }
+
+/// Whether the file is a module: where its extension leaves that open, something in it has to say so.
+pub fn ox_var_is_module(c: Cx) -> bool {
+    if ox_is_commonjs(c) { return false }
+    if !by_await(ext_of(c.path)) { return true }
+    for k in [K.ImportDeclaration, K.ExportNamedDeclaration, K.ExportDefaultDeclaration, K.ExportAllDeclaration, K.TSExportAssignment, K.TSNamespaceExportDeclaration] {
+        for i in c.all(k) { if c.up(i) == c.t.root { return true } }
+    }
+    for i in c.all(.MetaProperty) { if c.is_id(c.n(i).a, "import") { return true } }
+    (c.all(.AwaitExpression).len() > 0 || c.all(.ForOfStatement).len() > 0 || c.all(.VariableDeclaration).len() > 0) && c.t.awaits_at_top()
+}
+
+/// Whether the file's extension says that it's CommonJS.
+pub fn ox_is_commonjs(c: Cx) -> bool { ext_of(c.path) is "cjs" | "cts" }
+
+/// Whether code in a scope of a script is strict.
+pub fn ox_var_is_strict(c: Cx, s: u32) -> bool {
+    let at = s
+    while at != 0 {
+        let scope = c.s.scopes[at.to_u64()]
+        if scope.kind == .Class { return true }
+        if scope.kind == .Function && scope.node != c.t.root {
+            let body = c.n(c.n(scope.node).c)
+            if body.kind == .BlockStatement && ox_uses_strict(c, body.a) { return true }
+        }
+        at = scope.up
+    }
+    ox_uses_strict(c, c.n(c.t.root).a)
+}
+
+priv fn ox_uses_strict(c: Cx, body: u32) -> bool {
+    for i in c.list(body) {
+        if c.n(i).flags & DIRECTIVE == 0 { return false }
+        let x = c.n(c.n(i).a)
+        if c.src(x.start + 1, x.end - 1).eq("use strict") { return true }
+    }
+    false
+}
+
+/// In a script, a function declared in a block is also visible around it, and names inside `with` still mean what's
+/// declared outside. These are the functions that move, by variable, with the scope they move to, and what the
+/// references that seem to mean nothing then mean.
+pub struct OxStrays {
+    pub moved: Map<u32, u32> = []
+    pub refs: Map<u32, Vec<u32>> = []
+    /// Variables by reference.
+    pub means: Map<u32, u32> = []
+    /// The moved functions, by scope and name.
+    pub homes: Map<u64, u32> = []
+    /// The functions, by the `var` that repeats the name of one where it moves to.
+    pub joined: Map<u32, u32> = []
+}
+
+/// The variable a name means in a scope, or `NO`.
+pub fn OxStrays.find(o: OxStrays, c: Cx, scope: u32, sym: u32) -> u32 {
+    let s = scope
+    loop {
+        let v = c.var_in(s, sym)
+        if v != NO && c.var(v).defs > 0 { return if o.joined.len() == 0 { v } else { o.joined.lookup(v) ?? v } }
+        if o.homes.len() > 0 { if o.homes.lookup(s.to_u64() << 32 | sym.to_u64()) is .Some(w) { return w } }
+        if s == 0 { return NO }
+        s = c.s.scopes[s.to_u64()].up
+    }
+}
+
+/// Whether nothing in the file declares what a reference means.
+pub fn OxStrays.is_loose(o: OxStrays, c: Cx, i: u32) -> bool {
+    let v = c.ref_at(i).var
+    if v != NO { return c.var(v).defs == 0 }
+    o.means.len() == 0 || !o.means.contains(i)
+}
+
+/// The references a variable has besides its own.
+pub fn OxStrays.more(o: OxStrays, v: u32) -> Vec<u32> { if o.refs.len() == 0 { [] } else { o.refs.lookup(v) ?? [] } }
+
+pub fn ox_strays(c: Cx) -> OxStrays {
+    let out = OxStrays {}
+    let blocks = c.all(.FunctionDeclaration).len() > 0
+    if c.opts.ts || !blocks && c.all(.WithStatement).len() == 0 || ox_var_is_module(c) { return out }
+    let seen = OxSeen {}
+    // By scope and name, as `VarIndex` has them.
+    for f in c.all(.FunctionDeclaration) {
+        let x = c.n(f)
+        if x.a == 0 || x.flags & (ASYNC | GENERATOR) != 0 || !(c.kind(x.parent) is .BlockStatement | .SwitchCase | .IfStatement | .LabeledStatement) { continue }
+        let v = c.declared(f)[0]
+        let home = ox_var_scope(c, c.var(v).scope)
+        if home == c.var(v).scope || ox_var_is_strict(c, home) { continue }
+        let key = home.to_u64() << 32 | c.var(v).sym.to_u64()
+        if out.homes.lookup(key) is .Some(_) { continue }
+        let there = c.var_in(home, c.var(v).sym)
+        // Only what's declared before the function is in its way.
+        if there != NO && c.var(there).defs > 0 && c.n(seen.first_of(c, there).name).start < c.n(x.a).start { continue }
+        out.homes.insert(key, v)
+        out.moved.insert(v, home)
+        if there != NO && c.var(there).defs > 0 {
+            out.joined.insert(there, v)
+            out.refs.insert(v, c.refs(there).to_vec())
+        }
+    }
+    if out.homes.len() == 0 && c.all(.WithStatement).len() == 0 { return out }
+    for i in c.s.loose {
+        let r = c.ref_at(i)
+        let sym = c.s.sym_of[r.ident.to_u64()]
+        let v = out.find(c, r.scope, sym)
+        if v == NO { continue }
+        out.means.insert(i, v)
+        let list = out.refs.remove(v) ?? []
+        list.push(i)
+        out.refs.insert(v, list)
+    }
+    out
+}
+
+/// The variable of the enclosing `catch` that a `var` writes to instead of its own, as in `catch (e) { var e = 1 }`, or `NO`.
+pub fn ox_caught_by(c: Cx, d: Def) -> u32 {
+    if d.kind != .Variable || c.all(.CatchClause).len() == 0 || c.n(c.up(d.node)).flags & (LET | CONST | USING) != 0 { return NO }
+    let s = c.scope_of(d.node)
+    while s != 0 && !(c.s.scopes[s.to_u64()].kind is .Module | .Function | .ClassStaticBlock | .TsModule) {
+        if c.s.scopes[s.to_u64()].kind == .Catch {
+            let v = c.var_in(s, c.var(d.var).sym)
+            if v != NO && v != d.var { return v }
+        }
+        s = c.s.scopes[s.to_u64()].up
+    }
+    NO
+}

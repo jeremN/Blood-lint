@@ -1,0 +1,450 @@
+/// ESLint's rules about operators and callbacks the way oxlint has them.
+namespace bloodlint
+
+// Assignments
+
+pub fn ox_operator_assignment(c: Cx, o: Opts, mut out: Out) {
+    let never = o.mode(0, "always") == "never"
+    for i in c.all(.AssignmentExpression) {
+        let x = c.n(i)
+        if never {
+            if x.op is .Eq | .AndAndEq | .OrOrEq | .QQEq { continue }
+            out.node(x, "Unexpected operator assignment (${op_text(x.op)}) shorthand.")
+            ox_spell_out(c, x, c.op_token(i), mut out)
+            continue
+        }
+        let e = c.n(x.b)
+        if x.op != .Eq || e.kind != .BinaryExpression { continue }
+        let swaps = e.op is .Star | .Amp | .Caret | .Pipe
+        if !swaps && !(e.op is .Plus | .Minus | .Slash | .Percent | .Shl | .Shr | .UShr | .StarStar) { continue }
+        let direct = ox_reads_target(c, x.a, e.a)
+        if !direct && !(swaps && ox_reads_target(c, x.a, e.b)) { continue }
+        let op = op_text(e.op)
+        out.node(x, "Assignment (=) can be replaced with operator assignment ($op=).")
+        if !direct || !ox_is_simple_target(c, x.a) { continue }
+        let equals = c.op_token(i)
+        let inner = c.op_token(x.b)
+        if c.has_comment(equals.end, inner.start) { continue }
+        out.replace(c, x.start, x.end, "${show(c.src(x.start, equals.start))}$op=${show(c.src(inner.end, e.end))}")
+    }
+}
+
+/// Whether an operand reads what an assignment writes.
+priv fn ox_reads_target(c: Cx, target: u32, n: u32) -> bool {
+    let x = c.n(target)
+    if x.kind == .Identifier { return c.is_bare(n, .Identifier) && c.same_name(target, n) }
+    if x.kind != .MemberExpression { return false }
+    let m = c.member(n)
+    m != 0 && x.flags & COMPUTED == c.n(m).flags & COMPUTED && c.same_unwrapped(target, m)
+}
+
+/// Whether reading an assignment's target twice does no more than reading it once.
+priv fn ox_is_simple_target(c: Cx, n: u32) -> bool {
+    let x = c.n(n)
+    if x.kind == .Identifier { return true }
+    if x.kind != .MemberExpression || !(c.kind(x.a) is .Identifier | .ThisExpression) || c.parens(x.a) != 0 { return false }
+    if x.flags & COMPUTED != 0 { is_literal(c.kind(x.b)) && c.parens(x.b) == 0 } else { c.kind(x.b) == .Identifier }
+}
+
+/// Offers `a = a + b` for `a += b`.
+priv fn ox_spell_out(c: Cx, x: Node, k: Tok, mut out: Out) {
+    if !ox_is_simple_target(c, x.a) || c.has_comment(x.start, k.start) { return }
+    let op: T = match x.op {
+        .PlusEq => .Plus,
+        .MinusEq => .Minus,
+        .StarEq => .Star,
+        .SlashEq => .Slash,
+        .PercentEq => .Percent,
+        .StarStarEq => .StarStar,
+        .ShlEq => .Shl,
+        .ShrEq => .Shr,
+        .UShrEq => .UShr,
+        .PipeEq => .Pipe,
+        .CaretEq => .Caret,
+        _ => .Amp,
+    }
+    let left = show(c.src(x.start, k.start))
+    let (from, to) = c.with_parens(x.b)
+    let v = c.n(x.b)
+    let level = if c.parens(x.b) != 0 { -1 } else { ox_precedence(c, x.b) }
+    let wrap = v.kind is .AssignmentExpression | .ArrowFunctionExpression | .YieldExpression | .LogicalExpression | .ConditionalExpression && c.parens(x.b) == 0
+        || v.kind == .BinaryExpression && level >= 0 && level <= ox_precedence_of(op)
+    let rest = if wrap {
+        "${show(c.src(k.end, from))}(${show(c.src(from, to))})"
+    } else {
+        let bare = from == k.end && c.parens(x.b) == 0
+        let glued = match op {
+            .Slash => {
+                let (first, last) = c.comments(k.end, to)
+                if first != last { c.comment(first).start == k.end } else { bare && v.kind == .RegExpLit }
+            },
+            .Plus => bare && (v.kind == .UnaryExpression && v.op == .Plus || v.kind == .UpdateExpression && v.op == .PlusPlus),
+            .Minus => bare && (v.kind == .UnaryExpression && v.op == .Minus || v.kind == .UpdateExpression && v.op == .MinusMinus),
+            _ => false,
+        }
+        "${if glued { " " } else { "" }}${show(c.src(k.end, to))}"
+    }
+    out.replace_help(c, x.start, x.end, "$left= $left${op_text(op)}$rest")
+}
+
+// Comparisons
+
+pub fn ox_yoda(c: Cx, o: Opts, mut out: Out) {
+    let always = o.mode(0, "never") == "always"
+    let except_range = o.flag("exceptRange", false)
+    let only_equality = o.flag("onlyEquality", false)
+    for i in c.all(.BinaryExpression) {
+        let x = c.n(i)
+        let relational = x.op is .Lt | .Le | .Gt | .Ge
+        if !relational && !(x.op is .EqEq | .EqEqEq | .NotEq | .NotEqEq) || only_equality && !(x.op is .EqEq | .EqEqEq) { continue }
+        let literal = c.inner(if always { x.b } else { x.a })
+        if !ox_is_plain_value(c, literal) || ox_is_plain_value(c, c.inner(if always { x.a } else { x.b })) { continue }
+        if except_range && ox_is_range_test(c, x.parent) { continue }
+        out.node(x, "Require or disallow \"Yoda\" conditions")
+        out.help("Expected literal to be on the ${if always { "left" } else { "right" }} side of ${op_text(x.op)}.")
+        if relational && c.kind(literal) == .RegExpLit { continue }
+        out.fix(x.start, x.end, ox_flipped(c, i))
+    }
+}
+
+/// Whether an expression is a literal, a template without expressions or a negative number.
+priv fn ox_is_plain_value(c: Cx, n: u32) -> bool { is_literal(c.kind(n)) || c.is_static_template(n) || ox_is_signed_number(c, n) }
+
+/// Whether an expression is a number, with any count of `-` before it.
+priv fn ox_is_signed_number(c: Cx, n: u32) -> bool {
+    let at = n
+    while c.kind(at) == .UnaryExpression && c.n(at).op == .Minus {
+        at = c.n(at).a
+        if c.parens(at) != 0 { return false }
+    }
+    c.kind(at) is .NumberLit | .BigIntLit
+}
+
+priv fn ox_signed_number(c: Cx, n: u32) -> f64 {
+    let at = n
+    let sign: f64 = 1.0
+    while c.kind(at) == .UnaryExpression {
+        at = c.n(at).a
+        sign = -sign
+    }
+    sign * if c.kind(at) == .BigIntLit { number(c.bigint_value(at)) } else { c.num_value(at) }
+}
+
+/// The text a string or a template without expressions stands for in a range's bounds: a template's is its source.
+priv fn ox_bound_text(c: Cx, n: u32) -> Option<Vec<u8>> {
+    if c.parens(n) != 0 { return .None }
+    if c.kind(n) == .StringLit { return .Some(c.str_value(n)) }
+    if c.is_static_template(n) { .Some(to_vec(c.chunk(c.item(c.n(n).a, 0)))) } else { .None }
+}
+
+/// `(0 <= x && x < 1)` or `(x < 0 || 1 <= x)`.
+priv fn ox_is_range_test(c: Cx, n: u32) -> bool {
+    let x = c.n(n)
+    if x.kind != .LogicalExpression || x.op == .QQ || c.parens(n) == 0 && !(c.kind(c.up(n)) is .IfStatement | .WhileStatement | .DoWhileStatement) { return false }
+    let l = c.n(x.a)
+    let r = c.n(x.b)
+    if l.kind != .BinaryExpression || r.kind != .BinaryExpression || !(l.op is .Lt | .Le) || !(r.op is .Lt | .Le) { return false }
+    let inside = x.op == .AmpAmp
+    if !(if inside { c.same_expr(l.b, r.a) } else { c.same_expr(l.a, r.b) }) { return false }
+    let (low, high) = if inside { (l.a, r.b) } else { (l.b, r.a) }
+    let a = ox_bound_text(c, low)
+    let b = ox_bound_text(c, high)
+    let p = c.parens(low) == 0 && ox_is_signed_number(c, low)
+    let q = c.parens(high) == 0 && ox_is_signed_number(c, high)
+    if !(a is .Some(_)) && !p || !(b is .Some(_)) && !q { return a is .Some(_) || p || b is .Some(_) || q }
+    if a is .Some(s) && b is .Some(t) { return ox_is_text_ordered(s, t) }
+    p && q && ox_signed_number(c, low) <= ox_signed_number(c, high)
+}
+
+/// `<=` between two strings, by code point; with half of a surrogate pair in one, by UTF-16 unit as in JavaScript.
+priv fn ox_is_text_ordered(a: [u8], b: [u8]) -> bool {
+    if !ox_has_lone_surrogate(a) && !ox_has_lone_surrogate(b) { return !(a.cmp(b) is .Greater) }
+    let x = ox_utf16(a)
+    let y = ox_utf16(b)
+    for i in 0..std.num.min(x.len(), y.len()) { if x[i] != y[i] { return x[i] < y[i] } }
+    x.len() <= y.len()
+}
+
+/// Half a surrogate pair is kept as the three bytes a character of its number would have.
+priv fn ox_has_lone_surrogate(b: [u8]) -> bool {
+    for i in 1..b.len() { if b[i - 1] == 0xED && b[i] >= 0xA0 { return true } }
+    false
+}
+
+priv fn ox_utf16(b: [u8]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == 0xED && i + 2 < b.len() {
+            out.push(0xD000 | (b[i + 1].to_u32() & 0x3F) << 6 | b[i + 2].to_u32() & 0x3F)
+            i += 3
+            continue
+        }
+        let (unit, len) = char_at(b, i)
+        if unit < 0x10000 { out.push(unit) } else {
+            out.push(0xD7C0 + (unit >> 10))
+            out.push(0xDC00 | unit & 0x3FF)
+        }
+        i += len
+    }
+    out
+}
+
+/// A comparison with its sides swapped.
+priv fn ox_flipped(c: Cx, n: u32) -> str {
+    let x = c.n(n)
+    let k = c.op_token(n)
+    let (left_start, left_end) = c.with_parens(x.a)
+    let (right_start, right_end) = c.with_parens(x.b)
+    let left = c.src(left_start, left_end)
+    let right = c.src(right_start, right_end)
+    let v = c.n(x.b)
+    let word = is_literal(v.kind) || v.kind is .Identifier | .AwaitExpression | .YieldExpression | .NewExpression
+        || v.kind == .UnaryExpression && v.op is .Typeof | .Void | .Delete
+    let before = word && c.parens(x.b) == 0 && left_start > 0 && ox_needs_space(peek(c.t.src, left_start.to_u64() - 1))
+    let after = (is_literal(c.kind(x.a)) || c.kind(x.a) == .Identifier) && c.parens(x.a) == 0 && right_end.to_u64() < c.t.src.len()
+        && ox_needs_space(peek(c.t.src, right_end.to_u64()))
+    let wrap = match ox_flip_position(c, n) {
+        .Statement => right[0] == '{' || ox_opens_function(right),
+        .ArrowBody => right[0] == '{',
+        .ExportDefault => ox_opens_function(right),
+        .Elsewhere => false,
+    }
+    let semicolon = (wrap || has_byte("[(/+-`", right[0])) && c.may_join_line_before(n)
+    let op = match x.op {
+        .Lt => ">",
+        .Gt => "<",
+        .Le => ">=",
+        .Ge => "<=",
+        _ => op_text(x.op),
+    }
+    let text = if semicolon { ";" } else if before { " " } else { "" }
+    if wrap { text.push("(") }
+    text.push("${show(right)}${show(c.src(left_end, k.start))}$op${show(c.src(k.end, right_start))}${show(left)}")
+    if wrap { text.push(")") }
+    if after { text.push(" ") }
+    text
+}
+
+priv fn ox_needs_space(b: u8) -> bool { !has_byte(" (){}/=;", b) }
+
+/// Where an expression stands when its first word decides how the code around it is read.
+priv enum OxFlip { Statement, ArrowBody, ExportDefault, Elsewhere }
+
+priv fn ox_flip_position(c: Cx, n: u32) -> OxFlip {
+    let start = c.n(n).start
+    let at = n
+    loop {
+        if c.parens(at) != 0 { return .Elsewhere }
+        let up = c.up(at)
+        let x = c.n(up)
+        if x.start != start {
+            if x.kind == .ArrowFunctionExpression && x.flags & EXPR_BODY != 0 && x.c == at { return .ArrowBody }
+            return if x.kind == .ExportDefaultDeclaration { .ExportDefault } else { .Elsewhere }
+        }
+        if x.kind == .ExpressionStatement { return .Statement }
+        if up == 0 || up == c.t.root { return .Elsewhere }
+        at = up
+    }
+}
+
+/// Whether text starts with `function`, `class` or `async function`.
+priv fn ox_opens_function(b: [u8]) -> bool {
+    let word = ox_word_length(b, 0)
+    if same(b[0..word], "function") || same(b[0..word], "class") { return true }
+    if !same(b[0..word], "async") { return false }
+    let i = word
+    loop {
+        while i < b.len() && space_at(b, i) != 0 { i += space_at(b, i) }
+        if !(peek(b, i) == '/' && peek(b, i + 1) == '*') { break }
+        i += 2
+        while i < b.len() && !(b[i] == '*' && peek(b, i + 1) == '/') { i += 1 }
+        i = std.num.min(i + 2, b.len())
+    }
+    same(b[i..i + ox_word_length(b, i)], "function")
+}
+
+priv fn ox_word_length(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() {
+        let (cp, len) = char_at(b, i)
+        if !is_id_char(cp, true) { break }
+        i += len
+    }
+    i - from
+}
+
+// Callbacks
+
+pub fn ox_prefer_arrow_callback(c: Cx, o: Opts, mut out: Out) {
+    let allow_named = o.flag("allowNamedFunctions", false)
+    let allow_unbound = o.flag("allowUnboundThis", true)
+    for i in c.all(.FunctionExpression) {
+        let x = c.n(i)
+        if x.flags & GENERATOR != 0 || allow_named && x.a != 0 || c.kind(x.c) != .BlockStatement { continue }
+        let info = ox_callback_info(c, i)
+        if !info.is || ox_calls_itself(c, i) || ox_reads_own(c, i, .Super) || ox_reads_own(c, i, .MetaProperty) || ox_reads_own(c, i, .Identifier) { continue }
+        let this = ox_reads_own(c, i, .ThisExpression) || ox_reads_own(c, i, .JSXIdentifier)
+        if allow_unbound && this && !info.binds_this { continue }
+        out.node(x, "Unexpected function expression.")
+        out.help("Use an arrow function instead.")
+        if this && !info.binds_this || info.binds_this && (info.bind == 0 || c.has_comment(x.end, c.n(info.bind).end)) { continue }
+        if c.params(i).len() < c.len(x.b) || ox_has_repeated_params(c, c.list(x.b)) { continue }
+        let whole = if info.binds_this { info.bind } else { i }
+        let arrow = ox_arrow_text(c, i)
+        out.fix(c.n(whole).start, c.n(whole).end, if ox_arrow_needs_parens(c, whole) { "($arrow)" } else { arrow })
+    }
+}
+
+/// What becomes of a function: whether it's passed to a call, whether `.bind(this)` comes first, and the call that does
+/// it when that stands right on the function.
+@derive(Copy)
+priv struct OxCallback { is: bool = false, binds_this: bool = false, bind: u32 = 0 }
+
+priv fn ox_callback_info(c: Cx, f: u32) -> OxCallback {
+    let info = OxCallback {}
+    let bound = false
+    let passed_bind = false
+    let at = f
+    loop {
+        let up = c.up(at)
+        let x = c.n(up)
+        match x.kind {
+            .ChainExpression => {},
+            .LogicalExpression => { passed_bind = false },
+            .ConditionalExpression => {
+                if x.a == at { return info }
+                passed_bind = false
+            },
+            .SequenceExpression => {
+                if c.item(x.a, c.len(x.a) - 1) != at { return info }
+                passed_bind = false
+            },
+            .MemberExpression => {
+                if x.a != at || !c.prop_is(up, "bind") { return info }
+                passed_bind = true
+            },
+            .CallExpression => {
+                if x.a != at {
+                    info.is = true
+                    return info
+                }
+                if !passed_bind { return info }
+                if !bound {
+                    bound = true
+                    if c.len(x.b) == 1 && c.is_bare(c.item(x.b, 0), .ThisExpression) {
+                        info.binds_this = true
+                        if c.kind(at) == .MemberExpression && c.n(at).a == f { info.bind = up }
+                    }
+                }
+                passed_bind = false
+            },
+            .NewExpression => {
+                info.is = x.a != at
+                return info
+            },
+            _ => return info,
+        }
+        at = up
+    }
+}
+
+/// Whether a named function expression uses its own name.
+priv fn ox_calls_itself(c: Cx, f: u32) -> bool {
+    if c.n(f).a == 0 { return false }
+    for v in c.declared(f) {
+        for d in c.defs(v) { if c.def(d).kind == .FunctionName && c.def(d).node == f && c.var(v).refs > 0 { return true } }
+    }
+    false
+}
+
+/// Whether a function uses `this`, `super`, `new.target` or, for identifiers, the `arguments` of its own, which an arrow function hasn't.
+priv fn ox_reads_own(c: Cx, f: u32, k: K) -> bool {
+    let x = c.n(f)
+    if k == .Identifier {
+        let name = c.sym("arguments")
+        if name == 0 { return false }
+        let scope = c.scope_opened(f)
+        // A parameter of that name.
+        if scope != NO && c.var_in(scope, name) != NO {
+            for d in c.defs(c.var_in(scope, name)) { if c.def(d).kind == .Parameter { return false } }
+        }
+    }
+    for i in c.within(k, x.start, x.end) {
+        if k == .Identifier {
+            if !c.is_id(i, "arguments") || c.ref_of(i) == NO || c.ref_at(c.ref_of(i)).flags & INIT != 0 { continue }
+        } else if k == .MetaProperty && !c.is_id(c.n(i).b, "target") || k == .JSXIdentifier && !ox_is_this(c, i) { continue }
+        if ox_is_in_own_code(c, i, f) { return true }
+    }
+    false
+}
+
+/// Whether a node is in a function's parameters or body, with no other function or part of a class with its own `this` between.
+priv fn ox_is_in_own_code(c: Cx, n: u32, f: u32) -> bool {
+    let at = n
+    loop {
+        let up = c.up(at)
+        let x = c.n(up)
+        if up == f { return c.n(at).end <= c.n(x.c).start && at != ox_type_part(c, f, 1) || at == x.c }
+        if x.kind is .FunctionExpression | .FunctionDeclaration | .StaticBlock | .Program | .TSIndexSignature { return false }
+        if x.kind is .PropertyDefinition | .AccessorProperty && (x.b == at || x.c == at) { return false }
+        at = up
+    }
+}
+
+priv fn ox_has_repeated_params(c: Cx, list: [u32]) -> bool {
+    if list.len() < 2 { return false }
+    let seen: Set<u32> = Set.new()
+    for p in list {
+        if c.kind(p) != .Identifier { return false }
+        if !seen.insert(c.s.sym_of[p.to_u64()]) { return true }
+    }
+    false
+}
+
+/// A function's type parameters (0) or return type (1), or 0.
+priv fn ox_type_part(c: Cx, f: u32, part: u32) -> u32 { if c.n(f).d == 0 { 0 } else { c.item(c.n(f).d, part) } }
+
+/// A function expression as an arrow function.
+priv fn ox_arrow_text(c: Cx, f: u32) -> str {
+    let x = c.n(f)
+    let text = if x.flags & ASYNC != 0 { "async " } else { "" }
+    if ox_type_part(c, f, 0) != 0 { text.push(ox_type_params_text(c, ox_type_part(c, f, 0))) }
+    let open = c.params_paren(f)
+    let head = c.tok(c.before(x.c)).end
+    let ret = ox_type_part(c, f, 1)
+    let close = if ret != 0 { c.tok(c.before(ret)).end } else { head }
+    text.push(show(c.src(c.tok(open).start, close)))
+    if ret != 0 { text.push(show(c.src(c.n(ret).start, c.n(ret).end))) }
+    text.push(" =>${show(c.src(head, x.end))}")
+    text
+}
+
+/// Type parameters printed afresh: one on the same line, several on lines of their own. Constraints and defaults keep
+/// their source text.
+priv fn ox_type_params_text(c: Cx, n: u32) -> str {
+    let list = c.list(c.n(n).a)
+    let text = "<"
+    for i in 0..list.len() {
+        let x = c.n(list[i])
+        if list.len() > 1 { text.push(if i == 0 { "\n\t" } else { ",\n\t" }) }
+        text.push(show(c.src(x.start, c.n(x.a).start)))
+        text.push(show(c.name(x.a)))
+        if x.b != 0 { text.push(" extends ${c.show(x.b)}") }
+        if x.c != 0 { text.push(" = ${c.show(x.c)}") }
+    }
+    // In a JSX file, `<T>` would open an element.
+    text.push(if list.len() > 1 { "\n>" } else if c.opts.jsx { ",>" } else { ">" })
+    text
+}
+
+/// Whether an arrow function needs parentheses in the place of an expression.
+priv fn ox_arrow_needs_parens(c: Cx, n: u32) -> bool {
+    if c.parens(n) != 0 { return false }
+    let up = c.up(n)
+    if c.kind(up) == .ChainExpression {
+        if c.parens(up) != 0 { return false }
+        up = c.up(up)
+    }
+    !(c.kind(up) is .CallExpression | .ConditionalExpression | .NewExpression)
+}

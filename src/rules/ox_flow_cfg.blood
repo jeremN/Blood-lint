@@ -1,0 +1,812 @@
+/// ESLint's rules about what code can run after what, as oxlint has them: they follow oxc's control-flow graph.
+namespace bloodlint
+
+/// The function around a node, or the program. Class fields and static blocks are part of what's around the class.
+fn ox_flow_root(c: Cx, n: u32) -> u32 {
+    let at = c.climb(n)
+    while at != 0 && !ox_is_func(c.kind(at)) { at = c.climb(at) }
+    if at == 0 { c.t.root } else { at }
+}
+
+/// The newest edge out of a block, or 0; like steps, edges are known by their place plus one.
+fn MixedGraph.first_out(g: MixedGraph, b: u32) -> u32 { g.blocks[b.to_u64()].out }
+
+fn MixedGraph.at_edge(g: MixedGraph, e: u32) -> MixedFlowEdge { g.edges[(e - 1).to_u64()] }
+
+fn MixedGraph.at_step(g: MixedGraph, s: u32) -> MixedFlowStep { g.steps[(s - 1).to_u64()] }
+
+/// Whether a block does one thing only: ask for a literal `true`.
+fn MixedGraph.only_true(g: MixedGraph, c: Cx, b: u32) -> bool {
+    let s = g.blocks[b.to_u64()].first
+    if s == 0 || g.at_step(s).next != 0 { return false }
+    let x = g.at_step(s)
+    x.kind == .Condition && c.kind(x.node) == .BoolLit && c.parens(x.node) == 0 && c.text(x.node).eq("true")
+}
+
+/// Where a block goes when its condition holds, or `NO`.
+fn MixedGraph.jump_target(g: MixedGraph, b: u32) -> u32 {
+    let e = g.first_out(b)
+    if e == 0 { return NO }
+    let first = g.at_edge(e).to
+    while e != 0 {
+        let x = g.at_edge(e)
+        if x.kind == .Jump { return x.to }
+        e = x.next_out
+    }
+    first
+}
+
+/// For a block that starts a loop without an end, the block that the loop is left from; `NO` for any other.
+fn MixedGraph.endless(g: MixedGraph, c: Cx, b: u32) -> u32 {
+    let from = NO
+    let e = g.blocks[b.to_u64()].into
+    while e != 0 && from == NO {
+        let x = g.at_edge(e)
+        if x.kind == .Backedge { from = x.from }
+        e = x.next_in
+    }
+    if from == NO { return NO }
+    if g.blocks[b.to_u64()].first == 0 && !g.goes_back(b) || g.only_true(c, b) { return if g.jump_target(b) == NO { NO } else { b } }
+    if g.blocks[b.to_u64()].first != 0 && g.at_step(g.blocks[b.to_u64()].first).next == 0 && g.only_true(c, from) { g.jump_target(b) } else { NO }
+}
+
+fn MixedGraph.goes_back(g: MixedGraph, b: u32) -> bool {
+    let e = g.first_out(b)
+    while e != 0 {
+        let x = g.at_edge(e)
+        if x.kind == .Backedge { return true }
+        e = x.next_out
+    }
+    false
+}
+
+/// Which blocks nothing can reach, those after endless loops included.
+fn MixedGraph.dead_blocks(g: MixedGraph, c: Cx) -> Vec<bool> {
+    let dead: Vec<bool> = Vec.with_capacity(g.blocks.len())
+    for b in g.blocks { dead.push(b.dead) }
+    let heads: Vec<u32> = []
+    for e in g.edges { if e.kind == .Backedge && !dead[e.to.to_u64()] && g.endless(c, e.to) != NO { heads.push(e.to) } }
+    if heads.len() == 0 { return dead }
+    heads.sort()
+    // Which loop last came by each block.
+    let seen: Vec<u32> = Vec.filled<u32>(g.blocks.len(), 0)
+    let stack: Vec<u32> = []
+    let turn: u32 = 0
+    for head in heads {
+        let end = g.endless(c, head)
+        turn += 1
+        let start = g.first_out(end)
+        while start != 0 {
+            let first = g.at_edge(start)
+            start = first.next_out
+            if first.kind != .Normal || seen[first.to.to_u64()] == turn { continue }
+            seen[first.to.to_u64()] = turn
+            if g.still_reached(c, first.to, end, dead) { continue }
+            dead[first.to.to_u64()] = true
+            // The edges still to follow, the deepest last.
+            stack.push(g.first_out(first.to))
+            while (try stack.pop()).ok() is .Some(e) {
+                if e == 0 { continue }
+                let x = g.at_edge(e)
+                stack.push(x.next_out)
+                if seen[x.to.to_u64()] == turn { continue }
+                seen[x.to.to_u64()] = turn
+                if g.still_reached(c, x.to, end, dead) { continue }
+                dead[x.to.to_u64()] = true
+                stack.push(g.first_out(x.to))
+            }
+        }
+    }
+    dead
+}
+
+/// Whether something but the end of an endless loop leads to a block.
+priv fn MixedGraph.still_reached(g: MixedGraph, c: Cx, b: u32, end: u32, dead: [bool]) -> bool {
+    let e = g.blocks[b.to_u64()].into
+    while e != 0 {
+        let x = g.at_edge(e)
+        match x.kind {
+            .NewFunction | .Finalize | .Throws => return true,
+            .Normal => if x.from != end && !dead[x.from.to_u64()] { return true },
+            .Jump => if x.from != end && !dead[x.from.to_u64()] || g.has_break(c, x.from) { return true },
+            _ => {},
+        }
+        e = x.next_in
+    }
+    false
+}
+
+/// Whether a block ends in a `break`.
+priv fn MixedGraph.has_break(g: MixedGraph, c: Cx, b: u32) -> bool {
+    let s = g.blocks[b.to_u64()].first
+    while s != 0 {
+        let x = g.at_step(s)
+        if x.kind == .Leave && c.kind(x.node) == .BreakStatement { return true }
+        s = x.next
+    }
+    false
+}
+
+/// Whether a statement does something where it's written, unlike a function declaration.
+priv fn ox_runs(c: Cx, s: u32) -> bool {
+    !(c.kind(s) is .FunctionDeclaration | .TSDeclareFunction | .EmptyStatement | .TSInterfaceDeclaration | .TSTypeAliasDeclaration)
+}
+
+/// Whether something in a list comes after one of its statements.
+priv fn ox_runs_after(c: Cx, list: u32, n: u32) -> bool {
+    let i = c.len(list)
+    while i > 0 {
+        i -= 1
+        let s = c.item(list, i)
+        if s == n { return false }
+        if ox_runs(c, s) { return true }
+    }
+    false
+}
+
+/// Whether code after a statement might not run; when in doubt, yes.
+priv fn ox_may_stop(c: Cx, s: u32) -> bool {
+    let at = s
+    loop {
+        let x = c.n(at)
+        match x.kind {
+            .ReturnStatement | .ThrowStatement | .BreakStatement | .ContinueStatement | .DoWhileStatement => return true,
+            .BlockStatement => {
+                let i = c.len(x.a)
+                while i > 0 && !ox_runs(c, c.item(x.a, i - 1)) { i -= 1 }
+                if i == 0 { return false }
+                at = c.item(x.a, i - 1)
+            },
+            .IfStatement => {
+                if x.c == 0 || !ox_may_stop(c, x.b) { return false }
+                at = x.c
+            },
+            .TryStatement => {
+                if x.c != 0 { return true }
+                if x.b == 0 || !ox_may_stop(c, x.a) { return false }
+                at = c.n(x.b).b
+            },
+            .LabeledStatement => { at = x.b },
+            .SwitchStatement => {
+                for i in c.list(x.b) { if c.n(i).a == 0 { return true } }
+                return false
+            },
+            .WhileStatement => return c.kind(x.a) == .BoolLit,
+            .ForStatement => return x.b == 0 || c.kind(x.b) == .BoolLit,
+            _ => return false,
+        }
+    }
+}
+
+/// Whether a statement that leaves, or a loop without an end, may keep something after it from running; when in doubt, yes.
+priv fn ox_may_cut(c: Cx, n: u32) -> bool {
+    let x = c.n(n)
+    let at = n
+    loop {
+        let up = c.up(at)
+        let p = c.n(up)
+        match p.kind {
+            .None => return false,
+            .Program => return ox_runs_after(c, p.a, at),
+            .BlockStatement => if ox_runs_after(c, p.a, at) { return true },
+            .SwitchCase => {
+                if ox_runs_after(c, p.b, at) { return true }
+                up = c.up(up)
+                if x.kind == .BreakStatement && x.a == 0 { return false }
+                let whole = false
+                for i in c.list(c.n(up).b) { if c.n(i).a == 0 { whole = true } }
+                if !whole { return false }
+            },
+            .IfStatement => if p.c == 0 || !ox_may_stop(c, if p.b == at { p.c } else { p.b }) { return false },
+            .WhileStatement | .ForStatement | .ForInStatement | .ForOfStatement | .WithStatement => return false,
+            .DoWhileStatement => if x.kind is .BreakStatement | .ContinueStatement && x.a == 0 { return false },
+            .LabeledStatement => if x.kind == .BreakStatement && x.a != 0 && c.same_name(x.a, p.a) { return false },
+            .TryStatement => if p.c == 0 && !ox_may_stop(c, if p.a == at { c.n(p.b).b } else { p.a }) { return false },
+            .CatchClause => {},
+            _ => return !ox_is_func(p.kind),
+        }
+        at = up
+    }
+}
+
+pub fn ox_no_unreachable(c: Cx, o: Opts, mut out: Out) {
+    // The functions to follow: those where something stands after a statement that leaves. In a `do` loop without an
+    // end, oxc even takes some of what's inside for unreachable.
+    let roots: Vec<u32> = []
+    // With static blocks, statements can be in any expression.
+    let statics = c.all(.StaticBlock).len() != 0
+    let last = NO
+    for k in [K.ReturnStatement, K.ThrowStatement, K.BreakStatement, K.ContinueStatement, K.WhileStatement, K.DoWhileStatement, K.ForStatement] {
+        for i in c.all(k) {
+            let x = c.n(i)
+            let cond = if k == .WhileStatement { x.a } else { x.b }
+            if is_loop(k) && !(c.kind(cond) == .BoolLit || k == .ForStatement && cond == 0) || k != .DoWhileStatement && !statics && !ox_may_cut(c, i) { continue }
+            let root = ox_flow_root(c, i)
+            if root != last { roots.push(root) }
+            last = root
+        }
+    }
+    if roots.len() == 0 { return }
+    roots.sort()
+    let g = MixedGraph {}
+    let found: Vec<u32> = []
+    last = NO
+    for root in roots {
+        if root == last { continue }
+        last = root
+        let _ = g.follow(c, root)
+        let dead = g.dead_blocks(c)
+        for b in 0..dead.len() {
+            if !dead[b] { continue }
+            let s = g.blocks[b].first
+            while s != 0 {
+                let x = g.at_step(s)
+                if x.kind is .Statement | .Return | .Leave | .Throw && !ox_is_idle(c, x.node) { found.push(x.node) }
+                s = x.next
+            }
+        }
+    }
+    if found.len() == 0 { return }
+    found.sort_by { a, b => if c.n(a).start == c.n(b).start { c.n(b).end.cmp(c.n(a).end) } else { c.n(a).start.cmp(c.n(b).start) } }
+    let told: Set<u32> = []
+    for n in found {
+        let at = c.climb(n)
+        while at != 0 && !told.contains(at) && !ox_is_func(c.kind(at)) && c.kind(at) != .StaticBlock { at = c.climb(at) }
+        if told.contains(at) || told.contains(n) { continue }
+        told.insert(n)
+        out.node(c.n(n), "Unreachable code.")
+        out.help("Remove the unreachable code or fix the control flow to make it reachable.")
+    }
+}
+
+/// Whether a statement has no effect when it runs: `;` or `var x;`.
+priv fn ox_is_idle(c: Cx, n: u32) -> bool {
+    let x = c.n(n)
+    if x.kind != .VariableDeclaration || x.flags & (LET | CONST | USING) != 0 { return x.kind == .EmptyStatement }
+    for d in c.list(x.a) { if c.n(d).b != 0 { return false } }
+    true
+}
+
+/// Whether a function body does nothing but declare, compute and then return a value or throw.
+fn ox_plainly_returns(c: Cx, f: u32) -> bool {
+    let list = c.list(c.n(c.n(f).c).a)
+    if list.len() == 0 { return false }
+    for i in 0..list.len() - 1 { if !(c.kind(list[i]) is .ExpressionStatement | .VariableDeclaration) { return false } }
+    let x = c.n(list[list.len() - 1])
+    x.kind == .ThrowStatement || x.kind == .ReturnStatement && x.a != 0
+}
+
+/// Whether every way through a function ends in a `return` or `throw`, by the blocks from its first one.
+priv fn ox_always_returns(c: Cx, g: MixedGraph, start: u32, implicit: bool) -> bool {
+    let seen: Vec<bool> = Vec.filled<bool>(g.blocks.len(), false)
+    let stack: Vec<u32> = [start]
+    seen[start.to_u64()] = true
+    while (try stack.pop()).ok() is .Some(b) {
+        let goes_on = false
+        let e = g.first_out(b)
+        while e != 0 {
+            let x = g.at_edge(e)
+            e = x.next_out
+            if !(x.kind is .Normal | .Jump | .Throws | .Backedge) { continue }
+            goes_on = true
+            if x.kind == .Backedge || seen[x.to.to_u64()] { continue }
+            seen[x.to.to_u64()] = true
+            stack.push(x.to)
+        }
+        if goes_on { continue }
+        let s = g.blocks[b.to_u64()].first
+        while s != 0 && !(g.at_step(s).kind is .Return | .Throw) { s = g.at_step(s).next }
+        if s == 0 || g.at_step(s).kind == .Return && !implicit && c.n(g.at_step(s).node).a == 0 { return false }
+    }
+    true
+}
+
+pub fn ox_getter_return(c: Cx, o: Opts, mut out: Out) {
+    if c.opts.ts { return }
+    let implicit = o.flag("allowImplicit", false)
+    let g = MixedGraph {}
+    for k in [K.MethodDefinition, K.Property] {
+        for i in c.all(k) {
+            let x = c.n(i)
+            if x.flags & GET == 0 && (k == .MethodDefinition || !(c.kind(x.b) is .FunctionExpression | .ArrowFunctionExpression)) { continue }
+            for f in [x.a, x.b] {
+                let y = c.n(f)
+                if !(y.kind is .FunctionExpression | .ArrowFunctionExpression) || c.parens(f) != 0 { continue }
+                if x.flags & GET == 0 && !(c.name_is(i, "get") && c.parens(x.a) == 0 && ox_is_descriptor(c, x.parent)) { continue }
+                if y.flags & EXPR_BODY != 0 || ox_plainly_returns(c, f) { continue }
+                let start = g.follow(c, f)
+                if ox_always_returns(c, g, start, implicit) { continue }
+                out.node(y, "Expected to always return a value in getter.")
+                out.help("Return a value from all code paths in getter.")
+            }
+        }
+    }
+}
+
+/// Whether an object describes a property for `Object.defineProperty` and the like.
+priv fn ox_is_descriptor(c: Cx, n: u32) -> bool {
+    if c.kind(n) != .ObjectExpression { return false }
+    let up = c.up(n)
+    if c.kind(up) != .Property { return ox_is_arg_of(c, n, up, 2, ["defineProperty"], ["defineProperty"]) }
+    let map = c.up(up)
+    c.n(up).b == n && c.n(up).flags & (METHOD | GET | SET) == 0 && c.kind(map) == .ObjectExpression && ox_is_arg_of(c, map, c.up(map), 1, ["create", "defineProperties"], [])
+}
+
+/// Whether a node is an argument of a call of one of some methods of the global `Object` or `Reflect`.
+priv fn ox_is_arg_of(c: Cx, n: u32, call: u32, at: u32, object: [str], reflect: [str]) -> bool {
+    let x = c.n(call)
+    if x.kind != .CallExpression || c.len(x.b) <= at || c.item(x.b, at) != n { return false }
+    let f = c.n(c.skip_chain(x.a))
+    if f.kind != .MemberExpression || c.kind(f.a) != .Identifier { return false }
+    let names = if c.is_id(f.a, "Object") { object } else if c.is_id(f.a, "Reflect") { reflect } else { return false }
+    let .Some(name) = c.static_name(c.skip_chain(x.a)) else { return false }
+    one_of(name, names) && c.is_global(f.a)
+}
+
+/// Whether an expression surely can't be extended by a class.
+priv fn ox_cant_extend(c: Cx, n: u32) -> bool {
+    let at = n
+    loop {
+        let x = c.n(at)
+        match x.kind {
+            .NumberLit | .StringLit | .BoolLit | .BigIntLit | .BinaryExpression => return true,
+            .AssignmentExpression => {
+                if x.op is .OrOrEq | .QQEq { return false }
+                if !(x.op is .Eq | .AndAndEq) { return true }
+                at = x.b
+            },
+            .LogicalExpression => {
+                if x.op != .AmpAmp { return false }
+                at = x.b
+            },
+            .ConditionalExpression => {
+                if !ox_cant_extend(c, x.b) { return false }
+                at = x.c
+            },
+            .SequenceExpression => { at = c.item(x.a, c.len(x.a) - 1) },
+            _ => return false,
+        }
+    }
+}
+
+priv fn ox_is_super_call(c: Cx, n: u32) -> bool { c.kind(n) == .CallExpression && c.kind(c.n(n).a) == .Super && c.parens(n) == 0 }
+
+/// Whether a constructor calls `super()` once, in a statement of its own after nothing but plain statements.
+priv fn ox_plainly_calls_super(c: Cx, f: u32) -> bool {
+    for s in c.list(c.n(c.n(f).c).a) {
+        let x = c.n(s)
+        if x.kind == .ExpressionStatement && ox_is_super_call(c, x.a) { return true }
+        if !(x.kind is .ExpressionStatement | .VariableDeclaration) { return false }
+    }
+    false
+}
+
+/// How often `super()` was called on the ways to a block: not known yet, never, once, more often, or never on some and once on others.
+@derive(Copy, Eq)
+priv enum OxSupers { Unknown, Never, Once, Many, Mixed }
+
+priv fn OxSupers.join(a: OxSupers, b: OxSupers) -> OxSupers {
+    if a == b || b == .Unknown { return a }
+    if a == .Unknown { return b }
+    if a == .Many || b == .Many { .Many } else { .Mixed }
+}
+
+priv fn OxSupers.after(a: OxSupers, calls: u32) -> OxSupers {
+    if a == .Unknown || calls == 0 { a } else if a == .Never && calls == 1 { .Once } else { .Many }
+}
+
+pub fn ox_constructor_super(c: Cx, o: Opts, mut out: Out) {
+    if c.all(.ClassBody).len() == 0 { return }
+    // How many calls of `super()` each constructor makes itself.
+    let calls: Map<u32, u32> = []
+    for i in c.all(.Super) {
+        if !c.is_callee(i) { continue }
+        let f = ox_flow_root(c, i)
+        calls.insert(f, (calls.lookup(f) ?? 0) + 1)
+    }
+    let g = MixedGraph {}
+    for body in c.all(.ClassBody) {
+        let method: u32 = 0
+        for m in c.list(c.n(body).a) {
+            if c.kind(m) == .MethodDefinition && c.n(m).flags & CTOR != 0 {
+                method = m
+                break
+            }
+        }
+        let f = c.n(method).b
+        if method == 0 || c.kind(f) != .FunctionExpression || c.kind(c.n(f).c) != .BlockStatement { continue }
+        let class = c.up(body)
+        let base = c.n(class).b
+        let count = calls.lookup(f) ?? 0
+        let null = c.kind(base) == .NullLit && c.parens(base) == 0
+        let bad = base == 0 || null || ox_cant_extend(c, base)
+        if count == 0 && (base == 0 || bad && !null) || !bad && count == 1 && ox_plainly_calls_super(c, f) { continue }
+        let found: Vec<(u32, u32)> = []
+        let start: u32 = 0
+        if count != 0 {
+            start = g.follow(c, f)
+            found = ox_super_calls(c, g, start, class)
+        }
+        if found.len() == 0 {
+            if null && ox_returns_value(c, f) || base == 0 || bad && !null { continue }
+            out.node(c.n(method), "Expected to call `super()`.")
+            out.help("Add a `super()` call to the constructor")
+            continue
+        }
+        if bad {
+            for (_, n) in found {
+                out.node(c.n(n), "Unexpected `super()` because `super` is not a constructor.")
+                out.help("Remove the `super()` call or change the `extends` clause to a constructable superclass.")
+            }
+            continue
+        }
+        let (some, missing, many, left) = ox_super_paths(c, g, start, found)
+        if !some && left && !missing {
+            out.node(c.n(method), "Expected to call `super()`.")
+            out.help("Add a `super()` call to the constructor")
+        } else if missing {
+            out.node(c.n(method), "Lacked a call of `super()` in some code paths.")
+            out.help("Ensure `super()` is called in all code paths")
+        }
+        if !many && (some || missing || left) { continue }
+        // The first one is fine.
+        let first = NO
+        for (_, n) in found { if first == NO || c.n(n).start < c.n(first).start { first = n } }
+        for (_, n) in found {
+            if n == first { continue }
+            out.node(c.n(n), "Unexpected duplicate `super()`.")
+            out.help("Remove the duplicate `super()` call")
+        }
+    }
+}
+
+/// The calls of `super()` that a constructor's blocks tell of, with their blocks.
+priv fn ox_super_calls(c: Cx, g: MixedGraph, start: u32, class: u32) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    let seen: Vec<bool> = Vec.filled<bool>(g.blocks.len(), false)
+    let stack: Vec<u32> = [start]
+    seen[start.to_u64()] = true
+    while (try stack.pop()).ok() is .Some(b) {
+        let e = g.first_out(b)
+        while e != 0 {
+            let x = g.at_edge(e)
+            e = x.next_out
+            if x.kind == .NewFunction || seen[x.to.to_u64()] { continue }
+            seen[x.to.to_u64()] = true
+            stack.push(x.to)
+        }
+        if g.blocks[b.to_u64()].dead { continue }
+        let s = g.blocks[b.to_u64()].first
+        while s != 0 {
+            let step = g.at_step(s)
+            s = step.next
+            if step.kind is .Return | .Throw { break }
+            if step.node == 0 { continue }
+            let call: u32 = 0
+            if c.kind(step.node) == .ExpressionStatement {
+                let n = c.n(step.node).a
+                let x = c.n(n)
+                if ox_is_super_call(c, n) { call = n } else if x.kind == .ConditionalExpression && c.parens(n) == 0 {
+                    if ox_is_super_call(c, x.b) { call = x.b } else if ox_is_super_call(c, x.c) { call = x.c }
+                } else if x.kind == .LogicalExpression && x.op == .PipePipe && c.parens(n) == 0 && ox_is_super_call(c, x.a) && ox_is_super_call(c, x.b) { call = x.b }
+            } else if ox_is_super_call(c, step.node) { call = step.node }
+            if call == 0 { continue }
+            // Static blocks of a class inside have nothing to do with this one.
+            let at = c.climb(step.node)
+            while at != 0 && c.kind(at) != .ClassDeclaration && c.kind(at) != .ClassExpression { at = c.climb(at) }
+            if at == class { out.push((b, call)) }
+        }
+    }
+    out
+}
+
+/// Follows how often a constructor calls `super()`. Tells whether some way calls it, some ends without, some calls it
+/// again, and some leaves early without it.
+priv fn ox_super_paths(c: Cx, g: MixedGraph, start: u32, found: [(u32, u32)]) -> (bool, bool, bool, bool) {
+    let count: Vec<u32> = Vec.filled<u32>(g.blocks.len(), 0)
+    for (b, _) in found { count[b.to_u64()] += 1 }
+    let state: Vec<OxSupers> = Vec.filled<OxSupers>(g.blocks.len(), .Unknown)
+    state[start.to_u64()] = .Never
+    let queue: Vec<u32> = [start]
+    let next: u64 = 0
+    let some = false
+    let missing = false
+    let many = false
+    let left = false
+    while next < queue.len() {
+        let b = queue[next]
+        next += 1
+        if g.blocks[b.to_u64()].dead { continue }
+        let before = state[b.to_u64()]
+        let after = before.after(count[b.to_u64()])
+        let ends = false
+        let fine = false
+        let s = g.blocks[b.to_u64()].first
+        while s != 0 {
+            let x = g.at_step(s)
+            s = x.next
+            if x.kind is .Return | .Throw | .ImplicitReturn { ends = true }
+            if x.kind == .Throw || x.kind == .Return && c.n(x.node).a != 0 { fine = true }
+        }
+        if ends {
+            match after {
+                .Never => if fine { left = true } else { missing = true },
+                .Once => { some = true },
+                .Many => {
+                    some = true
+                    many = true
+                },
+                .Mixed => {
+                    some = true
+                    missing = true
+                },
+                .Unknown => {},
+            }
+            continue
+        }
+        let e = g.first_out(b)
+        while e != 0 {
+            let x = g.at_edge(e)
+            e = x.next_out
+            let old = state[x.to.to_u64()]
+            if x.kind == .Backedge {
+                // A loop may call it any number of times.
+                if count[b.to_u64()] != 0 || count[x.to.to_u64()] != 0 || old == .Never && after != .Never || old == .Once && after is .Many | .Mixed || old == .Mixed && after == .Many {
+                    some = true
+                    missing = true
+                    many = true
+                }
+                continue
+            }
+            if x.kind is .NewFunction | .Unreachable | .MayThrow { continue }
+            let new = old.join(if x.kind == .Throws { before } else { after })
+            if new == old { continue }
+            state[x.to.to_u64()] = new
+            queue.push(x.to)
+        }
+    }
+    (some, missing, many, left)
+}
+
+/// Whether a function returns a value somewhere, but for what's in labeled statements and `with`.
+priv fn ox_returns_value(c: Cx, f: u32) -> bool {
+    for i in c.all(.ReturnStatement) {
+        if c.n(i).a == 0 || !c.inside(i, f) { continue }
+        let at = c.up(i)
+        while !(c.kind(at) is .None | .LabeledStatement | .WithStatement) && !ox_is_func(c.kind(at)) { at = c.up(at) }
+        if at == f { return true }
+    }
+    false
+}
+
+/// Whether an argument of `super()` uses `this` or `super` in a way that's easy to see.
+priv fn ox_uses_this_flow(c: Cx, list: u32) -> bool {
+    for n in c.list(list) {
+        let x = c.n(n)
+        if c.parens(n) != 0 { continue }
+        match x.kind {
+            .ThisExpression | .Super => return true,
+            .MemberExpression => if ox_is_this_member(c, n) { return true },
+            .CallExpression => if c.kind(x.a) is .ThisExpression | .Super && c.parens(x.a) == 0 || ox_is_this_member(c, x.a) || ox_uses_this_flow(c, x.b) { return true },
+            _ => {},
+        }
+    }
+    false
+}
+
+/// Whether an expression is `this.x` or `super.x`.
+priv fn ox_is_this_member(c: Cx, n: u32) -> bool {
+    let x = c.n(n)
+    x.kind == .MemberExpression && x.flags & COMPUTED == 0 && c.kind(x.b) != .PrivateIdentifier && c.kind(x.a) is .ThisExpression | .Super && c.parens(x.a) == 0 && c.parens(n) == 0
+}
+
+/// Where `this` stands as a component or its namespace, as in `<this.Foo/>`.
+fn ox_jsx_this(c: Cx, mut out: Vec<u32>) {
+    if c.all(.JSXOpeningElement).len() == 0 || !c.spells("this") { return }
+    for i in c.all(.JSXIdentifier) {
+        let up = c.n(c.up(i))
+        if up.kind is .JSXOpeningElement | .JSXClosingElement | .JSXMemberExpression && up.a == i && same(c.text(i), "this") { out.push(i) }
+    }
+}
+
+const OX_CALLS_SUPER: u8 = 1
+const OX_USES_THIS: u8 = 2
+
+pub fn ox_no_this_before_super(c: Cx, o: Opts, mut out: Out) {
+    // Every `this` and `super` of a constructor whose class extends something, with the constructor.
+    let uses: Vec<(u32, u32)> = []
+    if c.all(.ClassBody).len() == 0 { return }
+    let list: Vec<u32> = []
+    for k in [K.ThisExpression, K.Super] { for i in c.all(k) { list.push(i) } }
+    ox_jsx_this(c, mut list)
+    for i in list {
+        let f = ox_flow_root(c, i)
+        let up = c.n(c.up(f))
+        if up.kind != .MethodDefinition || up.flags & CTOR == 0 { continue }
+        let base = c.n(c.up(up.parent)).b
+        if base != 0 && !(c.kind(base) == .NullLit && c.parens(base) == 0) { uses.push((f, i)) }
+    }
+    if uses.len() == 0 { return }
+    uses.sort_by { a, b => if a.0 == b.0 { c.n(a.1).start.cmp(c.n(b.1).start) } else { a.0.cmp(b.0) } }
+    let g = MixedGraph {}
+    let from: u64 = 0
+    while from < uses.len() {
+        let f = uses[from].0
+        let to = from
+        while to < uses.len() && uses[to].0 == f { to += 1 }
+        let first = c.up(uses[from].1)
+        let plain = c.is_callee(uses[from].1) && c.kind(c.up(first)) == .ExpressionStatement && c.up(c.up(first)) == c.n(f).c && !ox_uses_this_flow(c, c.n(first).b) && ox_plainly_calls_super(c, f)
+        if !plain {
+            let start = g.follow(c, f)
+            let marks: Vec<u8> = Vec.filled<u8>(g.blocks.len(), 0)
+            for i in from..to {
+                let n = uses[i].1
+                let b = g.block_of[n.to_u64()].to_u64()
+                if c.kind(n) == .Super && c.is_callee(n) && !ox_uses_this_flow(c, c.n(c.up(n)).b) { marks[b] |= OX_CALLS_SUPER }
+                if marks[b] & OX_CALLS_SUPER == 0 { marks[b] |= OX_USES_THIS }
+            }
+            if ox_uses_early(g, start, marks) {
+                out.node(c.n(c.up(f)), "Expected to always call `super()` before `this`/`super` property access.")
+                out.help("Call `super()` before `this`/`super` property access.")
+            }
+        }
+        from = to
+    }
+}
+
+/// Whether some way from a block comes to a use of `this` before a call of `super()`. A call inside a `try` may
+/// throw, so the ways on from there are followed as well.
+priv fn ox_uses_early(g: MixedGraph, start: u32, marks: [u8]) -> bool {
+    // The starts to follow, each with whether what comes after a `finally` counts, and which were followed already.
+    let starts: Vec<(u32, bool)> = [(start, false)]
+    let done: Set<u32> = []
+    let seen: Vec<u32> = Vec.filled<u32>(g.blocks.len(), 0)
+    let turn: u32 = 0
+    let stack: Vec<u32> = []
+    while (try starts.pop()).ok() is .Some(at) {
+        let (first, join) = at
+        let key = first * 2 + if join { 1 } else { 0 }
+        if done.contains(key) { continue }
+        done.insert(key)
+        turn += 1
+        stack.push(first)
+        while (try stack.pop()).ok() is .Some(b) {
+            let mark = marks[b.to_u64()]
+            if mark & OX_USES_THIS != 0 {
+                return true
+            }
+            let forward = false
+            let throws = false
+            let e = g.first_out(b)
+            while e != 0 {
+                let x = g.at_edge(e)
+                if x.kind is .Throws | .Finalize { throws = true } else if x.kind != .MayThrow { forward = true }
+                e = x.next_out
+            }
+            if mark & OX_CALLS_SUPER == 0 && forward {
+                e = g.first_out(b)
+                while e != 0 {
+                    let x = g.at_edge(e)
+                    e = x.next_out
+                    if !(x.kind is .Jump | .Normal || x.kind == .Join && join) || seen[x.to.to_u64()] == turn { continue }
+                    seen[x.to.to_u64()] = turn
+                    stack.push(x.to)
+                }
+            } else if throws {
+                e = g.first_out(b)
+                while e != 0 {
+                    let x = g.at_edge(e)
+                    if x.kind is .Throws | .Finalize { starts.push((x.to, x.kind == .Throws)) }
+                    e = x.next_out
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn ox_no_useless_return(c: Cx, o: Opts, mut out: Out) {
+    let g = MixedGraph {}
+    let start: u32 = 0
+    for i in c.all(.ReturnStatement) {
+        if c.n(i).a != 0 || !ox_ends_function(c, i) { continue }
+        let root = ox_flow_root(c, i)
+        if root != start {
+            let _ = g.follow(c, root)
+            start = root
+        }
+        if ox_more_to_run(c, g, g.block_of[i.to_u64()]) { continue }
+        out.node(c.n(i), "Unnecessary return statement.")
+        out.help("Remove this redundant `return` statement.")
+    }
+}
+
+/// Whether a statement is the last one of its function, with nothing but blocks, branches and the like around it.
+priv fn ox_ends_function(c: Cx, n: u32) -> bool {
+    let at = n
+    loop {
+        let up = c.up(at)
+        let p = c.n(up)
+        if p.kind == .None || is_loop(p.kind) || ox_is_func(p.kind) { return false }
+        if p.kind == .TryStatement && p.c == at { return false }
+        if p.kind == .BlockStatement {
+            if c.item(p.a, c.len(p.a) - 1) != at { return false }
+            if ox_is_func(c.kind(p.parent)) { return true }
+        }
+        at = up
+    }
+}
+
+/// Whether code would run after a `return` if that weren't there.
+priv fn ox_more_to_run(c: Cx, g: MixedGraph, from: u32) -> bool {
+    let stack: Vec<u32> = []
+    let seen: Vec<bool> = Vec.filled<bool>(g.blocks.len(), false)
+    ox_push_dead(g, from, mut stack)
+    while (try stack.pop()).ok() is .Some(b) {
+        if seen[b.to_u64()] { continue }
+        seen[b.to_u64()] = true
+        let stopped = false
+        let returned = false
+        let entry = g.blocks[b.to_u64()].first == 0
+        let s = g.blocks[b.to_u64()].first
+        while s != 0 {
+            let x = g.at_step(s)
+            s = x.next
+            if x.kind == .Condition && c.kind(c.up(x.node)) == .SwitchCase { entry = true }
+            if stopped || returned { continue }
+            if x.node != 0 && ox_in_finally(c, x.node) {
+                if x.kind is .Throw | .Return | .Leave { stopped = true }
+                continue
+            }
+            match x.kind {
+                .Statement => if !(c.kind(x.node) is .EmptyStatement | .BlockStatement) { return true },
+                .Throw | .Iteration => return true,
+                .Return => if c.n(x.node).a != 0 { return true } else { returned = true },
+                .Leave => { stopped = true },
+                _ => {},
+            }
+        }
+        if stopped { continue }
+        if returned {
+            ox_push_dead(g, b, mut stack)
+            continue
+        }
+        if g.blocks[b.to_u64()].first == 0 { entry = g.jumps(b) }
+        let e = g.first_out(b)
+        while e != 0 {
+            let x = g.at_edge(e)
+            e = x.next_out
+            if x.kind == .Jump || !entry && x.kind is .Normal | .Backedge | .Finalize | .Join | .Unreachable { stack.push(x.to) }
+        }
+    }
+    false
+}
+
+fn MixedGraph.jumps(g: MixedGraph, b: u32) -> bool {
+    let e = g.first_out(b)
+    while e != 0 {
+        if g.at_edge(e).kind == .Jump { return true }
+        e = g.at_edge(e).next_out
+    }
+    false
+}
+
+priv fn ox_push_dead(g: MixedGraph, b: u32, mut stack: Vec<u32>) {
+    let e = g.first_out(b)
+    while e != 0 {
+        let x = g.at_edge(e)
+        if x.kind == .Unreachable { stack.push(x.to) }
+        e = x.next_out
+    }
+}
+
+/// Whether a node is in the `finally` of a `try` in the same function.
+priv fn ox_in_finally(c: Cx, n: u32) -> bool {
+    let at = n
+    while at != 0 && !ox_is_func(c.kind(at)) {
+        let up = c.n(c.up(at))
+        if up.kind == .TryStatement && up.c == at { return true }
+        at = c.climb(at)
+    }
+    false
+}

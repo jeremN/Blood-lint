@@ -541,7 +541,7 @@ pub fn typescript_no_array_constructor(c: Cx, o: Opts, mut out: Out) {
 /// typescript-eslint's parser takes the strings a static block opens with for directives.
 pub fn typescript_no_unused_expressions(c: Cx, o: Opts, mut out: Out) {
     let directives: Set<u32> = []
-    if c.opts.ts {
+    if c.opts.ts && !c.oxlint {
         for b in c.all(.StaticBlock) {
             for s in c.list(c.n(b).a) {
                 if c.kind(s) != .ExpressionStatement || c.kind(c.n(s).a) != .StringLit || c.tok(c.first(s)).kind == .LParen { break }

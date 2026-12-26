@@ -502,7 +502,7 @@ pub fn Parser.check_exports(p: Parser) fails { SyntaxError } {
 /// Whether directives from `from` on include `"use strict"`, told from the text alone as acorn does,
 /// so that the first token of the body already reads as strict.
 pub fn Parser.has_use_strict(mut p: Parser, from: u32) -> bool {
-    if p.opts.ts { return false }
+    if p.lx.no_octal { return false }
     let at = from.to_u64()
     loop {
         at = p.skip_trivia(at).0

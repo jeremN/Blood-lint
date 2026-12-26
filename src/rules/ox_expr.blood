@@ -1,0 +1,1095 @@
+/// ESLint's rules about expressions the way oxlint has them, where its versions decide differently, and what they share.
+namespace bloodlint
+
+/// Whether two nodes are written with the same tree: oxc's `content_eq`. Parentheses inside count, those around the two don't.
+fn ox_same(c: Cx, one: u32, other: u32) -> bool {
+    let a = one
+    let b = other
+    let x = c.n(a)
+    let y = c.n(b)
+    loop {
+        if x.kind != y.kind || x.op != y.op { return false }
+        // Chains lean to the left and can be long.
+        let rest_same = match x.kind {
+            .BinaryExpression | .LogicalExpression | .AssignmentExpression => ox_same_paired(c, x.b, y.b),
+            .MemberExpression => x.flags & (COMPUTED | OPTIONAL) == y.flags & (COMPUTED | OPTIONAL) && ox_same_paired(c, x.b, y.b),
+            .CallExpression | .NewExpression => x.flags & OPTIONAL == y.flags & OPTIONAL && ox_same_lists(c, x.b, y.b)
+                && (x.c != 0) == (y.c != 0) && (x.c == 0 || ox_same_tokens(c, x.c, y.c)),
+            _ => break,
+        }
+        if !rest_same || c.parens(x.a) != c.parens(y.a) { return false }
+        a = x.a
+        b = y.a
+        x = c.n(a)
+        y = c.n(b)
+    }
+    match x.kind {
+        .Super | .ThisExpression | .NullLit => true,
+        .Identifier => c.same_name(a, b),
+        .StringLit => ox_same_string(c, a, b),
+        .NumberLit => same(c.text(a), c.text(b)) || c.num_value(a) == c.num_value(b),
+        .BigIntLit => same(c.text(a), c.text(b)) || c.bigint_value(a).view_of().eq(c.bigint_value(b)),
+        .BoolLit | .RegExpLit | .PrivateIdentifier => same(c.text(a), c.text(b)),
+        .UnaryExpression | .AwaitExpression | .SpreadElement | .ChainExpression | .TSNonNullExpression => ox_same_paired(c, x.a, y.a),
+        .UpdateExpression => x.flags & PREFIX == y.flags & PREFIX && ox_same_paired(c, x.a, y.a),
+        .YieldExpression => x.flags & GENERATOR == y.flags & GENERATOR && ox_same_paired(c, x.a, y.a),
+        .ConditionalExpression => ox_same_paired(c, x.a, y.a) && ox_same_paired(c, x.b, y.b) && ox_same_paired(c, x.c, y.c),
+        .ArrayExpression | .ObjectExpression | .SequenceExpression => ox_same_lists(c, x.a, y.a),
+        .Property => x.flags & (COMPUTED | SHORTHAND | METHOD | GET | SET) == y.flags & (COMPUTED | SHORTHAND | METHOD | GET | SET)
+            && ox_same_paired(c, x.a, y.a) && ox_same_paired(c, x.b, y.b),
+        .TemplateLiteral => {
+            if c.len(x.a) != c.len(y.a) { return false }
+            for i in 0..c.len(x.a) { if !same(c.chunk(c.item(x.a, i)), c.chunk(c.item(y.a, i))) { return false } }
+            ox_same_lists(c, x.b, y.b)
+        },
+        .TaggedTemplateExpression => ox_same_paired(c, x.a, y.a) && ox_same_paired(c, x.b, y.b)
+            && (x.c != 0) == (y.c != 0) && (x.c == 0 || ox_same_tokens(c, x.c, y.c)),
+        .TSAsExpression | .TSSatisfiesExpression => ox_same_paired(c, x.a, y.a) && ox_same_tokens(c, x.b, y.b),
+        .TSTypeAssertion => ox_same_paired(c, x.b, y.b) && ox_same_tokens(c, x.a, y.a),
+        _ => ox_same_tokens(c, a, b),
+    }
+}
+
+/// `ox_same` for children, whose own parentheses count.
+priv fn ox_same_paired(c: Cx, a: u32, b: u32) -> bool {
+    if a == 0 || b == 0 { return a == b }
+    ox_same(c, a, b) && c.parens(a) == c.parens(b)
+}
+
+priv fn ox_same_lists(c: Cx, a: u32, b: u32) -> bool {
+    if c.len(a) != c.len(b) { return false }
+    for i in 0..c.len(a) { if !ox_same_paired(c, c.item(a, i), c.item(b, i)) { return false } }
+    true
+}
+
+priv fn ox_same_string(c: Cx, a: u32, b: u32) -> bool {
+    let x = c.n(a)
+    let y = c.n(b)
+    if (x.flags | y.flags) & BACKSLASH == 0 { return c.src(x.start + 1, x.end - 1).eq(c.src(y.start + 1, y.end - 1)) }
+    c.str_value(a).view_of().eq(c.str_value(b))
+}
+
+/// The same for functions, classes and types, token by token, leaving out commas and semicolons that end something.
+priv fn ox_same_tokens(c: Cx, a: u32, b: u32) -> bool {
+    let i = c.first(a)
+    let j = c.first(b)
+    let to = c.after(a)
+    let to2 = c.after(b)
+    loop {
+        if i < to && ox_is_optional_token(c, i) && !(j < to2 && c.tok(j).kind == c.tok(i).kind) { i += 1 }
+        else if j < to2 && ox_is_optional_token(c, j) && !(i < to && c.tok(i).kind == c.tok(j).kind) { j += 1 }
+        if i >= to || j >= to2 { return i >= to && j >= to2 }
+        if c.tok(i).kind != c.tok(j).kind { return false }
+        if !same(c.tok_text(i), c.tok_text(j)) {
+            let s = c.tok_text(i)
+            let t = c.tok_text(j)
+            if c.tok(i).kind != .Str { return false }
+            if !same(s[1..s.len() - 1], t[1..t.len() - 1]) || has_byte(show(s), '\\') { return false }
+        }
+        i += 1
+        j += 1
+    }
+}
+
+priv fn ox_is_optional_token(c: Cx, i: u32) -> bool {
+    let k = c.tok(i).kind
+    if i == 0 || !(k is .Comma | .Semi) { return false }
+    let last = c.tok(i - 1).kind
+    if k == .Semi { !(last is .Semi | .LBrace) } else { c.tok(i + 1).kind is .RParen | .RBrack | .RBrace && !(last is .Comma | .LBrack) }
+}
+
+/// Whether an identifier refers to a global the configuration doesn't turn off, known or not.
+fn ox_is_global(c: Cx, id: u32) -> bool {
+    if !c.is_free(id) { return false }
+    let name = c.name(id)
+    !((try c.globals.index_of_slice(name)).ok() is .Some(_)) || c.global(name) != 0
+}
+
+/// Whether a token could go on with the statement before it.
+fn ox_continues(c: Cx, i: u32) -> bool { c.tok(i).kind != .Eof && has_byte("([/`+-", peek(c.t.src, c.tok(i).start.to_u64())) }
+
+fn ox_has_break(b: [u8]) -> bool {
+    for i in 0..b.len() { if b[i] == '\n' || b[i] == '\r' || b[i] == 0xE2 && wide_space(b, i).1 { return true } }
+    false
+}
+
+/// Whether the character that ends right before an offset can be part of a name.
+fn ox_name_before(c: Cx, at: u32) -> bool {
+    let i = at.to_u64()
+    if i == 0 { return false }
+    i -= 1
+    while i > 0 && c.t.src[i] & 0xC0 == 0x80 { i -= 1 }
+    is_id_char(char_at(c.t.src, i).0, true)
+}
+
+/// Whether text starts with a character of a name.
+fn ox_starts_name(b: [u8]) -> bool { b.len() > 0 && is_id_char(char_at(b, 0).0, true) }
+
+// Functions
+
+pub fn ox_arrow_body_style(c: Cx, o: Opts, mut out: Out) {
+    let mode = o.mode(0, "as-needed")
+    let object_returns = o.flag("requireReturnForObjectLiteral", false)
+    for f in c.all(.ArrowFunctionExpression) {
+        let body = c.n(f).c
+        let b = c.n(body)
+        if c.n(f).flags & EXPR_BODY != 0 {
+            if !(mode == "always" || mode == "as-needed" && object_returns && b.kind == .ObjectExpression) { continue }
+            let (from, to) = c.with_parens(body)
+            out.span(from, to, "Expected block statement surrounding arrow body.")
+            out.help("Surround the arrow body with braces and use a return statement.")
+            out.fix(from, to, "{return ${ox_returned_body(c, body, from, to)}}")
+            continue
+        }
+        if mode == "always" { continue }
+        let never = mode == "never"
+        let statements = c.list(b.a)
+        if never && statements.len() == 0 {
+            out.node(b, "Unexpected empty block statement surrounding arrow body.")
+            out.help("Put a value of `undefined` immediately after the `=>`.")
+            continue
+        }
+        let returns = statements.len() == 1 && c.kind(statements[0]) == .ReturnStatement
+        if !never && !returns { continue }
+        let value = if returns { c.n(statements[0]).a } else { 0 }
+        if !never && object_returns && c.kind(value) == .ObjectExpression { continue }
+        out.node(b, "Unexpected block statement surrounding arrow body.")
+        if never && value == 0 { continue }
+        out.help("Move the returned value to be immediately after the `=>`.")
+        if value != 0 { ox_unwrap_return(c, f, statements[0], mut out) }
+    }
+}
+
+/// An arrow function's body as `return` takes it: an object literal loses the parentheses it needed.
+priv fn ox_returned_body(c: Cx, body: u32, from: u32, to: u32) -> str {
+    let at = body
+    loop {
+        if c.parens(at) != 0 {
+            if c.kind(at) != .ObjectExpression { break }
+            let (start, end) = c.with_parens(at)
+            let object = c.n(at)
+            if c.has_comment(start, object.start) || c.has_comment(object.end, end) { break }
+            return "${c.show(at)}${show(c.src(end, to))}"
+        }
+        if !(c.kind(at) is .TSAsExpression | .TSSatisfiesExpression | .TSNonNullExpression) { break }
+        at = c.n(at).a
+    }
+    show(c.src(from, to))
+}
+
+/// Makes `{ return value }` the value alone.
+priv fn ox_unwrap_return(c: Cx, f: u32, statement: u32, mut out: Out) {
+    let b = c.n(c.n(f).c)
+    if ox_continues(c, c.after(c.n(f).c)) { return }
+    let s = c.n(statement)
+    let inner = c.inner(s.a)
+    let wrap = c.parens(s.a) == 0
+        && (c.t.src[c.n(inner).start.to_u64()] == '{' || c.kind(inner) == .SequenceExpression || ox_has_in(c, s.a) && ox_in_for_start(c, f))
+    let next = peek(c.t.src, s.start.to_u64() + 6)
+    let edits: Vec<Fix> = [
+        Fix { start: b.start, end: b.start + 1, text: if wrap { "(" } else { "" } },
+        Fix { start: s.start, end: s.start + if next == ' ' || next >= 9 && next <= 13 && next != 11 { 7 } else { 6 }, text: "" },
+    ]
+    if c.t.src[s.end.to_u64() - 1] == ';' { edits.push(Fix { start: s.end - 1, end: s.end, text: "" }) }
+    edits.push(Fix { start: b.end - 1, end: b.end, text: if wrap { ")" } else { "" } })
+    out.fixes(c, move edits)
+}
+
+/// Whether an expression holds an `in` outside of calls, functions and the like.
+priv fn ox_has_in(c: Cx, n: u32) -> bool {
+    let at = c.inner(n)
+    loop {
+        let x = c.n(at)
+        match x.kind {
+            .BinaryExpression => {
+                if c.kind(x.a) == .PrivateIdentifier { return false }
+                if x.op == .In || ox_has_in(c, x.b) { return true }
+                at = c.inner(x.a)
+            },
+            .LogicalExpression => {
+                if ox_has_in(c, x.b) { return true }
+                at = c.inner(x.a)
+            },
+            .ConditionalExpression => {
+                if ox_has_in(c, x.a) || ox_has_in(c, x.b) { return true }
+                at = c.inner(x.c)
+            },
+            .AssignmentExpression => { at = c.inner(x.b) },
+            .SequenceExpression => {
+                for e in c.list(x.a) { if ox_has_in(c, e) { return true } }
+                return false
+            },
+            _ => return false,
+        }
+    }
+}
+
+/// Whether a function stands in the first part of a `for`, though not as all of it.
+priv fn ox_in_for_start(c: Cx, f: u32) -> bool {
+    let at = c.up(f)
+    if c.parens(f) == 0 { at = c.up(at) }
+    loop {
+        let x = c.n(at)
+        if x.kind == .ForStatement { return x.a != 0 && c.n(f).start >= c.n(x.a).start && c.n(f).end <= c.with_parens(x.a).1 }
+        if x.kind is .FunctionDeclaration | .FunctionExpression | .ArrowFunctionExpression | .Program || at == x.parent { return false }
+        at = x.parent
+    }
+}
+
+// Braces
+
+/// One body `curly` looks at: 0 no opinion, 1 no braces wanted, 2 braces wanted.
+@derive(Copy)
+priv struct OxBranch { body: u32, name: u8, want: u8 }
+
+const OX_CURLY_NAMES: [str; 7] = ["'if' condition", "'else'", "'while' condition", "'do'", "'for' condition", "'for-in'", "'for-of'"]
+
+pub fn ox_curly(c: Cx, o: Opts, mut out: Out) {
+    let mode = o.mode(0, "all")
+    let consistent = o.mode(1, "") == "consistent"
+    let how: u8 = if mode == "multi" { 1 } else if mode == "multi-line" { 2 } else if mode == "multi-or-nest" { 3 } else { 0 }
+    let chain: Vec<OxBranch> = []
+    for i in c.all(.IfStatement) {
+        let up = c.n(c.up(i))
+        if up.kind == .IfStatement && up.c == i { continue }
+        chain.clear()
+        let at = i
+        loop {
+            let x = c.n(at)
+            chain.push(ox_branch(c, x.b, 0, how))
+            if x.c == 0 { break }
+            if c.kind(x.c) != .IfStatement {
+                chain.push(ox_branch(c, x.c, 1, how))
+                break
+            }
+            at = x.c
+        }
+        if consistent {
+            let any = false
+            for k in chain { if k.want == 2 || k.want == 0 && c.kind(k.body) == .BlockStatement { any = true } }
+            for k in mut chain { k.want = if any { 2 } else { 1 } }
+        }
+        for k in chain { ox_report_branch(c, k, mut out) }
+    }
+    for i in c.all(.WhileStatement) { ox_report_branch(c, ox_branch(c, c.n(i).b, 2, how), mut out) }
+    for i in c.all(.DoWhileStatement) { ox_report_branch(c, ox_branch(c, c.n(i).a, 3, how), mut out) }
+    for i in c.all(.ForStatement) { ox_report_branch(c, ox_branch(c, c.n(i).d, 4, how), mut out) }
+    for i in c.all(.ForInStatement) { ox_report_branch(c, ox_branch(c, c.n(i).c, 5, how), mut out) }
+    for i in c.all(.ForOfStatement) { ox_report_branch(c, ox_branch(c, c.n(i).c, 6, how), mut out) }
+}
+
+priv fn ox_branch(c: Cx, body: u32, name: u8, how: u8) -> OxBranch {
+    let x = c.n(body)
+    let block = x.kind == .BlockStatement
+    let want: u8 = if block && (c.len(x.a) != 1 || ox_needs_braces(c, body)) { 2 } else {
+        match how {
+            0 => 2,
+            1 => 1,
+            2 => {
+                let from = x.start.to_u64()
+                while from > 0 && c.t.src[from - 1] is ' ' | '\t' | '\n' | '\r' | 12 { from -= 1 }
+                if has_byte(show(c.src(from.to_u32(), ox_statement_end(c, x.start, x.end))), '\n') { 2 } else { 0 }
+            },
+            _ => {
+                let s = c.n(if block { c.item(x.a, 0) } else { body })
+                let one = s.kind == .EmptyStatement || !has_byte(show(c.src(s.start, ox_statement_end(c, s.start, s.end))), '\n')
+                if one && !(block && c.has_comment(x.start, s.start)) { 1 } else { 2 }
+            },
+        }
+    }
+    OxBranch { body, name, want }
+}
+
+/// Where a statement's text ends without the semicolons and white space at its end.
+priv fn ox_statement_end(c: Cx, start: u32, end: u32) -> u32 {
+    let text = c.src(start, end)
+    loop {
+        text = trim_wide(text)
+        if text.len() == 0 || text[text.len() - 1] != ';' { return start + text.len().to_u32() }
+        text = text[..text.len() - 1]
+    }
+}
+
+/// Whether a block holding one statement can't lose its braces.
+priv fn ox_needs_braces(c: Cx, block: u32) -> bool {
+    let at = c.item(c.n(block).a, 0)
+    let first = c.n(at)
+    if first.kind == .VariableDeclaration { return first.flags & (LET | CONST | USING) != 0 }
+    if first.kind is .FunctionDeclaration | .TSDeclareFunction | .ClassDeclaration { return true }
+    loop {
+        let x = c.n(at)
+        at = match x.kind {
+            .IfStatement => if x.c == 0 { return c.tok_eq(c.after(block), "else") } else { x.c },
+            .ForStatement => x.d,
+            .ForInStatement | .ForOfStatement => x.c,
+            .WhileStatement | .WithStatement | .LabeledStatement => x.b,
+            _ => return false,
+        }
+    }
+}
+
+priv fn ox_report_branch(c: Cx, k: OxBranch, mut out: Out) {
+    let x = c.n(k.body)
+    let block = x.kind == .BlockStatement
+    if k.want == 0 || (k.want == 2) == block { return }
+    let name = OX_CURLY_NAMES[k.name.to_u64()]
+    if !block {
+        out.node(x, "Expected { after $name.")
+        out.replace(c, x.start, x.end, "{${c.show(k.body)}}")
+        return
+    }
+    out.node(x, "Unexpected { after $name.")
+    if ox_block_needs_semicolon(c, k.body) { return }
+    let text = c.src(x.start + 1, x.end - 1)
+    let gap = k.name == 3 || ox_name_before(c, x.start) && (peek(text, 0) == '\\' || ox_starts_name(text))
+    out.replace(c, x.start, x.end, "${if gap { " " } else { "" }}${show(text)}")
+}
+
+/// Whether what a block holds would run into the code after it once the braces go.
+priv fn ox_block_needs_semicolon(c: Cx, block: u32) -> bool {
+    let list = c.list(c.n(block).a)
+    if list.len() == 0 { return false }
+    let last = list[list.len() - 1]
+    let text = c.text(last)
+    if text[text.len() - 1] == ';' || ox_ends_with_block(c, last) { return false }
+    let next = c.after(block)
+    if c.tok(next).kind == .Eof { return false }
+    !ox_has_break(c.src(c.n(last).end, c.tok(next).start)) || ox_continues(c, next) || text.ends_with("++") || text.ends_with("--")
+}
+
+priv fn ox_ends_with_block(c: Cx, n: u32) -> bool {
+    let at = n
+    loop {
+        let x = c.n(at)
+        at = match x.kind {
+            .BlockStatement | .TryStatement | .FunctionDeclaration => return true,
+            .IfStatement => if x.c != 0 { x.c } else { x.b },
+            .ForStatement => x.d,
+            .ForInStatement | .ForOfStatement => x.c,
+            .WhileStatement | .WithStatement | .LabeledStatement => x.b,
+            _ => return false,
+        }
+    }
+}
+
+// Comparisons
+
+pub fn ox_eqeqeq(c: Cx, o: Opts, mut out: Out) {
+    let smart = o.mode(0, "always") == "smart"
+    let null = o.text("null", "always")
+    for i in c.all(.BinaryExpression) {
+        let x = c.n(i)
+        if !(x.op is .EqEq | .NotEq | .EqEqEq | .NotEqEq) { continue }
+        let is_null = c.is_bare(x.a, .NullLit) || c.is_bare(x.b, .NullLit)
+        if x.op is .EqEqEq | .NotEqEq {
+            if !is_null || null != "never" { continue }
+            let want = if x.op == .EqEqEq { "==" } else { "!=" }
+            out.node(x, "Expected $want and instead saw ${op_text(x.op)}")
+            out.help("Prefer $want operator")
+            continue
+        }
+        let harmless = ox_is_typeof(c, x.a) || ox_is_typeof(c, x.b)
+            || c.kind(x.a) == c.kind(x.b) && (is_literal(c.kind(x.a)) || c.kind(x.a) == .TemplateLiteral) && c.bare(x.a) && c.bare(x.b)
+        if is_null && (smart || null != "always") || smart && harmless { continue }
+        let k = c.op_token(i)
+        let want = if x.op == .EqEq { "===" } else { "!==" }
+        out.tok(k, "Expected $want and instead saw ${op_text(x.op)}")
+        out.help("Prefer $want operator")
+        if harmless { out.fix(k.start, k.end, want) }
+    }
+}
+
+priv fn ox_is_typeof(c: Cx, n: u32) -> bool { c.kind(n) == .UnaryExpression && c.n(n).op == .Typeof && c.bare(n) }
+
+// Logical assignments
+
+pub fn ox_logical_assignment_operators(c: Cx, o: Opts, mut out: Out) {
+    if o.mode(0, "always") == "never" {
+        for i in c.all(.AssignmentExpression) {
+            let x = c.n(i)
+            if x.op is .AndAndEq | .OrOrEq | .QQEq { out.node(x, "Unexpected logical operator assignment (${op_text(x.op)}) shorthand.") }
+        }
+        return
+    }
+    for i in c.all(.AssignmentExpression) {
+        let x = c.n(i)
+        let e = c.n(x.b)
+        if x.op != .Eq || e.kind != .LogicalExpression { continue }
+        let left = e.a
+        while c.is_bare(left, .LogicalExpression) && c.n(left).op == e.op { left = c.n(left).a }
+        if ox_same_target(c, x.a, left) { out.node(x, "Assignment (=) can be replaced with operator assignment (${op_text(e.op)}=).") }
+    }
+    for i in c.all(.LogicalExpression) {
+        let x = c.n(i)
+        let e = c.n(c.inner(x.b))
+        if e.kind != .AssignmentExpression || e.op != .Eq || !ox_is_reference(c, x.a) || !ox_same_target(c, e.a, x.a) { continue }
+        out.node(x, "Logical expression can be replaced with an assignment (${op_text(x.op)}=).")
+    }
+    if !o.flag("enforceForIfStatements", false) { return }
+    for i in c.all(.IfStatement) {
+        let x = c.n(i)
+        if x.c != 0 { continue }
+        let body = c.n(x.b)
+        if body.kind == .BlockStatement {
+            if c.len(body.a) != 1 { continue }
+            body = c.n(c.item(body.a, 0))
+        }
+        if body.kind != .ExpressionStatement { continue }
+        let e = c.n(c.inner(body.a))
+        if e.kind != .AssignmentExpression || e.op != .Eq { continue }
+        let (read, op) = ox_existence(c, x.a)
+        if read == 0 || !ox_same_target(c, e.a, read) { continue }
+        out.node(x, "`if` statement can be replaced with a logical operator assignment with operator `$op`.")
+    }
+}
+
+/// Whether an expression is a name or a property.
+priv fn ox_is_reference(c: Cx, n: u32) -> bool {
+    let at = c.inner(n)
+    c.kind(at) == .MemberExpression || c.kind(at) == .Identifier && !c.is_id(at, "undefined")
+}
+
+/// Whether two expressions, one of which may be a target, name the same variable or property.
+priv fn ox_same_target(c: Cx, a: u32, b: u32) -> bool {
+    let l = c.inner(a)
+    let r = c.inner(b)
+    if c.kind(l) != c.kind(r) { return false }
+    if c.kind(l) == .Identifier { c.same_name(l, r) } else { c.kind(l) == .MemberExpression && c.same_unwrapped(l, r) }
+}
+
+/// What a condition asks to be there, and the assignment that would ask the same; or 0.
+priv fn ox_existence(c: Cx, n: u32) -> (u32, str) {
+    let cond = c.inner(n)
+    let negated = c.is_not(cond)
+    let base = if negated { c.inner(c.n(cond).a) } else { cond }
+    let plain = if negated { "||=" } else { "&&=" }
+    if ox_is_reference(c, base) { return (base, plain) }
+    let x = c.n(base)
+    if c.is_not(base) && ox_is_reference(c, x.a) { return (x.a, "&&=") }
+    if x.kind == .CallExpression && c.len(x.b) == 1 && c.is_id(c.inner(x.a), "Boolean") && ox_is_global(c, c.inner(x.a)) {
+        let arg = c.item(x.b, 0)
+        if c.kind(arg) != .SpreadElement && ox_is_reference(c, arg) { return (arg, plain) }
+    }
+    let t = c.n(cond)
+    if t.kind == .BinaryExpression && t.op == .EqEq { return (ox_nullish_check(c, cond).0, "??=") }
+    if t.kind != .LogicalExpression || t.op != .PipePipe { return (0, "") }
+    let l = c.inner(t.a)
+    let r = c.inner(t.b)
+    if c.kind(l) != .BinaryExpression || c.kind(r) != .BinaryExpression || c.n(l).op != .EqEqEq || c.n(r).op != .EqEqEq { return (0, "") }
+    let (read, null) = ox_nullish_check(c, l)
+    let (read2, null2) = ox_nullish_check(c, r)
+    if read == 0 || read2 == 0 || null == null2 || !ox_same_target(c, read, read2) { (0, "") } else { (read, "??=") }
+}
+
+/// What a comparison compares with `null` or `undefined`, and whether it's `null`; or 0.
+priv fn ox_nullish_check(c: Cx, n: u32) -> (u32, bool) {
+    let x = c.n(n)
+    let read = c.inner(x.a)
+    let other = c.inner(x.b)
+    if !ox_is_reference(c, read) {
+        read = other
+        other = c.inner(x.a)
+        if !ox_is_reference(c, read) { return (0, false) }
+    }
+    if c.kind(other) == .NullLit { return (read, true) }
+    let y = c.n(other)
+    let nothing = if y.kind == .Identifier { c.is_id(other, "undefined") && ox_is_global(c, other) } else {
+        y.kind == .UnaryExpression && y.op == .Void && c.kind(c.inner(y.a)) == .NumberLit && c.num_value(c.inner(y.a)) == 0.0
+    }
+    (if nothing { read } else { 0 }, false)
+}
+
+// Conditions
+
+pub fn ox_no_lonely_if(c: Cx, _o: Opts, mut out: Out) {
+    for i in c.all(.IfStatement) {
+        let block = c.n(i).c
+        if c.kind(block) != .BlockStatement || c.len(c.n(block).a) != 1 { continue }
+        let only = c.item(c.n(block).a, 0)
+        if c.kind(only) == .BlockStatement && c.len(c.n(only).a) == 1 { only = c.item(c.n(only).a, 0) }
+        if c.kind(only) != .IfStatement { continue }
+        // The branch of an outer `if` could take the `else` for its own.
+        let at = i
+        while c.kind(c.up(at)) == .IfStatement && c.n(c.up(at)).b != at { at = c.up(at) }
+        if c.kind(c.up(at)) == .IfStatement { continue }
+        out.span(c.n(only).start, c.n(only).start + 2, "Unexpected `if` as the only statement in an `else` block")
+        out.help("Consider using `else if` instead.")
+    }
+}
+
+/// A condition's alternatives, each the operands that must all hold.
+@derive(Copy)
+priv struct OxPart { from: u32, to: u32 }
+
+priv struct OxCondition { parts: Vec<OxPart> = [], operands: Vec<OxOperand> = [] }
+
+/// `key` differs only between operands that can't be the same.
+@derive(Copy)
+priv struct OxOperand { node: u32, key: u64 }
+
+priv fn ox_operand_key(c: Cx, n: u32) -> u64 {
+    let x = c.n(n)
+    if x.kind != .BinaryExpression { return ox_leaf_key(c, n) }
+    ox_leaf_key(c, x.a).wrapping_mul(31) ^ ox_leaf_key(c, x.b)
+}
+
+priv fn ox_leaf_key(c: Cx, n: u32) -> u64 {
+    match c.kind(n) {
+        .Identifier => ox_text_key(c.name(n)),
+        .StringLit => ox_text_key(c.str_value(n)),
+        .NumberLit => c.num_value(n).to_bits(),
+        _ => 0,
+    }
+}
+
+priv fn ox_text_key(b: [u8]) -> u64 {
+    let h: u64 = 0xCBF29CE484222325
+    for x in b { h = (h ^ x.to_u64()).wrapping_mul(0x100000001B3) }
+    h
+}
+
+pub fn ox_no_dupe_else_if(c: Cx, _o: Opts, mut out: Out) {
+    for head in c.all(.IfStatement) {
+        let up = c.n(c.up(head))
+        if up.kind == .IfStatement && up.c == head || c.kind(c.n(head).c) != .IfStatement { continue }
+        let earlier: Vec<OxCondition> = [ox_alternatives(c, c.n(head).a)]
+        let conditions: Vec<u32> = [c.n(head).a]
+        let at = c.n(head).c
+        while c.kind(at) == .IfStatement {
+            let cond = c.n(at).a
+            // Covering the whole or anything it needs is enough.
+            let checks: Vec<OxCondition> = [ox_alternatives(c, cond)]
+            if c.is_bare(cond, .LogicalExpression) && c.n(cond).op == .AmpAmp {
+                let ands: Vec<u32> = []
+                ox_split(c, cond, .AmpAmp, mut ands)
+                for x in ands { checks.push(ox_alternatives(c, x)) }
+            }
+            let i = earlier.len()
+            let found = false
+            while i > 0 && !found {
+                i -= 1
+                for k in mut checks {
+                    let covers = false
+                    for p in k.parts { if ox_is_covered(c, earlier[i], k.operands[p.from..p.to]) { covers = true } }
+                    if !covers { continue }
+                    let left: Vec<OxPart> = []
+                    for p in k.parts { if !ox_is_covered(c, earlier[i], k.operands[p.from..p.to]) { left.push(p) } }
+                    k.parts = move left
+                    if k.parts.len() == 0 { found = true }
+                }
+            }
+            if found {
+                let (from, to) = c.with_parens(conditions[i])
+                out.span(from, to, "Duplicate conditions in if-else-if chain")
+                out.help("Remove or modify the duplicate condition, as its branch will never be executed.")
+            }
+            earlier.push(ox_alternatives(c, cond))
+            conditions.push(cond)
+            at = c.n(at).c
+        }
+    }
+}
+
+priv fn ox_alternatives(c: Cx, n: u32) -> OxCondition {
+    let out = OxCondition {}
+    let ors: Vec<u32> = []
+    ox_split(c, n, .PipePipe, mut ors)
+    for x in ors {
+        let from = out.operands.len().to_u32()
+        let ands: Vec<u32> = []
+        ox_split(c, x, .AmpAmp, mut ands)
+        for y in ands { out.operands.push(OxOperand { node: y, key: ox_operand_key(c, y) }) }
+        out.parts.push(OxPart { from, to: out.operands.len().to_u32() })
+    }
+    out
+}
+
+/// The operands of a chain of one operator, in order.
+priv fn ox_split(c: Cx, n: u32, op: T, mut out: Vec<u32>) {
+    let rest: Vec<u32> = [n]
+    while rest.len() > 0 {
+        let at = rest.pop() ?? 0
+        let x = c.n(at)
+        if x.kind == .LogicalExpression && x.op == op {
+            rest.push(x.b)
+            rest.push(x.a)
+        } else {
+            out.push(at)
+        }
+    }
+}
+
+/// Whether some alternative of an earlier condition holds whenever these operands do.
+priv fn ox_is_covered(c: Cx, earlier: OxCondition, by: [OxOperand]) -> bool {
+    for p in earlier.parts {
+        let all = true
+        for i in p.from..p.to {
+            let found = false
+            let a = earlier.operands[i.to_u64()]
+            for b in by { if !found && a.key == b.key && ox_same_condition(c, a.node, b.node) { found = true } }
+            if !found {
+                all = false
+                break
+            }
+        }
+        if all { return true }
+    }
+    false
+}
+
+/// Whether two operands mean the same, their own two sides perhaps swapped.
+priv fn ox_same_condition(c: Cx, a: u32, b: u32) -> bool {
+    let x = c.n(a)
+    let y = c.n(b)
+    if x.kind != .LogicalExpression || y.kind != .LogicalExpression || x.op != y.op || x.op == .QQ { return ox_same(c, a, b) }
+    ox_same_side(c, x.a, y.a) && ox_same_side(c, x.b, y.b) || ox_same_side(c, x.a, y.b) && ox_same_side(c, x.b, y.a)
+}
+
+priv fn ox_same_side(c: Cx, a: u32, b: u32) -> bool {
+    let pairs = c.parens(a)
+    if pairs != c.parens(b) { return false }
+    if pairs == 0 { ox_same_condition(c, a, b) } else { ox_same(c, a, b) }
+}
+
+// `else` after `return`
+
+pub fn ox_no_else_return(c: Cx, o: Opts, mut out: Out) {
+    let allow_else_if = o.flag("allowElseIf", true)
+    for i in c.all(.IfStatement) {
+        if c.n(i).c == 0 || !(c.kind(c.up(i)) is .Program | .BlockStatement | .StaticBlock | .SwitchCase) { continue }
+        let last = i
+        let returns = ox_returning(c, c.n(i).b)
+        while returns != 0 && allow_else_if && c.kind(c.n(last).c) == .IfStatement {
+            last = c.n(last).c
+            returns = if c.n(last).c == 0 { 0 } else { ox_returning(c, c.n(last).b) }
+        }
+        if returns == 0 { continue }
+        out.node(c.n(returns), "Unnecessary `else` after `return`.")
+        out.help("Remove the `else` block, moving its contents outside of the `if` statement.")
+        if ox_names_can_move(c, c.n(last).c, c.scope_of(i)) { ox_fix_else(c, c.n(last).b, c.n(last).c, mut out) }
+    }
+}
+
+/// The statement that makes a branch always return, or 0.
+priv fn ox_returning(c: Cx, n: u32) -> u32 {
+    if c.kind(n) != .BlockStatement { return if ox_returns(c, n) { n } else { 0 } }
+    for s in c.list(c.n(n).a) { if ox_returns(c, s) { return s } }
+    0
+}
+
+priv fn ox_returns(c: Cx, n: u32) -> bool {
+    let x = c.n(n)
+    x.kind == .ReturnStatement || x.kind == .IfStatement && x.c != 0 && ox_ends_in_return(c, x.c) && ox_ends_in_return(c, x.b)
+}
+
+priv fn ox_ends_in_return(c: Cx, n: u32) -> bool {
+    let x = c.n(n)
+    if x.kind != .BlockStatement { return x.kind == .ReturnStatement }
+    let len = c.len(x.a)
+    len > 0 && c.kind(c.item(x.a, len - 1)) == .ReturnStatement
+}
+
+priv fn ox_fix_else(c: Cx, before: u32, other: u32, mut out: Out) {
+    let b = c.n(before)
+    let x = c.n(other)
+    let from = if c.has_comment(b.end, x.start) { c.tok(c.before(other)).start } else { b.end }
+    let block = x.kind == .BlockStatement
+    let text = if block { c.src(x.start + 1, x.end - 1) } else { c.text(other) }
+    let lead = if !(b.kind is .ExpressionStatement | .ReturnStatement) || c.t.src[b.end.to_u64() - 1] == ';' { "" }
+        else if has_byte("([/+`-", peek(trim_wide(text), 0)) { ";" } else { "\n" }
+    let last = if !block { other } else if c.len(x.a) == 0 { 0 } else { c.item(x.a, c.len(x.a) - 1) }
+    let tail = if last != 0 && ox_joins_next(c, c.text(last), x.end) { ";" } else { "" }
+    out.fix(from, x.end, "$lead${show(text)}$tail")
+}
+
+/// Whether a statement without a semicolon would run into what follows an offset. A comment counts as something that does.
+priv fn ox_joins_next(c: Cx, statement: [u8], end: u32) -> bool {
+    let last = statement[statement.len() - 1]
+    if last == ';' || last == '}' { return false }
+    let i = end.to_u64()
+    let same_line = true
+    while i < c.t.src.len() {
+        let b = c.t.src[i]
+        let space = std.num.max(space_at(c.t.src, i), wide_space(c.t.src, i).0)
+        if b == '}' || b == ';' { return false }
+        if b == '\n' || b == '\r' || wide_space(c.t.src, i).1 { same_line = false }
+        else if space == 0 { return same_line || has_byte("([/+`-", b) }
+        i += std.num.max(space, 1)
+    }
+    false
+}
+
+/// Whether what an `else` block declares can live in the scope around its `if`.
+priv fn ox_names_can_move(c: Cx, other: u32, scope: u32) -> bool {
+    if c.kind(other) == .FunctionDeclaration { return false }
+    if c.kind(other) != .BlockStatement { return true }
+    let inner = c.scope_opened(other)
+    if inner == NO { return true }
+    let declares = false
+    for s in c.list(c.n(other).a) {
+        if !(c.kind(s) is .ExpressionStatement | .ReturnStatement | .IfStatement | .BlockStatement) { declares = true }
+    }
+    if !declares { return true }
+    let around = c.n(c.s.scopes[scope.to_u64()].node)
+    for i in 0..c.s.vars.len() {
+        let v = c.s.vars[i]
+        if v.scope != inner || ox_is_hoisted(c, i.to_u32()) { continue }
+        let at = scope
+        let outer = NO
+        loop {
+            let found = c.var_in(at, v.sym)
+            if found != NO && c.var(found).defs > 0 {
+                outer = found
+                break
+            }
+            // `arguments` is no variable to oxc.
+            if found != NO && ox_is_used_in(c, c.refs(found), around) { return false }
+            if at == 0 { break }
+            at = c.s.scopes[at.to_u64()].up
+        }
+        if outer == NO {
+            for r in c.s.refs { if r.var == NO && c.s.sym_of[r.ident.to_u64()] == v.sym && c.n(r.ident).start >= around.start && c.n(r.ident).end <= around.end { return false } }
+            continue
+        }
+        let own = c.s.scopes[scope.to_u64()]
+        let k = c.s.scopes[c.var(outer).scope.to_u64()].kind
+        if at == scope || k is .Catch | .FunctionName && own.up == at || ox_is_used_in(c, c.refs(outer), around) { return false }
+    }
+    true
+}
+
+priv fn ox_is_used_in(c: Cx, refs: [u32], around: Node) -> bool {
+    for r in refs {
+        let x = c.n(c.ref_at(r).ident)
+        // Declaring a variable with a value doesn't count as using it.
+        if c.ref_at(r).flags & INIT == 0 && x.start >= around.start && x.end <= around.end { return true }
+    }
+    false
+}
+
+/// Whether a block's name is a function that sloppy code sees outside of it too.
+priv fn ox_is_hoisted(c: Cx, v: u32) -> bool {
+    if c.opts.ts { return false }
+    let f = 0u32
+    for d in c.defs(v) { if c.kind(c.def(d).node) == .FunctionDeclaration { f = c.def(d).node } }
+    if f == 0 || c.n(f).flags & (ASYNC | GENERATOR) != 0 { return false }
+    let s = c.var(v).scope
+    if c.s.scopes[s.to_u64()].strict { return false }
+    while !(c.s.scopes[s.to_u64()].kind is .Global | .Module | .Function | .ClassStaticBlock | .TsModule) { s = c.s.scopes[s.to_u64()].up }
+    let taken = c.var_in(s, c.var(v).sym)
+    taken == NO || c.var(taken).defs == 0 || c.n(c.def(c.defs(taken)[0]).name).start > c.n(f).start
+}
+
+// Calls and functions
+
+pub fn ox_no_extra_bind(c: Cx, _o: Opts, mut out: Out) {
+    if !c.spells("bind") { return }
+    for i in c.all(.CallExpression) {
+        let m = c.method_call(i, [], ["bind"], 1, 1)
+        if m == 0 || c.kind(c.item(c.n(i).b, 0)) == .SpreadElement { continue }
+        let f = c.inner(c.n(m).a)
+        if c.kind(f) != .ArrowFunctionExpression && !(c.kind(f) == .FunctionExpression && !ox_uses_this(c, f)) { continue }
+        out.node(c.prop_node(m), "The function binding is unnecessary.")
+        out.help("Remove the `.bind` call.")
+    }
+}
+
+/// Whether a function's body uses its `this`.
+fn ox_uses_this(c: Cx, f: u32) -> bool {
+    let body = c.n(c.n(f).c)
+    for k in [K.ThisExpression, K.JSXIdentifier] {
+        for t in c.within(k, body.start, body.end) {
+            if !ox_is_this(c, t) { continue }
+            let at = c.up(t)
+            while at != f && !(c.kind(at) is .FunctionExpression | .FunctionDeclaration) { at = c.up(at) }
+            if at == f { return true }
+        }
+    }
+    false
+}
+
+/// Whether a node is `this`, which may also be an element's name or its first part.
+fn ox_is_this(c: Cx, n: u32) -> bool {
+    if c.kind(n) != .JSXIdentifier { return c.kind(n) == .ThisExpression }
+    let up = c.n(c.up(n))
+    c.text(n).eq("this") && up.a == n && up.kind is .JSXOpeningElement | .JSXClosingElement | .JSXMemberExpression
+}
+
+pub fn ox_no_useless_call(c: Cx, _o: Opts, mut out: Out) {
+    for i in c.all(.CallExpression) {
+        let x = c.n(i)
+        let args = c.list(x.b)
+        if args.len() == 0 || c.kind(args[0]) == .SpreadElement { continue }
+        let m = c.skip_chain(x.a)
+        if !c.is_dot(m) { continue }
+        let call = c.is_id(c.n(m).b, "call")
+        if !call && !(c.is_id(c.n(m).b, "apply") && args.len() == 2 && c.is_bare(args[1], .ArrayExpression)) { continue }
+        let applied = c.n(m).a
+        let given = args[0]
+        if c.parens(given) != 0 { continue }
+        let useless = if c.is_nullish(given) { c.kind(applied) == .Identifier } else {
+            let object = c.n(c.skip_chain(applied))
+            object.kind == .MemberExpression && if c.kind(c.skip_chain(given)) == .MemberExpression {
+                ox_same(c, c.skip_chain(object.a), c.skip_chain(given))
+            } else { ox_same(c, object.a, given) }
+        }
+        if !useless { continue }
+        out.node(x, "Avoid unnecessary use of .${if call { "call" } else { "apply" }}()")
+        out.help("Replace with a normal function invocation")
+    }
+}
+
+/// The kinds of functions `no-empty-function` may allow, as oxlint spells them besides ESLint's way.
+const OX_EMPTY_KINDS: [(str, str); 14] = [("functions", "function"), ("arrowFunctions", "arrow-functions"),
+    ("generatorFunctions", "generator-functions"), ("methods", "method"), ("generatorMethods", "generator-methods"), ("getters", "getter"),
+    ("setters", "setter"), ("constructors", "constructor"), ("asyncFunctions", "async-functions"), ("asyncMethods", "async-methods"),
+    ("privateConstructors", "private-constructors"), ("protectedConstructors", "protected-constructors"),
+    ("decoratedFunctions", "decorated-functions"), ("overrideMethods", "override-methods")]
+const OX_EMPTY_FUNCTION: u32 = 1
+const OX_EMPTY_ARROW: u32 = 2
+const OX_EMPTY_GENERATOR: u32 = 4
+const OX_EMPTY_METHOD: u32 = 8
+const OX_EMPTY_GENERATOR_METHOD: u32 = 16
+const OX_EMPTY_GET: u32 = 32
+const OX_EMPTY_SET: u32 = 64
+const OX_EMPTY_CTOR: u32 = 128
+const OX_EMPTY_ASYNC: u32 = 256
+const OX_EMPTY_ASYNC_METHOD: u32 = 512
+const OX_EMPTY_PRIVATE: u32 = 1024
+const OX_EMPTY_PROTECTED: u32 = 2048
+const OX_EMPTY_DECORATED: u32 = 4096
+const OX_EMPTY_OVERRIDE: u32 = 8192
+
+pub fn ox_no_empty_function(c: Cx, o: Opts, mut out: Out) {
+    let allow: u32 = 0
+    for name in o.names("allow") {
+        for i in 0..OX_EMPTY_KINDS.len() { if name == OX_EMPTY_KINDS[i].0 || name == OX_EMPTY_KINDS[i].1 { allow |= 1u32 << i.to_u32() } }
+    }
+    for k in [K.ArrowFunctionExpression, K.FunctionDeclaration, K.FunctionExpression] {
+        for f in c.all(k) {
+            let body = c.n(c.n(f).c)
+            if body.kind != .BlockStatement || c.len(body.a) != 0 || c.has_comment(body.start, body.end) { continue }
+            let .Some((kind, name)) = ox_empty_label(c, f, allow) else { continue }
+            out.node(body, if name is .Some(x) { "Unexpected empty $kind `${show_js(x)}`" } else { "Unexpected empty function" })
+            out.help("Consider removing this $kind or adding logic to it.")
+        }
+    }
+}
+
+/// A class member's name when it's known, a private one's without its `#`.
+priv fn ox_class_member_name(c: Cx, n: u32) -> Option<Vec<u8>> {
+    let key = c.n(n).a
+    if c.kind(key) == .PrivateIdentifier { .Some(c.name(key)) } else { c.static_name(n) }
+}
+
+/// What to call an empty function, by what it's part of; none when it may be empty.
+priv fn ox_empty_label(c: Cx, f: u32, allow: u32) -> Option<(str, Option<Vec<u8>>)> {
+    let at = f
+    loop {
+        let x = c.n(at)
+        if x.kind == .ArrowFunctionExpression {
+            if allow & OX_EMPTY_ARROW != 0 || x.flags & ASYNC != 0 && allow & OX_EMPTY_ASYNC != 0 { return .None }
+        } else {
+            let fine = ox_may_be_empty(x, allow)
+            if x.a != 0 {
+                if fine { return .None }
+                let kind = if x.flags & ASYNC != 0 { "async function" } else if x.flags & GENERATOR != 0 { "generator function" } else { "function" }
+                return .Some((kind, .Some(c.name(x.a))))
+            }
+            let up = c.n(x.parent)
+            if fine && x.kind == .FunctionExpression && !(c.parens(at) == 0 && (up.kind == .MethodDefinition || up.kind == .Property && up.flags & (METHOD | GET | SET) != 0)) {
+                return .None
+            }
+        }
+        if c.parens(at) != 0 { return .Some(("function", .None)) }
+        at = x.parent
+        let p = c.n(at)
+        match p.kind {
+            .ArrowFunctionExpression | .FunctionExpression | .FunctionDeclaration => { if p.kind != .ArrowFunctionExpression || p.c == 0 || c.n(p.c).start > x.start { return .Some(("function", .None)) } },
+            .PropertyDefinition => {
+                if allow & OX_EMPTY_DECORATED != 0 && c.len(p.d) > 0 { return .None }
+                return .Some(("function", ox_class_member_name(c, at)))
+            },
+            .MethodDefinition => {
+                if ox_method_may_be_empty(c, p, allow) { return .None }
+                let kind = if p.flags & GET != 0 { "getter" } else if p.flags & SET != 0 { "setter" } else if p.flags & CTOR != 0 { "constructor" }
+                    else if p.flags & STATIC != 0 { "static method" } else { "method" }
+                return .Some((kind, ox_class_member_name(c, at)))
+            },
+            .Property => {
+                let fine = if c.kind(p.parent) != .ObjectExpression { false }
+                    else if p.flags & GET != 0 { allow & OX_EMPTY_GET != 0 } else if p.flags & SET != 0 { allow & OX_EMPTY_SET != 0 }
+                    else if p.flags & METHOD != 0 {
+                        let flags = c.n(p.b).flags
+                        allow & OX_EMPTY_METHOD != 0 || flags & ASYNC != 0 && allow & OX_EMPTY_ASYNC_METHOD != 0 || flags & GENERATOR != 0 && allow & OX_EMPTY_GENERATOR_METHOD != 0
+                    } else { c.is_bare(p.b, .FunctionExpression) && ox_may_be_empty(c.n(p.b), allow) }
+                return if fine { .None } else { .Some(("function", .None)) }
+            },
+            .VariableDeclarator => {
+                let init = c.n(c.inner(p.b))
+                if init.kind == .FunctionExpression && ox_may_be_empty(init, allow) || init.kind == .ArrowFunctionExpression
+                    && (allow & OX_EMPTY_ARROW != 0 || init.flags & ASYNC != 0 && allow & OX_EMPTY_ASYNC != 0) { return .None }
+                return .Some(("function", if c.kind(p.a) == .Identifier { .Some(c.name(p.a)) } else { .None }))
+            },
+            _ => return .Some(("function", .None)),
+        }
+    }
+}
+
+priv fn ox_may_be_empty(f: Node, allow: u32) -> bool {
+    f.flags & ASYNC != 0 && allow & OX_EMPTY_ASYNC != 0 || f.flags & GENERATOR != 0 && allow & OX_EMPTY_GENERATOR != 0
+        || f.flags & (ASYNC | GENERATOR) == 0 && allow & OX_EMPTY_FUNCTION != 0
+}
+
+priv fn ox_method_may_be_empty(c: Cx, m: Node, allow: u32) -> bool {
+    if allow & OX_EMPTY_DECORATED != 0 && c.len(m.d) > 0 { return true }
+    if m.flags & GET != 0 { return allow & OX_EMPTY_GET != 0 }
+    if m.flags & SET != 0 { return allow & OX_EMPTY_SET != 0 }
+    let f = c.n(m.b)
+    if m.flags & CTOR != 0 {
+        if allow & OX_EMPTY_CTOR != 0 { return true }
+        for p in c.list(f.b) { if c.kind(p) == .TSParameterProperty { return true } }
+        return m.flags & PRIVATE != 0 && allow & OX_EMPTY_PRIVATE != 0 || m.flags & PROTECTED != 0 && allow & OX_EMPTY_PROTECTED != 0
+    }
+    f.flags & ASYNC != 0 && allow & OX_EMPTY_ASYNC_METHOD != 0 || f.flags & GENERATOR != 0 && allow & OX_EMPTY_GENERATOR_METHOD != 0
+        || allow & OX_EMPTY_METHOD != 0 || m.flags & OVERRIDE != 0 && allow & OX_EMPTY_OVERRIDE != 0
+}
+
+// Constant comparisons
+
+pub fn ox_no_constant_binary_expression(c: Cx, o: Opts, mut out: Out) {
+    let relational = o.flag("checkRelationalComparisons", true)
+    // Which of the chains' links are constant; the whole chain is worked out at its last one.
+    let links: Map<u32, bool> = []
+    for i in c.all(.LogicalExpression) {
+        let x = c.n(i)
+        if x.op != .QQ && c.kind(x.a) == .LogicalExpression && links.lookup(x.a) is .None {
+            let chain: Vec<(u32, bool)> = []
+            c.constant_links(x.a, true, mut chain)
+            for l in chain { links.insert(l.0, l.1) }
+        }
+        let what = if x.op == .QQ { if ox_constant_nullishness(c, x.a, false) { "nullishness" } else { "" } }
+            else if links.lookup(x.a) ?? c.is_constant(x.a, true) { "truthiness" } else { "" }
+        if what == "" { continue }
+        out.node(x, "Unexpected constant $what on the left-hand side of a \"${op_text(x.op)}\" expression")
+        out.help("This expression always evaluates to the constant on the left-hand side")
+    }
+    for i in c.all(.BinaryExpression) {
+        let x = c.n(i)
+        let op = op_text(x.op)
+        if x.op is .Lt | .Le | .Gt | .Ge {
+            if !relational || !ox_is_static_value(c, x.a) || !ox_is_static_value(c, x.b) { continue }
+            out.node(x, "Unexpected constant relational comparison")
+            out.help("Both sides of the $op are literal values")
+            continue
+        }
+        if !(x.op is .EqEq | .NotEq | .EqEqEq | .NotEqEq) { continue }
+        let strict = x.op is .EqEqEq | .NotEqEq
+        if ox_compares_constantly(c, x.a, x.b, strict) {
+            out.node(x, "Unexpected constant binary expression")
+            out.help("This compares constantly with the left-hand side of the $op")
+        } else if ox_compares_constantly(c, x.b, x.a, strict) {
+            out.node(x, "Unexpected constant binary expression")
+            out.help("This compares constantly with the right-hand side of the $op")
+        } else {
+            let left = ox_is_new(c, x.a)
+            if !left && !strict { continue }
+            let right = ox_is_new(c, x.b)
+            if !(if strict { left || right } else { left && right }) { continue }
+            out.node(x, if strict { "Unexpected comparison to newly constructed object" } else { "Unexpected comparison of two newly constructed objects" })
+            out.help("These two values can never be equal")
+        }
+    }
+}
+
+priv fn ox_is_static_value(c: Cx, n: u32) -> bool {
+    let at = c.inner(n)
+    let x = c.n(at)
+    match x.kind {
+        .UnaryExpression => x.op is .Minus | .Plus | .Tilde && is_literal(c.kind(c.inner(x.a))),
+        .Identifier => c.is_id(at, "undefined") && ox_is_global(c, at),
+        _ => is_literal(x.kind) || c.is_static_template(at),
+    }
+}
+
+/// Whether an expression is the name `undefined` or `void x`, with no parentheses.
+priv fn ox_is_undefined(c: Cx, n: u32) -> bool { c.bare(n) && (c.is_id(n, "undefined") || c.kind(n) == .UnaryExpression && c.n(n).op == .Void) }
+
+/// Whether a value is always `null` or `undefined`, or never. With `non_nullish`, only the latter will do.
+priv fn ox_constant_nullishness(c: Cx, n: u32, non_nullish: bool) -> bool {
+    if non_nullish && (c.is_bare(n, .NullLit) || ox_is_undefined(c, n)) { return false }
+    let x = c.n(c.inner(n))
+    match x.kind {
+        .ObjectExpression | .ArrayExpression | .ArrowFunctionExpression | .FunctionExpression | .ClassExpression | .NewExpression
+            | .TemplateLiteral | .UpdateExpression | .UnaryExpression => true,
+        .BinaryExpression => c.kind(x.a) != .PrivateIdentifier,
+        .CallExpression => c.bare(x.a) && c.id_in(x.a, ["Boolean", "String", "Number", "Symbol", "BigInt"]) && ox_is_global(c, x.a),
+        .LogicalExpression => x.op == .QQ && ox_constant_nullishness(c, x.b, true),
+        .AssignmentExpression => if x.op == .Eq { ox_constant_nullishness(c, x.b, non_nullish) } else { !(x.op is .AndAndEq | .OrOrEq | .QQEq) },
+        .SequenceExpression => ox_constant_nullishness(c, c.item(x.a, c.len(x.a) - 1), non_nullish),
+        .Identifier => ox_is_undefined(c, n),
+        _ => is_literal(x.kind),
+    }
+}
+
+/// Whether comparing with `a` always turns out the same because of what `b` is.
+priv fn ox_compares_constantly(c: Cx, a: u32, b: u32, strict: bool) -> bool {
+    if c.parens(a) != 0 { return false }
+    if (c.kind(a) == .NullLit || ox_is_undefined(c, a)) && ox_constant_nullishness(c, b, false) { return true }
+    let boolean = c.kind(a) == .BoolLit || c.kind(a) == .CallExpression && c.is_constant(a, true) || c.is_not(a) && c.is_constant(c.n(a).a, true)
+    boolean && if strict { ox_strictly_constant(c, b) } else { ox_loosely_constant(c, b) }
+}
+
+/// Whether `==` between an expression and a boolean always gives the same.
+priv fn ox_loosely_constant(c: Cx, n: u32) -> bool {
+    let x = c.n(n)
+    match x.kind {
+        .ObjectExpression | .ClassExpression | .ArrowFunctionExpression | .FunctionExpression => true,
+        .ArrayExpression => {
+            let count: u32 = 0
+            for e in c.list(x.a) { if e != 0 && c.kind(e) != .SpreadElement { count += 1 } }
+            c.len(x.a) == 0 || count > 1
+        },
+        .UnaryExpression => x.op is .Void | .Typeof || x.op == .Bang && c.is_constant(x.a, true),
+        .CallExpression => c.is_constant(n, true),
+        .TemplateLiteral => c.len(x.b) == 0,
+        .AssignmentExpression => x.op == .Eq && ox_loosely_constant(c, x.b),
+        .SequenceExpression => ox_loosely_constant(c, c.item(x.a, c.len(x.a) - 1)),
+        .Identifier => c.is_id(n, "undefined"),
+        _ => is_literal(x.kind),
+    }
+}
+
+/// The same for `===`.
+priv fn ox_strictly_constant(c: Cx, n: u32) -> bool {
+    let x = c.n(n)
+    match x.kind {
+        .ObjectExpression | .ArrayExpression | .ArrowFunctionExpression | .FunctionExpression | .NewExpression | .TemplateLiteral | .UpdateExpression => true,
+        .BinaryExpression => !ox_is_relation(x.op),
+        .UnaryExpression => x.op != .Delete && (x.op != .Bang || c.is_constant(x.a, true)),
+        .CallExpression => {
+            if c.parens(x.a) != 0 || !c.id_in(x.a, ["String", "Number", "Boolean"]) || !ox_is_global(c, x.a) { return false }
+            !c.is_id(x.a, "Boolean") || c.len(x.b) == 0 || c.is_constant(c.item(x.b, 0), true)
+        },
+        .AssignmentExpression => if x.op == .Eq { ox_strictly_constant(c, x.b) } else { !(x.op is .AndAndEq | .OrOrEq | .QQEq) },
+        .SequenceExpression => ox_strictly_constant(c, c.item(x.a, c.len(x.a) - 1)),
+        .Identifier => c.is_id(n, "undefined"),
+        _ => is_literal(x.kind),
+    }
+}
+
+/// Whether an operator gives a boolean.
+priv fn ox_is_relation(op: T) -> bool { op is .EqEq | .EqEqEq | .NotEq | .NotEqEq | .Lt | .Gt | .Le | .Ge | .In | .Instanceof }
+
+/// Whether an expression always makes a new object.
+priv fn ox_is_new(c: Cx, n: u32) -> bool {
+    let x = c.n(n)
+    match x.kind {
+        .ObjectExpression | .ArrayExpression | .ArrowFunctionExpression | .FunctionExpression | .ClassExpression | .RegExpLit => true,
+        .NewExpression => c.is_bare(x.a, .Identifier) && builtin_since(c.name(x.a)) != 0 && ox_is_global(c, x.a),
+        .SequenceExpression => ox_is_new(c, c.item(x.a, c.len(x.a) - 1)),
+        .AssignmentExpression => x.op == .Eq && ox_is_new(c, x.b),
+        .ConditionalExpression => ox_is_new(c, x.b) && ox_is_new(c, x.c),
+        _ => false,
+    }
+}

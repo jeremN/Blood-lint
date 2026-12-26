@@ -1,4 +1,4 @@
-// Records what oxlint reports for the cases in the tests of its plugin rules, in test/cases/oxlint.jsonl.br, and packs the files they import.
+// Records what oxlint reports for the cases in the tests of its rules, in test/cases/oxlint.jsonl.br, and packs the files they import.
 // usage: node test/extract-oxlint.mjs [WORK]   WORK is a directory to download oxc and oxlint to, kept for the next time
 // Another version: change COMMIT and OXLINT, run this, then `node test/ox.mjs --write-known` once the new differences are looked at.
 import { spawn, spawnSync } from 'node:child_process';
@@ -26,7 +26,19 @@ function lex(s) {
 		let m;
 		if (/\s/.test(c)) i++;
 		else if (s.startsWith('//', i)) while (i < s.length && s[i] !== '\n') i++;
-		else if (s.startsWith('/*', i)) i = s.indexOf('*/', i) + 2;
+		else if (s.startsWith('/*', i)) {
+			// These nest.
+			for (let depth = 0; ; ) {
+				if (s.startsWith('/*', i)) depth++;
+				else if (s.startsWith('*/', i)) depth--;
+				else {
+					i++;
+					continue;
+				}
+				i += 2;
+				if (!depth) break;
+			}
+		}
 		else if ((m = /^b?r(#*)"/.exec(s.slice(i, i + 12)))) {
 			const from = i + m[0].length;
 			const to = s.indexOf(`"${m[1]}`, from);
@@ -180,10 +192,14 @@ function itemEnd(t, i) {
 
 /** The cases that a rule's `Tester::new(NAME, PLUGIN, pass, fail)` runs, for those written as plain values. */
 function casesOf(file) {
-	const src = readFileSync(file, 'utf8');
-	const from = src.search(/#\[test\]/);
-	if (from < 0) return [];
-	const t = lex(src.slice(from));
+	// Some have their tests in files of their own.
+	const dir = file.endsWith('mod.rs') ? dirname(file) : null;
+	const files = dir ? readdirSync(dir, { recursive: true }).filter((f) => f === 'mod.rs' || /^tests\b.*\.rs$/.test(f)).sort().map((f) => join(dir, f)) : [file];
+	const t = files.flatMap((f) => {
+		const src = readFileSync(f, 'utf8');
+		const from = src.search(/#\[test\]/);
+		return from < 0 ? [] : lex(src.slice(from));
+	});
 	const out = [];
 	let vecs = {};
 	for (let i = 0; i < t.length; i++) {
@@ -259,6 +275,7 @@ const asList = (options) => (options === null ? [] : Array.isArray(options) ? op
 /** Runs the cases of one rule in oxlint, as many at a time as can share a configuration file. */
 function* record(plugin, name, file, dir) {
 	const scope = plugin.replace('_', '-');
+	const rule = scope === 'eslint' ? name : `${scope}/${name}`;
 	// These look at the other files, or at their own name, so each case has to be alone.
 	const alone = plugin === 'import' && ['no-cycle', 'no-self-import', 'export'].includes(name);
 	const groups = Map.groupBy(casesOf(file), (c) => JSON.stringify([alone && [c.code, c.options, c.mods], c.config?.settings ?? null, c.mods.with_import_plugin, c.mods.with_jest_plugin, c.mods.with_vitest_plugin]));
@@ -278,7 +295,7 @@ function* record(plugin, name, file, dir) {
 			else c.at = `c${i}/${c.path ? c.path.replace(/^\.?\//, '') : isTest ? path.replace(/\.\w+$/, '.test.tsx') : path}`;
 			mkdirSync(dirname(join(dir, c.at)), { recursive: true });
 			writeFileSync(join(dir, c.at), c.code);
-			return { files: [shared ? c.at : `c${i}/**`], rules: { [`${scope}/${name}`]: ['error', ...asList(c.options)] }, ...(c.config?.env && { env: c.config.env }), ...(c.config?.globals && { globals: c.config.globals }) };
+			return { files: [shared ? c.at : `c${i}/**`], rules: { [rule]: ['error', ...asList(c.options)] }, ...(c.config?.env && { env: c.config.env }), ...(c.config?.globals && { globals: c.config.globals }) };
 		});
 		writeFileSync(join(dir, '.oxlintrc.json'), JSON.stringify({ plugins, categories: { correctness: 'off' }, overrides, ...(config?.settings && { settings: config.settings }) }));
 		const run = (...args) => spawnSync(process.execPath, [oxlint, '--no-ignore', '-c', '.oxlintrc.json', ...args, '.'], { cwd: dir, encoding: 'utf8', maxBuffer: 2 ** 28 });
@@ -287,7 +304,7 @@ function* record(plugin, name, file, dir) {
 		try {
 			report = JSON.parse(r.stdout);
 		} catch {
-			console.error(`${scope}/${name}: ${(r.stdout + r.stderr).slice(0, 300).replace(/\n/g, ' ')}`);
+			console.error(`${rule}: ${(r.stdout + r.stderr).slice(0, 300).replace(/\n/g, ' ')}`);
 			continue;
 		}
 		const by = Map.groupBy(report.diagnostics, (d) => d.filename.replace(/^\.\//, ''));
@@ -298,7 +315,7 @@ function* record(plugin, name, file, dir) {
 			const broken = found.find((d) => !d.code);
 			const fixed = existsSync(join(dir, c.at)) ? readFileSync(join(dir, c.at), 'utf8') : c.code;
 			yield {
-				rule: `${scope}/${name}`, code: c.code, file: c.at.replace(/^c\d+(__|\/)/, ''), options: asList(c.options),
+				rule, code: c.code, file: c.at.replace(/^c\d+(__|\/)/, ''), options: asList(c.options),
 				settings: c.config?.settings, env: c.config?.env, globals: c.config?.globals, fixtures: shared || undefined, plugins,
 				...(broken ? { error: broken.message } : { out: found.map((d) => ({ at: d.labels[0]?.span.offset ?? null, len: d.labels[0]?.span.length ?? null, msg: d.message, help: d.help })) }),
 				...(fixed !== c.code && { fixed }),
@@ -307,12 +324,12 @@ function* record(plugin, name, file, dir) {
 	}
 }
 
-/** Every rule that oxlint has, runs without types, and that isn't ESLint's own. */
+/** Every rule that oxlint has and runs without types. */
 function rules() {
 	const known = new Set(JSON.parse(spawnSync(process.execPath, [oxlint, '--rules', '-f', 'json'], { encoding: 'utf8' }).stdout).filter((r) => !r.type_aware).map((r) => `${r.scope}/${r.value}`));
 	const out = [];
 	const root = join(oxc, 'src/rules');
-	for (const plugin of readdirSync(root).filter((d) => d !== 'eslint' && d !== 'shared' && statSync(join(root, d)).isDirectory())) {
+	for (const plugin of readdirSync(root).filter((d) => d !== 'shared' && statSync(join(root, d)).isDirectory())) {
 		for (const entry of readdirSync(join(root, plugin))) {
 			const file = entry.endsWith('.rs') ? join(root, plugin, entry) : join(root, plugin, entry, 'mod.rs');
 			const name = entry.replace(/\.rs$/, '').replaceAll('_', '-');

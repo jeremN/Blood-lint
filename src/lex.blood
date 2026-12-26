@@ -51,6 +51,8 @@ pub struct Lexer {
     pub html: bool = false
     /// Reads TypeScript, whose scanner lets more through than acorn's.
     pub ts: bool = false
+    /// Refuses legacy octal numbers and escapes outside strict mode too, as TypeScript's parser does.
+    pub no_octal: bool = false
     /// Strict mode, where legacy octal numbers and escapes are errors.
     pub strict: bool = false
 }
@@ -266,7 +268,7 @@ priv fn Lexer.escape_end(lx: Lexer, src: [u8], from: u64) -> u64 fails { SyntaxE
         return from + 4
     }
     if c == 'u' { return code_point(src, from + 2)?.1 }
-    if (lx.strict || lx.ts) && is_digit(c) {
+    if (lx.strict || lx.no_octal) && is_digit(c) {
         if c >= '8' { fail err(from + 1, "Invalid escape sequence") }
         if c != '0' || is_digit(next) { fail err(from, "Octal literal in strict mode") }
     }
@@ -337,7 +339,7 @@ priv fn Lexer.number_end(lx: Lexer, src: [u8], from: u64) -> u64 fails { SyntaxE
     let i = if dot { from } else { digits_end(src, from, 10, src[from] == '0')? }
     // A legacy octal such as `017` takes no fraction: `017.toString()` is a member access.
     let octal = i > from + 1 && src[from] == '0'
-    if octal && (lx.strict || lx.ts) { fail err(from, "Invalid number") }
+    if octal && (lx.strict || lx.no_octal) { fail err(from, "Invalid number") }
     if peek(src, i) == 'n' && !octal && !dot { return no_name_after(src, i + 1)? }
     if octal && has_89(src[from..i]) { octal = false }
     if peek(src, i) == '.' && !octal { i = digits_end(src, i + 1, 10, false)? }

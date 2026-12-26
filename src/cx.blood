@@ -16,6 +16,8 @@ pub struct Report {
     pub fix: Option<Fix> = .None
     /// For the few ends ESLint puts outside the text: the column on the line after the one `end` is on.
     pub end_past: Option<u32> = .None
+    /// Which place a comment has to cover to turn the report off, when that isn't the report's own.
+    pub main: Option<(u32, u32)> = .None
     /// What to do about it, for the rules that come from oxlint.
     pub help: str = ""
     /// For problems with the file's own configuration comments: the rule they name.
@@ -46,6 +48,12 @@ pub fn Out.end_past(mut o: Out, column: u32) {
 pub fn Out.help(mut o: Out, text: str) {
     let last = o.list.len() - 1
     o.list[last].help = text.clone()
+}
+
+/// Gives the latest report a place other than its own for comments that turn rules off.
+pub fn Out.main(mut o: Out, start: u32, end: u32) {
+    let last = o.list.len() - 1
+    o.list[last].main = .Some((start, end))
 }
 
 /// Gives the latest report a fix.
@@ -197,6 +205,36 @@ pub fn builtin_since(name: [u8]) -> u32 {
     else { 0 }
 }
 
+/// Whether oxlint counts a name among the builtin globals.
+pub fn ox_builtin(name: [u8]) -> bool {
+    builtin_since(name) != 0 && !one_of(name, ["constructor", "hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable", "toLocaleString", "toString", "valueOf", "Temporal"])
+}
+
+/// The bits of oxlint's environments that are only builtin globals: all of them, which a configuration without an `env`
+/// has too, or those of one edition.
+pub const OX_ENV_BUILTIN: u64 = 1 << 62
+const OX_EDITIONS: [str; 13] = ["es6", "es2015", "es2016", "es2017", "es2018", "es2019", "es2020", "es2021", "es2022", "es2023", "es2024", "es2025", "es2026"]
+const OX_EDITION_BIT: u64 = 48
+
+/// The bit of an environment of oxlint's which isn't in `ENVS`, or 0.
+pub fn ox_env_bits(name: str) -> u64 {
+    if name == "builtin" { return OX_ENV_BUILTIN }
+    for i in 0..OX_ENVS.len() { if OX_ENVS[i] == name { return 1 << (ENVS.len() + i) } }
+    for i in 0..OX_EDITIONS.len() { if OX_EDITIONS[i] == name { return 1 << (OX_EDITION_BIT + i) } }
+    0
+}
+
+/// Whether oxlint's environments have a global, builtins included, or the configuration does.
+pub fn Cx.ox_env_global(c: Cx, name: [u8]) -> bool {
+    if !ox_builtin(name) { return c.global(name) != 0 }
+    if (c.globals.lookup(to_vec(name)) ?? 0) != 0 || c.envs & OX_ENV_BUILTIN != 0 || env_global(name, c.envs, true) != 0 { return true }
+    let since = builtin_since(name).to_u64()
+    if since < 2015 || since > 2025 { return false }
+    // The first two are the same edition.
+    let first = if since == 2015 { 0 } else { since - 2014 }
+    (c.envs & ~OX_ENV_BUILTIN) >> (OX_EDITION_BIT + first) != 0
+}
+
 /// `Cx.tok_at` has an entry for every so many bytes of source.
 const TOK_BLOCK: u64 = 32
 
@@ -251,7 +289,8 @@ pub fn Cx.new(move t: Ast, move s: Scopes, lang: Lang) -> Cx {
     let inline_globals: Vec<InlineGlobal> = []
     let exported: Vec<Vec<u8>> = []
     let bad_globals: Vec<(u32, str)> = []
-    read_directives(t, mut inline_globals, mut exported, mut bad_globals)
+    // oxlint takes no globals from comments.
+    if !lang.oxlint { read_directives(t, mut inline_globals, mut exported, mut bad_globals) }
     for g in mut inline_globals {
         let since = builtin_since(g.name)
         g.was = globals.lookup(g.name) ?? (if since != 0 && since <= lang.ecma { 1 } else { 0 })
@@ -259,7 +298,8 @@ pub fn Cx.new(move t: Ast, move s: Scopes, lang: Lang) -> Cx {
     for g in inline_globals { globals.insert(g.name.clone(), g.mode) }
     let lines = line_starts(t.src)
     // Only long lines make counting from their start slow.
-    let units = if t.src.len() > lines.len() * 256 { Units.new(t.src) } else { Units.short(t.src) }
+    let units = Units.short(t.src)
+    if !units.plain && has_long_line(lines, t.src.len()) { units = Units.new(t.src) }
     Cx {
         t: move t, s: move s, ecma: lang.ecma, opts, dts: lang.dts, globals: move globals,
         envs: lang.envs, svelte: lang.svelte, oxlint: lang.oxlint, settings: lang.settings.clone(), path: lang.path.clone(), first: lang.first,
@@ -612,22 +652,33 @@ pub fn Cx.var_in(c: Cx, scope: u32, sym: u32) -> u32 { c.s.index.lookup(scope.to
 pub fn Cx.global(c: Cx, name: [u8]) -> u8 {
     if (try c.globals.index_of_slice(name)).ok() is .Some(i) { return c.globals.lookup(to_vec(name)) ?? 0 }
     let since = builtin_since(name)
-    if since != 0 && since <= c.ecma { return 1 }
-    if c.svelte && name.len() > 1 && name[0] == '$' { return 1 }
-    if c.envs == 0 { 0 } else { env_global(name, c.envs) }
+    if since != 0 && since <= c.ecma && !(c.oxlint && !ox_builtin(name)) { return 1 }
+    if c.svelte && !c.oxlint && name.len() > 1 && name[0] == '$' { return 1 }
+    if c.envs == 0 { 0 } else { env_global(name, c.envs, c.oxlint) }
 }
 
 /// Whether one of the environments has a global: 0 no, 1 readonly, 2 writable.
-priv fn env_global(name: [u8], envs: u64) -> u8 {
+fn env_global(name: [u8], envs: u64, oxlint: bool) -> u8 {
+    if oxlint {
+        let i = find_name(OX_ENV_NAMES, name)
+        if i != NO.to_u64() { return env_mode(OX_ENV_MASKS[i] & envs, OX_ENV_WRITABLE[i] & envs) }
+    }
+    let i = find_name(ENV_NAMES, name)
+    if i == NO.to_u64() { 0 } else { env_mode(ENV_MASKS[i] & envs, ENV_WRITABLE[i] & envs) }
+}
+
+priv fn env_mode(has: u64, writable: u64) -> u8 { if has == 0 { 0 } else if writable != 0 { 2 } else { 1 } }
+
+/// The index of a name in a sorted table, or `NO`.
+priv fn find_name(names: [str], name: [u8]) -> u64 {
     let lo: u64 = 0
-    let hi = ENV_NAMES.len()
+    let hi = names.len()
     while lo < hi {
         let mid = (lo + hi) / 2
-        let at: [u8] = ENV_NAMES[mid]
+        let at: [u8] = names[mid]
         if at.cmp(name) is .Less { lo = mid + 1 } else { hi = mid }
     }
-    if lo == ENV_NAMES.len() || !same(ENV_NAMES[lo], name) || ENV_MASKS[lo] & envs == 0 { return 0 }
-    if ENV_WRITABLE[lo] & envs != 0 { 2 } else { 1 }
+    if lo == names.len() || !same(names[lo], name) { NO.to_u64() } else { lo }
 }
 
 /// The first reference an identifier makes, or `NO`.

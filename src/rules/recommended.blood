@@ -2,17 +2,26 @@
 namespace bloodlint
 
 pub fn no_debugger(c: Cx, o: Opts, mut out: Out) {
-    for i in c.all(.DebuggerStatement) { out.node(c.n(i), "Unexpected 'debugger' statement.") }
+    for i in c.all(.DebuggerStatement) {
+        out.node(c.n(i), if c.oxlint { "`debugger` statement is not allowed" } else { "Unexpected 'debugger' statement." })
+        if c.oxlint { out.help("Remove the debugger statement") }
+    }
 }
 
 pub fn no_with(c: Cx, o: Opts, mut out: Out) {
-    for i in c.all(.WithStatement) { out.tok(c.tok(c.first(i)), "Unexpected use of 'with' statement.") }
+    for i in c.all(.WithStatement) {
+        if c.oxlint {
+            out.tell(c.n(i).start, c.n(i).start + 4, "Unexpected use of `with` statement.", "Do not use the `with` statement.")
+        } else { out.tok(c.tok(c.first(i)), "Unexpected use of 'with' statement.") }
+    }
 }
 
 pub fn no_delete_var(c: Cx, o: Opts, mut out: Out) {
     for i in c.all(.UnaryExpression) {
         let x = c.n(i)
-        if x.op == .Delete && c.kind(x.a) == .Identifier { out.node(x, "Variables should not be deleted.") }
+        if x.op != .Delete || c.kind(x.a) != .Identifier { continue }
+        out.node(x, if c.oxlint { "Variables should not be deleted" } else { "Variables should not be deleted." })
+        if c.oxlint { out.help("Assign `undefined` to the variable instead of using `delete`. The `delete` operator is intended for removing properties from objects, not for variables.") }
     }
 }
 
@@ -20,7 +29,10 @@ pub fn no_empty_static_block(c: Cx, o: Opts, mut out: Out) {
     for i in c.all(.StaticBlock) {
         let x = c.n(i)
         let open = c.tok(c.first(i) + 1)
-        if c.len(x.a) == 0 && !c.has_comment(open.end, x.end) { out.span(open.start, x.end, "Unexpected empty static block.") }
+        if c.len(x.a) != 0 { continue }
+        if c.oxlint {
+            if !c.has_comment(x.start, x.end) { out.tell(x.start, x.end, "Unexpected empty static blocks", "Remove this empty block or add content to it.") }
+        } else if !c.has_comment(open.end, x.end) { out.span(open.start, x.end, "Unexpected empty static block.") }
     }
 }
 
@@ -57,7 +69,7 @@ pub fn no_empty(c: Cx, o: Opts, mut out: Out) {
 }
 
 /// Whether a few plain keys are seen to differ without working out what each one is.
-priv fn are_distinct(c: Cx, props: [u32]) -> bool {
+fn are_distinct(c: Cx, props: [u32]) -> bool {
     if props.len() > 24 { return false }
     for i in 0..props.len() {
         let x = c.n(props[i])
@@ -184,7 +196,14 @@ pub fn no_unused_labels(c: Cx, o: Opts, mut out: Out) {
             let at = c.up(i)
             while at != 0 {
                 if c.kind(at) == .LabeledStatement && c.same_name(c.n(at).a, label) {
-                    for j in 0..labels.len() { if labels[j] == at { used[j] = true } }
+                    let start = c.n(at).start
+                    let j: u64 = 0
+                    let end = labels.len()
+                    while j < end {
+                        let mid = (j + end) / 2
+                        if c.n(labels[mid]).start < start { j = mid + 1 } else { end = mid }
+                    }
+                    used[j] = true
                     break
                 }
                 at = c.up(at)
@@ -195,14 +214,16 @@ pub fn no_unused_labels(c: Cx, o: Opts, mut out: Out) {
         if used[j] { continue }
         let x = c.n(labels[j])
         out.node(c.n(x.a), "'${show(c.name(x.a))}:' is defined but never used.")
-        if label_can_go(c, labels[j]) { out.fix(x.start, c.n(x.b).start, "") }
+        if c.oxlint {
+            if label_can_go(c, labels[j]) { out.replace(c, x.start, x.end, show(c.src(c.n(x.b).start, c.n(x.b).end))) }
+        } else if label_can_go(c, labels[j]) { out.fix(x.start, c.n(x.b).start, "") }
     }
 }
 
 priv fn label_can_go(c: Cx, n: u32) -> bool {
     let x = c.n(n)
     let body = c.n(x.b)
-    if c.has_comment(c.n(x.a).end, body.start) { return false }
+    if !c.oxlint && c.has_comment(c.n(x.a).end, body.start) { return false }
     let up = x.parent
     while c.kind(up) == .LabeledStatement { up = c.up(up) }
     if c.kind(up) == .Program || c.kind(up) == .BlockStatement && is_function(c.kind(c.up(up))) {
@@ -222,7 +243,12 @@ pub fn no_useless_catch(c: Cx, o: Opts, mut out: Out) {
         if x.a == 0 || c.kind(x.a) != .Identifier || c.len(body) == 0 { continue }
         let first = c.n(c.item(body, 0))
         if first.kind != .ThrowStatement || c.kind(first.a) != .Identifier || !c.same_name(first.a, x.a) { continue }
-        if c.n(x.parent).c != 0 { out.node(x, "Unnecessary catch clause.") } else { out.node(c.n(x.parent), "Unnecessary try/catch wrapper.") }
+        let last = c.n(x.parent).c != 0
+        if c.oxlint {
+            if !c.bare(first.a) { continue }
+            out.tell(c.n(x.a).start, c.name_end(x.a), if last { "Unnecessary catch clause" } else { "Unnecessary try/catch wrapper" },
+                if last { "Remove the catch clause, since it does not provide any additional error handling or functionality beyond what the finalizer already provides." } else { "Remove the try/catch wrapper, since it does not provide any additional error handling or functionality." })
+        } else if last { out.node(x, "Unnecessary catch clause.") } else { out.node(c.n(x.parent), "Unnecessary try/catch wrapper.") }
     }
 }
 
@@ -370,14 +396,21 @@ priv fn is_space_at(b: [u8], i: u64) -> bool { b[i] == ' ' || b[i] >= 9 && b[i] 
 priv fn reassigned(c: Cx, n: u32, before: str, after: str, mut out: Out) {
     for v in c.declared(n) {
         for i in c.modifying(v) {
-            if after == "" { out.node(c.n(i), before) } else { out.node(c.n(i), "$before${show(c.name(i))}$after") }
+            out.node(c.n(i), "$before${show(c.name(i))}$after")
         }
     }
 }
 
 pub fn no_ex_assign(c: Cx, o: Opts, mut out: Out) {
     if !c.rewrites(.CatchClause) { return }
-    for i in c.all(.CatchClause) { reassigned(c, i, "Do not assign to the exception parameter.", "", mut out) }
+    for i in c.all(.CatchClause) {
+        for v in c.declared(i) {
+            for w in c.modifying(v) {
+                out.node(c.n(w), "Do not assign to the exception parameter.")
+                if c.oxlint { out.help("Remove the assignment to the exception parameter, or refactor the code to use a different variable.") }
+            }
+        }
+    }
 }
 
 pub fn no_class_assign(c: Cx, o: Opts, mut out: Out) {
@@ -508,6 +541,13 @@ priv fn short_circuit(c: Cx, n: u32, msg: str, mut out: Out) {
 
 pub fn no_prototype_builtins(c: Cx, o: Opts, mut out: Out) {
     for i in c.all(.CallExpression) {
+        if c.oxlint {
+            let m = c.member(c.n(i).a)
+            if m == 0 || !c.prop_in(m, ["hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable"]) { continue }
+            let name = show(c.prop_name(m) ?? [])
+            out.tell(c.n(m).start, c.n(m).end, "do not access Object.prototype method \"$name\" from target object", "to avoid prototype pollution, use `Object.prototype.$name.call` instead")
+            continue
+        }
         let callee = c.skip_chain(c.n(i).a)
         if c.kind(callee) != .MemberExpression { continue }
         for p in ["hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable"] {

@@ -1,0 +1,553 @@
+/// `no-unreachable-loop` as oxlint has it: a search of the control-flow graph for a way into a loop's next iteration.
+namespace bloodlint
+
+/// Whether evaluating an expression may throw or do anything else than give a value; reading an unknown global may.
+priv fn ox_acts(c: Cx, n: u32) -> bool { u3_effects(c, n, 0) || ox_reads_unknown(c, n) }
+
+/// Whether an expression without other effects reads a global that might not exist.
+priv fn ox_reads_unknown(c: Cx, n: u32) -> bool {
+    if n == 0 { return false }
+    let x = c.n(n)
+    match x.kind {
+        .Identifier => c.is_free(n) && !one_of(c.name(n), ["NaN", "Infinity", "undefined"]) && !ox_known_global(c.name(n)),
+        .FunctionExpression | .ArrowFunctionExpression => false,
+        .UnaryExpression => !(x.op == .Typeof && c.kind(x.a) == .Identifier && c.parens(x.a) == 0) && ox_reads_unknown(c, x.a),
+        .MemberExpression => ox_reads_unknown(c, x.a) || x.flags & COMPUTED != 0 && ox_reads_unknown(c, x.b),
+        // Without other effects, what's called is a well-known function.
+        .CallExpression | .NewExpression => ox_any_unknown(c, x.b),
+        .LogicalExpression => ox_reads_unknown(c, x.a) || !(x.op != .QQ && ox_guarded(c, x.b, x.a, x.op == .AmpAmp)) && ox_reads_unknown(c, x.b),
+        .ConditionalExpression => ox_reads_unknown(c, x.a) || !ox_guarded(c, x.b, x.a, true) && ox_reads_unknown(c, x.b)
+            || !ox_guarded(c, x.c, x.a, false) && ox_reads_unknown(c, x.c),
+        .BinaryExpression => ox_reads_unknown(c, x.a) || ox_reads_unknown(c, x.b),
+        .TemplateLiteral => ox_any_unknown(c, x.b),
+        .SequenceExpression | .ArrayExpression => ox_any_unknown(c, x.a),
+        .SpreadElement => ox_reads_unknown(c, x.a),
+        .ObjectExpression => {
+            for p in c.list(x.a) {
+                let y = c.n(p)
+                if y.kind == .SpreadElement || y.flags & COMPUTED != 0 { if ox_reads_unknown(c, y.a) { return true } }
+                if y.kind == .Property && ox_reads_unknown(c, y.b) { return true }
+            }
+            false
+        },
+        .ClassExpression => ox_class_acts(c, x),
+        _ => c.inner(n) != n && ox_reads_unknown(c, c.inner(n)),
+    }
+}
+
+priv fn ox_any_unknown(c: Cx, list: u32) -> bool {
+    for n in c.list(list) { if ox_reads_unknown(c, n) { return true } }
+    false
+}
+
+priv fn ox_known_global(name: [u8]) -> bool {
+    if one_of(name, ["eval", "constructor", "hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable", "toLocaleString", "toString", "valueOf"]) { return false }
+    let since = builtin_since(name)
+    // The environment of browsers.
+    since != 0 && since <= 2015 || one_of(name, ["BigInt", "BigInt64Array", "BigUint64Array", "globalThis", "AggregateError"]) || env_global(name, 1 << 4, true) != 0
+}
+
+/// Whether a condition like `typeof x !== "undefined"` makes sure that a global exists, where it holds or where it doesn't.
+priv fn ox_guarded(c: Cx, n: u32, guard: u32, holds: bool) -> bool {
+    let x = c.n(guard)
+    if c.kind(n) != .Identifier || c.parens(n) != 0 || x.kind != .BinaryExpression || c.parens(guard) != 0 || !c.is_free(n) { return false }
+    let swapped = c.kind(x.a) == .StringLit && c.parens(x.a) == 0
+    let (kind, text) = if swapped { (x.b, x.a) } else { (x.a, x.b) }
+    let y = c.n(kind)
+    if y.kind != .UnaryExpression || y.op != .Typeof || c.parens(kind) != 0 || c.kind(text) != .StringLit || c.parens(text) != 0 { return false }
+    if c.kind(y.a) != .Identifier || c.parens(y.a) != 0 || !c.same_name(y.a, n) { return false }
+    let word = c.str_value(text)
+    match x.op {
+        .EqEqEq | .NotEqEq | .EqEq | .NotEq => (same(word, "undefined") == holds) == (x.op is .NotEq | .NotEqEq),
+        .Lt | .Le | .Gt | .Ge => same(word, "u") && (holds != swapped) == (x.op is .Lt | .Le),
+        _ => false,
+    }
+}
+
+/// Whether evaluating a class runs code that may do something.
+priv fn ox_class_acts(c: Cx, x: Node) -> bool {
+    if x.b != 0 && (c.kind(x.b) == .ArrowFunctionExpression || ox_acts(c, x.b)) { return true }
+    for m in c.list(c.n(x.c).a) {
+        let y = c.n(m)
+        if y.kind == .StaticBlock {
+            for s in c.list(y.a) { if ox_statement_acts(c, s) { return true } }
+            continue
+        }
+        if y.flags & COMPUTED != 0 && ox_acts(c, y.a) { return true }
+        if (y.kind == .AccessorProperty || y.kind == .PropertyDefinition && y.flags & STATIC != 0) && y.b != 0 && ox_acts(c, y.b) { return true }
+    }
+    // Any decorator does, on the class, its members or their parameters.
+    for d in c.all(.Decorator) { if c.n(d).start >= x.start && c.n(d).end <= x.end { return true } }
+    false
+}
+
+priv fn ox_statement_acts(c: Cx, s: u32) -> bool {
+    let x = c.n(s)
+    match x.kind {
+        .FunctionDeclaration | .EmptyStatement | .BreakStatement | .ContinueStatement => false,
+        .ExpressionStatement | .ReturnStatement => x.a != 0 && ox_acts(c, x.a),
+        .BlockStatement => {
+            for i in c.list(x.a) { if ox_statement_acts(c, i) { return true } }
+            false
+        },
+        .IfStatement => ox_acts(c, x.a) || ox_statement_acts(c, x.b) || x.c != 0 && ox_statement_acts(c, x.c),
+        .LabeledStatement => ox_statement_acts(c, x.b),
+        .WhileStatement => !ox_says(c, x.a, "false"),
+        .DoWhileStatement => !ox_says(c, x.b, "false") || ox_statement_acts(c, x.a),
+        .VariableDeclaration => ox_declaration_acts(c, x),
+        .ClassDeclaration => ox_class_acts(c, x),
+        _ => true,
+    }
+}
+
+priv fn ox_declaration_acts(c: Cx, x: Node) -> bool {
+    for i in c.list(x.a) {
+        let d = c.n(i)
+        if x.flags & USING != 0 && (d.b == 0 || !(u3_value(c, d.b, 0) is .Null | .Undefined)) { return true }
+        if c.kind(d.a) is .ArrayPattern | .ObjectPattern || d.b != 0 && ox_acts(c, d.b) { return true }
+    }
+    false
+}
+
+/// Whether an expression is the literal `true` or `false`.
+priv fn ox_says(c: Cx, n: u32, word: str) -> bool { c.kind(n) == .BoolLit && c.text(n).eq(word) }
+
+/// Whether what a step of a block stands for may throw.
+priv fn ox_step_throws(c: Cx, n: u32) -> bool {
+    let x = c.n(n)
+    if c.parens(n) != 0 { return ox_acts(c, n) }
+    match x.kind {
+        .ExpressionStatement => ox_acts(c, x.a),
+        .VariableDeclaration => ox_declaration_acts(c, x),
+        .ClassDeclaration | .ClassExpression => ox_class_acts(c, x),
+        .ForInStatement | .ForOfStatement | .AwaitExpression => true,
+        .MemberExpression => c.kind(x.b) != .PrivateIdentifier && ox_acts(c, n),
+        .BinaryExpression => c.kind(x.a) != .PrivateIdentifier && ox_acts(c, n),
+        .Identifier | .TemplateLiteral | .TaggedTemplateExpression | .ArrayExpression | .CallExpression | .NewExpression
+            | .UnaryExpression | .LogicalExpression | .AssignmentExpression | .UpdateExpression | .SequenceExpression
+            | .TSAsExpression | .TSSatisfiesExpression | .TSTypeAssertion | .TSNonNullExpression | .TSInstantiationExpression => ox_acts(c, n),
+        _ => false,
+    }
+}
+
+/// The loop closest around a node, or 0; functions don't matter.
+priv fn ox_loop_around(c: Cx, n: u32) -> u32 {
+    let at = c.up(n)
+    while at != 0 && !is_loop(c.kind(at)) { at = c.up(at) }
+    at
+}
+
+/// The search for a loop's next iteration.
+priv struct OxNext {
+    g: MixedGraph
+    whole: u32 = 0
+    /// The block the loop's body starts in.
+    start: u32 = 0
+    /// For each kind of search inside the search, the latest one that came by each block.
+    seen: Vec<u32> = []
+    turn: u32 = 0
+}
+
+const OX_MAIN: u64 = 0
+const OX_FINALLY: u64 = 1
+const OX_FINISH: u64 = 2
+const OX_REACH: u64 = 3
+const OX_OWNER: u64 = 4
+const OX_JOINED: u64 = 5
+
+/// Whether a search comes to a block for the first time.
+priv fn OxNext.comes(mut w: OxNext, kind: u64, turn: u32, b: u32) -> bool {
+    let at = kind * w.g.blocks.len() + b.to_u64()
+    if w.seen[at] == turn { return false }
+    w.seen[at] = turn
+    true
+}
+
+priv fn OxNext.begin(mut w: OxNext) -> u32 {
+    w.turn += 1
+    w.turn
+}
+
+priv fn OxNext.is_dead(w: OxNext, b: u32) -> bool { w.g.blocks[b.to_u64()].dead }
+
+priv fn OxNext.is_empty(w: OxNext, b: u32) -> bool { w.g.blocks[b.to_u64()].first == 0 }
+
+/// Whether a block ends by leaving for somewhere else.
+priv fn OxNext.leaves(w: OxNext, b: u32) -> bool {
+    let s = w.g.blocks[b.to_u64()].first
+    while s != 0 {
+        if w.g.at_step(s).kind is .Leave | .Return | .Throw { return true }
+        s = w.g.at_step(s).next
+    }
+    false
+}
+
+/// Whether a block is directly the loop's, by one of the things it does.
+priv fn OxNext.owns_steps(w: OxNext, c: Cx, b: u32) -> bool {
+    if b == w.g.block_of[w.whole.to_u64()] { return true }
+    let s = w.g.blocks[b.to_u64()].first
+    while s != 0 {
+        let x = w.g.at_step(s)
+        if x.node != 0 && ox_loop_around(c, x.node) == w.whole { return true }
+        s = x.next
+    }
+    false
+}
+
+priv fn OxNext.owns(w: OxNext, c: Cx, b: u32) -> bool {
+    if w.owns_steps(c, b) { return true }
+    if !w.is_empty(b) { return false }
+    let back = false
+    let e = w.g.blocks[b.to_u64()].into
+    while e != 0 && !back {
+        back = w.g.at_edge(e).kind == .Backedge
+        e = w.g.at_edge(e).next_in
+    }
+    if !back { return false }
+    e = w.g.first_out(b)
+    while e != 0 {
+        let x = w.g.at_edge(e)
+        if x.kind == .Backedge && w.owns_steps(c, x.to) { return true }
+        e = x.next_out
+    }
+    false
+}
+
+/// The loop around the first thing a block does that's in one, or 0.
+priv fn OxNext.loop_of(w: OxNext, c: Cx, b: u32) -> u32 {
+    let s = w.g.blocks[b.to_u64()].first
+    while s != 0 {
+        let x = w.g.at_step(s)
+        if x.node != 0 {
+            let at = ox_loop_around(c, x.node)
+            if at != 0 { return at }
+        }
+        s = x.next
+    }
+    0
+}
+
+/// Whether a block asks for the loop's condition or its next item.
+priv fn OxNext.is_control(w: OxNext, c: Cx, b: u32) -> bool {
+    let s = w.g.blocks[b.to_u64()].first
+    while s != 0 {
+        let x = w.g.at_step(s)
+        if x.kind is .Condition | .Iteration && x.node != 0 && ox_loop_around(c, x.node) == w.whole { return true }
+        s = x.next
+    }
+    false
+}
+
+priv fn OxNext.is_within(w: OxNext, c: Cx, b: u32) -> bool {
+    if w.owns(c, b) { return true }
+    let s = w.g.blocks[b.to_u64()].first
+    while s != 0 {
+        let x = w.g.at_step(s)
+        if x.node != 0 && x.node != w.whole && c.inside(x.node, w.whole) { return true }
+        s = x.next
+    }
+    false
+}
+
+/// Whether an error thrown in a block can get to the `catch` around.
+priv fn OxNext.may_throw(w: OxNext, c: Cx, b: u32) -> bool {
+    let throws = false
+    let s = w.g.blocks[b.to_u64()].first
+    while s != 0 {
+        let x = w.g.at_step(s)
+        match x.kind {
+            .Leave | .ImplicitReturn | .Dead => return throws,
+            .Throw | .Iteration => return true,
+            .Return => return c.n(x.node).a != 0 || throws,
+            .Statement | .Condition => { throws = throws || x.node != 0 && ox_step_throws(c, x.node) },
+        }
+        s = x.next
+    }
+    throws
+}
+
+/// Whether empty blocks lead from the loop, or from a finished loop in it, to an empty block.
+priv fn OxNext.joins(mut w: OxNext, c: Cx, b: u32) -> bool {
+    if !w.is_empty(b) { return false }
+    let turn = w.begin()
+    let stack: Vec<u32> = [b]
+    while (try stack.pop()).ok() is .Some(at) {
+        if !w.comes(OX_JOINED, turn, at) { continue }
+        let e = w.g.blocks[at.to_u64()].into
+        while e != 0 {
+            let x = w.g.at_edge(e)
+            e = x.next_in
+            if !(x.kind is .Normal | .Jump | .Join) || w.is_dead(x.from) { continue }
+            if w.owns(c, x.from) || x.kind == .Normal && w.finishes_inner(c, x.from) { return true }
+            if w.is_empty(x.from) { stack.push(x.from) }
+        }
+    }
+    false
+}
+
+/// Whether a block is of a loop directly in this one that ends some time.
+priv fn OxNext.finishes_inner(w: OxNext, c: Cx, b: u32) -> bool {
+    let inner = w.loop_of(c, b)
+    if inner == 0 || inner == w.whole || ox_loop_around(c, inner) != w.whole { return false }
+    let x = c.n(inner)
+    match x.kind {
+        .WhileStatement => !ox_says(c, x.a, "true"),
+        .DoWhileStatement | .ForStatement => x.b != 0 && !ox_says(c, x.b, "true"),
+        _ => true,
+    }
+}
+
+/// Whether empty blocks lead from a block to the start of the loop's body.
+priv fn OxNext.reaches(mut w: OxNext, c: Cx, b: u32) -> bool {
+    let turn = w.begin()
+    let stack: Vec<u32> = [b]
+    while (try stack.pop()).ok() is .Some(at) {
+        if w.is_dead(at) || !w.comes(OX_REACH, turn, at) { continue }
+        if at == w.start { return true }
+        if !w.is_empty(at) && !w.is_control(c, at) { continue }
+        let e = w.g.first_out(at)
+        while e != 0 {
+            let x = w.g.at_edge(e)
+            e = x.next_out
+            if x.kind is .Normal | .Jump || x.kind == .Backedge && !w.is_outer_turn(c, x.from, x.to) { stack.push(x.to) }
+        }
+    }
+    false
+}
+
+/// Whether an edge starts the next iteration of a loop around this one.
+priv fn OxNext.is_outer_turn(mut w: OxNext, c: Cx, from: u32, to: u32) -> bool {
+    if w.owns(c, from) || w.owns(c, to) { return false }
+    let owner = w.owner_of(c, to)
+    owner != 0 && owner != w.whole && c.inside(w.whole, owner)
+}
+
+/// The loop that an edge back to a block belongs to, or 0.
+priv fn OxNext.owner_of(mut w: OxNext, c: Cx, b: u32) -> u32 {
+    let own = w.loop_of(c, b)
+    if own != 0 { return own }
+    let turn = w.begin()
+    let stack: Vec<u32> = [b]
+    while (try stack.pop()).ok() is .Some(at) {
+        if !w.is_empty(at) || !w.comes(OX_OWNER, turn, at) { continue }
+        let e = w.g.blocks[at.to_u64()].into
+        while e != 0 {
+            let x = w.g.at_edge(e)
+            e = x.next_in
+            let s = w.g.blocks[x.from.to_u64()].first
+            while s != 0 {
+                let step = w.g.at_step(s)
+                if is_loop(c.kind(step.node)) { return step.node }
+                s = step.next
+            }
+        }
+        e = w.g.first_out(at)
+        while e != 0 {
+            let x = w.g.at_edge(e)
+            e = x.next_out
+            if x.kind is .Normal | .Jump | .Backedge { stack.push(x.to) }
+        }
+    }
+    0
+}
+
+/// Whether `continue` from a block goes on with this loop.
+priv fn OxNext.goes_on(mut w: OxNext, c: Cx, b: u32) -> bool { w.owns(c, b) || w.joins(c, b) || w.reaches(c, b) }
+
+/// Whether a `finally` gets to a `continue` of this loop.
+priv fn OxNext.finally_goes_on(mut w: OxNext, c: Cx, b: u32) -> bool {
+    let turn = w.begin()
+    let stack: Vec<u32> = [b]
+    while (try stack.pop()).ok() is .Some(at) {
+        if w.is_dead(at) || !w.comes(OX_FINALLY, turn, at) { continue }
+        let s = w.g.blocks[at.to_u64()].first
+        while s != 0 {
+            let x = w.g.at_step(s)
+            s = x.next
+            if x.kind != .Leave || c.kind(x.node) != .ContinueStatement { continue }
+            if c.n(x.node).a == 0 {
+                if w.goes_on(c, at) { return true }
+                continue
+            }
+            let e = w.g.first_out(at)
+            while e != 0 {
+                let y = w.g.at_edge(e)
+                e = y.next_out
+                if y.kind == .Jump && w.goes_on(c, y.to) { return true }
+            }
+        }
+        if w.leaves(at) { continue }
+        w.follow_finally(c, at, mut stack)
+    }
+    false
+}
+
+/// Adds where control goes from a block of a `finally`. Tells whether it goes on after the `try`.
+priv fn OxNext.follow_finally(w: OxNext, c: Cx, b: u32, mut stack: Vec<u32>) -> bool {
+    let done = false
+    let e = w.g.first_out(b)
+    while e != 0 {
+        let x = w.g.at_edge(e)
+        e = x.next_out
+        match x.kind {
+            .Normal | .Jump | .Backedge | .Finalize => stack.push(x.to),
+            .Throws => if w.may_throw(c, b) { stack.push(x.to) },
+            .Unreachable | .Join => { done = true },
+            _ => {},
+        }
+    }
+    done
+}
+
+/// Whether a `break` or `continue` gets where it wants to: a `finally` in its way may leave for somewhere else.
+priv fn OxNext.gets_out(mut w: OxNext, c: Cx, b: u32) -> bool {
+    let any = false
+    let e = w.g.first_out(b)
+    while e != 0 {
+        let x = w.g.at_edge(e)
+        e = x.next_out
+        if x.kind != .Finalize || w.is_around(c, x.to) { continue }
+        any = true
+        let turn = w.begin()
+        let stack: Vec<u32> = [x.to]
+        while (try stack.pop()).ok() is .Some(at) {
+            if w.is_dead(at) || !w.comes(OX_FINISH, turn, at) || w.leaves(at) { continue }
+            if w.follow_finally(c, at, mut stack) { return true }
+        }
+    }
+    !any
+}
+
+/// Whether a `finally` is of a `try` around the loop.
+priv fn OxNext.is_around(w: OxNext, c: Cx, final: u32) -> bool {
+    let at = c.up(w.whole)
+    while at != 0 {
+        if c.kind(at) == .TryStatement && c.n(at).c != 0 {
+            let start = w.g.block_of[c.n(at).c.to_u64()]
+            let e = w.g.first_out(final)
+            while e != 0 {
+                let x = w.g.at_edge(e)
+                if x.kind == .Normal && x.to == start { return true }
+                e = x.next_out
+            }
+        }
+        // Another function has blocks of its own.
+        if ox_is_func(c.kind(at)) { return false }
+        at = c.up(at)
+    }
+    false
+}
+
+/// Whether some way through the loop's body leads to its next iteration.
+priv fn OxNext.exists(mut w: OxNext, c: Cx) -> bool {
+    let turn = w.begin()
+    let stack: Vec<u32> = [w.start]
+    while (try stack.pop()).ok() is .Some(b) {
+        if w.is_dead(b) || !w.comes(OX_MAIN, turn, b) { continue }
+        let e = w.g.first_out(b)
+        while e != 0 {
+            let x = w.g.at_edge(e)
+            e = x.next_out
+            match x.kind {
+                .Backedge => if w.owns(c, b) || w.joins(c, b) && w.reaches(c, x.to) { return true },
+                .Jump => if w.jump_goes_on(c, b, x.to, mut stack) { return true },
+                .Normal => if w.g.endless(c, b) != b { stack.push(x.to) },
+                .Join => stack.push(x.to),
+                .Finalize => {
+                    if w.finally_goes_on(c, x.to) { return true }
+                    if !w.leaves(b) { stack.push(x.to) }
+                },
+                .Throws => if w.may_throw(c, b) { stack.push(x.to) },
+                _ => {},
+            }
+        }
+    }
+    false
+}
+
+/// Whether a jump starts the next iteration; adds where it goes otherwise, unless it leaves the loop.
+priv fn OxNext.jump_goes_on(mut w: OxNext, c: Cx, b: u32, to: u32, mut stack: Vec<u32>) -> bool {
+    let left = false
+    let free = w.gets_out(c, b)
+    let s = w.g.blocks[b.to_u64()].first
+    while s != 0 {
+        let x = w.g.at_step(s)
+        s = x.next
+        if x.kind != .Leave { continue }
+        if c.kind(x.node) == .ContinueStatement {
+            if free && w.goes_on(c, if c.n(x.node).a == 0 { b } else { to }) { return true }
+        } else if free && w.is_within(c, to) {
+            stack.push(to)
+            continue
+        } else if w.reaches(c, to) { return true }
+        left = true
+    }
+    if !left { stack.push(to) }
+    false
+}
+
+/// Whether control may not get past a statement, for a loop's sake; when in doubt, yes.
+priv fn ox_may_leave(c: Cx, s: u32) -> bool {
+    let at = s
+    loop {
+        let x = c.n(at)
+        match x.kind {
+            .ReturnStatement | .ThrowStatement | .BreakStatement | .ContinueStatement | .DoWhileStatement | .TryStatement | .WithStatement => return true,
+            .BlockStatement => {
+                for i in c.list(x.a) { if ox_may_leave(c, i) { return true } }
+                return false
+            },
+            .IfStatement => {
+                if x.c == 0 || !ox_may_leave(c, x.b) { return false }
+                at = x.c
+            },
+            .LabeledStatement => { at = x.b },
+            .SwitchStatement => {
+                for i in c.list(x.b) { for y in c.list(c.n(i).b) { if ox_may_leave(c, y) { return true } } }
+                return false
+            },
+            .WhileStatement => return c.kind(x.a) == .BoolLit,
+            .ForStatement => return x.b == 0 || c.kind(x.b) == .BoolLit,
+            _ => return false,
+        }
+    }
+}
+
+/// Whether a class in a statement has a static block, which is part of the flow around it.
+priv fn ox_has_static(c: Cx, s: u32) -> bool {
+    for b in c.all(.StaticBlock) { if c.n(b).start > c.n(s).start && c.n(b).end < c.n(s).end { return true } }
+    false
+}
+
+pub fn ox_no_unreachable_loop(c: Cx, o: Opts, mut out: Out) {
+    let ignore = o.names("ignore")
+    let w = OxNext { g: MixedGraph {} }
+    let root: u32 = 0
+    // What nothing in `root` can reach, once that's asked for.
+    let dead: Vec<bool> = []
+    for k in [K.WhileStatement, K.DoWhileStatement, K.ForStatement, K.ForInStatement, K.ForOfStatement] {
+        for i in c.all(k) {
+            let x = c.n(i)
+            let body = match k { .WhileStatement => x.b, .DoWhileStatement => x.a, .ForStatement => x.d, _ => x.c }
+            let cond = match k { .WhileStatement => x.a, .ForStatement => x.b, _ => body }
+            if ox_says(c, cond, "false") || !ox_may_leave(c, body) && !ox_has_static(c, i) { continue }
+            if one_of(match k { .WhileStatement => "WhileStatement", .DoWhileStatement => "DoWhileStatement", .ForStatement => "ForStatement", .ForInStatement => "ForInStatement", _ => "ForOfStatement" }, ignore) { continue }
+            let f = ox_flow_root(c, i)
+            if f != root {
+                let _ = w.g.follow(c, f)
+                root = f
+                dead.clear()
+                w.turn = 0
+                w.seen = Vec.filled<u32>(w.g.blocks.len() * 6, 0)
+            }
+            w.whole = i
+            w.start = w.g.block_of[body.to_u64()]
+            let before = w.g.block_of[i.to_u64()]
+            if w.is_dead(before) || w.is_dead(w.start) || w.exists(c) { continue }
+            if dead.len() == 0 { dead = w.g.dead_blocks(c) }
+            if dead[before.to_u64()] || dead[w.start.to_u64()] { continue }
+            out.node(x, "Invalid loop. Its body allows only one iteration.")
+            out.help("Remove the loop or make at least one path continue to the next iteration.")
+        }
+    }
+}

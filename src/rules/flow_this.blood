@@ -67,7 +67,7 @@ pub fn class_methods_use_this(c: Cx, o: Opts, mut out: Out) {
     }
 }
 
-priv fn has_implements(c: Cx, class: u32) -> bool {
+fn has_implements(c: Cx, class: u32) -> bool {
     for e in c.list(c.n(class).d) { if c.kind(e) == .TSClassImplements { return true } }
     false
 }
@@ -86,7 +86,7 @@ priv fn this_user(c: Cx, n: u32, fields: bool) -> u32 {
 }
 
 /// Whether a node waits without being an `await` expression: `for await` or `await using`.
-priv fn is_waiting(x: Node) -> bool {
+fn is_waiting(x: Node) -> bool {
     x.kind == .ForOfStatement && x.flags & ASYNC != 0 || x.kind == .VariableDeclaration && x.flags & USING != 0 && x.flags & ASYNC != 0
 }
 
@@ -113,6 +113,7 @@ pub fn require_await(c: Cx, o: Opts, mut out: Out) {
 }
 
 pub fn no_await_in_loop(c: Cx, o: Opts, mut out: Out) {
+    let msg = "Unexpected `await` inside a loop."
     for k in [K.AwaitExpression, K.ForOfStatement, K.VariableDeclaration] {
         for i in c.all(k) {
             if k != .AwaitExpression && !is_waiting(c.n(i)) { continue }
@@ -128,7 +129,13 @@ pub fn no_await_in_loop(c: Cx, o: Opts, mut out: Out) {
                     _ => false,
                 }
                 if looped {
-                    out.node(c.n(i), "Unexpected `await` inside a loop.")
+                    let x = c.n(i)
+                    if c.oxlint {
+                        // Just the word `await`.
+                        let start = if k == .ForOfStatement { x.start + 4 } else { x.start }
+                        out.span(start, start + 5, msg)
+                        out.help("Collect all promises into an array and use `Promise.all()` to run them in parallel, rather than awaiting each one sequentially inside the loop.")
+                    } else { out.node(x, msg) }
                     break
                 }
                 at = up

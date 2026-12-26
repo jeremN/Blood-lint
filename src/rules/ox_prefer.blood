@@ -1,0 +1,399 @@
+/// The rules about calls and concatenations that oxlint decides in its own way.
+namespace bloodlint
+
+pub fn ox_radix(c: Cx, o: Opts, mut out: Out) {
+    if !c.spells("parseInt") { return }
+    for i in c.all(.CallExpression) {
+        let x = c.n(i)
+        let f = x.a
+        let ok = match c.kind(f) {
+            .Identifier => c.is_id(f, "parseInt") && c.u3_global(f),
+            .MemberExpression => c.is_dot(f) && c.is_id(c.n(f).b, "parseInt") && c.ox_is_global_id(c.n(f).a, "Number"),
+            .ChainExpression => {
+                let m = c.n(f).a
+                c.kind(m) == .MemberExpression && c.prop_is(m, "parseInt") && c.bare(c.n(m).a) && c.ox_is_global_id(c.n(m).a, "Number")
+            },
+            _ => false,
+        }
+        if !ok { continue }
+        let args = c.list(x.b)
+        if args.len() == 0 {
+            out.node(x, "Missing parameters.")
+            out.help("Add parameters for parsing numbers, e.g., `parseInt('10', 10)`.")
+            continue
+        }
+        if c.kind(args[0]) == .SpreadElement || args.len() > 1 && c.kind(args[1]) == .SpreadElement { continue }
+        if args.len() == 1 {
+            out.node(x, "Missing radix parameter.")
+            out.help("Add radix parameter `10` for parsing decimal numbers, or specify the appropriate radix for other number formats.")
+        } else if !c.ox_is_radix(args[1]) {
+            let (start, end) = c.with_parens(args[1])
+            out.span(start, end, "Invalid radix parameter, must be an integer between 2 and 36.")
+            out.help("The radix parameter should be an integer between 2 and 36, or a variable that is not `undefined`.")
+        }
+    }
+}
+
+/// Whether a node is a name that means the global of that name.
+priv fn Cx.ox_is_global_id(c: Cx, n: u32, name: [u8]) -> bool { c.is_id(n, name) && c.u3_global(n) }
+
+priv fn Cx.ox_is_radix(c: Cx, n: u32) -> bool {
+    let x = c.n(n)
+    let at = n
+    if x.kind == .UnaryExpression && x.op is .Plus | .Minus {
+        if c.kind(x.a) != .NumberLit { return true }
+        if x.op == .Minus { return false }
+        at = x.a
+    }
+    match c.kind(at) {
+        .NumberLit => {
+            let v = c.num_value(at)
+            v >= 2.0 && v <= 36.0 && v == v.floor()
+        },
+        .StringLit | .BoolLit | .NullLit | .BigIntLit | .RegExpLit => false,
+        .Identifier => !c.ox_is_global_id(at, "undefined"),
+        _ => true,
+    }
+}
+
+pub fn ox_prefer_numeric_literals(c: Cx, o: Opts, mut out: Out) {
+    if !c.spells("parseInt") { return }
+    for i in c.all(.CallExpression) {
+        let x = c.n(i)
+        if c.len(x.b) != 2 { continue }
+        let text = c.item(x.b, 0)
+        let base = c.item(x.b, 1)
+        if !(c.kind(text) == .StringLit || c.is_static_template(text)) || c.kind(base) != .NumberLit { continue }
+        let callee = if c.kind(x.a) == .ChainExpression { c.n(x.a).a } else { x.a }
+        let ok = match c.kind(callee) {
+            .Identifier => callee == x.a && c.is_id(callee, "parseInt") && c.is_free(callee),
+            .MemberExpression => c.prop_is(callee, "parseInt") && c.is_id(c.n(callee).a, "Number") && c.is_free(c.n(callee).a),
+            _ => false,
+        }
+        if !ok { continue }
+        // The radix counts as it's written: `0x10` is none.
+        let radix = c.text(base)
+        let (system, prefix, by): (str, str, u8) = if same(radix, "2") { ("binary", "0b", 2) } else if same(radix, "8") { ("octal", "0o", 8) }
+            else if same(radix, "16") { ("hexadecimal", "0x", 16) } else { continue }
+        out.node(x, "Use $system literals instead of parseInt().")
+        let digits: Vec<u8> = if c.kind(text) == .StringLit { to_vec(c.str_value(text)) } else { to_vec(c.chunk(c.item(c.n(text).a, 0))) }
+        if !ox_fits_i64(digits, by) || c.has_comment(x.start, x.end) { continue }
+        out.replace(c, x.start, x.end, c.pad(x.start, x.end, "$prefix${show(digits)}"))
+    }
+}
+
+/// Whether some digits and nothing else are a number that a signed 64-bit integer holds.
+priv fn ox_fits_i64(digits: [u8], radix: u8) -> bool {
+    let v: u64 = 0
+    for b in digits {
+        if !is_hex(b) || hex(b).to_u64() >= radix.to_u64() { return false }
+        if v > 0x7FFF_FFFF_FFFF_FFFF / radix.to_u64() { return false }
+        v = v * radix.to_u64() + hex(b).to_u64()
+        if v > 0x7FFF_FFFF_FFFF_FFFF { return false }
+    }
+    digits.len() > 0
+}
+
+pub fn ox_prefer_object_has_own(c: Cx, o: Opts, mut out: Out) {
+    if !c.spells("hasOwnProperty") { return }
+    for i in c.all(.CallExpression) {
+        let callee = c.method_call(i, [], ["call"], 2, 2)
+        if callee == 0 { continue }
+        let m = c.member(c.n(callee).a)
+        if m == 0 || !c.prop_is(m, "hasOwnProperty") { continue }
+        let object = c.inner(c.n(m).a)
+        if c.kind(object) == .ObjectExpression {
+            if c.len(c.n(object).a) != 0 { continue }
+        } else {
+            let p = c.member(object)
+            if !c.is_name(if p != 0 && c.prop_is(p, "prototype") { c.n(p).a } else { object }, "Object") { continue }
+        }
+        if c.lookup(i, "Object") != NO { continue }
+        let x = c.n(callee)
+        out.node(c.n(i), "Disallow use of `Object.prototype.hasOwnProperty.call()` and prefer use of `Object.hasOwn()`.")
+        if c.has_comment(x.start, x.end) { continue }
+        let space = x.start > 1 && !one_of(c.src(x.start - 1, x.start), [" ", "=", "/", "("])
+        out.replace(c, x.start, x.end, if space { " Object.hasOwn" } else { "Object.hasOwn" })
+    }
+}
+
+pub fn ox_prefer_object_spread(c: Cx, o: Opts, mut out: Out) {
+    if !c.spells("Object") { return }
+    for i in c.all(.CallExpression) {
+        let m = c.method_call(i, [], ["assign"], 1, NO)
+        if m == 0 || !c.is_plain_member(c.n(i).a) { continue }
+        let object = c.inner(c.n(m).a)
+        if c.is_dot(object) {
+            if !c.is_id(c.n(object).b, "Object") || !c.ox_is_global_id(c.inner(c.n(object).a), "globalThis") { continue }
+        } else if !c.ox_is_global_id(object, "Object") {
+            continue
+        }
+        let args = c.list(c.n(i).b)
+        if c.kind(c.inner(args[0])) != .ObjectExpression { continue }
+        let changes = false
+        let safe = c.is_bare(args[0], .ObjectExpression)
+        for k in 0..args.len() {
+            let arg = c.inner(args[k])
+            if c.kind(arg) != .ObjectExpression {
+                if c.kind(arg) == .SpreadElement { changes = true }
+                safe = false
+                continue
+            }
+            if args.len() == 1 { break }
+            for p in c.list(c.n(arg).a) {
+                let y = c.n(p)
+                if y.kind != .Property || y.flags & (COMPUTED | METHOD | GET | SET) != 0 { safe = false }
+                if y.kind != .Property { continue }
+                if y.flags & (GET | SET) != 0 { changes = true }
+                if c.name_is(p, "__proto__") {
+                    if k > 0 { changes = true }
+                    safe = false
+                }
+            }
+        }
+        if changes { continue }
+        out.node(c.n(i), "Disallow using `Object.assign` with an object literal as the first argument and prefer the use of object spread instead")
+        out.help(if args.len() == 1 { "Use an object literal instead of `Object.assign`. eg: `{ foo: bar }`." }
+            else { "Use an object spread instead of `Object.assign` eg: `{ ...foo }`." })
+        if safe { out.fixes(c, spread_edits(c, i)) }
+    }
+}
+
+pub fn ox_prefer_promise_reject_errors(c: Cx, o: Opts, mut out: Out) {
+    if !c.spells("Promise") { return }
+    let empty = o.flag("allowEmptyReject", false)
+    for i in c.all(.CallExpression) {
+        let m = c.method_call(i, ["Promise"], ["reject"], 0, NO)
+        if m != 0 && c.u3_global(c.inner(c.n(m).a)) { c.ox_reject_call(i, empty, mut out) }
+    }
+    for i in c.all(.NewExpression) {
+        let x = c.n(i)
+        if c.len(x.b) == 0 || !c.is_bare(x.a, .Identifier) || !c.ox_is_global_id(x.a, "Promise") { continue }
+        let f = c.inner(c.item(x.b, 0))
+        if !(c.kind(f) is .FunctionExpression | .ArrowFunctionExpression) { continue }
+        let params = c.params(f)
+        let at: u64 = 0
+        while at < params.len() && at < 2 && c.kind(params[at]) != .RestElement { at += 1 }
+        // Either the second parameter, or its place in the rest parameter.
+        let rest = at < 2
+        if rest && at >= params.len() { continue }
+        let place = if rest { 1 - at } else { 0 }
+        let p = params[if rest { at } else { 1 }]
+        let name_at = if c.kind(p) is .RestElement | .AssignmentPattern { c.n(p).a } else { p }
+        if c.kind(name_at) != .Identifier { continue }
+        for v in c.declared(f) {
+            let own = false
+            for d in c.defs(v) { if c.def(d).name == name_at { own = true } }
+            if !own { continue }
+            for r in c.refs(v) {
+                let ident = c.ref_at(r).ident
+                if !c.bare(ident) { continue }
+                if !rest {
+                    if c.is_callee(ident) { c.ox_reject_call(c.up(ident), empty, mut out) }
+                    continue
+                }
+                let m = c.up(ident)
+                let y = c.n(m)
+                if y.kind == .MemberExpression && y.flags & COMPUTED != 0 && c.is_bare(y.b, .NumberLit) && c.num_value(y.b) == place.to_f64()
+                    && c.is_callee(m) { c.ox_reject_call(c.up(m), empty, mut out) }
+            }
+            break
+        }
+    }
+}
+
+priv fn Cx.ox_reject_call(c: Cx, call: u32, empty: bool, mut out: Out) {
+    let args = c.list(c.n(call).b)
+    if args.len() == 0 {
+        if empty { return }
+    } else if c.kind(args[0]) != .SpreadElement && c.ox_could_be_error(args[0]) && !c.ox_is_global_id(c.inner(args[0]), "undefined") {
+        return
+    }
+    out.node(c.n(call), "Expected the Promise rejection reason to be an Error")
+    out.help("Only pass an Error object to the reject() function for user-defined errors in Promises.")
+}
+
+priv fn Cx.ox_could_be_error(c: Cx, n: u32) -> bool {
+    let at = c.inner(n)
+    loop {
+        let x = c.n(at)
+        let next = match x.kind {
+            .Identifier | .CallExpression | .NewExpression | .MemberExpression | .TaggedTemplateExpression | .YieldExpression
+            | .AwaitExpression | .ChainExpression => return true,
+            .AssignmentExpression => match x.op {
+                .Eq | .AndAndEq => x.b,
+                .OrOrEq | .QQEq => return true,
+                _ => return false,
+            },
+            .SequenceExpression => c.item(x.a, c.len(x.a) - 1),
+            .LogicalExpression => {
+                if x.op == .AmpAmp { x.b } else {
+                    if c.ox_could_be_error(x.b) { return true }
+                    x.a
+                }
+            },
+            .ConditionalExpression => {
+                if c.ox_could_be_error(x.b) { return true }
+                x.c
+            },
+            _ => return false,
+        }
+        at = c.inner(next)
+    }
+}
+
+pub fn ox_prefer_exponentiation_operator(c: Cx, o: Opts, mut out: Out) {
+    if !c.spells("Math") { return }
+    for i in c.all(.CallExpression) {
+        let m = c.method_call(i, [], ["pow"], 2, 2)
+        if m == 0 || !c.is_plain_member(c.n(i).a) || !c.bare(c.n(m).a) { continue }
+        let object = c.n(m).a
+        if c.kind(object) == .MemberExpression {
+            let root = c.n(object).a
+            if !c.prop_is(object, "Math") || !c.id_in(root, GLOBAL_OBJECTS) || !c.u3_global(root) { continue }
+        } else if !c.ox_is_global_id(object, "Math") {
+            continue
+        }
+        let x = c.n(i)
+        out.node(x, "Prefer `**` over `Math.pow`.")
+        out.help("Replace `Math.pow(a, b)` with `a ** b`.")
+        let base = c.item(x.b, 0)
+        let exponent = c.item(x.b, 1)
+        if c.kind(base) == .SpreadElement || c.kind(exponent) == .SpreadElement || c.has_comment(x.start, x.end) { continue }
+        let (from, to) = c.with_parens(base)
+        let left = show(c.src(from, to))
+        if c.kind(base) is .UnaryExpression | .AwaitExpression || c.ox_tightness(base) <= 15 { left = "($left)" }
+        let (from2, to2) = c.with_parens(exponent)
+        let right = show(c.src(from2, to2))
+        if c.ox_tightness(exponent) < 15 { right = "($right)" }
+        let text = "$left ** $right"
+        if c.ox_power_needs_parens(i) || c.ox_misread_at_start(i, left) {
+            text = "($text)"
+        } else {
+            let before = if x.start > 0 { c.t.src[..x.start.to_u64()] } else { b"" }
+            let after = c.t.src[x.end.to_u64()..]
+            let space = before.len() > 0 && ox_tokens_merge(ox_last_code(before), char_at(text, 0).0)
+            let space_after = after.len() > 0 && ox_tokens_merge(ox_last_code(text), char_at(after, 0).0)
+            text = "${if space { " " } else { "" }}$text${if space_after { " " } else { "" }}"
+        }
+        if has_byte("[(/+-`", peek(text, 0)) && c.may_join_line_before(i) { text = ";$text" }
+        out.fix(x.start, x.end, text)
+    }
+}
+
+/// How tightly an expression binds, on the scale of `precedence`, with 20 for all that oxlint doesn't judge.
+priv fn Cx.ox_tightness(c: Cx, n: u32) -> i32 {
+    match c.kind(n) {
+        .TSAsExpression | .TSSatisfiesExpression | .TSTypeAssertion | .ArrowFunctionExpression => -1,
+        .BinaryExpression => if c.kind(c.n(n).a) == .PrivateIdentifier { 20 } else { c.precedence(n) },
+        .SequenceExpression | .AssignmentExpression | .YieldExpression | .ConditionalExpression | .LogicalExpression
+        | .UnaryExpression | .UpdateExpression | .AwaitExpression => c.precedence(n),
+        _ => 20,
+    }
+}
+
+priv fn Cx.ox_power_needs_parens(c: Cx, n: u32) -> bool {
+    if !c.bare(n) { return false }
+    let up = c.up(n)
+    let x = c.n(up)
+    match x.kind {
+        .BinaryExpression => x.op == .StarStar && x.b != n,
+        .UnaryExpression | .AwaitExpression | .TSAsExpression | .TSSatisfiesExpression => true,
+        .MemberExpression | .CallExpression | .TaggedTemplateExpression | .TSNonNullExpression | .TSInstantiationExpression => x.start == c.n(n).start,
+        _ => false,
+    }
+}
+
+/// Whether text in the place of a node would begin a block, function or class instead of an expression.
+priv fn Cx.ox_misread_at_start(c: Cx, n: u32, text: [u8]) -> bool {
+    let brace = peek(text, 0) == '{'
+    let word = ox_starts_with_word(text, "function") || ox_starts_with_word(text, "class")
+        || ox_starts_with_word(text, "async") && ox_starts_with_word(trim(text[5..]), "function")
+    if !brace && !word { return false }
+    let start = c.n(n).start
+    let at = n
+    loop {
+        if !c.bare(at) { return false }
+        let up = c.up(at)
+        let x = c.n(up)
+        match x.kind {
+            .ExpressionStatement => return true,
+            .ArrowFunctionExpression => return brace && x.c == at,
+            .ExportDefaultDeclaration => return word,
+            .Program => return false,
+            _ => if x.start != start { return false },
+        }
+        at = up
+    }
+}
+
+priv fn ox_starts_with_word(text: [u8], word: [u8]) -> bool { text.starts_with(word) && !is_id_part(peek(text, word.len())) }
+
+/// The last character of a text that isn't empty.
+priv fn ox_last_code(s: [u8]) -> u32 {
+    let i = s.len() - 1
+    while i > 0 && s[i] & 0xC0 == 0x80 { i -= 1 }
+    char_at(s, i).0
+}
+
+/// Whether two characters next to each other would make one token of two.
+priv fn ox_tokens_merge(left: u32, right: u32) -> bool {
+    ox_re_continues_name(left) && (ox_re_continues_name(right) || right == '\\') || left == '+' && right == '+' || left == '-' && right == '-'
+}
+
+pub fn ox_prefer_template(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.BinaryExpression) {
+        let x = c.n(i)
+        if x.op != .Plus || is_plus(c.n(x.parent)) { continue }
+        let leaves = OxLeaves {}
+        c.ox_leaves(i, mut leaves)
+        let left = is_string_node(c.kind(x.a))
+        let right = is_string_node(c.kind(x.b))
+        if left && right || !leaves.strings || left != right && !leaves.others { continue }
+        out.node(x, "Unexpected string concatenation.")
+        out.help("Use template literals instead of string concatenation.")
+        if leaves.octal { continue }
+        let text = std.bytes.Bytes.with_capacity(64)
+        if c.may_join_line_before(i) { text.push_byte(';') }
+        text.push_bytes(c.as_template(i, b"", b""))
+        out.fix(x.start, x.end, show(text.view_of()))
+    }
+}
+
+/// What a concatenation joins: strings or templates, anything else, and strings with an escape no template allows.
+priv struct OxLeaves { strings: bool = false, others: bool = false, octal: bool = false }
+
+priv fn Cx.ox_leaves(c: Cx, n: u32, mut l: OxLeaves) {
+    let at = n
+    while is_plus(c.n(at)) {
+        c.ox_leaves(c.n(at).b, mut l)
+        at = c.n(at).a
+    }
+    if !is_string_node(c.kind(at)) { l.others = true } else {
+        l.strings = true
+        if c.n(at).flags & BACKSLASH != 0 && c.kind(at) == .StringLit && has_digit_escape(c.text(at)) { l.octal = true }
+    }
+}
+
+/// Whether an operand becomes a `${..}` where it starts.
+pub fn Cx.ox_starts_curly(c: Cx, n: u32) -> bool {
+    let at = n
+    while is_plus(c.n(at)) { at = c.n(at).a }
+    if c.kind(at) != .TemplateLiteral { return c.kind(at) != .StringLit }
+    let x = c.n(at)
+    c.len(x.b) > 0 && c.chunk(c.item(x.a, 0)).is_empty()
+}
+
+/// Whether an operand becomes a `${..}` where it ends, but of a concatenation whether its last operand starts so.
+pub fn Cx.ox_ends_curly(c: Cx, n: u32) -> bool {
+    let x = c.n(n)
+    if is_plus(x) { return c.ox_starts_curly(x.b) }
+    if x.kind != .TemplateLiteral { return x.kind != .StringLit }
+    c.len(x.b) > 0 && c.chunk(c.item(x.a, c.len(x.a) - 1)).is_empty()
+}
+
+/// Appends what stands between an operand, its parentheses included, and the plus before or after it.
+pub fn Cx.ox_push_gap(c: Cx, operand: u32, plus: u32, left: bool, mut out: Vec<u8>) {
+    let (start, end) = c.with_parens(operand)
+    out.push_bytes(if left { c.src(end, c.tok(plus).start) } else { c.src(c.tok(plus).end, start) })
+}

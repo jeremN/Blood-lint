@@ -43,8 +43,10 @@ struct MixedGraph {
     blocks: Vec<MixedFlowBlock> = []
     edges: Vec<MixedFlowEdge> = []
     steps: Vec<MixedFlowStep> = []
-    /// The block each function starts and each call and `new` is evaluated in, by node.
+    /// The block each function starts and each other node is evaluated in, by node.
     block_of: Vec<u32> = []
+    /// The only function (or program) to follow, without the functions inside; 0 for the whole file.
+    root: u32 = 0
     now: u32 = 0
     targets: Vec<MixedFlowTarget> = []
     /// Where an error goes at this point, and how.
@@ -53,6 +55,8 @@ struct MixedGraph {
     finals: Vec<u32> = []
     /// Children still to visit, for the nodes being visited.
     waiting: Vec<u32> = []
+    /// For a run like `a && b && c`, each operator being visited with the blocks before it and of its left side.
+    links: Vec<(u32, u32, u32)> = []
 }
 
 fn mixed_graph(c: Cx) -> MixedGraph {
@@ -61,6 +65,27 @@ fn mixed_graph(c: Cx) -> MixedGraph {
     let _ = g.block()
     g.children(c, c.t.root)
     g
+}
+
+/// Starts over with the flow of one function or the program, without the functions inside. Gives the block it starts in.
+fn MixedGraph.follow(mut g: MixedGraph, c: Cx, root: u32) -> u32 {
+    if g.block_of.len() == 0 { g.block_of = Vec.filled<u32>(c.t.nodes.len(), 0) }
+    g.blocks.clear()
+    g.edges.clear()
+    g.steps.clear()
+    g.targets.clear()
+    g.errors.clear()
+    g.finals.clear()
+    g.waiting.clear()
+    g.links.clear()
+    g.root = root
+    let _ = g.harness(.MayThrow)
+    let start = g.block()
+    if root == c.t.root { g.children(c, root) } else {
+        g.function(c, root, c.n(root))
+        start = g.block_of[root.to_u64()]
+    }
+    start
 }
 
 fn MixedGraph.bare(mut g: MixedGraph) -> u32 {
@@ -207,19 +232,37 @@ fn MixedGraph.binary(mut g: MixedGraph, c: Cx, n: u32) {
     g.waiting.truncate(from)
 }
 
+/// Visits a long run like `a.b().c()` from its innermost link.
+fn MixedGraph.chain(mut g: MixedGraph, c: Cx, n: u32) {
+    let from = g.waiting.len()
+    let at = n
+    while c.kind(at) is .CallExpression | .MemberExpression {
+        g.block_of[at.to_u64()] = g.now
+        g.waiting.push(at)
+        at = c.n(at).a
+    }
+    let to = g.waiting.len()
+    g.visit(c, at)
+    let i = to
+    while i > from {
+        i -= 1
+        let x = c.n(g.waiting[i])
+        if x.kind == .CallExpression { g.all(c, x.b) } else { g.visit(c, x.b) }
+    }
+    g.waiting.truncate(from)
+}
+
 fn MixedGraph.all(mut g: MixedGraph, c: Cx, list: u32) { for x in c.list(list) { g.visit(c, x) } }
 
 fn MixedGraph.visit(mut g: MixedGraph, c: Cx, n: u32) {
     if n == 0 { return }
     let x = c.n(n)
+    g.block_of[n.to_u64()] = g.now
     match x.kind {
         .Identifier if x.a == 0 && x.d == 0 => (),
         .TSTypeAnnotation | .TSInterfaceDeclaration | .TSTypeAliasDeclaration | .TSTypeParameterInstantiation | .TSTypeParameterDeclaration => (),
         .FunctionDeclaration | .FunctionExpression | .ArrowFunctionExpression | .TSDeclareFunction | .TSEmptyBodyFunctionExpression => g.function(c, n, x),
-        .NewExpression | .CallExpression => {
-            g.block_of[n.to_u64()] = g.now
-            g.children(c, n)
-        },
+        .CallExpression | .MemberExpression => g.chain(c, n),
         .ExpressionStatement => {
             if x.flags & DIRECTIVE != 0 { return }
             g.enter(n)
@@ -246,8 +289,8 @@ fn MixedGraph.visit(mut g: MixedGraph, c: Cx, n: u32) {
             g.dead_end()
         },
         .BinaryExpression => g.binary(c, n),
-        .LogicalExpression => g.branch(c, x),
-        .AssignmentExpression if x.op is .AndAndEq | .OrOrEq | .QQEq => g.branch(c, x),
+        .LogicalExpression => g.branch(c, n),
+        .AssignmentExpression if x.op is .AndAndEq | .OrOrEq | .QQEq => g.branch(c, n),
         .ConditionalExpression => g.conditional(c, x),
         .IfStatement => g.if_statement(c, n, x),
         .SwitchStatement => g.switch(c, n, x),
@@ -286,12 +329,17 @@ fn MixedGraph.visit(mut g: MixedGraph, c: Cx, n: u32) {
 
 fn MixedGraph.function(mut g: MixedGraph, c: Cx, n: u32, x: Node) {
     let before = g.now
+    let arrow = x.kind == .ArrowFunctionExpression
+    if g.root != 0 && n != g.root {
+        let after = if arrow { g.bare() } else { g.block() }
+        g.edge(before, after, if arrow { .NewFunction } else { .Normal })
+        return
+    }
     g.finals.push(NO)
     let _ = g.harness(.MayThrow)
     let start = g.block()
     g.open(MIXED_IS_FUNCTION, 0)
     g.block_of[n.to_u64()] = start
-    let arrow = x.kind == .ArrowFunctionExpression
     if !arrow { g.edge(before, start, .NewFunction) }
     g.all(c, x.b)
     if arrow { g.edge(before, start, .NewFunction) }
@@ -307,21 +355,35 @@ fn MixedGraph.function(mut g: MixedGraph, c: Cx, n: u32, x: Node) {
     }
 }
 
-/// `a && b`, `a ||= b` and the like, whose right side may not run.
-fn MixedGraph.branch(mut g: MixedGraph, c: Cx, x: Node) {
-    let before = g.now
-    let left = g.block()
-    g.visit(c, x.a)
-    g.step(left, .Condition, x.a)
-    let left_end = g.now
-    let right = g.block()
-    g.visit(c, x.b)
-    let right_end = g.now
-    let after = g.block()
-    g.edge(before, left, .Normal)
-    g.edge(left_end, right, .Normal)
-    g.edge(left_end, after, .Normal)
-    g.edge(right_end, after, .Normal)
+/// `a && b`, `a ||= b` and the like, whose right side may not run; long runs from the innermost left side.
+fn MixedGraph.branch(mut g: MixedGraph, c: Cx, n: u32) {
+    let from = g.links.len()
+    let at = n
+    loop {
+        let before = g.now
+        g.block_of[at.to_u64()] = before
+        g.links.push((at, before, g.block()))
+        at = c.n(at).a
+        if c.kind(at) != .LogicalExpression { break }
+    }
+    let to = g.links.len()
+    g.visit(c, at)
+    let i = to
+    while i > from {
+        i -= 1
+        let (link, before, left) = g.links[i]
+        g.step(left, .Condition, c.n(link).a)
+        let left_end = g.now
+        let right = g.block()
+        g.visit(c, c.n(link).b)
+        let right_end = g.now
+        let after = g.block()
+        g.edge(before, left, .Normal)
+        g.edge(left_end, right, .Normal)
+        g.edge(left_end, after, .Normal)
+        g.edge(right_end, after, .Normal)
+    }
+    g.links.truncate(from)
 }
 
 fn MixedGraph.conditional(mut g: MixedGraph, c: Cx, x: Node) {

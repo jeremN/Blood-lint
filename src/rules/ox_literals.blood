@@ -1,0 +1,100 @@
+/// The rules about literals that oxlint decides in its own way.
+namespace bloodlint
+
+pub fn ox_no_magic_numbers(c: Cx, o: Opts, mut out: Out) {
+    if c.all(.NumberLit).len() + c.all(.BigIntLit).len() == 0 { return }
+    let r = OxMagic {
+        objects: o.flag("detectObjects", false), consts: o.flag("enforceConst", false), indexes: o.flag("ignoreArrayIndexes", false),
+        defaults: o.flag("ignoreDefaultValues", false), fields: o.flag("ignoreClassFieldInitialValues", false),
+        enums: o.flag("ignoreEnums", false), types: o.flag("ignoreNumericLiteralTypes", false),
+        readonly: o.flag("ignoreReadonlyClassProperties", false), type_indexes: o.flag("ignoreTypeIndexes", false),
+    }
+    if o.get("ignore") is .Some(list) {
+        for i in 0..list.len() {
+            if list.at_view(i) is .Some(x) {
+                if x.as_f64() is .Some(v) { r.numbers.push(v) }
+                if x.as_str() is .Some(s) { r.bigints.push(to_vec(s)) }
+            }
+        }
+    }
+    for i in c.all(.NumberLit) { ox_magic(c, i, r, mut out) }
+    for i in c.all(.BigIntLit) { ox_magic(c, i, r, mut out) }
+}
+
+priv struct OxMagic {
+    objects: bool, consts: bool, indexes: bool, defaults: bool, fields: bool, enums: bool, types: bool, readonly: bool, type_indexes: bool
+    numbers: Vec<f64> = []
+    /// As written: digits and an `n`.
+    bigints: Vec<Vec<u8>> = []
+}
+
+priv fn ox_magic(c: Cx, n: u32, r: OxMagic, mut out: Out) {
+    let x = c.n(n)
+    let sign = c.n(x.parent)
+    let signed = sign.kind == .UnaryExpression && (sign.op == .Minus || sign.op == .Plus) && c.bare(n)
+    let negative = signed && sign.op == .Minus
+    let number = x.kind == .NumberLit
+    let v = if number { c.num_value(n) } else { 0.0 }
+    if number {
+        for ok in r.numbers { if ok == (if negative { 0.0 - v } else { v }) { return } }
+    } else if r.bigints.len() > 0 {
+        let value: Vec<u8> = if negative { [45] } else { [] }
+        value.push_bytes(c.bigint_value(n))
+        value.push('n')
+        for ok in r.bigints { if ok.eq(value) { return } }
+    }
+    let full = if signed { x.parent } else { n }
+    // Below zero only `-0` passes for an index, but a BigInt does anywhere.
+    if r.indexes && (!number || negative && v == 0.0) { return }
+    // In parentheses it's no longer what the options are about.
+    let up = c.up(full)
+    if c.kind(up) == .TSLiteralType || c.bare(full) {
+        let y = c.n(up)
+        match y.kind {
+            .TSEnumMember => if r.enums { return },
+            .PropertyDefinition => if r.readonly && y.flags & READONLY != 0 || r.fields && y.b == full { return },
+            .AssignmentPattern => if r.defaults && !c.ox_is_shorthand_target(up) { return },
+            .Property => if !r.objects && c.kind(y.parent) == .ObjectExpression { return },
+            .CallExpression => {
+                if c.is_name(y.a, "parseInt") { return }
+                let m = c.member(y.a)
+                if m != 0 && c.prop_is(m, "parseInt") && c.is_name(c.n(m).a, "Number") { return }
+            },
+            .TSLiteralType => {
+                let at = y.parent
+                while c.kind(at) is .TSUnionType | .TSIntersectionType { at = c.up(at) }
+                if r.types && c.kind(at) == .TSTypeAliasDeclaration || r.type_indexes && c.kind(at) == .TSIndexedAccessType { return }
+            },
+            .MemberExpression => {
+                if r.indexes && !signed && y.flags & COMPUTED != 0 && c.is_number(y.b, v) && v == v.floor() && v < 4294967295.0 { return }
+            },
+            .VariableDeclarator => {
+                if r.consts && c.n(y.parent).flags & CONST == 0 {
+                    out.node(c.n(full), "Number constants declarations must use 'const'.")
+                    out.help("Use 'const' instead of 'let' or 'var' to declare number constants to make their immutability explicit.")
+                }
+                return
+            },
+            .AssignmentExpression => if c.kind(y.a) != .Identifier { return },
+            .JSXExpressionContainer => return,
+            _ => {},
+        }
+    }
+    out.node(c.n(full), "No magic number: ${if negative { "-" } else { "" }}${c.show(n)}")
+    out.help("Use a named constant instead of a magic number to make the code more readable and maintainable.")
+}
+
+/// Whether a default stands in `({a = 1} = b)`, which isn't a declaration.
+priv fn Cx.ox_is_shorthand_target(c: Cx, pattern: u32) -> bool {
+    let at = c.up(pattern)
+    if c.kind(at) != .Property || c.n(at).flags & SHORTHAND == 0 { return false }
+    loop {
+        let up = c.up(at)
+        match c.kind(up) {
+            .Property | .ObjectPattern | .ArrayPattern | .AssignmentPattern | .RestElement => at = up,
+            .AssignmentExpression => return c.n(up).a == at,
+            .ForInStatement | .ForOfStatement => return true,
+            _ => return false,
+        }
+    }
+}

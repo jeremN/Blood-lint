@@ -7,6 +7,10 @@ eslint no-var 9aaf0b019c
 eslint prefer-const 28ae0e7aa6
 eslint semi e79ceacc8e
 eslint strict 9abea6b64d
+oxlint default-param-last 2b59f35661
+oxlint default-param-last 3492b90a56
+oxlint default-param-last 736571a693
+oxlint default-param-last e51388fa86
 oxlint import/export aa9d2ee866
 oxlint import/no-duplicates 1628144286
 oxlint import/no-duplicates 7372debbd5
@@ -74,10 +78,5 @@ oxlint typescript/unified-signatures 2c96c3bc61
 oxlint typescript/unified-signatures e3a2181f95
 oxlint unicorn/custom-error-definition c6e3bf2ba9
 oxlint unicorn/no-useless-error-capture-stack-trace ff4e872213
-oxlint unicorn/number-literal-case 0dad1bb81b
-oxlint unicorn/number-literal-case c5122f2ec6
-oxlint unicorn/prefer-bigint-literals 47e0419844
-oxlint unicorn/prefer-bigint-literals bd77cce979
-oxlint unicorn/prefer-bigint-literals d376648bd9
 oxlint unicorn/prefer-top-level-await 493445edd7
 scope ts 77a20b6151

@@ -349,7 +349,7 @@ pub fn has_bom(src: [u8]) -> bool { src.len() >= 3 && src[0] == 0xEF && src[1] =
 pub struct Units {
     sums: Vec<u32>
     /// Every character is ASCII, so that there's nothing to count.
-    plain: bool = false
+    pub plain: bool = false
 }
 
 pub fn Units.new(src: [u8]) -> Units {
@@ -369,8 +369,19 @@ pub fn Units.new(src: [u8]) -> Units {
 /// For converting a few offsets: counts from the start of the line each time.
 pub fn Units.few() -> Units { Units { sums: [] } }
 
-/// For converting offsets of a file that seldom has long lines.
+/// For converting offsets of a file without long lines.
 pub fn Units.short(src: [u8]) -> Units { Units { sums: [], plain: std.bytes.is_ascii(src) } }
+
+/// Whether counting from the start of a line each time would take long.
+pub fn has_long_line(lines: [u32], size: u64) -> bool {
+    let end = size.to_u32()
+    for i in 0..lines.len() {
+        let from = lines[lines.len() - 1 - i]
+        if end - std.num.min(from, end) > 4096 { return true }
+        end = from
+    }
+    false
+}
 
 pub fn Units.at(u: Units, src: [u8], at: u32) -> u32 {
     if u.plain { return at }

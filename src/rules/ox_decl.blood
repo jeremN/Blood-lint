@@ -1,0 +1,651 @@
+/// ESLint's rules about variables as oxlint has them.
+namespace bloodlint
+
+/// Whether a node is in a `declare module`, `declare namespace` or `global` block.
+fn ox_is_ambient(c: Cx, n: u32) -> bool {
+    if c.all(.TSModuleDeclaration).len() == 0 { return false }
+    let at = c.up(n)
+    while at != 0 {
+        if c.kind(at) == .TSModuleDeclaration && c.n(at).flags & (DECLARE | GLOBAL) != 0 { return true }
+        at = c.climb(at)
+    }
+    false
+}
+
+/// Whether a file is a module for certain: one that could be a script has to import, export or await something.
+fn ox_is_module(c: Cx) -> bool {
+    let ext = ext_of(c.path)
+    c.opts.module && ext != "cts" && (!(by_await(ext) || ext == "astro") || module_record(c.t).syntax || c.t.awaits_at_top())
+}
+
+/// Whether code directly in a scope of a script is strict.
+fn ox_is_strict(c: Cx, scope: u32) -> bool {
+    let at = scope
+    loop {
+        let s = c.s.scopes[at.to_u64()]
+        if !s.strict { return false }
+        if s.kind == .Class { return true }
+        let body = if is_function(c.kind(s.node)) { c.n(s.node).c } else if at == 0 || s.kind == .Module { c.t.root } else { 0 }
+        if c.kind(body) is .BlockStatement | .Program {
+            for i in c.list(c.n(body).a) {
+                let x = c.n(i)
+                if x.flags & DIRECTIVE == 0 { break }
+                if c.src(c.n(x.a).start + 1, c.n(x.a).end - 1).eq("use strict") { return true }
+            }
+        }
+        if at == 0 { return false }
+        at = s.up
+    }
+}
+
+/// Compares two names by code point, `fold` making `A` to `Z` lowercase first.
+fn ox_text_cmp(a: [u8], b: [u8], fold: bool) -> Ordering {
+    if !fold { return a.cmp(b) }
+    for i in 0..std.num.min(a.len(), b.len()) {
+        let x = lower_byte(a[i])
+        let y = lower_byte(b[i])
+        if x != y { return x.cmp(y) }
+    }
+    a.len().cmp(b.len())
+}
+
+fn ox_id_cmp(c: Cx, a: u32, b: u32, fold: bool) -> Ordering {
+    if (c.n(a).flags | c.n(b).flags) & ESCAPED == 0 { ox_text_cmp(c.t.name_raw(a), c.t.name_raw(b), fold) } else { ox_text_cmp(c.name(a), c.name(b), fold) }
+}
+
+/// The source of some neighbours after sorting them by name, the text between them staying in place.
+fn ox_sorted_source(c: Cx, items: [u32], names: [u32], fold: bool) -> str {
+    let order: Vec<u64> = []
+    for i in 0..items.len() { order.push(i) }
+    order.sort_by { a, b => ox_id_cmp(c, names[a], names[b], fold).then(a.cmp(b)) }
+    let out = std.bytes.Bytes.with_capacity(64)
+    for i in 0..items.len() {
+        out.push_bytes(c.text(items[order[i]]))
+        if i + 1 < items.len() { out.push_bytes(c.src(c.n(items[i]).end, c.n(items[i + 1]).start)) }
+    }
+    show(out.view_of())
+}
+
+pub fn ox_init_declarations(c: Cx, o: Opts, mut out: Out) {
+    let always = o.mode(0, "always") != "never"
+    if !always && o.flag("ignoreForLoopInit", false) { return }
+    for i in c.all(.VariableDeclarator) {
+        let x = c.n(i)
+        if c.kind(x.a) != .Identifier { continue }
+        let decl = c.n(x.parent)
+        let up = c.n(decl.parent)
+        let set = if up.kind is .ForStatement | .ForInStatement | .ForOfStatement { up.a == x.parent } else { x.b != 0 }
+        if set == always || (if always { decl.flags & DECLARE != 0 || ox_is_ambient(c, i) } else { decl.flags & CONST != 0 }) { continue }
+        out.node(x, "Variable '${show(c.name(x.a))}' should ${if always { "" } else { "not " }}be initialized on declaration.")
+        out.help("Require or disallow initialization in variable declarations")
+    }
+}
+
+pub fn ox_no_inner_declarations(c: Cx, o: Opts, mut out: Out) {
+    let both = o.mode(0, "functions") != "functions"
+    // Without any options, strict code isn't special.
+    let skip_strict = !both && o.v.len() > 0 && o.text("blockScopedFunctions", "allow") != "disallow"
+    let namespaces = o.text("namespaces", "disallow") == "allow"
+    if !(skip_strict && c.all(.FunctionDeclaration).len() > 0 && ox_is_module(c)) {
+        for i in c.all(.FunctionDeclaration) {
+            if skip_strict && ox_is_strict(c, c.s.scopes[c.scope_of(i).to_u64()].up) { continue }
+            ox_inner_declaration(c, i, "function", namespaces, mut out)
+        }
+    }
+    if both { for i in c.all(.VariableDeclaration) { if is_var(c.n(i).flags) { ox_inner_declaration(c, i, "variable", namespaces, mut out) } } }
+}
+
+priv fn ox_inner_declaration(c: Cx, n: u32, what: str, namespaces: bool, mut out: Out) {
+    let up = c.up(n)
+    let exported = c.kind(up) is .ExportNamedDeclaration | .ExportDefaultDeclaration
+    if c.kind(if exported { c.up(up) } else { up }) == .TSModuleBlock { if namespaces { return } }
+    else if exported || c.kind(up) is .Program | .StaticBlock || c.kind(up) == .BlockStatement && is_function(c.kind(c.up(up))) { return }
+    let at = c.up(up)
+    while at != 0 && !(c.kind(at) is .Program | .StaticBlock | .FunctionDeclaration | .FunctionExpression) { at = c.up(at) }
+    let root = match c.kind(at) { .StaticBlock => "class static block body", .FunctionDeclaration | .FunctionExpression => "function body", _ => "program" }
+    let start = c.n(n).start
+    out.span(start, start + (if what == "function" { 8 } else { 3 }), "Variable or `function` declarations are not allowed in nested blocks")
+    out.help("Move $what declaration to $root root")
+}
+
+pub fn ox_vars_on_top(c: Cx, o: Opts, mut out: Out) {
+    // Where the leading declarations of each body stop.
+    let limits: Map<u32, u32> = []
+    for i in c.all(.VariableDeclaration) {
+        if !is_var(c.n(i).flags) { continue }
+        let at = if c.kind(c.up(i)) == .ExportNamedDeclaration { c.up(i) } else { i }
+        let body = c.up(at)
+        if at != i && c.kind(body) != .Program { continue }
+        // A block directly in a function's body is as good as the body itself.
+        let around = c.up(body)
+        let ok = c.kind(body) is .Program | .StaticBlock
+            || c.kind(body) == .BlockStatement && (is_function(c.kind(around)) || c.kind(around) == .BlockStatement && is_function(c.kind(c.up(around))))
+        if ok {
+            let limit = limits.lookup(body) ?? NO
+            if limit == NO {
+                limit = ox_leading_vars_end(c, body)
+                limits.insert(body, limit)
+            }
+            if c.n(at).start < limit { continue }
+        }
+        if ox_is_ambient(c, i) { continue }
+        out.node(c.n(at), "All 'var' declarations must be at the top of the function scope.")
+        out.help("Consider moving this to the top of the functions scope or using let or const to declare this variable.")
+    }
+}
+
+/// Where a body's first statement that isn't a directive, import or variable declaration starts.
+priv fn ox_leading_vars_end(c: Cx, body: u32) -> u32 {
+    let prologue = c.kind(body) != .StaticBlock
+    for s in c.list(body_list(c, body)) {
+        let x = c.n(s)
+        if prologue && (x.kind == .ImportDeclaration || x.kind == .ExpressionStatement && c.kind(x.a) == .StringLit && c.n(x.a).start == x.start) { continue }
+        prologue = false
+        if x.kind == .VariableDeclaration || x.kind == .ExportNamedDeclaration && c.kind(x.a) == .VariableDeclaration { continue }
+        return x.start
+    }
+    NO - 1
+}
+
+pub fn ox_sort_vars(c: Cx, o: Opts, mut out: Out) {
+    let fold = o.flag("ignoreCase", false)
+    for i in c.all(.VariableDeclaration) {
+        let list = c.list(c.n(i).a)
+        if list.len() < 2 { continue }
+        let last: u32 = 0
+        let checked: u32 = 0
+        for j in 0..list.len() {
+            let x = c.n(list[j])
+            if c.kind(x.a) != .Identifier { continue }
+            if last == 0 || ox_id_cmp(c, last, x.a, fold) != .Greater {
+                last = x.a
+                continue
+            }
+            out.node(x, "Variable declarations should be sorted")
+            out.help("Sort variable declarations in ascending order (case-sensitive by default).")
+            if x.start < checked || !ox_movable_var(c, list[j]) { continue }
+            // Only neighbours that can all trade places are sorted, once each.
+            let from = j
+            while from > 0 && ox_movable_var(c, list[from - 1]) { from -= 1 }
+            let to = j + 1
+            while to < list.len() && ox_movable_var(c, list[to]) { to += 1 }
+            let end = c.n(list[to - 1]).end
+            checked = end
+            let start = c.n(list[from]).start
+            if to - from < 2 || c.has_comment(start, end) { continue }
+            let names: Vec<u32> = []
+            for d in list[from..to] { names.push(c.n(d).a) }
+            let text = ox_sorted_source(c, list[from..to], names, fold)
+            if !c.src(start, end).eq(text) { out.fix(start, end, text) }
+        }
+    }
+}
+
+priv fn ox_movable_var(c: Cx, d: u32) -> bool { c.kind(c.n(d).a) == .Identifier && (c.n(d).b == 0 || is_literal(c.kind(c.n(d).b))) }
+
+// prefer-destructuring
+
+pub fn ox_prefer_destructuring(c: Cx, o: Opts, mut out: Out) {
+    // Arrays and objects in declarations, then in assignments.
+    let on: [bool; 4] = [true, true, true, true]
+    if o.v.len() > 0 {
+        if o.has("array") || o.has("object") {
+            let array = o.flag("array", false)
+            let object = o.flag("object", false)
+            on = [array, object, array, object]
+        } else {
+            on = [false, false, false, false]
+            let slot: u64 = 0
+            for key in ["VariableDeclarator", "AssignmentExpression"] {
+                if o.get(key) is .Some(x) {
+                    on[slot] = truthy(x, "array")
+                    on[slot + 1] = truthy(x, "object")
+                }
+                slot += 2
+            }
+        }
+    }
+    let renamed = o.flag("enforceForRenamedProperties", false)
+    let typed = o.flag("enforceForDeclarationWithTypeAnnotation", false)
+    if on[0] || on[1] {
+        for i in c.all(.VariableDeclarator) {
+            let x = c.n(i)
+            if c.kind(x.b) != .MemberExpression || c.n(x.parent).flags & USING != 0 { continue }
+            let id = c.n(x.a)
+            let has_type = if id.kind is .ObjectPattern | .ArrayPattern { id.b != 0 } else { id.a != 0 }
+            if !has_type || typed { ox_destructure_check(c, i, on[0], on[1], renamed, has_type, mut out) }
+        }
+    }
+    if on[2] || on[3] {
+        for i in c.all(.AssignmentExpression) { if c.n(i).op == .Eq && c.kind(c.n(i).b) == .MemberExpression { ox_destructure_check(c, i, on[2], on[3], renamed, false, mut out) } }
+    }
+}
+
+/// Checks a declaration or assignment that takes its value from a member.
+priv fn ox_destructure_check(c: Cx, n: u32, array: bool, object: bool, renamed: bool, has_type: bool, mut out: Out) {
+    let x = c.n(n)
+    let m = c.n(x.b)
+    if c.kind(m.a) == .Super && c.parens(m.a) == 0 || c.kind(m.b) == .PrivateIdentifier { return }
+    let declares = x.kind == .VariableDeclarator
+    let computed = m.flags & COMPUTED != 0
+    let bare = !computed || c.parens(m.b) == 0
+    if bare && c.kind(m.b) == .TemplateLiteral { return }
+    let (start, end) = if declares { c.with_parens(x.b) } else { (x.start, x.end) }
+    if bare && computed && c.kind(m.b) == .NumberLit {
+        if !array { return }
+        out.span(start, end, "Use Array destructuring.")
+        out.help("Use array destructuring rather than direct member access.")
+        return
+    }
+    if !object { return }
+    let named = c.kind(x.a) == .Identifier && (if computed { bare && c.kind(m.b) == .StringLit && c.str_value(m.b).eq(c.name(x.a)) } else { c.same_name(x.a, m.b) })
+    if !named {
+        if !renamed || !declares && !computed { return }
+        if declares { out.node(m, "Use Object destructuring.") } else { out.node(x, "Use Object destructuring.") }
+    } else { out.span(start, end, "Use Object destructuring.") }
+    out.help("Use object destructuring rather than direct member access.")
+    if !named || !declares || has_type { return }
+    let (from, to) = if c.kind(m.a) is .CallExpression | .Identifier | .MemberExpression | .ThisExpression { (c.n(m.a).start, c.n(m.a).end) } else { c.with_parens(m.a) }
+    if c.has_comment(x.start, from) || c.has_comment(to, x.end) { return }
+    out.fix(x.start, x.end, "{${show(c.name(x.a))}} = ${show(c.src(from, to))}")
+}
+
+// prefer-const
+
+pub fn ox_prefer_const(c: Cx, o: Opts, mut out: Out) {
+    // A component's template can write to a variable, too.
+    if c.path.ends_with(".svelte") || c.path.ends_with(".vue") { return }
+    let all = o.text("destructuring", "any") == "all"
+    let ignore_read = o.flag("ignoreReadBeforeAssign", false)
+    // Which patterns hold something a declaration can't.
+    let stuck: Map<u32, bool> = []
+    for i in c.all(.VariableDeclaration) {
+        let x = c.n(i)
+        if x.flags & LET == 0 { continue }
+        let list = c.list(x.a)
+        let up = c.kind(x.parent)
+        let each = up is .ForInStatement | .ForOfStatement
+        if up == .ForStatement && list.len() > 1 {
+            let constant = true
+            for d in list { if constant && !ox_all_const(c, d, false, all, ignore_read, mut stuck).0 { constant = false } }
+            if !constant { continue }
+        }
+        let whole = true
+        let set = true
+        for j in 0..list.len() {
+            let d = list[j]
+            if c.n(d).b == 0 { set = false }
+            let (every, some) = ox_all_const(c, d, each, all, ignore_read, mut stuck)
+            if !every { whole = false }
+            if !some || all && !every && c.kind(c.n(d).a) is .ObjectPattern | .ArrayPattern { continue }
+            let fix = whole && j + 1 == list.len() && (set || each)
+            let k = c.def_head[d.to_u64()]
+            while k != 0 {
+                let def = c.def(k - 1)
+                k = c.next_def[(k - 1).to_u64()]
+                if !every && !ox_could_be_const(c, def.var, c.n(d).b != 0, each, all, ignore_read, mut stuck) { continue }
+                out.span(c.n(def.name).start, c.name_end(def.name), "`${show(c.name(def.name))}` is never reassigned.")
+                out.help("Use `const` instead.")
+                if fix { replace_word(c, i, "let", "const", mut out) }
+            }
+        }
+    }
+}
+
+/// Whether all variables of a declarator could be `const`, and whether some could.
+priv fn ox_all_const(c: Cx, d: u32, each: bool, all: bool, ignore_read: bool, mut stuck: Map<u32, bool>) -> (bool, bool) {
+    let every = true
+    let some = false
+    let k = c.def_head[d.to_u64()]
+    while k != 0 {
+        if ox_could_be_const(c, c.def(k - 1).var, c.n(d).b != 0, each, all, ignore_read, mut stuck) { some = true } else { every = false }
+        k = c.next_def[(k - 1).to_u64()]
+    }
+    (every, some)
+}
+
+/// Whether a `let` variable is written once at most, and in a place where its declaration could be. `set` says that it
+/// has a value from the start, `each` that a loop over something gives it one.
+priv fn ox_could_be_const(c: Cx, v: u32, set: bool, each: bool, all: bool, ignore_read: bool, mut stuck: Map<u32, bool>) -> bool {
+    let decl = c.n(c.def(c.defs(v)[0]).node).start
+    let writer = NO
+    let read = false
+    for k in c.refs(v) {
+        let r = c.ref_at(k)
+        if r.flags & INIT != 0 { continue }
+        if r.flags & READ != 0 && ignore_read && !(c.kind(c.up(r.ident)) is .TSTypeQuery | .TSQualifiedName) && (if set { c.n(r.ident).start < decl } else { writer == NO }) { read = true }
+        if r.flags & WRITE == 0 || writer != NO && c.ref_at(writer).ident == r.ident { continue }
+        if writer != NO || set || each || r.flags & READ != 0 { return false }
+        writer = k
+    }
+    if set || each { return !(set && read) }
+    if writer == NO || read { return false }
+    let w = c.ref_at(writer)
+    if w.scope != c.var(v).scope { return false }
+    let host = c.n(past_pattern(c, w.ident))
+    if host.kind != .AssignmentExpression { return false }
+    let up = c.n(host.parent)
+    if up.kind != .ExpressionStatement || !(c.kind(up.parent) is .Program | .BlockStatement | .StaticBlock | .SwitchCase | .TSModuleBlock) { return false }
+    if !(c.kind(host.a) is .ObjectPattern | .ArrayPattern) { return true }
+    if stuck.lookup(host.a) is .Some(known) { return !known }
+    let found = ox_stuck_pattern(c, host.a, all)
+    stuck.insert(host.a, found)
+    !found
+}
+
+/// Whether a pattern assigns to a property or to a variable that can't be declared there.
+priv fn ox_stuck_pattern(c: Cx, n: u32, all: bool) -> bool {
+    let x = c.n(n)
+    match x.kind {
+        .MemberExpression => true,
+        .ObjectPattern | .ArrayPattern => {
+            for p in c.list(x.a) { if p != 0 && ox_stuck_pattern(c, p, all) { return true } }
+            false
+        },
+        .Property => ox_stuck_pattern(c, x.b, all),
+        .AssignmentPattern | .RestElement => ox_stuck_pattern(c, x.a, all),
+        .Identifier => {
+            let v = c.var_of(n)
+            v != NO && c.defs(v).len() > 0 && ox_stuck_var(c, v, all)
+        },
+        _ => false,
+    }
+}
+
+priv fn ox_stuck_var(c: Cx, v: u32, all: bool) -> bool {
+    let d = c.def(c.defs(v)[0])
+    if d.kind == .CatchClause { return true }
+    if d.kind == .Parameter {
+        // The names of a rest parameter don't count as parameters.
+        let at = d.name
+        while c.up(at) != 0 && c.up(at) != d.node { at = c.up(at) }
+        if c.kind(at) != .RestElement { return true }
+    }
+    let scope = c.var(v).scope
+    let last: u32 = 0
+    for k in c.refs(v) {
+        let r = c.ref_at(k)
+        if r.flags & INIT != 0 || r.flags & WRITE == 0 || r.ident == last { continue }
+        if r.scope != scope || all && last != 0 { return true }
+        last = r.ident
+        // The head of a loop is a scope of its own, even when it declares nothing.
+        let home = c.s.scopes[scope.to_u64()].node
+        let at = c.climb(r.ident)
+        while at != 0 && at != home {
+            if c.kind(at) is .ForStatement | .ForInStatement | .ForOfStatement { return true }
+            at = c.climb(at)
+        }
+    }
+    all && d.kind == .Variable && c.n(d.node).b != 0
+}
+
+// no-var
+
+pub fn ox_no_var(c: Cx, o: Opts, mut out: Out) {
+    if !c.spells("var") { return }
+    let script = !c.opts.commonjs && ext_of(c.path) != "cts" && !ox_is_module(c)
+    for i in c.all(.VariableDeclaration) {
+        let x = c.n(i)
+        if !is_var(x.flags) || ox_is_ambient(c, i) { continue }
+        let word = c.tok(c.first(i) + (if x.flags & DECLARE != 0 { 1 } else { 0 }))
+        out.tok(word, "Unexpected var, use let or const instead.")
+        out.help("Replace var with let or const")
+        if ox_can_be_let(c, i, script) { replace_word(c, i, "var", if ox_needs_let(c, i) { "let" } else { "const" }, mut out) }
+    }
+}
+
+/// Whether a `var` that may be block scoped must stay writable: some variable has no value or gets another one.
+priv fn ox_needs_let(c: Cx, n: u32) -> bool {
+    if c.n(n).flags & DECLARE != 0 { return true }
+    for d in c.list(c.n(n).a) {
+        if c.n(d).b == 0 { return true }
+        let k = c.def_head[d.to_u64()]
+        while k != 0 {
+            let def = c.def(k - 1)
+            if c.kind(c.up(def.name)) == .AssignmentPattern { return true }
+            for r in c.refs(def.var) { if c.ref_at(r).flags & (WRITE | INIT) == WRITE { return true } }
+            k = c.next_def[(k - 1).to_u64()]
+        }
+        if ox_has_default(c, c.n(d).a) { return true }
+    }
+    false
+}
+
+/// Whether a pattern gives a default to something in it.
+priv fn ox_has_default(c: Cx, n: u32) -> bool {
+    let x = c.n(n)
+    match x.kind {
+        .AssignmentPattern => true,
+        .Property => ox_has_default(c, x.b),
+        .RestElement => ox_has_default(c, x.a),
+        .ObjectPattern | .ArrayPattern => {
+            for p in c.list(x.a) { if p != 0 && ox_has_default(c, p) { return true } }
+            false
+        },
+        _ => false,
+    }
+}
+
+/// Whether block scoping a `var` keeps the program's meaning, as far as oxlint can tell.
+priv fn ox_can_be_let(c: Cx, n: u32, script: bool) -> bool {
+    let x = c.n(n)
+    let up = c.n(x.parent)
+    let each = up.kind is .ForInStatement | .ForOfStatement && up.a == n
+    if !each && !(up.kind == .ForStatement && up.a == n) && !(up.kind is .Program | .BlockStatement | .StaticBlock | .TSModuleBlock) { return false }
+    let looped = false
+    let at = x.parent
+    while at != 0 && !looped && !is_function(c.kind(at)) {
+        looped = is_loop(c.kind(at))
+        at = c.climb(at)
+    }
+    let list = c.list(x.a)
+    if looped && !each { for d in list { if c.n(d).b == 0 { return false } } }
+    let here = c.scope_of(n)
+    for d in list {
+        let k = c.def_head[d.to_u64()]
+        while k != 0 {
+            let def = c.def(k - 1)
+            let y = c.var(def.var)
+            if y.scope == 0 || script && c.s.scopes[y.scope.to_u64()].kind == .Module || y.defs >= 2 || c.var_name(def.var).eq("let") || vars_find(c, here, y.sym) != def.var { return false }
+            if !ox_refs_allow_let(c, n, def, up, each, looped) { return false }
+            k = c.next_def[(k - 1).to_u64()]
+        }
+    }
+    true
+}
+
+/// Whether all uses of a variable come after its declaration, within the block it's in.
+priv fn ox_refs_allow_let(c: Cx, n: u32, def: Def, up: Node, each: bool, looped: bool) -> bool {
+    let d = c.n(def.node)
+    let id = c.n(def.name)
+    let pattern = c.n(d.a)
+    let scope = c.var(def.var).scope
+    let home = fn_scope(c, scope)
+    let last_scope = NO
+    for k in c.refs(def.var) {
+        let r = c.ref_at(k)
+        if r.flags & INIT != 0 { continue }
+        let y = c.n(r.ident)
+        if up.kind != .Program && (y.start < up.start || y.end > up.end) || y.start < d.start || each && c.inside(r.ident, up.b) { return false }
+        if y.start < pattern.end && y.start >= pattern.start {
+            // `var a = a`, but inside a pattern: `{a = a}` or `{a = b, b}`.
+            let at = r.ident
+            while at != def.node && at != 0 {
+                let p = c.up(at)
+                if c.kind(p) == .AssignmentPattern && c.n(p).b == at && c.inside(def.name, c.n(p).a) { return false }
+                at = p
+            }
+        }
+        if d.b != 0 && (y.start < id.start || !is_function(c.kind(d.b)) && c.inside(r.ident, d.b)) { return false }
+        if looped && (fn_scope(c, r.scope) != home || ox_in_field_value(c, r.ident, n)) { return false }
+        if r.scope != last_scope && ox_named_before(c, r.scope, scope, d.start) { return false }
+        last_scope = r.scope
+    }
+    true
+}
+
+/// Whether a name is in the value of an instance field of a class that begins after `n`.
+priv fn ox_in_field_value(c: Cx, ident: u32, n: u32) -> bool {
+    if c.all(.PropertyDefinition).len() + c.all(.AccessorProperty).len() == 0 { return false }
+    let at = ident
+    let p = c.climb(at)
+    while p != 0 && !c.inside(n, p) {
+        if c.kind(p) is .PropertyDefinition | .AccessorProperty && c.n(p).flags & STATIC == 0 && c.n(p).b != 0 && c.inside(ident, c.n(p).b) { return true }
+        p = c.climb(p)
+    }
+    false
+}
+
+/// Whether a function declaration between two scopes is mentioned before an offset.
+priv fn ox_named_before(c: Cx, from: u32, to: u32, start: u32) -> bool {
+    let at = from
+    while at != to && at != 0 {
+        let s = c.s.scopes[at.to_u64()]
+        at = s.up
+        let f = c.n(s.node)
+        if s.kind != .Function || f.kind != .FunctionDeclaration || f.a == 0 { continue }
+        let v = c.var_in(s.up, c.s.sym_of[f.a.to_u64()])
+        if v == NO { continue }
+        for r in c.refs(v) {
+            if c.ref_at(r).flags & INIT != 0 { continue }
+            if c.n(c.ref_at(r).ident).start < start { return true }
+            break
+        }
+    }
+    false
+}
+
+// one-var
+
+pub fn ox_one_var(c: Cx, o: Opts, mut out: Out) {
+    let w = OneVar { set: [], unset: [], reqs: o.flag("separateRequires", false) }
+    let each = if o.v.at_view(0) is .Some(x) { if x.is_object() { "" } else { o.mode(0, "always") } } else { "always" }
+    for key in ["var", "let", "const", "using", "awaitUsing"] {
+        let mode = if each == "" { o.text(key, "") } else { each }
+        w.set.push(one_var_mode(o.text("initialized", mode)))
+        w.unset.push(one_var_mode(o.text("uninitialized", mode)))
+    }
+    for i in c.all(.VariableDeclaration) { ox_one_var_check(c, i, mut w, mut out) }
+}
+
+priv fn ox_count_vars(c: Cx, n: u32) -> (u32, u32, u32) {
+    let (set, unset, reqs): (u32, u32, u32) = (0, 0, 0)
+    for d in c.list(c.n(n).a) {
+        let init = c.n(d).b
+        if init == 0 {
+            unset += 1
+            continue
+        }
+        set += 1
+        if c.kind(init) == .CallExpression && c.is_id(c.n(init).a, "require") && c.parens(init) == 0 && c.parens(c.n(init).a) == 0 { reqs += 1 }
+    }
+    (set, unset, reqs)
+}
+
+/// The statement before a declaration, when that declares variables of the same kind; 0 otherwise.
+priv fn ox_previous_vars(c: Cx, n: u32) -> u32 {
+    let at = if c.kind(c.up(n)) == .ExportNamedDeclaration { c.up(n) } else { n }
+    let up = c.n(c.up(at))
+    let list = c.list(if up.kind == .SwitchCase { up.b } else { body_list(c, c.up(at)) })
+    let start = c.n(at).start
+    let lo: u64 = 0
+    let hi = list.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if c.n(list[mid]).start < start { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { return 0 }
+    let p = c.n(list[lo - 1])
+    if p.kind == .VariableDeclaration && (p.flags ^ c.n(n).flags) & (LET | CONST | USING | ASYNC) == 0 { list[lo - 1] } else { 0 }
+}
+
+/// The node whose scope a declaration's variables go in.
+priv fn ox_vars_home(c: Cx, n: u32, hoisted: bool) -> u32 {
+    let at = c.up(n)
+    while at != 0 {
+        let k = c.kind(at)
+        if is_function(k) || k is .Program | .StaticBlock | .TSModuleDeclaration { break }
+        if !hoisted && k is .BlockStatement | .ForStatement | .ForInStatement | .ForOfStatement | .SwitchStatement { break }
+        at = c.up(at)
+    }
+    at
+}
+
+priv fn ox_one_var_check(c: Cx, n: u32, mut w: OneVar, mut out: Out) {
+    let x = c.n(n)
+    let kind: u64 = if x.flags & USING != 0 { if x.flags & ASYNC != 0 { 4 } else { 3 } } else if x.flags & LET != 0 { 1 } else if x.flags & CONST != 0 { 2 } else { 0 }
+    let set_mode = w.set[kind]
+    let unset_mode = w.unset[kind]
+    if set_mode == 0 && unset_mode == 0 { return }
+    let word = decl_word(x.flags)
+    let (set, unset, reqs) = ox_count_vars(c, n)
+    if set_mode == 1 && w.reqs && reqs > 0 && reqs < set + unset { out.node(x, "Split requires to be separated into a single block.") }
+
+    if set_mode == 3 || unset_mode == 3 {
+        let prev = ox_previous_vars(c, n)
+        if prev != 0 {
+            let (set2, unset2, reqs2) = ox_count_vars(c, prev)
+            if reqs + reqs2 == 0 || reqs + reqs2 == set + unset + set2 + unset2 {
+                if set_mode == unset_mode { ox_one_var_combine(c, n, prev, word, ".", mut out) } else {
+                    if set_mode == 3 && set > 0 && set2 > 0 { ox_one_var_combine(c, n, prev, word, " with initialized variables.", mut out) }
+                    if unset_mode == 3 && unset > 0 && unset2 > 0 { ox_one_var_combine(c, n, prev, word, " with uninitialized variables.", mut out) }
+                }
+            }
+        }
+    }
+
+    if set_mode == 1 || unset_mode == 1 {
+        let key = ox_vars_home(c, n, kind == 0).to_u64() << 3 | kind
+        // What the scope has already: 1 a variable with a value, 2 one without, 4 a `require`.
+        let seen = w.seen.lookup(key) ?? 0
+        if set_mode == unset_mode && seen & 3 != 0 && reqs == 0 || w.reqs && reqs > 0 && seen & 4 != 0 {
+            ox_one_var_combine(c, n, ox_previous_vars(c, n), word, ".", mut out)
+        } else {
+            if set_mode == 1 && set > 0 && seen & 1 != 0 && reqs == 0 { ox_one_var_combine(c, n, ox_previous_vars(c, n), word, " with initialized variables.", mut out) }
+            if unset_mode == 1 && unset > 0 && seen & 2 != 0 && !(c.kind(x.parent) is .ForInStatement | .ForOfStatement) {
+                ox_one_var_combine(c, n, ox_previous_vars(c, n), word, " with uninitialized variables.", mut out)
+            }
+        }
+        if set_mode == 1 && set > 0 { seen |= if w.reqs && reqs > 0 { 4 } else { 1 } }
+        if unset_mode == 1 && unset > 0 { seen |= 2 }
+        w.seen.insert(key, seen)
+    }
+
+    if set + unset < 2 || c.kind(x.parent) == .ForStatement && c.n(x.parent).a == n { return }
+    if set_mode == 2 && unset_mode == 2 { return ox_one_var_split(c, n, word, "", mut out) }
+    if set_mode == 2 && set > 0 { ox_one_var_split(c, n, word, "initialized ", mut out) }
+    if unset_mode == 2 && unset > 0 { ox_one_var_split(c, n, word, "uninitialized ", mut out) }
+}
+
+/// Reports a declaration that belongs with an earlier one, joining it to `prev`, the one right before, if there is one.
+priv fn ox_one_var_combine(c: Cx, n: u32, prev: u32, word: str, what: str, mut out: Out) {
+    let x = c.n(n)
+    out.node(x, "Combine this with the previous '$word' statement$what")
+    if prev == 0 || (x.flags | c.n(prev).flags) & DECLARE != 0 || c.kind(x.parent) == .ExportNamedDeclaration { return }
+    out.help("Combine variable declarations")
+    let end = c.n(prev).end
+    let first = c.first(n)
+    let parts: Vec<Fix> = [Fix { start: if c.src(end - 1, end).eq(";") { end - 1 } else { end }, end, text: "," }]
+    parts.push(Fix { start: c.tok(first).start, end: c.tok(first).end, text: "" })
+    if x.flags & ASYNC != 0 { parts.push(Fix { start: c.tok(first + 1).start, end: c.tok(first + 1).end, text: "" }) }
+    out.fixes(c, parts)
+}
+
+/// Reports a declaration of several variables, giving each its own statement where there's room for statements.
+priv fn ox_one_var_split(c: Cx, n: u32, word: str, which: str, mut out: Out) {
+    let x = c.n(n)
+    out.node(x, "Split $which'$word' declarations into multiple statements.")
+    let exported = c.kind(x.parent) == .ExportNamedDeclaration
+    if !(c.kind(if exported { c.up(x.parent) } else { x.parent }) is .Program | .BlockStatement | .StaticBlock | .SwitchCase | .TSModuleBlock) { return }
+    out.help("Split variable declarations")
+    let lead = "${if exported { "export " } else { "" }}${if x.flags & DECLARE != 0 { "declare " } else { "" }}$word "
+    let list = c.list(x.a)
+    let parts: Vec<Fix> = []
+    for i in 1..list.len() {
+        let comma = c.tok(c.after(list[i - 1]))
+        let start = c.n(list[i]).start
+        parts.push(Fix { start: comma.start, end: comma.end, text: if comma.end == start { "; " } else { ";" } })
+        parts.push(Fix { start, end: start, text: lead.clone() })
+    }
+    out.fixes(c, parts)
+}

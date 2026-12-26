@@ -1,0 +1,698 @@
+/// The rules about regular expressions as oxlint has them: they look at the pattern where it stands in the source,
+/// also through the escapes of a string handed to `RegExp`.
+namespace bloodlint
+
+/// What a pattern's source must have for a rule to care, so that most needn't be parsed.
+@derive(Copy, Eq)
+priv enum OxNeed {
+    /// A control character or an escape.
+    Control,
+    /// An escape.
+    Escape,
+    /// A class, and an escape or a character outside ASCII.
+    WideClass,
+    /// A group.
+    Group,
+}
+
+priv fn OxNeed.fits(need: OxNeed, text: [u8]) -> bool {
+    match need {
+        .Control => {
+            for b in text { if b < 32 || b == '\\' { return true } }
+            false
+        },
+        .Escape => has_byte(text, '\\'),
+        .WideClass => {
+            let class = false
+            let wide = false
+            for b in text {
+                if b == '[' { class = true }
+                if b >= 0x80 || b == '\\' { wide = true }
+            }
+            class && wide
+        },
+        .Group => has_byte(text, '('),
+    }
+}
+
+/// Whether the flags of a constructed regex make a pattern `u` or `v`; `.None` when they aren't valid.
+priv fn ox_unicode_flags(flags: [OxUnit]) -> Option<(bool, bool)> {
+    let seen: Vec<u32> = []
+    for x in flags {
+        if x.value >= 128 || !has_byte(b"dgimsuvy", x.value.to_u8()) || seen.contains(x.value) { return .None }
+        seen.push(x.value)
+    }
+    let u = seen.contains('u')
+    let v = seen.contains('v')
+    if u && v { .None } else { .Some((u || v, v)) }
+}
+
+/// The calls and constructions of the global `RegExp`.
+priv fn Cx.ox_regexp_calls(c: Cx) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if !c.spells("RegExp") { return out }
+    for k in [K.CallExpression, K.NewExpression] {
+        for i in c.all(k) { if c.is_regexp_class(c.n(i).a) { out.push(i) } }
+    }
+    out
+}
+
+/// Whether an expression is a string or a template without `${}`.
+priv fn Cx.ox_is_text(c: Cx, n: u32) -> bool { c.kind(n) == .StringLit || c.is_static_template(n) }
+
+/// Every valid pattern of the file that the source shows: the literals, and what `RegExp` is given directly.
+priv fn Cx.ox_patterns(c: Cx, need: OxNeed) -> Vec<OxRegex> {
+    let out: Vec<OxRegex> = []
+    let src: [u8] = c.t.src
+    for i in c.all(.RegExpLit) {
+        let (pattern, flags) = c.regex_parts(i)
+        if !need.fits(pattern) { continue }
+        let up = c.outer(i)
+        if c.kind(up) is .CallExpression | .NewExpression && c.is_regexp_class(c.n(up).a) { continue }
+        let start = c.n(i).start + 1
+        let sets = has_byte(flags, 'v')
+        let r = ox_parse_literal(src, start, start + pattern.len().to_u32(), sets || has_byte(flags, 'u'), sets)
+        if r.error == "" { out.push(move r) }
+    }
+    for i in c.ox_regexp_calls() {
+        let first = c.regexp_arg(i, 0)
+        let arg = c.inner(first)
+        let x = c.n(arg)
+        let literal = x.kind == .RegExpLit
+        if !literal && !c.ox_is_text(arg) { continue }
+        // The escapes of a string can hide anything.
+        if !need.fits(c.text(arg)) && (literal || !has_byte(c.text(arg), '\\')) { continue }
+        let more = c.inner(c.regexp_arg(i, 1))
+        // Flags that can't be told count as none, except in a template with `${}`.
+        if c.kind(more) == .TemplateLiteral && !c.is_static_template(more) { continue }
+        let given = c.ox_is_text(more)
+        let y = c.n(more)
+        if literal {
+            if !c.is_bare(first, .RegExpLit) { continue }
+            let (pattern, flags) = c.regex_parts(arg)
+            let sets = has_byte(flags, 'v')
+            let unicode = sets || has_byte(flags, 'u')
+            if given {
+                let text = c.src(y.start + 1, y.end - 1)
+                if has_byte(text, 'v') != sets || has_byte(text, 'u') != has_byte(flags, 'u') {
+                    let .Some(modes) = ox_unicode_flags(ox_plain_units(src, y.start + 1, y.end - 1, true)) else { continue }
+                    unicode = modes.0
+                    sets = modes.1
+                }
+            }
+            let r = ox_parse_literal(src, x.start + 1, x.start + 1 + pattern.len().to_u32(), unicode, sets)
+            if r.error == "" { out.push(move r) }
+            continue
+        }
+        let modes = (false, false)
+        if given {
+            let .Some(units) = ox_string_units(src, y.start, y.end, true) else { continue }
+            let .Some(found) = ox_unicode_flags(units) else { continue }
+            modes = found
+        }
+        let r = ox_parse_string(src, x.start, x.end, modes.0, modes.1)
+        if r.error == "" { out.push(move r) }
+    }
+    out
+}
+
+pub fn ox_no_control_regex(c: Cx, o: Opts, mut out: Out) {
+    for r in c.ox_patterns(.Control) {
+        let count: u32 = 0
+        let first = OxNode { kind: .None, start: 0, end: 0 }
+        for x in r.nodes {
+            if x.kind != .Char || x.value > 31 || !ox_shows_control(c.src(x.start, x.end), x) { continue }
+            // A number up to the count of groups would be a backreference elsewhere.
+            if x.how == .Octal && x.value > 1 && x.value.to_u64() <= r.captures.len() { continue }
+            if count == 0 { first = x }
+            count += 1
+        }
+        if count == 0 { continue }
+        out.span(first.start, first.end, if count > 1 { "Unexpected control characters" } else { "Unexpected control character" })
+        out.help("Avoid matching control characters in regular expressions. If intentional, disable this rule for the expression.")
+    }
+}
+
+/// Whether a control character is written as itself, as `\x` or `\u`, or as a single hexadecimal digit after backslashes.
+priv fn ox_shows_control(raw: [u8], x: OxNode) -> bool {
+    if x.how == .Null || raw.len() == 0 { return false }
+    if raw[0].to_u32() == x.value || raw.starts_with(r"\x") || raw.starts_with(r"\\x") || raw.starts_with(r"\u") || raw.starts_with(r"\\u") { return true }
+    let i: u64 = 0
+    while i < raw.len() && raw[i] == '\\' { i += 1 }
+    i < raw.len() && is_hex(raw[i]) && hex(raw[i]) == x.value
+}
+
+pub fn ox_no_empty_character_class(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.RegExpLit) {
+        let (pattern, flags) = c.regex_parts(i)
+        if std.bytes.rfind(pattern, "[]") is .None { continue }
+        let start = c.n(i).start + 1
+        let sets = has_byte(flags, 'v')
+        let r = ox_parse_literal(c.t.src, start, start + pattern.len().to_u32(), sets || has_byte(flags, 'u'), sets)
+        if r.error != "" { continue }
+        for x in r.nodes {
+            if x.kind != .Class || x.first != 0 || x.flags & NEGATED != 0 { continue }
+            out.span(x.start, x.end, "Empty character class will not match anything")
+            out.help("Remove the empty character class: `[]`")
+        }
+    }
+}
+
+pub fn ox_no_invalid_regexp(c: Cx, o: Opts, mut out: Out) {
+    if !c.spells("RegExp") { return }
+    let allowed = o.names("allowConstructorFlags")
+    for k in [K.CallExpression, K.NewExpression] {
+        for i in c.all(k) {
+            let callee = c.inner(c.n(i).a)
+            if !c.is_id(callee, "RegExp") || !c.u3_global(callee) { continue }
+            let first = c.regexp_arg(i, 0)
+            let more = c.regexp_arg(i, 1)
+            let flags: Vec<u8> = []
+            if c.kind(more) == .StringLit {
+                flags = c.str_value(more)
+                if ox_bad_flags(c.n(more), flags, c.src(c.n(more).start + 1, c.n(more).end - 1), allowed, mut out) { continue }
+            }
+            if c.kind(first) != .StringLit { continue }
+            let x = c.n(first)
+            let sets = has_byte(flags, 'v')
+            if more != 0 && c.kind(more) != .StringLit {
+                // Flags that can't be told: some flag may make the pattern valid.
+                if ox_parse_string(c.t.src, x.start, x.end, true, false).error == "" { continue }
+                if ox_parse_string(c.t.src, x.start, x.end, true, true).error == "" { continue }
+            }
+            let r = ox_parse_string(c.t.src, x.start, x.end, sets || has_byte(flags, 'u'), sets)
+            if r.error == "" || r.too_deep { continue }
+            out.span(r.start, r.end, r.error)
+            if r.help != "" { out.help(r.help) }
+        }
+    }
+}
+
+/// Reports the first thing wrong with a constructor's flags.
+priv fn ox_bad_flags(n: Node, flags: [u8], raw: [u8], allowed: [str], mut out: Out) -> bool {
+    let plain = same(flags, raw)
+    let i: u64 = 0
+    while i < flags.len() {
+        if flags[i] == 0xED && peek(flags, i + 1) >= 0xA0 {
+            // Half of a surrogate pair.
+            out.node(n, "Invalid regular expression: Unknown flag")
+            return true
+        }
+        i += 1
+    }
+    i = 0
+    while i < flags.len() {
+        let end = char_end(flags, i)
+        let flag = flags[i..end]
+        let before = flags[..i]
+        let at = n.start + 1 + i.to_u32()
+        let (start, to) = if plain { (at, at) } else { (n.start, n.end) }
+        if flag[0] == 'u' && has_byte(before, 'v') || flag[0] == 'v' && has_byte(before, 'u') {
+            out.span(start, to, "Invalid regular expression: `u` and `v` flags should be used alone")
+            out.help("Specify only one of 'u' or 'v' flags")
+            return true
+        }
+        if std.bytes.rfind(before, flag) is .Some(_) {
+            out.span(start, to, "Invalid regular expression: Duplicated flag")
+            out.help("Remove the duplicated '${show(flag)}' flag from the regular expression flags")
+            return true
+        }
+        if !has_byte(b"dgimsuvy", flag[0]) && !one_of(flag, allowed) {
+            out.span(start, to, "Invalid regular expression: Unknown flag")
+            return true
+        }
+        i = end
+    }
+    false
+}
+
+pub fn ox_no_regex_spaces(c: Cx, o: Opts, mut out: Out) {
+    let src: [u8] = c.t.src
+    for i in c.all(.RegExpLit) {
+        let (pattern, flags) = c.regex_parts(i)
+        if std.bytes.rfind(pattern, "  ") is .None { continue }
+        let start = c.n(i).start + 1
+        let sets = has_byte(flags, 'v')
+        ox_spaces(ox_parse_literal(src, start, start + pattern.len().to_u32(), sets || has_byte(flags, 'u'), sets), mut out)
+    }
+    if !c.spells("RegExp") { return }
+    for k in [K.CallExpression, K.NewExpression] {
+        for i in c.all(k) {
+            if !c.is_name(c.n(i).a, "RegExp") { continue }
+            let first = c.regexp_arg(i, 0)
+            let more = c.regexp_arg(i, 1)
+            if !c.is_bare(first, .StringLit) { continue }
+            if more != 0 && c.kind(more) != .SpreadElement && !(c.kind(more) is .StringLit | .TemplateLiteral && c.bare(more)) { continue }
+            if std.bytes.rfind(c.str_value(first), "  ") is .None { continue }
+            ox_spaces(ox_parse_string(src, c.n(first).start, c.n(first).end, false, false), mut out)
+        }
+    }
+}
+
+priv fn ox_spaces(r: OxRegex, mut out: Out) {
+    if r.error != "" { return }
+    let start: u32 = 0
+    let end: u32 = 0
+    for x in r.nodes {
+        if x.kind != .Char || x.value != ' ' { continue }
+        let up = x.parent
+        while up != 0 && !(r.n(up).kind is .Quantifier | .Class) { up = r.n(up).parent }
+        if up != 0 { continue }
+        if end != 0 && end == x.start {
+            end = x.end
+        } else if end - start <= 1 {
+            start = x.start
+            end = x.end
+        }
+    }
+    if end - start < 2 { return }
+    out.span(start, end, "Multiple consecutive spaces are hard to count.")
+    out.help("Use a quantifier: ` {${end - start}}`")
+}
+
+pub fn ox_no_useless_backreference(c: Cx, o: Opts, mut out: Out) {
+    for r in c.ox_patterns(.Escape) {
+        for i in 0..r.nodes.len().to_u32() {
+            let x = r.n(i)
+            if x.kind != .Backref { continue }
+            // The first group that isn't merely in another alternative, else the first.
+            let shown: u32 = NO
+            let problem = ""
+            let near: u32 = 0
+            let apart: u32 = 0
+            let useful = false
+            for k in 0..r.captures.len() {
+                let g = r.captures[k]
+                if if x.name == NO { k + 1 != x.value.to_u64() } else { r.n(g).name != x.name } { continue }
+                let why = r.why_unset(i, g)
+                if why == "" {
+                    useful = true
+                    break
+                }
+                let other = why == "which is in another alternative"
+                if shown == NO || !other && near == 0 {
+                    shown = g
+                    problem = why
+                }
+                if other { apart += 1 } else { near += 1 }
+            }
+            if useful || shown == NO { continue }
+            let more = if near > 0 { near } else { apart } - 1
+            let others = if more == 0 { "" } else if more == 1 { " and another group" } else { " and other $more groups" }
+            let g = r.n(shown)
+            out.span(x.start, x.end, "Backreference '${show(c.src(x.start, x.end))}' will be ignored. It references group '${show(c.src(g.start, g.end))}'$others $problem.")
+            out.help("Consider revising the pattern to remove or relocate the backreference so it points to a group that can be matched at the time of evaluation.")
+        }
+    }
+}
+
+/// Why a group can't have matched when a backreference to it is reached, or "".
+priv fn OxRegex.why_unset(r: OxRegex, bref: u32, group: u32) -> str {
+    let around: Vec<u32> = [0]
+    let at = bref
+    while at != 0 {
+        if at == group { return "from within that group" }
+        around.push(at)
+        at = r.n(at).parent
+    }
+    // The highest node around the group that isn't around the backreference.
+    let top = group
+    let negative = false
+    loop {
+        if r.n(top).kind == .Look && r.n(top).flags & NEGATED != 0 { negative = true }
+        if around.contains(r.n(top).parent) { break }
+        top = r.n(top).parent
+    }
+    if r.n(top).kind == .Alternative { return "which is in another alternative" }
+    let look = r.n(top).parent
+    while look != 0 && r.n(look).kind != .Look { look = r.n(look).parent }
+    let backward = look != 0 && r.n(look).flags & BEHIND != 0
+    if !backward && r.n(bref).end <= r.n(group).start { return "which appears later in the pattern" }
+    if backward && r.n(group).end <= r.n(bref).start { return "which appears before in the same lookbehind" }
+    if negative { "which is in a negative lookaround" } else { "" }
+}
+
+pub fn ox_no_misleading_character_class(c: Cx, o: Opts, mut out: Out) {
+    let escapes = o.flag("allowEscape", false)
+    for r in c.ox_patterns(.WideClass) {
+        for class in r.nodes {
+            if class.kind != .Class { continue }
+            let run: Vec<OxNode> = []
+            let at = class.first
+            while at != 0 {
+                let x = r.n(at)
+                at = x.next
+                if x.kind == .Char {
+                    run.push(x)
+                    continue
+                }
+                // Anything but a character separates what stands around it; a range ends with one side and starts with the other.
+                if x.kind == .Range { run.push(r.n(x.first)) }
+                ox_misled(c, run, escapes, mut out)
+                run.clear()
+                if x.kind == .Range { run.push(r.n(r.n(x.first).next)) }
+            }
+            ox_misled(c, run, escapes, mut out)
+        }
+    }
+}
+
+/// Reports the characters of a class that join their neighbours.
+priv fn ox_misled(c: Cx, run: [OxNode], escapes: bool, mut out: Out) {
+    if run.len() < 2 { return }
+    if escapes { for x in run { if !(x.how is .Symbol | .Identity | .Single) { return } } }
+    for i in 1..run.len() {
+        let a = run[i - 1]
+        let b = run[i]
+        if b.value < 0x300 { continue }
+        if ox_is_mark(b.value) && !ox_is_mark(a.value) {
+            out.span(a.start, b.end, "Unexpected combining class in character class.")
+            out.help("Replace the character with its normalized form (NFC) or use Unicode code point escapes instead of combining sequences.")
+        }
+        if ox_is_flag_letter(a.value) && ox_is_flag_letter(b.value) {
+            out.span(a.start, b.end, "Unexpected regional indicator in character class.")
+            out.help(r"Use Unicode code point escapes (e.g., \u{1F1EF} for the regional indicator symbol for 'J') instead of regional indicator symbol pairs in character classes.")
+        }
+        if b.value == 0x200D && a.value != 0x200D && i + 1 < run.len() && run[i + 1].value != 0x200D {
+            out.span(a.start, run[i + 1].end, "Unexpected joined character sequence in character class.")
+            out.help(r"Use Unicode code point escapes (e.g., \u{1F468}\u200D\u{1F469} for '👨‍👩') instead of zero-width joiner sequences in character classes.")
+        }
+        if ox_is_skin_tone(b.value) && !ox_is_skin_tone(a.value) {
+            out.span(a.start, b.end, "Unexpected emoji modifier in character class.")
+            out.help(r"Use Unicode code point escapes (e.g., \u{1F3FB} for the light skin tone modifier) instead of emoji modifier sequences in character classes.")
+        }
+        if a.value >= 0xD800 && a.value < 0xDC00 && b.value >= 0xDC00 && b.value < 0xE000 {
+            out.span(a.start, b.end, "Unexpected surrogate pair in character class.")
+            out.help(if ox_is_braced_escape(c.src(a.start, a.end)) || ox_is_braced_escape(c.src(b.start, b.end)) {
+                r"Use Unicode code point escapes (e.g., \u{1F44D}) instead of surrogate pairs."
+            } else {
+                "Add the Unicode flag 'u'."
+            })
+        }
+    }
+}
+
+priv fn ox_is_mark(v: u32) -> bool { v >= 0x300 && in_ranges(MARK_RANGES, v) }
+priv fn ox_is_flag_letter(v: u32) -> bool { v >= 0x1F1E6 && v <= 0x1F1FF }
+priv fn ox_is_skin_tone(v: u32) -> bool { v >= 0x1F3FB && v <= 0x1F3FF }
+
+/// Whether a character is written `\u{..}`.
+priv fn ox_is_braced_escape(raw: [u8]) -> bool {
+    if raw.len() < 5 || !raw.starts_with(r"\u{") || raw[raw.len() - 1] != '}' { return false }
+    let v: u32 = 0
+    for b in raw[3..raw.len() - 1] {
+        if !is_hex(b) || v > 0x10FFFF { return false }
+        v = v * 16 + hex(b)
+    }
+    v <= 0x10FFFF
+}
+
+pub fn ox_prefer_named_capture_group(c: Cx, o: Opts, mut out: Out) {
+    for r in c.ox_patterns(.Group) { ox_unnamed(r, .None, mut out) }
+    for i in c.ox_regexp_calls() {
+        let arg = c.inner(c.regexp_arg(i, 0))
+        // The rest has been looked at.
+        if !(c.kind(arg) is .BinaryExpression | .TemplateLiteral) || c.is_static_template(arg) { continue }
+        let .Some(pattern) = c.ox_joined_text(arg) else { continue }
+        if !has_byte(pattern, '(') { continue }
+        let modes = (false, false)
+        if c.ox_joined_text(c.inner(c.regexp_arg(i, 1))) is .Some(flags) {
+            let .Some(found) = ox_unicode_flags(ox_plain_units(flags, 0, flags.len().to_u32(), true)) else { continue }
+            modes = found
+        }
+        let r = ox_parse_literal(pattern, 0, pattern.len().to_u32(), modes.0, modes.1)
+        if r.error == "" { ox_unnamed(r, .Some(c.n(arg)), mut out) }
+    }
+}
+
+/// Reports the groups without a name, each at its place or all at the expression that makes up the pattern.
+priv fn ox_unnamed(r: OxRegex, whole: Option<Node>, mut out: Out) {
+    let count: u32 = 0
+    for g in r.captures { if r.n(g).name == NO { count += 1 } }
+    if count == 0 { return }
+    let help = "Use a named capture group like \"(?<name>...)\" — this regex has $count unnamed group${if count == 1 { "" } else { "s" }}."
+    for g in r.captures {
+        let x = r.n(g)
+        if x.name != NO { continue }
+        if whole is .Some(n) { out.node(n, "Capture group should be named.") } else { out.span(x.start, x.end, "Capture group should be named.") }
+        out.help(help)
+    }
+}
+
+/// The string that strings, templates and `+` make up, or `.None` when anything else takes part.
+priv fn Cx.ox_joined_text(c: Cx, n: u32) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let left: Vec<u32> = [n]
+    while left.try_pop() is .Some(at) {
+        let i = c.inner(at)
+        let x = c.n(i)
+        match x.kind {
+            .StringLit => ox_push_text(mut out, c.str_value(i)),
+            .TemplateElement => ox_push_text(mut out, c.cooked(i)?),
+            .TemplateLiteral => {
+                let chunks = c.list(x.a)
+                let k = chunks.len()
+                while k > 0 {
+                    k -= 1
+                    if k < c.len(x.b).to_u64() { left.push(c.item(x.b, k.to_u32())) }
+                    left.push(chunks[k])
+                }
+            },
+            .BinaryExpression => {
+                if x.op != .Plus { return .None }
+                left.push(x.b)
+                left.push(x.a)
+            },
+            _ => return .None,
+        }
+    }
+    .Some(out)
+}
+
+/// Whether every flag that a rule asks for is missing.
+priv fn ox_lacks_flag(u: bool, v: bool, wanted: str) -> bool { if wanted == "v" { !v } else if wanted == "u" { !u } else { !u && !v } }
+
+pub fn ox_require_unicode_regexp(c: Cx, o: Opts, mut out: Out) {
+    let wanted = o.text("requireFlag", "")
+    let flag = if wanted == "v" { "v" } else { "u" }
+    let calls = c.ox_regexp_calls()
+    let bad: Vec<u32> = []
+    for i in c.all(.RegExpLit) {
+        let (_, flags) = c.regex_parts(i)
+        if ox_lacks_flag(has_byte(flags, 'u'), has_byte(flags, 'v'), wanted) { bad.push(i) }
+    }
+    for i in calls {
+        if c.spreads(c.n(i).b, NO) { continue }
+        let more = c.regexp_arg(i, 1)
+        let flags: u32 = 0
+        if more != 0 {
+            let .Some(found) = c.ox_flags_of(more, 0) else { continue }
+            flags = found
+        }
+        if ox_lacks_flag(flags & 1 != 0, flags & 2 != 0, wanted) { bad.push(i) }
+    }
+    for i in bad {
+        out.node(c.n(i), "Use the '$flag' flag.")
+        out.help("Add the '$flag' flag.")
+    }
+}
+
+/// Which of `u` (1) and `v` (2) a string holds.
+priv fn ox_flag_bits(s: [u8]) -> u32 { if has_byte(s, 'u') { 1 } else { 0 } | if has_byte(s, 'v') { 2 } else { 0 } }
+
+/// Which of `u` (1) and `v` (2) an expression gives as flags, or `.None` when that can't be told.
+priv fn Cx.ox_flags_of(c: Cx, n: u32, depth: u32) -> Option<u32> {
+    if depth > 8 { return .None }
+    let i = c.inner(n)
+    let x = c.n(i)
+    match x.kind {
+        .Identifier => {
+            let init = c.const_init(i)
+            if init == 0 { .None } else { c.ox_flags_of(init, depth + 1) }
+        },
+        .StringLit => .Some(ox_flag_bits(c.str_value(i))),
+        .TemplateLiteral => {
+            let bits: u32 = 0
+            for q in c.list(x.a) { bits |= ox_flag_bits(c.cooked(q)?) }
+            for e in c.list(x.b) { bits |= c.ox_flags_of(e, depth + 1)? }
+            .Some(bits)
+        },
+        // `RegExp` turns these into strings, of which `true` and `null` hold a `u`.
+        .BoolLit => .Some(if c.text(i)[0] == 't' { 1 } else { 0 }),
+        .NullLit => .Some(1),
+        .NumberLit => .Some(0),
+        .BinaryExpression => {
+            if x.op != .Plus { return .None }
+            let left = c.ox_flags_of(x.a, depth + 1)?
+            let right = c.ox_flags_of(x.b, depth + 1)?
+            .Some(left | right)
+        },
+        .MemberExpression => {
+            if x.flags & COMPUTED == 0 { return .None }
+            let from = c.inner(x.a)
+            if c.kind(from) == .Identifier { from = c.inner(c.const_init(from)) }
+            let index = c.inner(x.b)
+            if !c.ox_is_text(from) || c.kind(index) != .NumberLit { return .None }
+            let text = if c.kind(from) == .StringLit { c.str_value(from) } else { c.cooked(c.item(c.n(from).a, 0))? }
+            let units = ox_plain_units(text, 0, text.len().to_u32(), false)
+            let at = c.num_value(index)
+            if at != at.floor() || !(at >= 0.0) || at >= units.len().to_f64() { return .None }
+            let unit = units[at.to_u64()].value
+            .Some(if unit == 'u' { 1 } else if unit == 'v' { 2 } else { 0 })
+        },
+        .SequenceExpression => if c.len(x.a) == 0 { .None } else { c.ox_flags_of(c.item(x.a, c.len(x.a) - 1), depth + 1) },
+        .AssignmentExpression => if x.op == .Eq { c.ox_flags_of(x.b, depth + 1) } else { .None },
+        _ => .None,
+    }
+}
+
+pub fn ox_prefer_regex_literals(c: Cx, o: Opts, mut out: Out) {
+    let wrapping = o.flag("disallowRedundantWrapping", false)
+    for i in c.ox_regexp_calls() {
+        let args = c.list(c.n(i).b)
+        if args.len() == 0 || args.len() > 2 || args.len() == 2 && !c.ox_is_static_string(args[1]) { continue }
+        if c.kind(c.inner(args[0])) == .RegExpLit {
+            if !wrapping { continue }
+            out.node(c.n(i), if args.len() == 1 { "Regular expression literal is unnecessarily wrapped within a `RegExp` constructor." }
+                else { "Use regular expression literal with flags instead of the `RegExp` constructor." })
+        } else if c.ox_is_static_string(args[0]) {
+            out.node(c.n(i), "Use a regular expression literal instead of the `RegExp` constructor.")
+        }
+    }
+}
+
+/// A string, or a template without `${}`, plain or tagged with `String.raw`.
+priv fn Cx.ox_is_static_string(c: Cx, n: u32) -> bool {
+    let i = c.inner(n)
+    if c.ox_is_text(i) { return true }
+    let x = c.n(i)
+    if x.kind != .TaggedTemplateExpression || !c.is_static_template(x.b) { return false }
+    let m = c.member(x.a)
+    m != 0 && c.prop_is(m, "raw") && c.is_id(c.inner(c.n(m).a), "String") && c.is_free(c.inner(c.n(m).a))
+}
+
+pub fn ox_no_useless_escape(c: Cx, o: Opts, mut out: Out) {
+    for i in c.all(.StringLit) {
+        if c.n(i).flags & BACKSLASH != 0 && c.kind(c.up(i)) != .JSXAttribute { ox_string_escapes(c, i, mut out) }
+    }
+    for i in c.all(.TemplateElement) {
+        let chunk = c.chunk(i)
+        if !has_byte(chunk, '\\') { continue }
+        let up = c.up(i)
+        // Template types are left alone.
+        if c.kind(up) == .TSTemplateLiteralType { continue }
+        let tag = c.n(c.up(up))
+        if tag.kind != .TaggedTemplateExpression || tag.b != up { ox_template_escapes(c, chunk, c.n(i).start + 1, mut out) }
+    }
+    if c.all(.RegExpLit).len() == 0 { return }
+    let allowed = o.names("allowRegexCharacters")
+    for i in c.all(.RegExpLit) {
+        let (pattern, flags) = c.regex_parts(i)
+        if !has_byte(pattern, '\\') { continue }
+        let start = c.n(i).start + 1
+        let sets = has_byte(flags, 'v')
+        let r = ox_parse_literal(c.t.src, start, start + pattern.len().to_u32(), sets || has_byte(flags, 'u'), sets)
+        if r.error != "" { continue }
+        for x in r.nodes {
+            if x.kind == .Char && x.end - x.start > 1 && !c.ox_escape_counts(r, x, sets) && !one_of(c.src(x.start + 1, x.end), allowed) {
+                ox_useless(c, x.start, x.end, mut out)
+            }
+        }
+    }
+}
+
+/// Reports a backslash and the character after it.
+priv fn ox_useless(c: Cx, start: u32, end: u32, mut out: Out) {
+    let text = c.src(start + 1, end)
+    let (code, _) = char_at(text, 0)
+    out.span(start, end, "Unnecessary escape character ${ox_debug_char(code, text)}")
+    out.replace_help(c, start, end, show(text))
+}
+
+/// A character the way Rust shows it for debugging.
+priv fn ox_debug_char(code: u32, text: [u8]) -> str {
+    if code == '\'' { return r"'\''" }
+    if code == '\t' { return r"'\t'" }
+    if code == 0 { return r"'\0'" }
+    let hidden = code < 32 || code >= 0x7F && code <= 0xA0 || code == 0xAD || code == 0x1680 || code == 0x180E || code >= 0x2000 && code <= 0x200F
+        || code >= 0x2028 && code <= 0x202F || code >= 0x205F && code <= 0x206F || code == 0x3000 || code == 0xFEFF
+        || code >= 0xE000 && code <= 0xF8FF || code >= 0xE0000 || ox_is_mark(code)
+    if hidden {
+        let digits = std.bytes.Bytes.with_capacity(8)
+        let width: u32 = 1
+        while code >> (4 * width) != 0 { width += 1 }
+        digits.push_hex(code.to_u64(), width.to_u64(), .Lower)
+        return "'\\u{${show(digits.view_of())}}'"
+    }
+    "'${show(text)}'"
+}
+
+/// Whether a character of a regex isn't escaped, or needs to be.
+priv fn Cx.ox_escape_counts(c: Cx, r: OxRegex, x: OxNode, sets: bool) -> bool {
+    let src: [u8] = c.t.src
+    let from = x.start.to_u64()
+    if src[from] != '\\' { return true }
+    let e = src[from + 1]
+    if has_byte(b"\\bcdDfnpPrsStvwWxu0123456789]", e) { return true }
+    let class = x.parent
+    while class != 0 && !(r.n(class).kind is .Class | .Alternative) { class = r.n(class).parent }
+    let y = r.n(class)
+    if y.kind != .Class { return has_byte(b"^/.$*+?[{}|()Bk", e) }
+    if sets && has_byte(b"q/[{}|()-", e) { return true }
+    let first = y.start + 1 == x.start
+    if e == '^' && first { return true }
+    if !sets { return e == '-' && !first && x.end + 1 != y.end }
+    if e >= 128 || !has_byte(b"!#$%&*+,.:;<=>?@^`~", e) { return false }
+    // Doubled, these would be a set operation.
+    if src[x.end.to_u64()] == e { return true }
+    src[from - 1] == e && (e != '^' || y.flags & NEGATED == 0 || y.start + 2 < x.start)
+}
+
+/// Whether what follows a backslash in a string or template is part of an escape, or a line break.
+priv fn ox_is_string_escape(raw: [u8], at: u64) -> bool {
+    has_byte(b"\\nrvtbfux\n\r0123456789", raw[at]) || raw[at] == 0xE2 && peek(raw, at + 1) == 0x80 && peek(raw, at + 2) & 0xFE == 0xA8
+}
+
+priv fn ox_string_escapes(c: Cx, n: u32, mut out: Out) {
+    let raw = c.text(n)
+    let i: u64 = 1
+    while i + 2 < raw.len() {
+        if raw[i] != '\\' {
+            i += 1
+            continue
+        }
+        let end = char_end(raw, i + 1)
+        if raw[i + 1] != raw[0] && !ox_is_string_escape(raw, i + 1) { ox_useless(c, c.n(n).start + i.to_u32(), c.n(n).start + end.to_u32(), mut out) }
+        i = end
+    }
+}
+
+priv fn ox_template_escapes(c: Cx, raw: [u8], start: u32, mut out: Out) {
+    // The last character that isn't a backslash starting an escape.
+    let last: u8 = '`'
+    let i: u64 = 0
+    while i < raw.len() {
+        let e = raw[i]
+        if e != '\\' || i + 1 >= raw.len() {
+            last = e
+            i += 1
+            continue
+        }
+        e = raw[i + 1]
+        let end = char_end(raw, i + 1)
+        let fine = if e == '{' { last == '$' } else if e == '$' { end >= raw.len() || raw[end] == '{' } else { e == '`' || ox_is_string_escape(raw, i + 1) }
+        if !fine { ox_useless(c, start + i.to_u32(), start + end.to_u32(), mut out) }
+        last = e
+        i = end
+    }
+}
+
+/// Appends a piece of a string; halves of a surrogate pair that meet become one character.
+priv fn ox_push_text(mut out: Vec<u8>, piece: [u8]) {
+    let from: u64 = 0
+    if piece.len() >= 3 && piece[0] == 0xED && piece[1] >= 0xB0 {
+        push_code(mut out, char_at(piece, 0).0)
+        from = 3
+    }
+    out.push_bytes(piece[from..])
+}

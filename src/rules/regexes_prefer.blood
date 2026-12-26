@@ -44,14 +44,22 @@ pub fn symbol_description(c: Cx, o: Opts, mut out: Out) {
     if c.sym("Symbol") == 0 { return }
     for i in c.all(.CallExpression) {
         let x = c.n(i)
-        if c.len(x.b) == 0 && c.is_id(x.a, "Symbol") && c.is_global(x.a) { out.node(x, "Expected Symbol to have a description.") }
+        if c.len(x.b) != 0 { continue }
+        if c.oxlint {
+            let callee = c.inner(x.a)
+            if !c.is_id(callee, "Symbol") || !c.u3_global(callee) { continue }
+            out.node(x, "Expected Symbol to have a description.")
+            out.help("Pass a description argument to the Symbol()")
+        } else if c.is_id(x.a, "Symbol") && c.is_global(x.a) {
+            out.node(x, "Expected Symbol to have a description.")
+        }
     }
 }
 
-priv fn is_plus(x: Node) -> bool { x.kind == .BinaryExpression && x.op == .Plus }
+fn is_plus(x: Node) -> bool { x.kind == .BinaryExpression && x.op == .Plus }
 
 /// Whether ESLint calls a node a string: any template counts.
-priv fn is_string_node(k: K) -> bool { k is .StringLit | .TemplateLiteral }
+fn is_string_node(k: K) -> bool { k is .StringLit | .TemplateLiteral }
 
 pub fn no_useless_concat(c: Cx, o: Opts, mut out: Out) {
     for i in c.all(.BinaryExpression) {
@@ -63,6 +71,11 @@ pub fn no_useless_concat(c: Cx, o: Opts, mut out: Out) {
         let right = x.b
         while is_plus(c.n(right)) { right = c.n(right).a }
         if is_string_node(c.kind(right)) && c.same_line(c.n(left).end, c.n(right).start) {
+            if c.oxlint {
+                out.span(c.n(left).start, c.n(right).end, "Unexpected string concatenation of literals.")
+                out.help("Rewrite into one string literal.")
+                continue
+            }
             out.tok(c.tok(c.find(c.after(left), .Plus)), "Unexpected string concatenation of literals.")
         }
     }
@@ -255,15 +268,17 @@ pub fn prefer_object_spread(c: Cx, o: Opts, mut out: Out) {
 }
 
 /// The edits that turn `Object.assign(a, b)` into an object literal.
-priv fn spread_edits(c: Cx, n: u32) -> Vec<Fix> {
+fn spread_edits(c: Cx, n: u32) -> Vec<Fix> {
     let x = c.n(n)
     let src: [u8] = c.t.src
     let paren = c.find(c.after(x.a), .LParen)
     let open = c.tok(paren)
     let close = c.tok(c.last(n))
-    let wrap = !(c.kind(x.parent) is .VariableDeclarator | .ArrayExpression | .ReturnStatement | .CallExpression | .Property)
-        && !(c.kind(x.parent) == .AssignmentExpression && c.n(x.parent).a != n) && !c.in_parens(n)
-    let semi = wrap && c.starts_statement(n) && c.needs_semicolon(n)
+    let ox = c.oxlint
+    let fits = c.kind(x.parent) is .VariableDeclarator | .ArrayExpression | .ReturnStatement | .CallExpression | .Property
+        || c.kind(x.parent) == .AssignmentExpression && c.n(x.parent).a != n
+    let wrap = if ox { !fits || !c.bare(n) } else { !fits && !c.in_parens(n) }
+    let semi = wrap && if ox { c.may_join_line_before(n) } else { c.starts_statement(n) && c.needs_semicolon(n) }
     let edits: Vec<Fix> = [
         Fix { start: x.start, end: open.start, text: "" },
         Fix { start: open.start, end: open.end, text: if semi { ";({" } else if wrap { "({" } else { "{" } },
@@ -274,8 +289,10 @@ priv fn spread_edits(c: Cx, n: u32) -> Vec<Fix> {
         let to = c.last(a)
         let around: u32 = 0
         while from - around > paren + 1 && c.tok_is(from - around - 1, .LParen) && c.tok_is(to + around + 1, .RParen) { around += 1 }
-        let left = c.tok(from - around)
-        let right = c.tok(to + around)
+        // The braces themselves, or for ESLint the outermost of the parentheses around them.
+        let brace = if ox && c.kind(a) == .ObjectExpression { 0 } else { around }
+        let left = c.tok(from - brace)
+        let right = c.tok(to + brace)
         if c.kind(a) != .ObjectExpression {
             let own = around == 0 && c.kind(a) is .AssignmentExpression | .ArrowFunctionExpression | .ConditionalExpression
             edits.push(Fix { start: left.start, end: left.start, text: if own { "...(" } else { "..." } })
@@ -283,15 +300,16 @@ priv fn spread_edits(c: Cx, n: u32) -> Vec<Fix> {
             continue
         }
         for k in 0..around {
-            edits.push(Fix { start: c.tok(from - k).start, end: c.tok(from - k).end, text: "" })
-            edits.push(Fix { start: c.tok(to + k).start, end: c.tok(to + k).end, text: "" })
+            let i = if ox { k + 1 } else { k }
+            edits.push(Fix { start: c.tok(from - i).start, end: c.tok(from - i).end, text: "" })
+            edits.push(Fix { start: c.tok(to + i).start, end: c.tok(to + i).end, text: "" })
         }
         // The space inside the braces goes too, but not a line comment's end.
         let left_end = left.end.to_u64()
         while js_space_at(src, left_end) > 0 { left_end += js_space_at(src, left_end) }
         let right_start = right.start
-        let (_, after) = c.comments(c.tok(to + around - 1).end, right.start)
-        let line = after > 0 && !c.comment(after - 1).block && c.comment(after - 1).start >= c.tok(to + around - 1).end
+        let (_, after) = c.comments(c.tok(to + brace - 1).end, right.start)
+        let line = after > 0 && !c.comment(after - 1).block && c.comment(after - 1).start >= c.tok(to + brace - 1).end
         if !line { right_start = space_before(src, right_start.to_u64()).to_u32() }
         if right_start < left_end.to_u32() { right_start = left_end.to_u32() }
         edits.push(Fix { start: left.start, end: left_end.to_u32(), text: "" })
@@ -340,7 +358,7 @@ pub fn prefer_template(c: Cx, o: Opts, mut out: Out) {
 }
 
 /// Whether a string has a digit escape other than `\0`, which templates don't allow.
-priv fn has_digit_escape(raw: [u8]) -> bool {
+fn has_digit_escape(raw: [u8]) -> bool {
     let at = next_escape(raw, 0)
     while at < raw.len() {
         if is_digit(raw[at + 1]) && (raw[at + 1] != '0' || is_digit(peek(raw, at + 2))) { return true }
@@ -351,13 +369,17 @@ priv fn has_digit_escape(raw: [u8]) -> bool {
 
 /// Whether an operand becomes a `${..}` where it starts.
 priv fn Cx.starts_curly(c: Cx, n: u32) -> bool {
+    if c.oxlint { return c.ox_starts_curly(n) }
     let at = n
     while c.kind(at) == .BinaryExpression { at = c.n(at).a }
     !is_string_node(c.kind(at))
 }
 
 /// Whether an operand becomes a `${..}` where it ends.
-priv fn Cx.ends_curly(c: Cx, n: u32) -> bool { c.starts_curly(if c.kind(n) == .BinaryExpression { c.n(n).b } else { n }) }
+priv fn Cx.ends_curly(c: Cx, n: u32) -> bool {
+    if c.oxlint { return c.ox_ends_curly(n) }
+    c.starts_curly(if c.kind(n) == .BinaryExpression { c.n(n).b } else { n })
+}
 
 /// Appends the space and comments from an offset up to a token, without the tokens on the way.
 priv fn Cx.push_gaps(c: Cx, from: u32, to: u32, mut out: Vec<u8>) {
@@ -371,7 +393,13 @@ priv fn Cx.push_gaps(c: Cx, from: u32, to: u32, mut out: Vec<u8>) {
 /// The space and comments between two operands.
 priv fn Cx.gap_around(c: Cx, left: u32, right: u32) -> Vec<u8> {
     let out: Vec<u8> = []
-    c.push_gaps(c.n(left).end, c.first(right), mut out)
+    if c.oxlint {
+        let plus = c.find(c.after(left), .Plus)
+        c.ox_push_gap(left, plus, true, mut out)
+        c.ox_push_gap(right, plus, false, mut out)
+    } else {
+        c.push_gaps(c.n(left).end, c.first(right), mut out)
+    }
     out
 }
 
@@ -424,7 +452,7 @@ priv fn Cx.joins_string(c: Cx, n: u32) -> bool {
 }
 
 /// An expression as a template literal; `before` and `after` are the space and comments to keep around it.
-priv fn Cx.as_template(c: Cx, n: u32, before: [u8], after: [u8]) -> Vec<u8> {
+fn Cx.as_template(c: Cx, n: u32, before: [u8], after: [u8]) -> Vec<u8> {
     // Down the left operands to the first that is one piece, then back up joining the right ones.
     let spine: Vec<u32> = []
     let at = n
@@ -469,9 +497,9 @@ priv fn Cx.as_template(c: Cx, n: u32, before: [u8], after: [u8]) -> Vec<u8> {
             out.push_bytes(right[1..])
         } else {
             let plus = c.find(c.after(y.a), .Plus)
-            c.push_gaps(c.n(y.a).end, plus, mut out)
+            if c.oxlint { c.ox_push_gap(y.a, plus, true, mut out) } else { c.push_gaps(c.n(y.a).end, plus, mut out) }
             out.push('+')
-            c.push_gaps(c.tok(plus).end, c.first(y.b), mut out)
+            if c.oxlint { c.ox_push_gap(y.b, plus, false, mut out) } else { c.push_gaps(c.tok(plus).end, c.first(y.b), mut out) }
             // ESLint puts what should follow in front.
             out.push_bytes(c.as_template(y.b, tail, b""))
         }

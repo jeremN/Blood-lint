@@ -28,9 +28,15 @@ pub struct Entry {
     pub jsx: Option<bool> = .None
     pub settings: Option<std.json.Value> = .None
     pub report_unused: Option<u8> = .None
+    /// The plugins an override adds in oxlint's format, as bits.
+    pub plugins: Option<u32> = .None
+    pub command_line: bool = false
 }
 
 pub struct Config {
+    /// The plugins in use for every file, and the levels of the categories, in oxlint's format.
+    pub plugins: u32 = 0
+    pub categories: Vec<(str, u8)> = []
     pub entries: Vec<Entry> = []
     /// Files no entry applies to.
     pub ignores: Vec<Glob> = []
@@ -103,7 +109,7 @@ pub const EXTENDED: [str; 19] = ["class-methods-use-this", "default-param-last",
     "no-useless-constructor"]
 
 /// The rule a configuration or a comment means by a name. For oxlint, `typescript/no-shadow` is just another name of
-/// `no-shadow`; `Linter.version_of` decides which of the two runs.
+/// `no-shadow`.
 pub fn rule_named(index: Map<str, u32>, name: str, oxlint: bool) -> Option<u32> {
     let own = canonical(name)
     if oxlint && own.starts_with("typescript/") {
@@ -201,6 +207,7 @@ pub fn Config.add(mut cfg: Config, v: std.json.Value, index: Map<str, u32>, base
     for key in ["ignores", "excludeFiles", "excludedFiles"] {
         if v.get_view(key) is .Some(x) { e.ignores = globs_of(x, basename) }
     }
+    let plugins = cfg.plugins | if v.get_view("plugins") is .Some(x) { plugin_bits(x) } else { 0 }
     if v.get_view("rules") is .Some(std.json.Value.Object { keys, values }) {
         for i in 0..keys.len() {
             let name = canonical(keys[i])
@@ -220,7 +227,9 @@ pub fn Config.add(mut cfg: Config, v: std.json.Value, index: Map<str, u32>, base
                 if l != OFF { cfg.unknown.push(keys[i].clone()) }
                 continue
             }
-            // oxlint looks at the options of every rule; ESLint only at the ones it uses in the end.
+            // oxlint passes over the rules of a plugin that isn't in use.
+            if cfg.oxlint && plugin_bit(plugin_of(RULES[rule.to_u64()].name)) & ~plugins != 0 { continue }
+            // oxlint looks at the options of every other rule; ESLint only at the ones it uses in the end.
             if cfg.oxlint { if opts is .Some(o) { note_wrong(mut cfg.bad, keys[i], wrong_options(name, RULES[rule.to_u64()].name, o, true, .None, true)) } }
             if name != keys[i] && RULES[rule.to_u64()].name == name { cfg.shown.insert(rule, keys[i].clone()) }
             e.rules.push(Setting { rule, level: l, opts: move opts })
@@ -246,9 +255,11 @@ pub fn Config.add(mut cfg: Config, v: std.json.Value, index: Map<str, u32>, base
     if v.get_view("env") is .Some(std.json.Value.Object { keys, values }) {
         for i in 0..keys.len() {
             for j in 0..ENVS.len() {
-                if keys[i] != ENVS[j] { continue }
+                if keys[i] != ENVS[j] || cfg.oxlint && OX_ENVS_GONE >> j & 1 != 0 { continue }
                 if values[i].as_bool() ?? false { e.env |= 1 << j } else { e.env_off |= 1 << j }
             }
+            if !cfg.oxlint { continue }
+            if values[i].as_bool() ?? false { e.env |= ox_env_bits(keys[i]) } else { e.env_off |= ox_env_bits(keys[i]) }
         }
     }
     if v.get_view("settings") is .Some(x) { e.settings = .Some(x.to_owned()) }
@@ -308,13 +319,26 @@ pub fn Config.resolve(cfg: Config, hit: Vec<bool>, rule_count: u64) -> Ruleset {
         active: [], globals: [], envs: 0, ecma: 2026, source_type: .None, jsx: .None, settings: std.json.Value.Null, report_unused: if cfg.flat { WARN } else { OFF }, shown: cfg.shown.clone(), oxlint: cfg.oxlint,
         known: if cfg.flat { .Some(cfg.known.clone()) } else { .None },
     }
+    let all_plugins = cfg.plugins
+    for i in 0..cfg.entries.len() { if hit[i] && cfg.entries[i].plugins is .Some(p) { all_plugins |= p } }
+    let seen_plugins = cfg.plugins
     for i in 0..cfg.entries.len() {
         if !hit[i] { continue }
         let e = cfg.entries[i]
+        // As in oxlint, the categories count for the plugins that overrides add, unless one override names every plugin in use.
+        if e.plugins is .Some(p) && p != all_plugins && all_plugins != seen_plugins {
+            for c in cfg.categories {
+                for rule in rules_in(c.0, all_plugins & ~seen_plugins) {
+                    let at = rule.to_u64()
+                    if RULES[at].name.contains("/") && plugin_bit(plugin_of(RULES[at].name)) & ~seen_plugins != 0 && level[at] == OFF { level[at] = c.1 }
+                }
+            }
+            seen_plugins = all_plugins
+        }
         for s in e.rules {
             level[s.rule.to_u64()] = s.level
-            // A bare level keeps the options an earlier entry gave.
-            if s.opts is .Some(v) { opts[s.rule.to_u64()] = .Some(v.clone()) }
+            // A bare level keeps the options an earlier entry gave, but not in oxlint's format.
+            if s.opts is .Some(v) { opts[s.rule.to_u64()] = .Some(v.clone()) } else if cfg.oxlint && !e.command_line { opts[s.rule.to_u64()] = .None }
         }
         for g in e.globals { out.globals.insert(g.0.clone(), g.1) }
         out.envs = out.envs & ~e.env_off | e.env
@@ -352,14 +376,39 @@ pub fn category_of(name: str) -> u8 {
 /// The plugin a rule belongs to: what's before its slash.
 pub fn plugin_of(name: str) -> str { if (try name.find("/")).ok() is .Some(i) { name[..i].clone() } else { "eslint" } }
 
-/// Sets every rule of a category (or `all` of them) among the given plugins to a level.
-pub fn Entry.set_category(mut e: Entry, category: str, plugins: Vec<str>, level: u8) {
+priv const PLUGINS: [str; 14] = ["react", "unicorn", "typescript", "oxc", "import", "jsdoc", "jest", "vitest", "jsx-a11y", "nextjs", "react-perf", "promise", "node", "vue"]
+/// The plugins oxlint uses unless told otherwise.
+priv const USUAL_PLUGINS: u32 = 0b1110
+
+/// A plugin as a bit; none for ESLint's own rules, which are always there.
+pub fn plugin_bit(name: str) -> u32 {
+    for i in 0..PLUGINS.len() { if PLUGINS[i] == name { return 1 << i.to_u32() } }
+    0
+}
+
+priv fn plugin_bits(names: std.json.Value) -> u32 {
+    let out: u32 = 0
+    for p in strings(names) {
+        let short = p.replace("/eslint-plugin", "").replace("eslint-plugin-", "").replace("oxlint-plugin-", "").replace("_", "-")
+        out |= plugin_bit(canonical("$short/").replace("/", ""))
+    }
+    out
+}
+
+/// The rules of a category (or `all` of them) among the given plugins and ESLint's own.
+priv fn rules_in(category: str, plugins: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
     for i in 0..RULES.len() {
         let c = category_of(RULES[i].name)
         if c == 255 || !(category == "all" && CATEGORIES[c.to_u64()] != "nursery" || CATEGORIES[c.to_u64()] == category) { continue }
-        let plugin = plugin_of(RULES[i].name)
-        for p in plugins { if p == plugin { e.rules.push(Setting { rule: i.to_u32(), level, opts: .None }) } }
+        if plugin_bit(plugin_of(RULES[i].name)) & ~plugins == 0 { out.push(i.to_u32()) }
     }
+    out
+}
+
+/// Sets every rule of a category (or `all` of them) among the given plugins to a level.
+pub fn Entry.set_category(mut e: Entry, category: str, plugins: u32, level: u8) {
+    for rule in rules_in(category, plugins) { e.rules.push(Setting { rule, level, opts: .None }) }
 }
 
 /// Reads an oxlint-style or `.eslintrc`-style object: a base entry, then its overrides.
@@ -377,27 +426,85 @@ pub fn Config.add_rc(mut cfg: Config, v: std.json.Value, index: Map<str, u32>, e
             }
         }
     } else {
-        let plugins: Vec<str> = ["eslint", "typescript", "unicorn", "oxc"]
-        if v.get_view("plugins") is .Some(x) {
-            plugins = ["eslint"]
-            for p in strings(x) { plugins.push(canonical("$p/").replace("/", "")) }
-        }
+        let plugins = if v.get_view("plugins") is .Some(x) { plugin_bits(x) } else { USUAL_PLUGINS }
+        cfg.plugins = plugins
+        // The default rules stay on when a configuration sets the other categories only.
         let given = false
         if v.get_view("categories") is .Some(std.json.Value.Object { keys, values }) {
             for i in 0..keys.len() {
-                given = true
-                if level_of(values[i]) is .Some(l) { base.set_category(keys[i], plugins, l) } else {
+                if keys[i] == "correctness" { given = true }
+                if level_of(values[i]) is .Some(l) {
+                    base.set_category(keys[i], plugins, l)
+                    cfg.categories.push((keys[i].clone(), l))
+                } else {
                     cfg.bad.push("The category \"${keys[i]}\" has the level ${js_json(values[i])}: expected \"off\", 0, \"warn\", 1, \"error\", or 2.\n")
                 }
             }
         }
-        if !given { base.set_category("correctness", plugins, WARN) }
+        if !given {
+            base.set_category("correctness", plugins, WARN)
+            cfg.categories.push(("correctness", WARN))
+        }
+        if v.get_view("env") is .None { base.env = OX_ENV_BUILTIN } else { base.env_off = OX_ENV_BUILTIN }
     }
     cfg.entries.push(move base)
     cfg.add(v, index, true)
     if v.get_view("overrides") is .Some(x) {
-        for i in 0..x.len() { if x.at_view(i) is .Some(o) { cfg.add(o, index, true) } }
+        for i in 0..x.len() {
+            let .Some(o) = x.at_view(i) else { continue }
+            let had = cfg.entries.len()
+            cfg.add(o, index, true)
+            if !eslintrc && cfg.entries.len() > had && o.get_view("plugins") is .Some(p) { cfg.entries[had].plugins = .Some(plugin_bits(p)) }
+        }
     }
+}
+
+/// What oxlint makes of a configuration that extends another: both's rules, categories, plugins and overrides, but
+/// only its own `env`, `globals`, `settings` and `ignorePatterns`.
+pub fn extended(own: std.json.Value, base: std.json.Value) -> std.json.Value {
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    if own is std.json.Value.Object { keys: k, values: v } {
+        for i in 0..k.len() {
+            if one_of(k[i], ["rules", "categories", "options", "plugins", "jsPlugins", "overrides"]) { continue }
+            keys.push(k[i].clone())
+            values.push(v[i].clone())
+        }
+    }
+    for name in ["rules", "categories", "options"] {
+        let ks = std.buf.new<str>()
+        let vs = std.buf.new<std.json.Value>()
+        let mine: Vec<str> = []
+        if own.get_view(name) is .Some(std.json.Value.Object { keys: k, .. }) { for i in 0..k.len() { mine.push(canonical(k[i])) } }
+        for of_base in [true, false] {
+            if (if of_base { base.get_view(name) } else { own.get_view(name) }) is .Some(std.json.Value.Object { keys: k, values: v }) {
+                for i in 0..k.len() {
+                    if of_base && has_name(mine, canonical(k[i])) { continue }
+                    ks.push(k[i].clone())
+                    vs.push(v[i].clone())
+                }
+            }
+        }
+        if ks.len() == 0 { continue }
+        keys.push(name.clone())
+        values.push(std.json.Value.Object { keys: move ks, values: move vs })
+    }
+    for name in ["plugins", "jsPlugins", "overrides"] {
+        let items = std.buf.new<std.json.Value>()
+        let given = false
+        for from in [base.get_view(name), own.get_view(name)] {
+            if from is .Some(x) {
+                given = true
+                for i in 0..x.len() { if x.at_view(i) is .Some(item) { items.push(item.to_owned()) } }
+            } else if name == "plugins" {
+                for p in ["typescript", "unicorn", "oxc"] { items.push(std.json.Value.Str { value: p.clone() }) }
+            }
+        }
+        if !given { continue }
+        keys.push(name.clone())
+        values.push(std.json.Value.List { items: move items })
+    }
+    std.json.Value.Object { keys: move keys, values: move values }
 }
 
 priv fn has_name(names: Vec<str>, name: str) -> bool {

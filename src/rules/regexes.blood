@@ -375,6 +375,10 @@ pub fn no_div_regex(c: Cx, o: Opts, mut out: Out) {
         let x = c.n(i)
         if c.text(i)[1] != '=' { continue }
         out.node(x, "A regular expression literal can be confused with '/='.")
+        if c.oxlint {
+            out.help("Rewrite `/=` into `/[=]`")
+            continue
+        }
         out.fix(x.start + 1, x.start + 2, "[=]")
     }
 }

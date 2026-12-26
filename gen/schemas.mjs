@@ -47,6 +47,14 @@ const MORE = {
 	'no-unused-vars': (o) => { o.items[0] = { anyOf: [o.items[0], { type: ['object', 'null'] }] }; },
 	'curly': (o) => { o.items[1] = { anyOf: [o.items[1], { type: 'null' }] }; },
 	'no-extra-boolean-cast': (o) => { o.items[0].properties.enforceForLogicalOperands = { type: 'boolean' }; },
+	'typescript/no-this-alias': (o) => { o.items[0].properties.allowNames = o.items[0].properties.allowedNames; },
+	'no-empty-function': (o) => {
+		const names = o.items[0].properties.allow.items.oneOf;
+		for (const { enum: [n] } of [...names]) {
+			const other = (/^(functions|methods|getters|setters|constructors)$/.test(n) ? n.slice(0, -1) : n).replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`);
+			names.push({ type: 'string', enum: [other] });
+		}
+	},
 	'import/no-nodejs-modules': (o) => { o.items[0] = { type: 'object' }; delete o.maxItems; },
 	'no-restricted-properties': (o) => { delete o.maxItems; o.items = { type: 'object' }; },
 	'react/jsx-fragments': (o) => { o.items[0] = { anyOf: [o.items[0], { type: 'object' }] }; },

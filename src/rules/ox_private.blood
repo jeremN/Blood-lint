@@ -1,0 +1,259 @@
+/// `no-unused-private-class-members` as oxlint has it.
+namespace bloodlint
+
+/// A `private` member.
+priv struct OxPrivate { class: u32, name: u32, start: u32, end: u32, property: bool, used: bool = false }
+
+/// The classes' `private` members, by `use_key` of their class.
+priv struct OxPrivates {
+    list: Vec<OxPrivate> = []
+    at: Map<Vec<u8>, u32> = []
+    /// Every name in `at`, to skip most of the file quickly.
+    names: Map<Vec<u8>, bool> = []
+}
+
+pub fn ox_no_unused_private_class_members(c: Cx, _o: Opts, mut out: Out) {
+    if c.all(.ClassBody).len() == 0 { return }
+    if c.all(.PrivateIdentifier).len() > 0 { ox_hash_members(c, mut out) }
+    if c.opts.ts { ox_private_members(c, mut out) }
+}
+
+/// Whether a class member is a function that's only declared.
+priv fn ox_is_bodyless(c: Cx, member: Node) -> bool {
+    member.kind == .MethodDefinition && (c.kind(member.b) != .FunctionExpression || c.n(member.b).c == 0)
+}
+
+/// Checks the `#names`. What's read counts for the closest class with such a name.
+priv fn ox_hash_members(c: Cx, mut out: Out) {
+    // By `use_key`: 1 when only written, 2 when read. A name that isn't in here isn't declared.
+    let seen: Map<Vec<u8>, u8> = []
+    for i in c.all(.PrivateIdentifier) {
+        let m = c.n(c.up(i))
+        if m.kind is .MethodDefinition | .PropertyDefinition | .AccessorProperty && m.a == i && m.flags & CTOR == 0 && !ox_is_bodyless(c, m) {
+            seen.insert(use_key(c.up(m.parent), false, c.name(i)), 0)
+        }
+    }
+    for i in c.all(.PrivateIdentifier) {
+        let up = c.up(i)
+        let x = c.n(up)
+        if !(x.kind == .MemberExpression && x.b == i || x.kind == .BinaryExpression) { continue }
+        let at = c.climb(up)
+        while at != 0 {
+            if c.kind(at) == .ClassBody {
+                let key = use_key(c.up(at), false, c.name(i))
+                if seen.lookup(key) is .Some(was) {
+                    if was < 2 { seen.insert(move key, if x.kind == .MemberExpression && ox_is_read(c, up) { 2 } else { 1 }) }
+                    break
+                }
+            }
+            at = c.climb(at)
+        }
+    }
+    for i in c.all(.PrivateIdentifier) {
+        let m = c.n(c.up(i))
+        if !(m.kind is .MethodDefinition | .PropertyDefinition) || m.a != i || m.flags & CTOR != 0 || ox_is_bodyless(c, m) { continue }
+        let how = seen.lookup(use_key(c.up(m.parent), false, c.name(i))) ?? 0
+        if how == 2 || how == 1 && m.kind == .MethodDefinition { continue }
+        ox_unused_member(c.n(i).start, c.n(i).end, show(c.name(i)), mut out)
+    }
+}
+
+priv fn ox_unused_member(start: u32, end: u32, name: str, mut out: Out) {
+    out.span(start, end, "'$name' is defined but never used.")
+    out.help("Remove the declaration or use it in the code.")
+}
+
+/// Checks the members marked `private`.
+priv fn ox_private_members(c: Cx, mut out: Out) {
+    let p = OxPrivates {}
+    for b in c.all(.ClassBody) {
+        for m in c.list(c.n(b).a) {
+            let x = c.n(m)
+            if x.kind == .MethodDefinition && x.flags & CTOR != 0 {
+                for f in c.list(c.n(x.b).b) {
+                    let y = c.n(f)
+                    if y.kind != .TSParameterProperty || y.flags & PRIVATE == 0 { continue }
+                    let id = if c.kind(y.a) == .AssignmentPattern { c.n(y.a).a } else { y.a }
+                    if c.kind(id) == .Identifier { p.add(c.up(b), id, c.name(id), y.start, y.end, true, false) }
+                }
+            } else if x.kind is .MethodDefinition | .PropertyDefinition | .AccessorProperty && x.flags & PRIVATE != 0 && !ox_is_bodyless(c, x) {
+                if ox_var_plain_key(c, x.a, x.flags & COMPUTED != 0) is .Some(name) { p.add(c.up(b), x.a, name, c.n(x.a).start, c.n(x.a).end, x.kind == .PropertyDefinition, x.flags & STATIC != 0) }
+            }
+        }
+    }
+    if p.list.len() == 0 { return }
+    for i in c.all(.MemberExpression) {
+        let x = c.n(i)
+        if c.kind(x.b) == .PrivateIdentifier { continue }
+        if ox_var_plain_key(c, x.b, x.flags & COMPUTED != 0 && c.kind(x.b) != .StringLit) is .Some(name) { p.mark(c, i, x.a, name, true) }
+    }
+    for k in [K.VariableDeclarator, K.AssignmentPattern, K.AssignmentExpression] {
+        for i in c.all(k) {
+            let x = c.n(i)
+            if x.b == 0 || c.kind(x.a) != .ObjectPattern || k == .AssignmentPattern && ox_in_assignment(c, i) { continue }
+            for q in c.list(c.n(x.a).a) {
+                let y = c.n(q)
+                if y.kind != .Property { continue }
+                if ox_var_plain_key(c, y.a, y.flags & COMPUTED != 0) is .Some(name) { p.mark(c, i, x.b, name, false) }
+            }
+        }
+    }
+    for m in p.list { if !m.used { ox_unused_member(m.start, m.end, show(if c.kind(m.name) == .StringLit { c.str_value(m.name) } else { to_vec(c.name(m.name)) }), mut out) } }
+}
+
+/// Whether a pattern belongs to an assignment and declares nothing.
+priv fn ox_in_assignment(c: Cx, pattern: u32) -> bool {
+    let at = pattern
+    let up = c.up(at)
+    while c.kind(up) is .ArrayPattern | .ObjectPattern | .RestElement | .AssignmentPattern || c.kind(up) == .Property && c.n(up).b == at {
+        at = up
+        up = c.up(at)
+    }
+    c.kind(up) is .AssignmentExpression | .ForInStatement | .ForOfStatement
+}
+
+/// A key that's a name or a string. Only a member can have the string in brackets.
+priv fn ox_var_plain_key(c: Cx, key: u32, computed: bool) -> Option<Vec<u8>> {
+    match c.kind(key) { .StringLit if !computed => .Some(c.str_value(key)), .Identifier if !computed => .Some(c.name(key)), _ => .None }
+}
+
+/// Remembers a member, unless its class has another of the name, such as the setter of a getter.
+priv fn OxPrivates.add(mut p: OxPrivates, class: u32, name: u32, text: [u8], start: u32, end: u32, property: bool, fixed: bool) {
+    let key = use_key(class, fixed, text)
+    if p.at.contains(key) { return }
+    p.at.insert(move key, p.list.len().to_u32())
+    p.names.insert(to_vec(text), true)
+    p.list.push(OxPrivate { class, name, start, end, property })
+}
+
+/// Counts what `n` does with a name of `object` as a use of that object's class. Outside of the class it isn't one.
+priv fn OxPrivates.mark(mut p: OxPrivates, c: Cx, n: u32, object: u32, name: [u8], reads: bool) {
+    if !p.names.contains(to_vec(name)) { return }
+    let to = ox_receiver(c, n, object)
+    if to.class == 0 { return }
+    let found = p.at.lookup(use_key(to.class, to.is_static, name)) ?? NO
+    if found == NO { return }
+    let i = found.to_u64()
+    if !p.list[i].used && c.inside(n, p.list[i].class) && (!reads || !p.list[i].property || ox_is_read(c, n)) { p.list[i].used = true }
+}
+
+/// The class whose member `object.x` is, as far as simple cases tell.
+priv fn ox_receiver(c: Cx, n: u32, object: u32) -> ThisContext {
+    let none = ThisContext { class: 0 }
+    let at = c.inner(object)
+    match c.kind(at) {
+        .ThisExpression => return ox_this(c, n),
+        .NewExpression => return ThisContext { class: ox_class_named(c, c.inner(c.n(at).a)) },
+        .Identifier => (),
+        _ => return none,
+    }
+    let class = ox_class_named(c, at)
+    if class != 0 { return ThisContext { class, is_static: true } }
+    let v = c.var_of(at)
+    if v == NO || c.var(v).defs == 0 { return none }
+    let d = ox_first_def(c, v)
+    if d.kind == .Variable {
+        let x = c.n(d.node)
+        let value = c.inner(x.b)
+        if c.kind(value) == .ThisExpression { return ox_this(c, d.node) }
+        let typed = ox_typed_as(c, x.a)
+        if typed.class != 0 { return typed }
+        return if c.kind(value) == .NewExpression { ThisContext { class: ox_class_named(c, c.inner(c.n(value).a)) } } else { none }
+    }
+    if d.kind != .Parameter { return none }
+    let whole = ox_decl(c, d)
+    while c.kind(whole) is .TSParameterProperty | .AssignmentPattern { whole = c.n(whole).a }
+    if c.kind(whole) == .RestElement { none } else { ox_typed_as(c, whole) }
+}
+
+/// The class that a name means, or 0.
+priv fn ox_class_named(c: Cx, id: u32) -> u32 {
+    if c.kind(id) != .Identifier { return 0 }
+    let v = c.var_of(id)
+    if v == NO || c.var(v).defs == 0 { return 0 }
+    for i in c.defs(ox_symbol(c, v)) { if c.def(i).kind == .ClassName { return c.def(i).node } }
+    0
+}
+
+/// The class that a name or pattern is typed as: `C`, or `typeof C` for the class itself.
+priv fn ox_typed_as(c: Cx, pattern: u32) -> ThisContext {
+    let x = c.n(pattern)
+    let ty = c.n(c.n(if x.kind is .ObjectPattern | .ArrayPattern { x.b } else { x.a }).a)
+    if !(x.kind is .Identifier | .ObjectPattern | .ArrayPattern) || !(ty.kind is .TSTypeReference | .TSTypeQuery) { return ThisContext { class: 0 } }
+    ThisContext { class: ox_class_named(c, ty.a), is_static: ty.kind == .TSTypeQuery }
+}
+
+/// The class that `this` belongs to at a node, and whether it's the class itself.
+priv fn ox_this(c: Cx, n: u32) -> ThisContext {
+    let known = false
+    let is_static = false
+    let in_method = false
+    let at = c.climb(n)
+    while at != 0 {
+        let x = c.n(at)
+        match x.kind {
+            .FunctionDeclaration | .FunctionExpression | .TSDeclareFunction | .TSEmptyBodyFunctionExpression => {
+                if c.kind(x.parent) != .MethodDefinition { return ThisContext { class: 0 } }
+                in_method = true
+            },
+            .StaticBlock => {
+                known = true
+                is_static = true
+            },
+            .PropertyDefinition | .AccessorProperty => {
+                known = true
+                is_static = x.flags & STATIC != 0
+            },
+            .MethodDefinition => {
+                if in_method {
+                    known = true
+                    is_static = x.flags & STATIC != 0
+                }
+            },
+            .ClassDeclaration | .ClassExpression => return ThisContext { class: if known { at } else { 0 }, is_static },
+            _ => (),
+        }
+        at = c.climb(at)
+    }
+    ThisContext { class: 0 }
+}
+
+/// Whether the value of a member is used, rather than only written.
+priv fn ox_is_read(c: Cx, member: u32) -> bool {
+    let at = member
+    while is_ts_wrapper(c.kind(c.up(at))) || c.kind(c.up(at)) == .TSInstantiationExpression { at = c.up(at) }
+    if ox_is_wanted(c, at) { return true }
+    let up = c.up(at)
+    let x = c.n(up)
+    match x.kind {
+        .AssignmentExpression => x.op != .Eq && ox_is_wanted(c, up),
+        .ForInStatement | .ForOfStatement => x.b == at,
+        .Property => c.kind(x.parent) == .ObjectPattern && x.a == at && ox_in_assignment(c, x.parent),
+        .ConditionalExpression | .LogicalExpression => x.a == at,
+        _ => false,
+    }
+}
+
+/// Whether an expression stands where its value matters.
+priv fn ox_is_wanted(c: Cx, n: u32) -> bool {
+    let at = n
+    loop {
+        let up = c.up(at)
+        let x = c.n(up)
+        match x.kind {
+            .TSAsExpression | .TSSatisfiesExpression | .TSInstantiationExpression | .TSNonNullExpression | .TSTypeAssertion | .UpdateExpression
+            | .ConditionalExpression | .LogicalExpression => (),
+            .ReturnStatement | .CallExpression | .NewExpression | .VariableDeclarator | .PropertyDefinition | .ArrayExpression
+            | .JSXExpressionContainer | .ChainExpression | .TemplateLiteral | .UnaryExpression | .IfStatement | .SpreadElement
+            | .SwitchCase | .SwitchStatement | .ThrowStatement | .WhileStatement | .DoWhileStatement | .AwaitExpression | .SequenceExpression => return true,
+            .BinaryExpression => return c.kind(x.a) != .PrivateIdentifier,
+            .MemberExpression => return c.kind(x.b) != .PrivateIdentifier,
+            .Property => return c.kind(x.parent) == .ObjectExpression,
+            .AssignmentPattern => return x.b == at && !ox_in_assignment(c, up),
+            .AssignmentExpression => return x.b == at,
+            .ArrowFunctionExpression => return x.flags & EXPR_BODY != 0 && x.c == at,
+            _ => return false,
+        }
+        at = up
+    }
+}

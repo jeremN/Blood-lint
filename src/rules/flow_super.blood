@@ -206,23 +206,31 @@ pub fn no_constructor_return(c: Cx, o: Opts, mut out: Out) {
     for i in c.all(.ReturnStatement) {
         if c.n(i).a == 0 { continue }
         let up = c.n(c.up(c.fn_around(i)))
-        if up.kind == .MethodDefinition && up.flags & CTOR != 0 { out.node(c.n(i), "Unexpected return statement in constructor.") }
+        if up.kind != .MethodDefinition || up.flags & CTOR == 0 { continue }
+        out.node(c.n(i), "Unexpected return statement in constructor.")
+        if c.oxlint { out.help("Remove the return statement from the constructor. If you need early exit, use a bare `return;` with no value.") }
     }
 }
 
 pub fn no_promise_executor_return(c: Cx, o: Opts, mut out: Out) {
+    let ox = c.oxlint
     let executors: Set<u32> = []
     let any = false
     let allow_void = o.flag("allowVoid", false)
-    let msg = "Return values from promise executor functions cannot be read."
+    let msg = if ox { "Return statement should not be used in Promise executor." } else { "Return values from promise executor functions cannot be read." }
+    let help = "Use `resolve()` or `reject()` instead of returning a value."
     for i in c.all(.NewExpression) {
         let x = c.n(i)
-        if !c.is_id(x.a, "Promise") || c.len(x.b) == 0 { continue }
-        let f = c.item(x.b, 0)
-        if !(c.kind(f) is .FunctionExpression | .ArrowFunctionExpression) || !c.is_global(x.a) { continue }
+        let callee = if ox { c.inner(x.a) } else { x.a }
+        if !c.is_id(callee, "Promise") || c.len(x.b) == 0 { continue }
+        let f = if ox { c.inner(c.item(x.b, 0)) } else { c.item(x.b, 0) }
+        if !(c.kind(f) is .FunctionExpression | .ArrowFunctionExpression) || !c.is_global(callee) { continue }
         let y = c.n(f)
         if y.flags & EXPR_BODY != 0 {
-            if !(allow_void && is_void(c, y.c)) { out.node(c.n(y.c), msg) }
+            if allow_void && is_void(c, if ox { c.inner(y.c) } else { y.c }) { continue }
+            let (a, b) = if ox { c.with_parens(y.c) } else { (c.n(y.c).start, c.n(y.c).end) }
+            out.span(a, b, msg)
+            if ox { out.help(help) }
         } else {
             executors.insert(f)
             any = true
@@ -231,7 +239,9 @@ pub fn no_promise_executor_return(c: Cx, o: Opts, mut out: Out) {
     if !any { return }
     for i in c.all(.ReturnStatement) {
         let x = c.n(i)
-        if x.a != 0 && !(allow_void && is_void(c, x.a)) && executors.contains(c.fn_around(i)) { out.node(x, msg) }
+        if x.a == 0 || allow_void && is_void(c, if ox { c.inner(x.a) } else { x.a }) || !executors.contains(c.fn_around(i)) { continue }
+        out.node(x, msg)
+        if ox { out.help(help) }
     }
 }
 

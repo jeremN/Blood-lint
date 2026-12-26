@@ -143,7 +143,7 @@ const REGEXP_DEPTH: u32 = 1000
 priv fn bad(msg: str) -> RegExpError { RegExpError { msg: msg.clone() } }
 
 /// Whether a space-separated table holds a word.
-priv fn has_word(table: str, w: [u8]) -> bool {
+pub fn has_word(table: str, w: [u8]) -> bool {
     let t: [u8] = table
     let i: u64 = 0
     while i < t.len() {

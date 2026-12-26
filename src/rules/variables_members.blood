@@ -2,7 +2,8 @@
 namespace bloodlint
 
 pub fn default_param_last(c: Cx, o: Opts, mut out: Out) {
-    for k in [K.FunctionDeclaration, K.FunctionExpression, K.ArrowFunctionExpression] {
+    for k in [K.FunctionDeclaration, K.FunctionExpression, K.ArrowFunctionExpression, K.TSDeclareFunction, K.TSEmptyBodyFunctionExpression] {
+        if !c.oxlint && k is .TSDeclareFunction | .TSEmptyBodyFunctionExpression { continue }
         for i in c.all(k) {
             let params = c.list(c.n(i).b)
             if params.len() < 2 { continue }
@@ -13,7 +14,15 @@ pub fn default_param_last(c: Cx, o: Opts, mut out: Out) {
                 let p = c.n(params[j])
                 let x = if p.kind == .TSParameterProperty { c.n(p.a) } else { p }
                 if !(x.kind is .AssignmentPattern | .RestElement) && x.flags & OPTIONAL == 0 { need = true }
-                else if need { out.node(p, "Default parameters should be last.") }
+                else if need {
+                    if !c.oxlint {
+                        out.node(p, "Default parameters should be last.")
+                        continue
+                    }
+                    let start = if c.len(p.d) > 0 { c.n(c.item(p.d, 0)).start } else { p.start }
+                    out.span(start, p.end, "Default parameters should be last")
+                    out.help("Enforce default parameters to be last.")
+                }
             }
         }
     }

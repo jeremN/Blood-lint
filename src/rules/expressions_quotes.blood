@@ -77,11 +77,23 @@ pub fn no_useless_computed_key(c: Cx, o: Opts, mut out: Out) {
             let key = c.n(x.a)
             if x.flags & COMPUTED == 0 || x.flags & ABSTRACT != 0 || !(key.kind is .StringLit | .NumberLit) { continue }
             if key.kind == .StringLit && means_more_uncomputed(c, x, c.str_value(x.a)) { continue }
-            out.node(x, "Unnecessarily computed property [${c.show(x.a)}] found.")
+            if c.oxlint {
+                if k == .Property && c.kind(x.parent) == .ObjectPattern && !u2_is_binding(c, x.parent) { continue }
+                let whole = k == .MethodDefinition || k == .Property && c.kind(x.parent) == .ObjectPattern
+                let (from, to) = if whole { (x.start, x.end) } else { c.with_parens(x.a) }
+                out.span(from, to, "Unnecessarily computed property `${c.show(x.a)}` found.")
+                out.help("Replace the computed property with a plain identifier or string literal")
+            } else {
+                out.node(x, "Unnecessarily computed property [${c.show(x.a)}] found.")
+            }
             let left = c.find_back(c.before(x.a), .LBrack)
             let open = c.tok(left)
             let close = c.tok(c.find(c.after(x.a), .RBrack))
             if c.has_comment(open.end, close.start) { continue }
+            if c.oxlint {
+                out.fix(open.start, close.end, c.pad(open.start, close.end, c.show(x.a)))
+                continue
+            }
             let glued = left > 0 && c.tok(left - 1).end == open.start && !can_touch(c.tok_text(left - 1), c.text(x.a))
             out.fix(open.start, close.end, "${if glued { " " } else { "" }}${c.show(x.a)}")
         }

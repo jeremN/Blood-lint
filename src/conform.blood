@@ -78,7 +78,13 @@ priv fn run_ox(mut l: Linter, line: [u8], fixtures: str, mut out: std.bytes.Byte
         if v.get_view("globals") is .Some(g) { add_globals(g, mut lang) }
         set.globals = lang.globals.clone()
         if v.get_view("env") is .Some(std.json.Value.Object { keys, values }) {
-            for i in 0..keys.len() { for j in 0..ENVS.len() { if keys[i] == ENVS[j] && (values[i].as_bool() ?? false) { set.envs |= 1 << j } } }
+            for i in 0..keys.len() {
+                if !(values[i].as_bool() ?? false) { continue }
+                for j in 0..ENVS.len() { if keys[i] == ENVS[j] && OX_ENVS_GONE >> j & 1 == 0 { set.envs |= 1 << j } }
+                set.envs |= ox_env_bits(keys[i])
+            }
+        } else {
+            set.envs |= OX_ENV_BUILTIN
         }
         let src = to_vec(v.get("code")?.as_str() ?? "")
         let file = v.get("file")?.as_str() ?? ""

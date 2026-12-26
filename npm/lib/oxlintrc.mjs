@@ -63,13 +63,15 @@ export async function nodeSide({ base, docs }, args) {
 	}
 
 	const used = new Set();
-	const rulesOf = (o) => {
+	const inUse = (...lists) => (name) => lists.flat().some((p) => canonical(`${p}/`) === name.replace(/[^/]*$/, ''));
+	const rulesOf = (o, on) => {
 		const rules = {};
 		for (const [name, x] of Object.entries(o.rules ?? {})) {
 			const at = name.lastIndexOf('/');
 			let to = name;
 			if (!(at > 0 && plugins[name.slice(0, at)]?.rules?.[name.slice(at + 1)])) {
-				if (typed && TYPES[canonical(name)]) to = canonical(name).replace('typescript/', '@typescript-eslint/');
+				if (!on(canonical(name))) continue;
+				else if (typed && TYPES[canonical(name)]) to = canonical(name).replace('typescript/', '@typescript-eslint/');
 				else if (COMPILER[canonical(name)]) to = canonical(name).replace('react/', 'react-hooks/');
 				else continue;
 			}
@@ -85,12 +87,12 @@ export async function nodeSide({ base, docs }, args) {
 	}
 	for (const d of docs) {
 		const levels = { correctness: 'warn', ...d.categories };
-		const on = (plugin) => (d.plugins ?? ['typescript']).some((p) => canonical(`${p}/`) === plugin);
+		const on = inUse(d.plugins ?? ['typescript', 'unicorn', 'oxc']);
 		for (const list of [typed && on('typescript/') && TYPES, compiled && on('react/') && COMPILER]) {
 			const rules = Object.entries(list || {}).filter(([, category]) => levels[category]);
-			entries.push({ files: SCRIPTS, rules: rulesOf({ rules: Object.fromEntries(rules.map(([name, category]) => [name, levels[category]])) }) });
+			entries.push({ files: SCRIPTS, rules: rulesOf({ rules: Object.fromEntries(rules.map(([name, category]) => [name, levels[category]])) }, on) });
 		}
-		const common = (o) => ({ rules: rulesOf(o), settings: o.settings ?? {}, languageOptions: { globals: globalsOf(o) } });
+		const common = (o) => ({ rules: rulesOf(o, inUse(d.plugins ?? ['typescript', 'unicorn', 'oxc'], o.plugins ?? [])), settings: o.settings ?? {}, languageOptions: { globals: globalsOf(o) } });
 		entries.push({ files: SCRIPTS, ...common(d) });
 		for (const o of d.overrides ?? []) {
 			const glob = (g) => (g.includes('/') ? g.replace(/^\.\//, '') : `**/${g}`);

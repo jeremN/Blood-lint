@@ -1,0 +1,312 @@
+/// ESLint's rules about where a `case` or a callback ends, as oxlint has them.
+namespace bloodlint
+
+pub fn ox_no_fallthrough(c: Cx, o: Opts, mut out: Out) {
+    if c.all(.SwitchCase).len() < 2 { return }
+    let allow_empty = o.flag("allowEmptyCase", false)
+    let unused = o.flag("reportUnusedFallthroughComment", false)
+    let pattern = o.text("commentPattern", "")
+    let own: Option<JsRegex> = if pattern == "" { .None } else { option_regex(pattern, "iu", mut out) }
+    let g = MixedGraph {}
+    let root: u32 = 0
+    for i in c.all(.SwitchStatement) {
+        let cases = c.list(c.n(i).b)
+        let asked = false
+        let falls: Vec<bool> = []
+        for j in 1..cases.len() {
+            let at = cases[j - 1]
+            let body = c.list(c.n(at).b)
+            if !(unused || ox_may_fall(c, at, cases[j], body, allow_empty)) { continue }
+            if !unused && body.len() != 0 && c.kind(body[body.len() - 1]) is .BreakStatement | .ReturnStatement | .ContinueStatement | .ThrowStatement { continue }
+            if !asked {
+                asked = true
+                let f = ox_flow_root(c, i)
+                if f != root { let _ = g.follow(c, f) }
+                root = f
+                falls = ox_falls(c, g, i)
+            }
+            if j >= falls.len() { break }
+            let next = c.n(cases[j])
+            if falls[j] && !ox_may_fall(c, at, cases[j], body, allow_empty) || !falls[j] && !unused { continue }
+            let (from, to) = ox_fall_comment(c, at, next.start, own)
+            if falls[j] {
+                if from != NO { continue }
+                out.node(next, if next.a == 0 { "Expected a `break` statement before `default`." } else { "Expected a `break` statement before `case`." })
+                out.help("Use a `break` statement to prevent fallthrough, or add a comment to indicate intentional fallthrough.")
+            } else if from != NO {
+                out.span(from, to, "Found a comment that would permit fallthrough, but case cannot fall through.")
+                out.help("Remove the fallthrough comment or add code that allows fallthrough (e.g. remove `break`).")
+            }
+        }
+    }
+}
+
+/// Whether running from one case into the next is worth a report: an empty one only counts with a blank line after.
+priv fn ox_may_fall(c: Cx, at: u32, next: u32, body: [u32], allow_empty: bool) -> bool {
+    if body.len() != 0 { return true }
+    if allow_empty { return false }
+    let s = c.src(c.n(at).end, c.n(next).start)
+    let lines: u32 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] == '\r' && i + 1 < s.len() && s[i + 1] == '\n' { i += 1 }
+        if s[i] == '\n' || s[i] == '\r' || s[i] == 226 && i + 2 < s.len() && s[i + 1] == 128 && (s[i + 2] | 1) == 169 { lines += 1 }
+        i += 1
+    }
+    lines >= 2
+}
+
+/// Which cases of a `switch` another one runs into, as far as that can be told: not when a condition or function is in the subject.
+priv fn ox_falls(c: Cx, g: MixedGraph, n: u32) -> Vec<bool> {
+    let cases = c.list(c.n(n).b)
+    let from = g.block_of[n.to_u64()]
+    // The place of each case by the block it starts in, plus one.
+    let place: Vec<u32> = Vec.filled<u32>(g.blocks.len(), 0)
+    let whole = false
+    for i in cases { if c.n(i).a == 0 { whole = true } }
+    // The edges come newest first.
+    let starts: Vec<u32> = []
+    let other = NO
+    let e = g.first_out(from)
+    while e != 0 {
+        let x = g.at_edge(e)
+        e = x.next_out
+        if x.kind != .Normal { continue }
+        let asks = false
+        let s = g.blocks[x.to.to_u64()].first
+        while s != 0 && !asks {
+            asks = g.at_step(s).kind == .Condition
+            s = g.at_step(s).next
+        }
+        if !asks { other = x.to }
+        if asks || whole { starts.push(x.to) }
+    }
+    if other == NO { return [] }
+    for i in 0..starts.len() { place[starts[i].to_u64()] = (starts.len() - i).to_u32() }
+    let out: Vec<bool> = Vec.filled<bool>(starts.len(), false)
+    let seen: Vec<bool> = Vec.filled<bool>(g.blocks.len(), false)
+    let stack: Vec<u32> = [from]
+    seen[from.to_u64()] = true
+    while (try stack.pop()).ok() is .Some(b) {
+        if b != from && place[b.to_u64()] == 0 {
+            if b == other || g.blocks[b.to_u64()].dead { continue }
+            let e = g.first_out(b)
+            while e != 0 && place[g.at_edge(e).to.to_u64()] == 0 { e = g.at_edge(e).next_out }
+            if e != 0 {
+                out[(place[g.at_edge(e).to.to_u64()] - 1).to_u64()] = true
+                continue
+            }
+        }
+        let always = ox_always_loops(c, g, b)
+        let e = g.first_out(b)
+        while e != 0 {
+            let x = g.at_edge(e)
+            e = x.next_out
+            if !(x.kind is .Jump | .Throws || x.kind == .Normal && !always) || seen[x.to.to_u64()] { continue }
+            seen[x.to.to_u64()] = true
+            stack.push(x.to)
+        }
+    }
+    out
+}
+
+/// Whether a block is the condition of a loop that only `break` and the like leave.
+priv fn ox_always_loops(c: Cx, g: MixedGraph, b: u32) -> bool {
+    let s = g.blocks[b.to_u64()].first
+    if s == 0 { return g.endless(c, b) == b }
+    let x = g.at_step(s)
+    x.next == 0 && x.kind == .Condition && c.kind(x.node) == .BoolLit && c.text(x.node).eq("true") && c.kind(c.up(x.node)) is .WhileStatement | .DoWhileStatement | .ForStatement
+}
+
+/// The place with a comment that allows running into the next case, or `NO`.
+priv fn ox_fall_comment(c: Cx, at: u32, next: u32, pattern: Option<JsRegex>) -> (u32, u32) {
+    let body = c.list(c.n(at).b)
+    let start = if body.len() == 0 { c.n(at).end } else { c.n(body[body.len() - 1]).end }
+    if body.len() == 1 && c.kind(body[0]) == .BlockStatement {
+        let x = c.n(body[0])
+        start = if c.len(x.a) == 0 { x.start } else { c.n(c.item(x.a, c.len(x.a) - 1)).end }
+        if ox_allows_falling(c, start, x.end, pattern) { return (start, x.end) }
+    }
+    if ox_allows_falling(c, start, next, pattern) { (start, next) } else { (NO, NO) }
+}
+
+/// Whether the last comment in a place says that falling through is meant.
+priv fn ox_allows_falling(c: Cx, start: u32, end: u32, pattern: Option<JsRegex>) -> bool {
+    let (from, to) = c.comments(start, end)
+    if from == to { return false }
+    let text = trim_wide(c.comment_text(to - 1))
+    if text.starts_with("oxlint-") || text.starts_with("eslint-") { return false }
+    if pattern is .Some(re) { return re.test(text) }
+    if text.len() < 11 || text.len() > 13 { return false }
+    for word in ["falls through", "fall through", "fallsthrough", "fallthrough"] {
+        if text.len() == word.len() && ox_lower_is(text, word) { return true }
+    }
+    false
+}
+
+/// Whether a text is a lower-case word in any case.
+priv fn ox_lower_is(text: [u8], word: str) -> bool {
+    let w: [u8] = word
+    for i in 0..text.len() { if lower_byte(text[i]) != w[i] { return false } }
+    true
+}
+
+const OX_VALUE: u8 = 1
+const OX_NOTHING: u8 = 2
+const OX_OPEN: u8 = 4
+
+/// How a function can end: by returning a value or throwing, by a bare `return`, or by running out of code.
+priv fn ox_endings(c: Cx, g: MixedGraph, start: u32) -> u8 {
+    let out: u8 = 0
+    let seen: Vec<u8> = Vec.filled<u8>(g.blocks.len(), 0)
+    let stack: Vec<(u32, u8)> = [(start, OX_OPEN)]
+    while (try stack.pop()).ok() is .Some(at) {
+        let (b, before) = at
+        if g.blocks[b.to_u64()].dead || seen[b.to_u64()] & before != 0 { continue }
+        seen[b.to_u64()] |= before
+        let after = before
+        let s = g.blocks[b.to_u64()].first
+        while s != 0 {
+            let x = g.at_step(s)
+            s = if x.kind is .Return | .Throw | .Dead { 0 } else { x.next }
+            if x.kind == .Throw || x.kind == .Return && c.n(x.node).a != 0 { after = OX_VALUE } else if x.kind == .Return { after = OX_NOTHING }
+        }
+        let goes_on = false
+        let e = g.first_out(b)
+        while e != 0 {
+            let x = g.at_edge(e)
+            e = x.next_out
+            if x.kind is .MayThrow | .NewFunction | .Unreachable { continue }
+            goes_on = true
+            stack.push((x.to, if x.kind == .Throws { before } else { after }))
+        }
+        if !goes_on && !(after == OX_OPEN && g.blocks[b.to_u64()].first == 0) { out |= after }
+    }
+    out
+}
+
+const OX_ARRAY_METHODS: [str; 14] = ["every", "filter", "find", "findIndex", "findLast", "findLastIndex", "flatMap", "forEach", "map", "reduce",
+    "reduceRight", "some", "sort", "toSorted"]
+
+/// The method of an array that calls a function, as its place and name.
+priv fn ox_array_method(c: Cx, f: u32) -> Option<(u32, u32, Vec<u8>)> {
+    let at = f
+    let call: u32 = 0
+    loop {
+        let up = c.up(at)
+        match c.kind(up) {
+            .LogicalExpression | .ConditionalExpression | .ChainExpression => { at = up },
+            // A function called on the spot may give the callback.
+            .ReturnStatement => {
+                let outer = c.up(up)
+                while outer != 0 && !ox_is_func(c.kind(outer)) { outer = c.up(outer) }
+                at = c.up(outer)
+                if outer == 0 || c.kind(at) != .CallExpression || c.n(at).a != outer { return .None }
+            },
+            .CallExpression => {
+                call = up
+                break
+            },
+            _ => return .None,
+        }
+    }
+    let x = c.n(call)
+    let member = c.inner(x.a)
+    if c.kind(member) == .ChainExpression { member = c.n(member).a }
+    let y = c.n(member)
+    if y.kind != .MemberExpression || c.len(x.b) == 0 { return .None }
+    let .Some(name) = c.static_name(member) else { return .None }
+    if c.len(x.b) > 1 && c.item(x.b, 1) == at && one_of(name, ["from", "fromAsync"]) && c.is_id(c.inner(y.a), "Array") {
+        return .Some((y.start, y.end, name))
+    }
+    if c.item(x.b, 0) != at || !one_of(name, OX_ARRAY_METHODS) || c.parens(y.b) != 0 { return .None }
+    .Some((c.n(y.b).start, c.n(y.b).end, name))
+}
+
+/// The first value a function returns that isn't like `void x`, or 0, and whether it returns one like that.
+priv fn ox_first_value(c: Cx, f: u32, allow_void: bool) -> (u32, bool) {
+    let first: u32 = 0
+    let void = false
+    for i in c.all(.ReturnStatement) {
+        let x = c.n(i)
+        if x.a == 0 || !c.inside(i, f) || c.fn_around(i) != f { continue }
+        if allow_void && ox_is_void(c, x.a) { void = true } else if first == 0 || x.start < c.n(first).start { first = x.a }
+    }
+    (first, void)
+}
+
+priv fn ox_is_void(c: Cx, n: u32) -> bool { c.kind(n) == .UnaryExpression && c.n(n).op == .Void && c.parens(n) == 0 }
+
+pub fn ox_array_callback_return(c: Cx, o: Opts, mut out: Out) {
+    let each = o.flag("checkForEach", false)
+    let implicit = o.flag("allowImplicit", false)
+    let allow_void = o.flag("allowVoid", false)
+    let g = MixedGraph {}
+    for k in [K.ArrowFunctionExpression, K.FunctionExpression] {
+        for f in c.all(k) {
+            let up = c.up(f)
+            if !(c.kind(up) is .CallExpression | .LogicalExpression | .ConditionalExpression | .ReturnStatement | .ChainExpression) { continue }
+            let x = c.n(f)
+            let concise = x.flags & EXPR_BODY != 0
+            let empty = !concise && x.flags & ASYNC != 0 && ox_no_statements(c, x.c)
+            let returns = concise || x.flags & (ASYNC | GENERATOR) != 0
+            // What's sure to return a value is only of interest to `forEach`, and to an empty `fromAsync`.
+            let fine = returns || ox_plainly_returns(c, f)
+            if fine && !each && !empty { continue }
+            let .Some((from, to, method)) = ox_array_method(c, f) else { continue }
+            let is_each = same(method, "forEach")
+            if is_each && !each || fine && !is_each && !(empty && same(method, "fromAsync") && !implicit) { continue }
+            let ends = if fine { OX_VALUE } else { ox_endings(c, g, g.follow(c, f)) }
+            let name = if one_of(method, ["from", "fromAsync"]) { "Array.${show_js(method)}" } else { "Array.prototype.${show_js(method)}" }
+            if is_each {
+                if ends & OX_VALUE == 0 || allow_void && concise && ox_is_void(c, x.c) { continue }
+                let (value, void) = if concise { (x.c, false) } else { ox_first_value(c, f, allow_void) }
+                if void && value == 0 { continue }
+                out.span(from, to, "Unexpected return value in callback for \"$name\"")
+                out.help(if allow_void { "Expected the return expression to be started with `void`" } else {
+                    "\"$name\" ignores the callback's return value. Remove the returned value (use `return;` or no `return`), or use `map`/`flatMap` if you meant to produce a new array."
+                })
+                continue
+            }
+            // A function that never returns doesn't, however it ends.
+            let must = ends & OX_OPEN == 0 && ends != 0
+            if must && (implicit || ends & OX_NOTHING == 0) && !empty { continue }
+            let list = c.list(c.n(x.c).a)
+            let last = if list.len() == 0 { 0 } else { list[list.len() - 1] }
+            let place = (c.n(x.c).start, c.n(x.c).end)
+            let message = "Callback for array method \"$name\" does not return on all code paths"
+            let help = "\"$name\" uses the callback's return value. Add a `return` on every possible code path."
+            let open = c.kind(last) == .IfStatement && c.n(last).c == 0
+            if c.kind(last) == .SwitchStatement {
+                open = true
+                for i in c.list(c.n(last).b) { if c.n(i).a == 0 { open = false } }
+            }
+            if open {
+                place = ox_head(c, f)
+                if c.kind(last) == .IfStatement {
+                    message = "Callback for array method \"$name\" may reach the end of an `if` without returning"
+                    help = "This `if` has no `else` branch, so the callback may reach the end without a `return`. Add an `else`, or add a final `return`/`throw` after the `if`."
+                } else {
+                    message = "Callback for array method \"$name\" may fall through a `switch` without returning"
+                    help = "This `switch` has no `default` case, so the callback may reach the end without a `return`. Add a `default` that returns/throws, or add a final `return` after the `switch`."
+                }
+            }
+            out.span(place.0, place.1, message)
+            out.help(if implicit { help } else { "$help\nReturn a value on each path (or enable `allowImplicit` to allow `return;`)." })
+        }
+    }
+}
+
+/// Whether a function's body has nothing but directives.
+priv fn ox_no_statements(c: Cx, body: u32) -> bool {
+    for s in c.list(c.n(body).a) { if c.n(s).flags & DIRECTIVE == 0 { return false } }
+    true
+}
+
+/// The arrow of an arrow function, or what's before the parameters of another one.
+priv fn ox_head(c: Cx, f: u32) -> (u32, u32) {
+    let x = c.n(f)
+    if x.kind != .ArrowFunctionExpression { return (x.start, ox_params_span(c, f).0) }
+    let arrow = c.tok(c.first(c.n(f).c) - 1)
+    (arrow.start, arrow.end)
+}

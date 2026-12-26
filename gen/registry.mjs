@@ -1,4 +1,5 @@
-// Writes src/registry.blood from gen/rules.txt, whose lines are `name function [recommended] [graph]`.
+// Writes src/registry.blood from gen/rules.txt, whose lines are `name function [recommended] [graph] [ox=function]`.
+// `ox` names the function to run for a configuration in oxlint's format, when it isn't the same one.
 import fs from 'fs';
 const dir=new URL('.',import.meta.url).pathname;
 const rules=fs.readFileSync(dir+'rules.txt','utf8').trim().split('\n').map(l=>l.split(' ')).sort((a,b)=>a[0]<b[0]?-1:1);
@@ -17,7 +18,7 @@ ${rules.map(r=>`    Rule { name: "${r[0]}"${r.includes('recommended',2)?', recom
 /// Runs one rule. A \`match\`, because threads can't share function values.
 pub fn run_rule(rule: u32, c: Cx, o: Opts, g: Graph, mut out: Out) {
     match rule {
-${rules.map((r,i)=>`        ${i} => ${r[1]}(c, o, ${r.includes('graph',2)?'g, ':''}mut out),`).join('\n')}
+${rules.map((r,i)=>{const run=f=>`${f}(c, o, ${r.includes('graph',2)?'g, ':''}mut out)`,ox=r.find(x=>x.startsWith('ox='));return `        ${i} => ${ox?`if c.oxlint { ${run(ox.slice(3))} } else { ${run(r[1])} }`:run(r[1])},`}).join('\n')}
         _ => {},
     }
 }

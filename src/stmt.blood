@@ -19,7 +19,7 @@ pub fn parse(move src: Vec<u8>, opts: Options) -> Ast fails { SyntaxError } {
     let n = src.len()
     let p = Parser {
         spelled: Vec.filled<u8>(SPELLED, 0),
-        src: move src, opts, lx: Lexer { at: start, comments: move hashbang, html: !opts.module && !opts.ts, ts: opts.ts, strict: opts.module && !opts.ts },
+        src: move src, opts, lx: Lexer { at: start, comments: move hashbang, html: !opts.module && (!opts.ts || opts.oxlint), ts: opts.ts, no_octal: opts.ts && !opts.oxlint, strict: opts.module && (!opts.ts || opts.oxlint) },
         tok: Tok { kind: .Eof, start: 0, end: 0 }, w: .None, prev_end: 0,
         nodes: Vec.with_capacity(n / 6 + 16), lists: Vec.with_capacity(n / 12 + 16), toks: Vec.with_capacity(n / 4 + 16),
         cx: Ctx {}, no_in: false, cover: false, consequent: false, no_conditional_type: false, ambient: false, depth: 0,
@@ -83,8 +83,11 @@ pub fn Parser.function_body(mut p: Parser) -> u32 fails { SyntaxError } {
     p.cover = false
     p.consequent = false
     let s = p.tok.start
+    let strict = p.lx.strict
+    p.lx.strict = strict || p.opts.ts && p.has_use_strict(p.tok.end)
     p.expect(.LBrace)?
     let body = p.statements(true)?
+    p.lx.strict = strict
     p.no_in = no_in
     p.cover = cover
     p.consequent = cons
@@ -666,12 +669,15 @@ pub fn Parser.class(mut p: Parser, s: u32, decl: bool, move decos: Vec<u32>, fla
         }
     }
     let bs = p.tok.start
+    let strict = p.lx.strict
+    p.lx.strict = strict || !p.lx.no_octal
     p.expect(.LBrace)?
     let members: Vec<u32> = []
     while !p.at(.RBrace) {
         if p.eat(.Semi)? { continue }
         members.push(p.member(decl)?)
     }
+    p.lx.strict = strict
     p.expect(.RBrace)?
     let l = p.list(members)
     let body = p.add(.ClassBody, bs, a: l)

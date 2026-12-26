@@ -163,7 +163,11 @@ priv fn Parser.starts_function_type(mut p: Parser) -> bool fails { SyntaxError }
     let yes = p.at(.RParen) || p.at(.Ellipsis)
     if !yes {
         let ok: bool = try {
-            if p.at(.LBrace) || p.at(.LBrack) { let _ = p.binding_target()? } else { let _ = p.word_name()? }
+            if p.at(.LBrace) || p.at(.LBrack) { let _ = p.binding_target()? } else {
+                // `(void) =>` is the return type of an arrow function.
+                if p.w.is_reserved() && p.w != .This { fail p.unexpected() }
+                let _ = p.word_name()?
+            }
             true
         } catch { SyntaxError { .. } => false }
         if ok {

@@ -1,0 +1,514 @@
+/// `no-useless-assignment` as oxlint has it: which values are still read, going back through the file's control-flow graph.
+namespace bloodlint
+
+/// One read or write of a variable, in the block where it happens.
+@derive(Copy)
+priv struct OxUse { node: u32, block: u32, bit: u64, write: bool, before: u32 = 0, after: u32 = 0 }
+
+/// A variable that some write may be useless for: its uses are `uses[from..to]`, and its function starts in the block `home`.
+@derive(Copy)
+priv struct OxTracked { decl: u32, name: u32, from: u32, to: u32, home: u32 }
+
+/// A destructuring assignment around writes to a variable, and what's known about the variable's uses in it.
+priv struct OxPatternFlow {
+    node: u32
+    in_left: bool = false
+    in_right: bool = false
+    nested: bool = false
+    /// The write by the pattern itself, or 0.
+    target: u32 = 0
+    simple: bool = true
+    /// The block of the uses on the right side, or `NO`.
+    right_block: u32 = NO
+    crosses: bool = false
+}
+
+priv struct OxAssign {
+    g: MixedGraph = MixedGraph {}
+    /// Whether some assignment in the file destructures.
+    patterns: bool = false
+    exported: Vec<Vec<u8>> = []
+    /// The variable being looked at: its declarator or parameter, whether that's a declarator, and its uses so far.
+    decl: u32 = 0
+    is_var: bool = false
+    uses: Vec<OxUse> = []
+    used: bool = false
+    captured: bool = false
+}
+
+priv fn OxAssign.build(mut w: OxAssign, c: Cx) { if w.g.blocks.len() == 0 { w.g = mixed_graph(c) } }
+
+priv fn ox_opens_vars(k: K) -> bool { ox_is_func(k) || k is .StaticBlock | .TSModuleBlock | .Program | .None }
+
+/// Whether a use may run at another time than the code around the declaration: it's in another function or a field's value.
+priv fn ox_is_captured(c: Cx, decl: u32, n: u32) -> bool {
+    let home = c.climb(decl)
+    while !ox_opens_vars(c.kind(home)) { home = c.climb(home) }
+    let at = n
+    loop {
+        let up = c.climb(at)
+        let p = c.n(up)
+        if ox_opens_vars(p.kind) { return up != home }
+        if p.kind is .PropertyDefinition | .AccessorProperty && p.flags & STATIC == 0 && p.b == at && !c.inside(decl, at) { return true }
+        at = up
+    }
+}
+
+/// The assignment that writes to an identifier directly or by destructuring, or 0.
+priv fn ox_assigned_by(c: Cx, n: u32) -> u32 {
+    let at = c.up(n)
+    loop {
+        match c.kind(at) {
+            .AssignmentExpression => return at,
+            .ArrayPattern | .ObjectPattern | .RestElement | .AssignmentPattern | .Property | .TSAsExpression | .TSSatisfiesExpression
+                | .TSNonNullExpression | .TSTypeAssertion => { at = c.up(at) },
+            _ => return 0,
+        }
+    }
+}
+
+priv fn ox_destructures(c: Cx, n: u32) -> bool { c.kind(n) == .AssignmentExpression && c.kind(c.n(n).a) is .ArrayPattern | .ObjectPattern }
+
+priv fn OxAssign.add(mut w: OxAssign, n: u32, write: bool) { w.uses.push(OxUse { node: n, block: 0, bit: 0, write }) }
+
+/// Adds what an identifier does; `kept` says that the value it replaces was read by then.
+priv fn OxAssign.refer(mut w: OxAssign, c: Cx, r: u32, kept: bool) {
+    let x = c.ref_at(r)
+    let reads = ox_reads(c, x)
+    if reads {
+        w.add(x.ident, false)
+        w.used = true
+        if !w.captured && ox_is_captured(c, w.decl, x.ident) { w.captured = true }
+    }
+    if x.flags & WRITE == 0 { return }
+    if !w.is_var {
+        // Defaults of parameters may run or not, which the graph doesn't know.
+        let f = c.climb(w.decl)
+        while f != 0 && !ox_is_func(c.kind(f)) { f = c.climb(f) }
+        let (from, to) = ox_params_span(c, f)
+        if c.n(x.ident).start >= from && c.n(x.ident).end <= to { return }
+    }
+    if kept && !reads { w.add(x.ident, false) }
+    if w.is_var && c.kind(c.n(w.decl).a) is .ObjectPattern | .ArrayPattern && c.inside(x.ident, w.decl) { return }
+    w.add(x.ident, true)
+}
+
+/// Whether a reference reads a value, which one in a type doesn't.
+priv fn ox_reads(c: Cx, x: Ref) -> bool { x.flags & READ != 0 && !(c.opts.ts && ox_only_type(c, x.ident)) }
+
+priv fn ox_only_type(c: Cx, n: u32) -> bool {
+    let up = c.n(c.up(n))
+    if up.kind == .ExportSpecifier { return up.flags & TYPE_ONLY != 0 || c.n(up.parent).flags & TYPE_ONLY != 0 }
+    ox_in_type(c, n)
+}
+
+/// The destructuring assignments whose order of evaluation leaves open what a variable holds by when.
+priv fn OxAssign.unclear(mut w: OxAssign, c: Cx, refs: [u32]) -> Vec<u32> {
+    let list: Vec<OxPatternFlow> = []
+    for r in refs {
+        let x = c.ref_at(r)
+        if x.flags & WRITE == 0 { continue }
+        let outer: u32 = 0
+        let at = c.climb(x.ident)
+        while at != 0 {
+            if ox_destructures(c, at) { outer = at }
+            at = c.climb(at)
+        }
+        if outer != 0 && (list.len() == 0 || list[list.len() - 1].node != outer) { list.push(OxPatternFlow { node: outer }) }
+    }
+    if list.len() == 0 { return [] }
+    w.build(c)
+    let i: u64 = 0
+    for r in refs {
+        let x = c.ref_at(r)
+        let n = x.ident
+        while i < list.len() && c.n(list[i].node).end < c.n(n).start { i += 1 }
+        if i == list.len() { break }
+        let node = list[i].node
+        if !c.inside(n, node) { continue }
+        let right = c.with_parens(c.n(node).b)
+        let in_right = c.n(n).start >= right.0 && c.n(n).end <= right.1
+        if c.inside(n, c.n(node).a) { list[i].in_left = true }
+        if in_right { list[i].in_right = true }
+        let at = c.climb(n)
+        while !list[i].nested && at != 0 && at != node {
+            if ox_destructures(c, at) { list[i].nested = true }
+            at = c.climb(at)
+        }
+        let writes = x.flags & WRITE != 0
+        if writes && ox_assigned_by(c, n) == node {
+            if list[i].target != 0 { list[i].simple = false }
+            list[i].target = n
+        } else if writes || !ox_reads(c, x) || !in_right { list[i].simple = false }
+        if in_right {
+            let b = w.g.block_of[n.to_u64()]
+            if list[i].right_block != NO && list[i].right_block != b { list[i].crosses = true } else { list[i].right_block = b }
+        }
+    }
+    let out: Vec<u32> = []
+    for p in list {
+        let bad = if p.target == 0 { !(!p.in_left && p.in_right) || p.nested } else {
+            !p.simple || p.crosses || p.right_block != NO && p.right_block != w.g.block_of[p.target.to_u64()]
+        }
+        if bad { out.push(p.node) }
+    }
+    out
+}
+
+/// Collects a variable's uses in the order their effects take place: an assignment writes after what's on its right.
+priv fn OxAssign.collect(mut w: OxAssign, c: Cx, refs: [u32]) {
+    let unclear = if w.patterns { w.unclear(c, refs) } else { [] }
+    // The write that waits for the end of its assignment, or `NO`.
+    let waiting = NO
+    let whole: u32 = 0
+    let kept = false
+    let last: u32 = 0
+    let next: u64 = 0
+    for r in refs {
+        let x = c.ref_at(r)
+        let n = x.ident
+        let reads = ox_reads(c, x)
+        let writes = x.flags & WRITE != 0
+        let within = false
+        if waiting != NO {
+            if c.inside(n, whole) {
+                if reads && !writes { kept = true }
+                within = true
+            } else {
+                w.refer(c, waiting, kept)
+                waiting = NO
+            }
+        }
+        while next < unclear.len() && c.n(unclear[next]).end < c.n(n).start { next += 1 }
+        if next < unclear.len() && c.inside(n, unclear[next]) {
+            // The value from before may still be read, and what's written here isn't reported.
+            if last != unclear[next] {
+                last = unclear[next]
+                w.add(last, false)
+                w.used = true
+            }
+            if within { kept = true }
+            if reads && ox_is_captured(c, w.decl, n) { w.captured = true }
+            continue
+        }
+        let by = if writes && !within { ox_assigned_by(c, n) } else { 0 }
+        if by == 0 {
+            w.refer(c, r, false)
+            continue
+        }
+        if waiting != NO { w.refer(c, waiting, kept) }
+        waiting = r
+        whole = by
+        kept = reads
+    }
+    if waiting != NO { w.refer(c, waiting, kept) }
+}
+
+/// The names a module exports, under which oxlint leaves any variable alone.
+priv fn ox_exported(c: Cx) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for i in c.all(.ExportSpecifier) {
+        let x = c.n(i)
+        let n = if x.b != 0 { x.b } else { x.a }
+        out.push(if c.kind(n) == .StringLit { c.str_value(n) } else { c.name(n) })
+    }
+    for i in c.all(.ExportAllDeclaration) {
+        let n = c.n(i).a
+        if n != 0 { out.push(if c.kind(n) == .StringLit { c.str_value(n) } else { c.name(n) }) }
+    }
+    for i in c.all(.ExportNamedDeclaration) {
+        // A namespace's exports aren't the module's.
+        let d = c.n(i).a
+        if d == 0 || c.n(i).parent != c.t.root { continue }
+        if c.kind(d) == .VariableDeclaration {
+            for y in c.list(c.n(d).a) { for v in c.declared(y) { out.push(to_vec(c.var_name(v))) } }
+        } else if c.kind(c.n(d).a) == .Identifier { out.push(c.name(c.n(d).a)) }
+    }
+    out
+}
+
+pub fn ox_no_useless_assignment(c: Cx, o: Opts, mut out: Out) {
+    let w = OxAssign {}
+    for i in c.all(.AssignmentExpression) { if ox_destructures(c, i) { w.patterns = true } }
+    let ready = false
+    let list: Vec<OxTracked> = []
+    let uses: Vec<OxUse> = []
+    let real: Vec<u32> = []
+    for v in 0..c.s.vars.len().to_u32() {
+        let defs = c.defs(v)
+        let refs = c.refs(v)
+        if defs.len() == 0 || refs.len() == 0 { continue }
+        let d = c.def(defs[0])
+        if !(d.kind is .Variable | .Parameter) { continue }
+        w.is_var = d.kind == .Variable
+        w.decl = if w.is_var { d.node } else { d.name }
+        let writes = false
+        let starts = false
+        if w.is_var {
+            let x = c.n(d.node)
+            if c.n(x.parent).flags & CONST != 0 || c.kind(x.b) is .FunctionExpression | .ArrowFunctionExpression && c.parens(x.b) == 0 { continue }
+            starts = x.b != 0 && (c.n(x.parent).flags & (LET | USING) != 0 || !ox_is_caught(c, d.name))
+        }
+        for r in refs { if c.ref_at(r).flags & (WRITE | INIT) == WRITE { writes = true } }
+        if !writes && !starts { continue }
+        if w.is_var {
+            if !ready {
+                ready = true
+                w.exported = ox_exported(c)
+            }
+            let name = c.name(d.name)
+            let known = false
+            for e in w.exported { if same(e, name) { known = true } }
+            if known { continue }
+        }
+        // A default in a pattern counts as a write of its own here, but not for oxc.
+        real.clear()
+        for r in refs {
+            if c.ref_at(r).flags & INIT == 0 && (real.len() == 0 || c.ref_at(real[real.len() - 1]).ident != c.ref_at(r).ident) { real.push(r) }
+        }
+        w.uses.clear()
+        w.used = false
+        w.captured = false
+        if starts { w.add(d.node, true) }
+        w.collect(c, real)
+        if !w.used || w.captured { continue }
+        w.build(c)
+        let open = false
+        for i in 0..w.uses.len() {
+            w.uses[i].block = w.g.block_of[w.uses[i].node.to_u64()]
+            // A write that's read right after is fine.
+            if i != 0 && w.uses[i - 1].write && (w.uses[i].write || w.uses[i].block != w.uses[i - 1].block) { open = true }
+        }
+        if !open && !w.uses[w.uses.len() - 1].write { continue }
+        let from = uses.len().to_u32()
+        for u in w.uses { uses.push(u) }
+        let f = ox_flow_root(c, d.name)
+        list.push(OxTracked { decl: d.node, name: d.name, from, to: uses.len().to_u32(), home: if f == c.t.root { 1 } else { w.g.block_of[f.to_u64()] } })
+    }
+    if list.len() == 0 { return }
+    // Only a function's own blocks matter to its variables, so each function is looked at alone.
+    list.sort_by { a, b => if a.home == b.home { a.from.cmp(b.from) } else { a.home.cmp(b.home) } }
+    let walk = OxLiveness.new(c, w.g)
+    let first: u64 = 0
+    while first < list.len() {
+        let end = first + 1
+        while end < list.len() && end < first + 64 && list[end].home == list[first].home { end += 1 }
+        walk.run(c, w.g, list.view_of()[first..end], mut uses, mut out)
+        first = end
+    }
+}
+
+/// Whether a `var` in a `catch` has the name of what's caught, which its value goes to then.
+priv fn ox_is_caught(c: Cx, name: u32) -> bool {
+    let at = c.climb(name)
+    while !ox_opens_vars(c.kind(at)) {
+        if c.kind(at) == .CatchClause { for v in c.declared(at) { if same(c.var_name(v), c.name(name)) { return true } } }
+        at = c.climb(at)
+    }
+    false
+}
+
+/// Which variables are read later, as a bit each, for up to 64 at a time.
+priv struct OxLiveness {
+    /// The blocks that can be reached, each after those it leads to.
+    order: Vec<u32> = []
+    /// Where each block is in `order`, and where those begin that were found by way of it; `NO` for others.
+    place: Vec<u32> = []
+    begin: Vec<u32> = []
+    /// The jumps that start a loop's next iteration, by edge.
+    again: Vec<bool> = []
+    /// For each block, the variables read from its start on.
+    live: Vec<u64> = []
+    /// The first and last use in each block, as places in the list of uses plus one.
+    first: Vec<u32> = []
+    last: Vec<u32> = []
+    /// What each loop reads by its next iteration, and whether that's known yet.
+    loops: Vec<u64> = []
+    known: Vec<bool> = []
+    seen: Vec<u32> = []
+    turn: u32 = 0
+}
+
+priv fn OxLiveness.new(c: Cx, g: MixedGraph) -> OxLiveness {
+    let count = g.blocks.len()
+    let w = OxLiveness { place: Vec.filled<u32>(count, NO), begin: Vec.filled<u32>(count, 0), again: Vec.filled<bool>(g.edges.len(), false), live: Vec.filled<u64>(count, 0), first: Vec.filled<u32>(count, 0), last: Vec.filled<u32>(count, 0),
+        loops: Vec.filled<u64>(count, 0), known: Vec.filled<bool>(count, false), seen: Vec.filled<u32>(count, 0) }
+    // The program starts in the second block; the first one is for its errors.
+    let start: u32 = 1
+    let found: Vec<bool> = Vec.filled<bool>(count, false)
+    found[start.to_u64()] = true
+    let stack: Vec<(u32, u32)> = [(start, g.first_out(start))]
+    while (try stack.pop()).ok() is .Some(at) {
+        let (b, e) = at
+        if e == 0 {
+            w.place[b.to_u64()] = w.order.len().to_u32()
+            w.order.push(b)
+            continue
+        }
+        let x = g.at_edge(e)
+        stack.push((b, x.next_out))
+        if x.kind == .Jump && ox_has_back(g, x.to) && w.leads(g, x.to, b) { w.again[(e - 1).to_u64()] = true }
+        if found[x.to.to_u64()] { continue }
+        found[x.to.to_u64()] = true
+        w.begin[x.to.to_u64()] = w.order.len().to_u32()
+        stack.push((x.to, g.first_out(x.to)))
+    }
+    w
+}
+
+/// Whether a loop's next iteration may start with a block.
+priv fn ox_has_back(g: MixedGraph, b: u32) -> bool {
+    let e = g.blocks[b.to_u64()].into
+    while e != 0 {
+        if g.at_edge(e).kind == .Backedge { return true }
+        e = g.at_edge(e).next_in
+    }
+    false
+}
+
+/// Whether some way leads from one block to another.
+priv fn OxLiveness.leads(mut w: OxLiveness, g: MixedGraph, from: u32, to: u32) -> bool {
+    if from == to { return true }
+    w.turn += 1
+    w.seen[from.to_u64()] = w.turn
+    let stack: Vec<u32> = [from]
+    while (try stack.pop()).ok() is .Some(b) {
+        let e = g.first_out(b)
+        while e != 0 {
+            let x = g.at_edge(e)
+            e = x.next_out
+            if x.kind is .NewFunction | .Unreachable || w.seen[x.to.to_u64()] == w.turn { continue }
+            if x.to == to { return true }
+            w.seen[x.to.to_u64()] = w.turn
+            stack.push(x.to)
+        }
+    }
+    false
+}
+
+/// What's read from the start of a loop on before it's written, by the first way that comes to each block. `all` is
+/// everything that's read anywhere.
+priv fn OxLiveness.around(mut w: OxLiveness, g: MixedGraph, uses: [OxUse], head: u32, all: u64) -> u64 {
+    if w.known[head.to_u64()] { return w.loops[head.to_u64()] }
+    w.turn += 1
+    let read: u64 = 0
+    let killed: u64 = 0
+    // Each block on the way, with the edge to follow next and what was written before it.
+    let stack: Vec<(u32, u64)> = []
+    let enter = head
+    loop {
+        if enter != NO {
+            w.seen[enter.to_u64()] = w.turn
+            stack.push((g.first_out(enter), killed))
+            let i = w.first[enter.to_u64()]
+            while i != 0 {
+                let u = uses[(i - 1).to_u64()]
+                if (read | killed) & u.bit == 0 { if u.write { killed |= u.bit } else { read |= u.bit } }
+                i = u.after
+            }
+            if read == all { break }
+            enter = NO
+        }
+        let .Some((e, before)) = (try stack.pop()).ok() else { break }
+        if e == 0 {
+            killed = before
+            continue
+        }
+        let x = g.at_edge(e)
+        stack.push((x.next_out, before))
+        if !(x.kind is .Finalize | .Join | .Unreachable) && x.to != head && w.seen[x.to.to_u64()] != w.turn { enter = x.to }
+    }
+    w.known[head.to_u64()] = true
+    w.loops[head.to_u64()] = read
+    read
+}
+
+/// The start of the outermost loop that a block at the end of one goes back to, or `NO`.
+priv fn OxLiveness.head(mut w: OxLiveness, g: MixedGraph, b: u32) -> u32 {
+    w.turn += 1
+    let last = NO
+    let at = b
+    while w.seen[at.to_u64()] != w.turn {
+        w.seen[at.to_u64()] = w.turn
+        let e = g.first_out(at)
+        while e != 0 && g.at_edge(e).kind != .Backedge { e = g.at_edge(e).next_out }
+        if e == 0 { break }
+        last = g.at_edge(e).to
+        at = last
+    }
+    last
+}
+
+/// Reports the useless writes to some variables of one function.
+priv fn OxLiveness.run(mut w: OxLiveness, c: Cx, g: MixedGraph, list: [OxTracked], mut uses: Vec<OxUse>, mut out: Out) {
+    let home = list[0].home.to_u64()
+    if w.place[home] == NO { return }
+    let from = w.begin[home].to_u64()
+    let to = w.place[home].to_u64() + 1
+    for o in from..to {
+        let b = w.order[o].to_u64()
+        w.live[b] = 0
+        w.first[b] = 0
+        w.last[b] = 0
+        w.known[b] = false
+    }
+    let all: u64 = 0
+    for k in 0..list.len() {
+        for i in list[k].from.to_u64()..list[k].to.to_u64() {
+            let b = uses[i].block.to_u64()
+            let place = i.to_u32() + 1
+            uses[i].bit = 1 << k
+            if !uses[i].write { all |= uses[i].bit }
+            uses[i].before = w.last[b]
+            if w.last[b] == 0 { w.first[b] = place } else { uses[(w.last[b] - 1).to_u64()].after = place }
+            w.last[b] = place
+        }
+    }
+    for o in from..to {
+        let b = w.order[o]
+        let live: u64 = 0
+        // What's read where errors go may be read whatever the rest of the block does.
+        let caught: u64 = 0
+        let tried = false
+        let e = g.first_out(b)
+        while e != 0 {
+            let x = g.at_edge(e)
+            match x.kind {
+                .Normal | .NewFunction | .Join => { live |= w.live[x.to.to_u64()] },
+                .Jump => {
+                    live |= w.live[x.to.to_u64()]
+                    if w.again[(e - 1).to_u64()] { live |= w.around(g, uses, x.to, all) }
+                },
+                .Throws | .Finalize => {
+                    caught |= w.live[x.to.to_u64()]
+                    tried = true
+                },
+                .MayThrow => { caught |= w.live[x.to.to_u64()] },
+                .Backedge => {
+                    let head = w.head(g, b)
+                    if head != NO { live |= w.live[head.to_u64()] | w.around(g, uses, head, all) }
+                },
+                .Unreachable => {},
+            }
+            e = x.next_out
+        }
+        let i = w.last[b.to_u64()]
+        while i != 0 {
+            let u = uses[(i - 1).to_u64()]
+            i = u.before
+            if !u.write {
+                live |= u.bit
+                continue
+            }
+            if (live | caught) & u.bit == 0 && !tried {
+                let v = list[u.bit.trailing_zeros()]
+                if !ox_is_captured(c, v.name, u.node) {
+                    out.node(c.n(if u.node == v.decl { v.name } else { u.node }), "This assigned value is not used in subsequent statements.")
+                    out.help("Consider removing or reusing the assigned value.")
+                }
+            }
+            live &= ~u.bit
+        }
+        w.live[b.to_u64()] = live | caught
+    }
+}

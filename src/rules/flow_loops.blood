@@ -2,7 +2,7 @@
 namespace bloodlint
 
 /// Functions in loops, and what they use from outside.
-priv struct LoopFns {
+struct LoopFns {
     /// Per scope, its last descendant, and its first and last reference with those of its descendants.
     until: Vec<u32> = []
     first: Vec<u32> = []
@@ -42,7 +42,7 @@ pub fn no_loop_func(c: Cx, o: Opts, mut out: Out) {
     }
 }
 
-priv fn LoopFns.index_refs(mut l: LoopFns, c: Cx) {
+fn LoopFns.index_refs(mut l: LoopFns, c: Cx) {
     let n = c.s.scopes.len()
     l.first = Vec.filled<u32>(n, NO)
     l.last = Vec.filled<u32>(n, 0)

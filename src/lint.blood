@@ -51,16 +51,18 @@ pub fn can_lint(path: str) -> bool {
     }
 }
 
-priv fn scripts_of(src: [u8], ext: str) -> Vec<Script> {
+priv fn scripts_of(src: [u8], ext: str, oxlint: bool) -> Vec<Script> {
     let whole = Script {
         start: 0, end: src.len().to_u32(), ts: ext == "ts" || ext == "mts" || ext == "cts" || ext == "tsx",
         jsx: ext == "jsx" || ext == "tsx" || ext == "js" || ext == "mjs" || ext == "cjs", module: true,
     }
-    if ext == "cjs" { whole.module = false }
+    if ext == "cjs" || oxlint && ext == "cts" { whole.module = false }
     if ext == "vue" { return vue_scripts(src) }
     if !(ext == "svelte" || ext == "astro") { return [whole] }
     let out: Vec<Script> = []
-    if ext == "astro" && src.starts_with("---") {
+    if ext == "astro" && oxlint {
+        if astro_front(src) is .Some((start, end)) { out.push(Script { start, end, ts: true, jsx: false, module: true }) }
+    } else if ext == "astro" && src.starts_with("---") {
         let i: u64 = 3
         while i + 3 < src.len() && !(src[i] == '\n' && src[i + 1..].starts_with("---")) { i += 1 }
         out.push(Script { start: 3, end: (i + 1).to_u32(), ts: true, jsx: false, module: true })
@@ -96,6 +98,24 @@ priv fn scripts_of(src: [u8], ext: str) -> Vec<Script> {
         out.push(Script { start: start.to_u32(), end: i.to_u32(), ts, jsx, module: true })
     }
     out
+}
+
+/// Where an Astro component's code between two lines of `---` is, which may be indented.
+priv fn astro_front(src: [u8]) -> Option<(u32, u32)> {
+    let start: Option<u64> = .None
+    let i: u64 = 0
+    while i < src.len() {
+        let end = i
+        while end < src.len() && src[end] != '\n' { end += 1 }
+        let line = trim(src[i..end])
+        if line.eq("---") {
+            while src[i] != '-' { i += 1 }
+            if start is .Some(s) { return .Some((s.to_u32(), i.to_u32())) }
+            start = .Some(i + 3)
+        } else if start is .None && line.len() > 0 { return .None }
+        i = end + 1
+    }
+    .None
 }
 
 /// The scripts of a Vue component, which has two at most: as oxlint finds them, so without any that isn't closed.
@@ -182,7 +202,7 @@ pub fn records_of(src: Vec<u8>, path: str, jsx: bool, keep: bool) -> (Vec<Record
     let ext = ext_of(path)
     let out: Vec<Record> = []
     let kept: Option<Parsed> = .None
-    let scripts = scripts_of(src, ext)
+    let scripts = scripts_of(src, ext, true)
     for i in 0..scripts.len() {
         let s = scripts[i]
         let last = i + 1 == scripts.len()
@@ -294,8 +314,6 @@ priv struct LineOff { line: u32, rule: u32, comment: u32, used: bool = false, na
 
 pub struct Linter {
     pub index: Map<str, u32>
-    /// typescript-eslint's versions of ESLint's rules.
-    pub versions: Map<u32, u32>
     pub graph: Graph = Graph {}
     /// Which rules are about JSDoc comments, and which about tests.
     docs: Vec<bool>
@@ -304,21 +322,14 @@ pub struct Linter {
 
 pub fn Linter.new() -> Linter {
     let index = rule_index()
-    let versions: Map<u32, u32> = []
-    for name in EXTENDED {
-        if index.lookup(name) is .Some(core) { if index.lookup("typescript/$name") is .Some(own) { versions.insert(core, own) } }
-    }
     let docs: Vec<bool> = []
     let tests: Vec<bool> = []
     for r in RULES {
         docs.push(r.name.starts_with("jsdoc/"))
         tests.push(r.name.starts_with("jest/") || r.name.starts_with("vitest/"))
     }
-    Linter { index: move index, versions: move versions, docs: move docs, tests: move tests }
+    Linter { index: move index, docs: move docs, tests: move tests }
 }
-
-/// The rule to run for a configured one: as oxlint does, typescript-eslint's version in TypeScript.
-priv fn Linter.version_of(l: Linter, c: Cx, rule: u32) -> u32 { if c.oxlint && c.opts.ts { l.versions.lookup(rule) ?? rule } else { rule } }
 
 /// Reports a configuration comment as a whole.
 priv fn Out.comment_problem(mut o: Out, x: Comment, msg: str, name: str, fatal: bool) {
@@ -396,10 +407,6 @@ priv fn Linter.names(l: Linter, x: Comment, rest: [u8], known: Option<Map<str, b
     out
 }
 
-/// What Svelte defines in its own modules; its components take any name with a `$`.
-/// In ESLint's configurations it's Svelte's parser that defines them, which npm/lib/config.mjs sees to.
-const RUNES: [str; 7] = ["$$state", "$$derived", "$$effect", "$$props", "$$bindable", "$$inspect", "$$host"]
-
 /// Parses code as a module, or as a script when it isn't one, as oxlint does.
 priv fn parse_either(text: Vec<u8>, mut opts: Options) -> Ast fails { SyntaxError } {
     let sloppy = opts
@@ -409,6 +416,8 @@ priv fn parse_either(text: Vec<u8>, mut opts: Options) -> Ast fails { SyntaxErro
         .Ok(t) => t,
         .Err(e) => match try parse(text.clone(), sloppy) {
             .Ok(t) => {
+                // Only TypeScript lets a script have these; the file is a module all the same.
+                if module_record(t).syntax || t.awaits_at_top() { fail e }
                 opts = sloppy
                 t
             },
@@ -423,7 +432,7 @@ pub fn Linter.lint(l: Linter, src: Vec<u8>, path: str, set: Ruleset) -> Vec<Mess
 /// Lints a file that may have been parsed already; a tree of another text or other options isn't used.
 pub fn Linter.lint_parsed(l: Linter, src: Vec<u8>, path: str, set: Ruleset, move ready: Option<Parsed>) -> Vec<Message> needs { std.tasks.Tasks } {
     let ext = ext_of(path)
-    let scripts = scripts_of(src, ext)
+    let scripts = scripts_of(src, ext, set.oxlint)
     let part = ext == "svelte" || ext == "vue" || ext == "astro"
     let shared = if scripts.len() > 1 && ext != "astro" { names_of_scripts(src, scripts, set.ecma) } else { [] }
     let out: Vec<Message> = []
@@ -441,11 +450,10 @@ pub fn Linter.lint_parsed(l: Linter, src: Vec<u8>, path: str, set: Ruleset, move
         for x in scripts { if x.setup { lang.has_setup = true } }
         for other in 0..shared.len() {
             if other == at { continue }
-            for n in shared[other].names { lang.globals.insert(n.clone(), 2) }
+            if !set.oxlint { for n in shared[other].names { lang.globals.insert(n.clone(), 2) } }
             for n in shared[other].options { lang.default_options.push(n.clone()) }
         }
-        if set.oxlint && (path.ends_with(".svelte.js") || path.ends_with(".svelte.ts")) { for n in RUNES { lang.globals.insert(to_vec(n), 1) } }
-        if kind == "commonjs" {
+        if kind == "commonjs" && !set.oxlint {
             for n in ["global", "module", "require"] { lang.globals.insert(to_vec(n), 1) }
             lang.globals.insert(to_vec("exports"), 2)
         }
@@ -503,7 +511,7 @@ const SPLIT_FROM: u64 = 60_000
 
 priv fn Linter.run_active(l: Linter, c: Cx, a: Active, mut out: Out) {
     out.rule = a.rule
-    run_rule(l.version_of(c, a.rule), c, a.opts, l.graph, mut out)
+    run_rule(a.rule, c, a.opts, l.graph, mut out)
 }
 
 priv fn Linter.run(l: Linter, mut c: Cx, set: Ruleset, part: bool, mut out: Vec<Message>) needs { std.tasks.Tasks } {
@@ -525,7 +533,7 @@ priv fn Linter.run(l: Linter, mut c: Cx, set: Ruleset, part: bool, mut out: Vec<
     let tests = false
     for list in [set.active.view_of(), inline.view_of()] {
         for a in list {
-            if l.docs[a.rule.to_u64()] { docs = true }
+            if l.docs[a.rule.to_u64()] || c.oxlint && RULES[a.rule.to_u64()].name == "no-eval" && c.spells("eval") { docs = true }
             if l.tests[a.rule.to_u64()] { tests = true }
         }
     }
@@ -565,12 +573,12 @@ priv fn Linter.run(l: Linter, mut c: Cx, set: Ruleset, part: bool, mut out: Vec<
         if a.opts.v.len() == 0 {
             for b in set.active {
                 if b.rule == a.rule {
-                    run_rule(l.version_of(c, a.rule), c, b.opts, l.graph, mut rep)
+                    run_rule(a.rule, c, b.opts, l.graph, mut rep)
                     kept = true
                 }
             }
         }
-        if !kept { run_rule(l.version_of(c, a.rule), c, a.opts, l.graph, mut rep) }
+        if !kept { run_rule(a.rule, c, a.opts, l.graph, mut rep) }
     }
     let from = out.len()
     let list = rep.list

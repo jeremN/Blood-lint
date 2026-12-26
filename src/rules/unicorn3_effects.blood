@@ -4,7 +4,7 @@ namespace bloodlint
 
 /// What kind of value an expression gives, as far as that's plain to see.
 @derive(Copy, Eq)
-priv enum U3Value { Unknown, Number, BigInt, Str, Bool, Null, Undefined, Object, Function }
+enum U3Value { Unknown, Number, BigInt, Str, Bool, Null, Undefined, Object, Function }
 
 /// Whether assigning to a target can do anything else besides the assignment.
 pub fn Cx.u3_target_effects(c: Cx, n: u32) -> bool {
@@ -16,7 +16,7 @@ pub fn Cx.u3_target_effects(c: Cx, n: u32) -> bool {
     }
 }
 
-priv fn u3_effects(c: Cx, n: u32, depth: u32) -> bool {
+fn u3_effects(c: Cx, n: u32, depth: u32) -> bool {
     if n == 0 { return false }
     if depth > 200 { return true }
     let x = c.n(n)
@@ -131,7 +131,7 @@ priv fn u3_call_effects(c: Cx, x: Node, d: u32) -> bool {
     !(one_of(c.name(x.a), BUILT_IN_ERRORS) && !(first is .Unknown | .Function))
 }
 
-priv fn u3_value(c: Cx, n: u32, depth: u32) -> U3Value {
+fn u3_value(c: Cx, n: u32, depth: u32) -> U3Value {
     if depth > 200 { return .Unknown }
     let x = c.n(n)
     let d = depth + 1

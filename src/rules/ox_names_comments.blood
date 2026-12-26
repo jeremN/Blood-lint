@@ -1,0 +1,371 @@
+/// oxlint's versions of the rules about comments, and what the rules about names share: text and patterns as Rust reads them.
+namespace bloodlint
+
+/// A pattern from an option in the dialect of Rust's `regex` crate.
+pub struct OxPattern { priv m: regex.Matcher }
+
+pub fn OxPattern.test(r: OxPattern, text: [u8]) -> bool { r.m.is_match_bytes_at(text, 0) }
+
+/// Compiles a pattern; an invalid one becomes a report at the top of the file, where oxlint would refuse to run.
+pub fn ox_pattern(pattern: str, mut out: Out) -> Option<OxPattern> {
+    try { .Some(OxPattern { m: regex.Matcher.compile(pattern, regex.CompileOptions { budget: .Runtime })? }) } catch {
+        regex.Refused { why, .. } => {
+            out.span(0, 0, "Invalid regular expression: $pattern: $why")
+            .None
+        },
+    }
+}
+
+/// The pattern an option holds, if any; an empty one matches everything.
+pub fn ox_option_pattern(o: Opts, key: str, mut out: Out) -> Option<OxPattern> {
+    let .Some(x) = o.get(key) else { return .None }
+    ox_value_pattern(x, mut out)
+}
+
+pub fn ox_value_pattern(x: std.json.Value, mut out: Out) -> Option<OxPattern> {
+    let .Some(text) = x.as_str() else { return .None }
+    ox_pattern(text, mut out)
+}
+
+/// `s` with every character a pattern gives a meaning escaped.
+priv fn ox_escaped(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    let bytes: [u8] = s
+    for b in bytes {
+        if has_byte(r"\.+*?()|[]{}^$#&-~", b) { out.push_byte('\\') }
+        out.push_byte(b)
+    }
+    show(out.view_of())
+}
+
+/// The length of the white space at `i` as Rust sees it, or 0.
+pub fn ox_space(b: [u8], i: u64) -> u64 {
+    let x = peek(b, i)
+    if x < 0x80 { return if i < b.len() && is_blank(x) { 1 } else { 0 } }
+    if x == 0xC2 && peek(b, i + 1) == 0x85 { return 2 }
+    if x == 0xEF { return 0 }
+    wide_space(b, i).0
+}
+
+/// The length of the white space that ends at `to`, or 0.
+priv fn ox_space_before(b: [u8], to: u64) -> u64 {
+    if to == 0 { return 0 }
+    if b[to - 1] < 0x80 { return if is_blank(b[to - 1]) { 1 } else { 0 } }
+    if to >= 2 && ox_space(b, to - 2) == 2 { return 2 }
+    if to >= 3 && ox_space(b, to - 3) == 3 { 3 } else { 0 }
+}
+
+/// The first position from `from` on that isn't white space.
+pub fn ox_skip_space(b: [u8], from: u64) -> u64 {
+    let i = from
+    loop {
+        let len = ox_space(b, i)
+        if len == 0 { break i }
+        i += len
+    }
+}
+
+/// `text.trim()`
+pub fn ox_trim(b: [u8]) -> [u8] {
+    let from = ox_skip_space(b, 0)
+    let to = b.len()
+    while to > from {
+        let len = ox_space_before(b, to)
+        if len == 0 { break }
+        to -= len
+    }
+    b[from..to]
+}
+
+/// Where the text before `at` on the same line ends, or `.None` when there is only space.
+priv fn ox_line_before(b: [u8], at: u64) -> Option<u64> {
+    let i = at
+    loop {
+        if i == 0 || b[i - 1] == '\n' { return .None }
+        let len = ox_space_before(b, i)
+        if len == 0 { return .Some(i) }
+        i -= len
+    }
+}
+
+/// Where the text after `at` on the same line starts, or `.None` when there is only space.
+priv fn ox_line_after(b: [u8], at: u64) -> Option<u64> {
+    let i = at
+    loop {
+        if i >= b.len() || b[i] == '\n' { return .None }
+        let len = ox_space(b, i)
+        if len == 0 { return .Some(i) }
+        i += len
+    }
+}
+
+// no-inline-comments
+
+pub fn ox_no_inline_comments(c: Cx, o: Opts, mut out: Out) {
+    if note_count(c) == 0 { return }
+    let source = o.text("ignorePattern", "")
+    let re: Option<OxPattern> = if o.has("ignorePattern") { ox_pattern(source, mut out) } else { .None }
+    let all: [u8] = c.t.src
+    for i in note_first(c)..note_count(c) {
+        let x = c.comment(i)
+        let before = ox_line_before(all, x.start.to_u64())
+        let after = ox_line_after(all, x.end.to_u64())
+        if before is .None && after is .None { continue }
+        let raw = c.comment_text(i)
+        let text = ox_trim(raw)
+        if text.starts_with("eslint-") || text.starts_with("oxlint-") { continue }
+        if x.block && (text.starts_with("eslint") || text.starts_with("oxlint")) && peek(text, 6) is ' ' | '\t' { continue }
+        if re is .Some(r) { if r.test(raw) { continue } }
+        // `{/* .. */}` alone on its lines is how JSX has comments.
+        let left = if before is .Some(p) { all[p - 1] == '{' && ox_line_before(all, p - 1) is .None } else { true }
+        let right = if after is .Some(p) { all[p] == '}' && ox_line_after(all, p + 1) is .None } else { true }
+        if left && right && c.kind(c.node_at(x.start)) == .JSXEmptyExpression { continue }
+        out.span(x.start, x.end, "Unexpected comment inline with code")
+        out.help("Move the comment to a separate line")
+    }
+}
+
+// capitalized-comments
+
+/// The letters whose upper case is longer than one letter.
+const OX_LONG_UPPER: [u32; 102] = [
+    0xdf, 0x149, 0x1f0, 0x390, 0x3b0, 0x587, 0x1e96, 0x1e97, 0x1e98, 0x1e99, 0x1e9a, 0x1f50, 0x1f52, 0x1f54, 0x1f56, 0x1f80, 0x1f81, 0x1f82,
+    0x1f83, 0x1f84, 0x1f85, 0x1f86, 0x1f87, 0x1f88, 0x1f89, 0x1f8a, 0x1f8b, 0x1f8c, 0x1f8d, 0x1f8e, 0x1f8f, 0x1f90, 0x1f91, 0x1f92, 0x1f93,
+    0x1f94, 0x1f95, 0x1f96, 0x1f97, 0x1f98, 0x1f99, 0x1f9a, 0x1f9b, 0x1f9c, 0x1f9d, 0x1f9e, 0x1f9f, 0x1fa0, 0x1fa1, 0x1fa2, 0x1fa3, 0x1fa4,
+    0x1fa5, 0x1fa6, 0x1fa7, 0x1fa8, 0x1fa9, 0x1faa, 0x1fab, 0x1fac, 0x1fad, 0x1fae, 0x1faf, 0x1fb2, 0x1fb3, 0x1fb4, 0x1fb6, 0x1fb7, 0x1fbc,
+    0x1fc2, 0x1fc3, 0x1fc4, 0x1fc6, 0x1fc7, 0x1fcc, 0x1fd2, 0x1fd3, 0x1fd6, 0x1fd7, 0x1fe2, 0x1fe3, 0x1fe4, 0x1fe6, 0x1fe7, 0x1ff2, 0x1ff3,
+    0x1ff4, 0x1ff6, 0x1ff7, 0x1ffc, 0xfb00, 0xfb01, 0xfb02, 0xfb03, 0xfb04, 0xfb05, 0xfb06, 0xfb13, 0xfb14, 0xfb15, 0xfb16, 0xfb17,
+]
+/// The upper case of each.
+const OX_LONG_UPPERS: [str; 102] = [
+    "SS", "\u{2bc}N", "J\u{30c}", "\u{399}\u{308}\u{301}", "\u{3a5}\u{308}\u{301}", "\u{535}\u{552}", "H\u{331}", "T\u{308}", "W\u{30a}",
+    "Y\u{30a}", "A\u{2be}", "\u{3a5}\u{313}", "\u{3a5}\u{313}\u{300}", "\u{3a5}\u{313}\u{301}", "\u{3a5}\u{313}\u{342}", "\u{1f08}\u{399}",
+    "\u{1f09}\u{399}", "\u{1f0a}\u{399}", "\u{1f0b}\u{399}", "\u{1f0c}\u{399}", "\u{1f0d}\u{399}", "\u{1f0e}\u{399}", "\u{1f0f}\u{399}",
+    "\u{1f08}\u{399}", "\u{1f09}\u{399}", "\u{1f0a}\u{399}", "\u{1f0b}\u{399}", "\u{1f0c}\u{399}", "\u{1f0d}\u{399}", "\u{1f0e}\u{399}",
+    "\u{1f0f}\u{399}", "\u{1f28}\u{399}", "\u{1f29}\u{399}", "\u{1f2a}\u{399}", "\u{1f2b}\u{399}", "\u{1f2c}\u{399}", "\u{1f2d}\u{399}",
+    "\u{1f2e}\u{399}", "\u{1f2f}\u{399}", "\u{1f28}\u{399}", "\u{1f29}\u{399}", "\u{1f2a}\u{399}", "\u{1f2b}\u{399}", "\u{1f2c}\u{399}",
+    "\u{1f2d}\u{399}", "\u{1f2e}\u{399}", "\u{1f2f}\u{399}", "\u{1f68}\u{399}", "\u{1f69}\u{399}", "\u{1f6a}\u{399}", "\u{1f6b}\u{399}",
+    "\u{1f6c}\u{399}", "\u{1f6d}\u{399}", "\u{1f6e}\u{399}", "\u{1f6f}\u{399}", "\u{1f68}\u{399}", "\u{1f69}\u{399}", "\u{1f6a}\u{399}",
+    "\u{1f6b}\u{399}", "\u{1f6c}\u{399}", "\u{1f6d}\u{399}", "\u{1f6e}\u{399}", "\u{1f6f}\u{399}", "\u{1fba}\u{399}", "\u{391}\u{399}",
+    "\u{386}\u{399}", "\u{391}\u{342}", "\u{391}\u{342}\u{399}", "\u{391}\u{399}", "\u{1fca}\u{399}", "\u{397}\u{399}", "\u{389}\u{399}",
+    "\u{397}\u{342}", "\u{397}\u{342}\u{399}", "\u{397}\u{399}", "\u{399}\u{308}\u{300}", "\u{399}\u{308}\u{301}", "\u{399}\u{342}",
+    "\u{399}\u{308}\u{342}", "\u{3a5}\u{308}\u{300}", "\u{3a5}\u{308}\u{301}", "\u{3a1}\u{313}", "\u{3a5}\u{342}", "\u{3a5}\u{308}\u{342}",
+    "\u{1ffa}\u{399}", "\u{3a9}\u{399}", "\u{38f}\u{399}", "\u{3a9}\u{342}", "\u{3a9}\u{342}\u{399}", "\u{3a9}\u{399}", "FF", "FI", "FL", "FFI",
+    "FFL", "ST", "ST", "\u{544}\u{546}", "\u{544}\u{535}", "\u{544}\u{53b}", "\u{54e}\u{546}", "\u{544}\u{53d}",
+]
+
+/// A letter in upper case (or lower case), as Rust writes it.
+priv fn ox_cased(letter: str, upper: bool) -> str {
+    let (cp, _) = scalar_at(letter, 0)
+    if !upper { return if cp == 0x130 { "i\u{307}" } else { std.text.lower(letter) } }
+    if cp >= 128 { for i in 0..OX_LONG_UPPER.len() { if OX_LONG_UPPER[i] == cp { return OX_LONG_UPPERS[i].clone() } } }
+    std.text.upper(letter)
+}
+
+/// Whether the letter at `at` is upper-case (1), has another case (2), or is no letter with cases (0).
+priv fn ox_letter_case(b: [u8], at: u64) -> u32 {
+    let x = b[at]
+    if x < 128 { return if x >= 'A' && x <= 'Z' { 1 } else if x >= 'a' && x <= 'z' { 2 } else { 0 } }
+    let (cp, len) = scalar_at(b, at)
+    if cp >= 0xD800 && cp < 0xE000 || cp >= 0x110000 { return 0 }
+    let ch = std.text.Char(cp)
+    if !std.text.is_alphabetic(ch) { return 0 }
+    let letter = show(b[at..at + len])
+    if ox_cased(letter, false) == ox_cased(letter, true) { return 0 }
+    if std.text.lower_char(ch) != ch && std.text.upper_char(ch) == ch { 1 } else { 2 }
+}
+
+priv struct OxCaseOptions { ignore: Option<OxPattern>, inline_ok: bool, next_ok: bool }
+
+/// The options for one kind of comment; each one missing there is taken from the options for both.
+priv fn ox_case_options(o: Opts, key: str, mut out: Out) -> OxCaseOptions {
+    let r = OxCaseOptions { ignore: .None, inline_ok: false, next_ok: false }
+    let .Some(all) = o.v.at_view(1) else { return r }
+    let own = all.get_view(key)
+    let pattern: Option<str> = .None
+    let inline: Option<bool> = .None
+    let next: Option<bool> = .None
+    if own is .Some(x) {
+        if x.get_view("ignorePattern") is .Some(v) { pattern = v.as_str() }
+        if x.get_view("ignoreInlineComments") is .Some(v) { inline = v.as_bool() }
+        if x.get_view("ignoreConsecutiveComments") is .Some(v) { next = v.as_bool() }
+    }
+    if pattern is .None { if all.get_view("ignorePattern") is .Some(v) { pattern = v.as_str() } }
+    if inline is .None { if all.get_view("ignoreInlineComments") is .Some(v) { inline = v.as_bool() } }
+    if next is .None { if all.get_view("ignoreConsecutiveComments") is .Some(v) { next = v.as_bool() } }
+    if pattern is .Some(p) { r.ignore = ox_pattern("^\\s*(?:$p)", mut out) }
+    r.inline_ok = inline ?? false
+    r.next_ok = next ?? false
+    r
+}
+
+/// One line of a comment, without the star and the space it may start with.
+priv fn ox_unstarred(line: [u8]) -> [u8] {
+    let t = line[ox_skip_space(line, 0)..]
+    if !t.starts_with("*") { t } else if t.starts_with("* ") { t[2..] } else { t[1..] }
+}
+
+/// A comment's lines without their stars.
+priv fn ox_without_stars(text: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let from: u64 = 0
+    while from < text.len() {
+        let end = from
+        while end < text.len() && text[end] != '\n' { end += 1 }
+        if from > 0 { out.push_byte('\n') }
+        out.push_bytes(ox_unstarred(text[from..if end < text.len() && end > from && text[end - 1] == '\r' { end - 1 } else { end }]))
+        from = end + 1
+    }
+    out.into_vec()
+}
+
+/// Whether text starts with `scheme://`.
+priv fn ox_is_url(t: [u8]) -> bool {
+    let i: u64 = 0
+    while i < t.len() && (is_id_part(t[i]) && t[i] < 128 && t[i] != '_' && t[i] != '$' || t[i] == '+' || t[i] == '-' || t[i] == '.') { i += 1 }
+    i > 0 && t[i..].starts_with("://")
+}
+
+/// Whether a comment is written for a tool, or is a link.
+priv fn ox_is_directive(text: [u8], block: bool) -> bool {
+    let t = text[ox_skip_space(text, 0)..]
+    for w in ["eslint-", "oxlint-", "eslint ", "jshint", "jscs", "istanbul", "global ", "globals ", "exported", "prettier-ignore", "oxfmt-ignore"] {
+        if t.starts_with(w) { return true }
+    }
+    if ox_is_url(t) { return true }
+    if !block { return false }
+    // The first line with text once its star is gone.
+    let from: u64 = 0
+    while from < text.len() {
+        let end = from
+        while end < text.len() && text[end] != '\n' { end += 1 }
+        let line = ox_unstarred(text[from..end])
+        let start = ox_skip_space(line, 0)
+        if start < line.len() { return ox_is_url(line[start..]) }
+        from = end + 1
+    }
+    false
+}
+
+pub fn ox_capitalized_comments(c: Cx, o: Opts, mut out: Out) {
+    if note_count(c) == 0 { return }
+    let never = o.mode(0, "always") == "never"
+    let line = ox_case_options(o, "line", mut out)
+    let block = ox_case_options(o, "block", mut out)
+    let all: [u8] = c.t.src
+    let first = note_first(c)
+    for i in first..note_count(c) {
+        let x = c.comment(i)
+        let text = c.comment_text(i)
+        // Where the first letter is, past space and stars.
+        let at: u64 = ox_skip_space(text, 0)
+        while at < text.len() && text[at] == '*' { at = ox_skip_space(text, at + 1) }
+        if at >= text.len() || text[at] < 128 && !(text[at] | 32 >= 'a' && text[at] | 32 <= 'z') { continue }
+        let capital = ox_letter_case(text, at)
+        if capital == 0 || (capital == 1) != never || ox_is_directive(text, x.block) { continue }
+        let r: view OxCaseOptions = if x.block { block } else { line }
+        if r.ignore is .Some(re) { if re.test(ox_without_stars(text)) { continue } }
+        if r.inline_ok && ox_line_before(all, x.start.to_u64()) is .Some(_) && ox_line_after(all, x.end.to_u64()) is .Some(_) { continue }
+        if r.next_ok && i > first && ox_skip_space(all, c.comment(i - 1).end.to_u64()) >= x.start.to_u64() { continue }
+        let len = scalar_at(text, at).1
+        let letter = show(text[at..at + len])
+        out.span(x.start, x.end, if never { "Comments should not begin with an uppercase letter" } else { "Comments should not begin with a lowercase letter" })
+        out.help(if never { "Change the first letter of the comment to lowercase" } else { "Change the first letter of the comment to uppercase" })
+        let start = x.start + 2 + at.to_u32()
+        if c.src(x.start, x.start + 1).eq("<") { start += 2 } else if c.src(x.start, x.start + 1).eq("-") { start += 1 }
+        out.fix(start, start + len.to_u32(), ox_cased(letter, !never))
+    }
+}
+
+// no-warning-comments
+
+priv struct OxTerm {
+    text: str
+    /// Whether only a pattern can tell, because letters beyond ASCII could match the term.
+    wide: bool
+    re: Option<OxPattern> = .None
+    compiled: bool = false
+}
+
+/// Whether a comment might have the term, ignoring what stands around it.
+priv fn OxTerm.may_be_in(t: OxTerm, text: [u8], from: u64, only_there: bool) -> bool {
+    let want: [u8] = t.text
+    let at = from
+    while at < text.len() {
+        if at + want.len() <= text.len() && same_ignoring_case(text[at..at + want.len()], want) { return true }
+        if t.wide && text[at] >= 128 { return true }
+        if only_there { return t.wide }
+        at += 1
+    }
+    false
+}
+
+/// The start of a comment in at most 40 bytes of whole words.
+priv fn ox_shortened(text: [u8]) -> str {
+    let out = ""
+    let at = ox_skip_space(text, 0)
+    while at < text.len() {
+        let end = at
+        while end < text.len() && ox_space(text, end) == 0 { end += 1 }
+        let word = show(text[at..end])
+        if out.len() + word.len() + (if out == "" { 0 } else { 1 }) > 40 { return "$out..." }
+        if out != "" { out.push(" ") }
+        out.push(word)
+        at = ox_skip_space(text, end)
+    }
+    out
+}
+
+/// Whether a term's first or last character belongs to a word.
+priv fn ox_is_wordy(b: [u8], at: u64) -> bool {
+    let (cp, _) = scalar_at(b, at)
+    if cp < 128 { return is_word_byte(cp.to_u8()) }
+    !(cp >= 0xD800 && cp < 0xE000 || cp >= 0x110000) && std.text.is_alphanumeric(std.text.Char(cp))
+}
+
+pub fn ox_no_warning_comments(c: Cx, o: Opts, mut out: Out) {
+    if note_count(c) == 0 { return }
+    let decoration = o.names("decoration")
+    let anywhere = o.text("location", "start") == "anywhere"
+    let terms: Vec<OxTerm> = []
+    let names: Vec<str> = if o.has("terms") { o.names("terms") } else { ["todo", "fixme", "xxx"] }
+    for s in names {
+        let low = std.text.lower(s)
+        let wide = false
+        // The long s and the Kelvin sign are `s` and `k` in another case.
+        let bytes: [u8] = low
+        for b in bytes { if b >= 128 || b == 's' || b == 'k' { wide = true } }
+        terms.push(OxTerm { text: move low, wide })
+    }
+    for i in note_first(c)..note_count(c) {
+        let text = c.comment_text(i)
+        let from = if anywhere { 0 } else { ox_skip_space(text, 0) }
+        for t in mut terms {
+            if t.text.len() > 0 && !t.may_be_in(text, from, !anywhere && decoration.len() == 0) { continue }
+            if !t.compiled {
+                t.compiled = true
+                t.re = ox_term_pattern(t.text, anywhere, decoration, mut out)
+            }
+            if t.re is .Some(re) { if !re.test(text) { continue } } else { continue }
+            if has_text(text, "no-warning-comments") { break }
+            out.span(c.comment(i).start, c.comment(i).end, "Unexpected '${t.text}' comment: ${ox_shortened(text)}")
+            out.help("Remove or rephrase this comment")
+            break
+        }
+    }
+}
+
+priv fn ox_term_pattern(term: str, anywhere: bool, decoration: Vec<str>, mut out: Out) -> Option<OxPattern> {
+    let bytes: [u8] = term
+    let last = bytes.len()
+    while last > 0 && bytes[last - 1] & 0xC0 == 0x80 { last -= 1 }
+    let pattern = "(?i)"
+    if !anywhere {
+        pattern.push("^[\\s")
+        for d in decoration { pattern.push(ox_escaped(d)) }
+        pattern.push("]*")
+    } else if last > 0 && ox_is_wordy(bytes, 0) { pattern.push("\\b") }
+    pattern.push(ox_escaped(term))
+    if last > 0 && ox_is_wordy(bytes, last - 1) { pattern.push("\\b") }
+    ox_pattern(pattern, mut out)
+}
