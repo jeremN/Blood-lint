@@ -121,12 +121,19 @@ priv fn Parser.escaped_keyword(p: Parser) -> SyntaxError { p.raise(p.tok.start, 
 /// Accepts the current token without reading the one after it.
 @inline
 pub fn Parser.take(mut p: Parser) {
-    p.toks.push(p.tok)
-    p.prev_end = p.tok.end
+    let t = p.tok
+    p.toks.push(Tok { kind: t.kind, start: t.start, end: t.end, nl: t.nl, flag: t.flag })
+    p.prev_end = t.end
 }
 
 pub fn Parser.load(mut p: Parser) fails { SyntaxError } {
-    p.tok = p.lx.scan(p.src)?
+    let t = p.lx.scan(p.src)?
+    // One field at a time: a copy of the whole token would wait for its single bytes to reach memory.
+    p.tok.start = t.start
+    p.tok.end = t.end
+    p.tok.kind = t.kind
+    p.tok.nl = t.nl
+    p.tok.flag = t.flag
     p.classify()
 }
 

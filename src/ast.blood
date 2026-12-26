@@ -239,7 +239,9 @@ pub fn Ast.link(mut t: Ast) {
     let stack: Vec<u32> = [t.root]
     let order: Vec<u32> = Vec.with_capacity(t.nodes.len())
     let kinds: Vec<u8> = Vec.with_capacity(t.nodes.len())
-    while (try stack.pop()).ok() is .Some(n) {
+    while stack.len() > 0 {
+        let n = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
         order.push(n)
         let x = t.nodes[n.to_u64()]
         kinds.push(x.kind.index().to_u8())

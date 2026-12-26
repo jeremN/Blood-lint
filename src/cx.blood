@@ -213,9 +213,12 @@ pub fn Cx.new(move t: Ast, move s: Scopes, lang: Lang) -> Cx {
         fill[k] += 1
     }
     let tok_at: Vec<u32> = Vec.with_capacity(t.src.len() / TOK_BLOCK + 1)
+    let next: u32 = 0
     for i in 0..t.toks.len() {
+        if t.toks[i].start < next { continue }
         let block = t.toks[i].start.to_u64() / TOK_BLOCK
         while tok_at.len() <= block { tok_at.push(i.to_u32()) }
+        next = (tok_at.len() * TOK_BLOCK).to_u32()
     }
     let inner_scope: Vec<u32> = Vec.filled<u32>(n, 0)
     for i in 0..s.scopes.len() {

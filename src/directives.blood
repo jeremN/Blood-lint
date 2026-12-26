@@ -44,7 +44,11 @@ pub fn read_directives(t: Ast, mut globals: Vec<InlineGlobal>, mut exported: Vec
     for i in 0..t.comments.len() {
         let x = t.comments[i]
         if !x.block { continue }
-        let text = without_reason(t.src[x.start.to_u64() + 2..x.end.to_u64() - 2])
+        let whole = t.src[x.start.to_u64() + 2..x.end.to_u64() - 2]
+        let from: u64 = 0
+        while from < whole.len() && is_blank(whole[from]) { from += 1 }
+        if !whole[from..].starts_with("global") && !whole[from..].starts_with("exported") { continue }
+        let text = without_reason(whole)
         let word = std.num.max<u64>(after_word(text, "global"), after_word(text, "globals"))
         if word == 0 {
             word = after_word(text, "exported")
