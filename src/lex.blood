@@ -22,7 +22,7 @@ pub struct Tok {
     pub end: u32
     /// A line break separates this token from the one before it.
     pub nl: bool = false
-    /// An identifier written with a `\u` escape, or a template chunk that ends its template.
+    /// An identifier written with a `\u` escape, or a template chunk that ends its template, or a string with a backslash.
     pub flag: bool = false
 }
 
@@ -209,7 +209,10 @@ priv fn ident_end(src: [u8], from: u64) -> (u64, bool) fails { SyntaxError } {
         let low = v | 32u8
         let k = (~((low >= 97u8) & (low <= 122u8) | (v >= 48u8) & (v <= 57u8) | (v == '_') | (v == '$')).bitmask()).trailing_zeros()
         i += k.to_u64()
-        if k < 16 { break }
+        if k < 16 {
+            if src[i] < 128 && src[i] != '\\' { return (i, false) }
+            break
+        }
     }
     while i < src.len() && src[i] < 128 && is_id_part(src[i]) { i += 1 }
     if i < src.len() && (src[i] == '\\' || src[i] >= 128) { return wide_ident_end(src, from, i)? }
@@ -258,13 +261,21 @@ priv fn Lexer.escape_end(lx: Lexer, src: [u8], from: u64) -> u64 fails { SyntaxE
     from + 2
 }
 
-priv fn Lexer.string_end(lx: Lexer, src: [u8], from: u64) -> u64 fails { SyntaxError } {
+priv fn Lexer.string_end(lx: Lexer, src: [u8], from: u64) -> (u64, bool) fails { SyntaxError } {
     let q = src[from]
     let i = from + 1
+    let escapes = false
     while i < src.len() {
+        if i + 16 <= src.len() {
+            let v = std.simd.u8x16.load_slice(src, i)
+            let k = ((v == q) | (v == '\\') | (v == '\n') | (v == '\r')).bitmask().trailing_zeros()
+            i += std.num.min(k.to_u64(), 16)
+            if k >= 16 { continue }
+        }
         let c = src[i]
-        if c == q { return i + 1 }
+        if c == q { return (i + 1, escapes) }
         if c == '\\' {
+            escapes = true
             i = lx.escape_end(src, i)?
         } else if c == '\n' || c == '\r' {
             break
@@ -388,10 +399,17 @@ priv fn stray(src: [u8], at: u64) -> SyntaxError {
 /// Reads the next token. `/` always reads as division and `}` as a brace; the parser rescans.
 pub fn Lexer.next(mut lx: Lexer, src: [u8]) -> Tok fails { SyntaxError } { lx.scan(src)? }
 
+/// Whether a byte certainly starts a token: it's no space and no part of a comment.
+@inline(always)
+priv fn starts_token(c: u8) -> bool { c > ' ' && c < 128 && c != '/' && c != '<' && c != '-' }
+
 /// `next`, inside the function that calls it: a token returned through memory costs more than reading it.
 @inline(always)
 pub fn Lexer.scan(mut lx: Lexer, src: [u8]) -> Tok fails { SyntaxError } {
-    let nl = lx.trivia(src)?
+    let nl = false
+    // Mostly there's a space between tokens or nothing.
+    if peek(src, lx.at) == ' ' { lx.at += 1 }
+    if !starts_token(peek(src, lx.at)) { nl = lx.trivia(src)? }
     let s = lx.at
     if s >= src.len() {
         return Tok { kind: .Eof, start: src.len().to_u32(), end: src.len().to_u32(), nl }
@@ -409,7 +427,9 @@ pub fn Lexer.scan(mut lx: Lexer, src: [u8]) -> Tok fails { SyntaxError } {
         e = lx.number_end(src, s)?
         kind = if src[e - 1] == 'n' { .BigInt } else { .Num }
     } else if c == '"' || c == '\'' {
-        e = lx.string_end(src, s)?
+        let (end, esc) = lx.string_end(src, s)?
+        e = end
+        flag = esc
         kind = .Str
     } else if c == '`' {
         let (end, tail) = template_end(src, s)
@@ -438,9 +458,6 @@ pub fn T.ends_value(t: T) -> bool {
 }
 
 priv fn punct(src: [u8], s: u64) -> (T, u64) {
-    let b = peek(src, s + 1)
-    let c = peek(src, s + 2)
-    let d = peek(src, s + 3)
     match src[s] {
         '{' => (.LBrace, 1),
         '}' => (.RBrace, 1),
@@ -453,6 +470,16 @@ priv fn punct(src: [u8], s: u64) -> (T, u64) {
         ':' => (.Colon, 1),
         '~' => (.Tilde, 1),
         '@' => (.At, 1),
+        _ => long_punct(src, s),
+    }
+}
+
+/// The punctuators that others start with.
+priv fn long_punct(src: [u8], s: u64) -> (T, u64) {
+    let b = peek(src, s + 1)
+    let c = peek(src, s + 2)
+    let d = peek(src, s + 3)
+    match src[s] {
         '.' => if b == '.' && c == '.' { (.Ellipsis, 3) } else { (.Dot, 1) },
         '?' => if b == '?' { if c == '=' { (.QQEq, 3) } else { (.QQ, 2) } }
             else if b == '.' && !is_digit(c) && s + 2 < src.len() { (.QDot, 2) } else { (.Question, 1) },

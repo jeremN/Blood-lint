@@ -146,6 +146,8 @@ pub const ASSERTS: u32 = 0x8000000
 pub const SELF_CLOSING: u32 = 0x10000000
 pub const GLOBAL: u32 = 0x20000000
 pub const PARENS: u32 = 0x40000000
+/// A string literal with a backslash in it. No other bit is used on those.
+pub const BACKSLASH: u32 = 1
 
 @derive(Copy)
 pub struct Node {
@@ -172,7 +174,26 @@ pub struct Ast {
     pub order: Vec<u32> = []
     /// The kind of each node in `order`.
     pub kinds: Vec<u8> = []
+    /// Which hashes the names, strings and templates in the file have: see `spells`.
+    pub spelled: Vec<u8> = []
 }
+
+const SPELLED: u64 = 4096
+
+/// A small hash of a name.
+@inline(always)
+priv fn spelled_at(name: [u8]) -> u64 {
+    let n = name.len()
+    if n == 0 { return 0 }
+    ((name[0].to_u64() << 5) ^ (name[n - 1].to_u64() << 2) ^ (name[n / 2].to_u64() << 7) ^ n * 37) & SPELLED - 1
+}
+
+/// A whole byte for each, since setting a bit would have to wait for the one before.
+@inline(always)
+pub fn mark_spelled(mut marks: Vec<u8>, name: [u8]) { marks[spelled_at(name)] = 1 }
+
+/// Whether the file may have a name, or a string or template that is one. Rules ask before they look for it node by node.
+pub fn Ast.spells(t: Ast, name: [u8]) -> bool { t.spelled[spelled_at(name)] != 0 }
 
 /// Which of a kind's four slots hold lists, as bits 0 to 3; the rest hold nodes.
 priv fn find_list_slots(k: K) -> u32 {

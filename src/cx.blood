@@ -276,13 +276,16 @@ pub fn Cx.all(c: Cx, k: K) -> [u32] {
     c.by_kind[c.kind_at[i].to_u64()..c.kind_at[i + 1].to_u64()]
 }
 
-@inline
+/// Whether the file may have a name; see `Ast.spells`.
+pub fn Cx.spells(c: Cx, name: [u8]) -> bool { c.t.spells(name) }
+
+@inline(always)
 pub fn Cx.n(c: Cx, i: u32) -> Node { c.t.nodes[i.to_u64()] }
 
-@inline
+@inline(always)
 pub fn Cx.kind(c: Cx, i: u32) -> K { c.t.nodes[i.to_u64()].kind }
 
-@inline
+@inline(always)
 pub fn Cx.up(c: Cx, i: u32) -> u32 { c.t.nodes[i.to_u64()].parent }
 
 @inline
@@ -648,7 +651,7 @@ pub fn Cx.lookup(c: Cx, n: u32, name: [u8]) -> u32 {
 
 pub fn Cx.var(c: Cx, v: u32) -> Var { c.s.vars[v.to_u64()] }
 
-pub fn Cx.var_name(c: Cx, v: u32) -> [u8] { c.s.names.all[c.s.vars[v.to_u64()].sym.to_u64()] }
+pub fn Cx.var_name(c: Cx, v: u32) -> [u8] { c.s.names.text(c.s.vars[v.to_u64()].sym) }
 
 /// A variable's definitions and references, as indices into `s.defs` and `s.refs`.
 pub fn Cx.defs(c: Cx, v: u32) -> [u32] {

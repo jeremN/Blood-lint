@@ -79,6 +79,7 @@ const ARRAY_METHODS: [str; 38] = [
 ]
 
 pub fn oxc_bad_array_method_on_arguments(c: Cx, _o: Opts, mut out: Out) {
+    if !c.spells("arguments") { return }
     for n in c.all(.MemberExpression) {
         let x = c.n(n)
         if c.kind(x.parent) != .CallExpression || !mixed_is_id(c, x.a, "arguments") || c.parens(n) != 0 { continue }
@@ -232,6 +233,7 @@ fn bad_comparison_sequence_inner(c: Cx, n: u32) -> bool {
 }
 
 pub fn oxc_bad_match_all_arg(c: Cx, _o: Opts, mut out: Out) {
+    if !c.spells("matchAll") { return }
     for n in c.all(.CallExpression) {
         if !mixed_lacks_global(c, n, "matchAll") { continue }
         out.node(c.n(c.n(c.n(n).a).b), "Global flag (g) is missing in the regular expression supplied to the `matchAll` method.")
@@ -240,6 +242,7 @@ pub fn oxc_bad_match_all_arg(c: Cx, _o: Opts, mut out: Out) {
 }
 
 pub fn oxc_bad_replace_all_arg(c: Cx, _o: Opts, mut out: Out) {
+    if !c.spells("replaceAll") { return }
     for n in c.all(.CallExpression) {
         if !mixed_lacks_global(c, n, "replaceAll") { continue }
         out.node(c.n(c.n(c.n(n).a).b), "Global flag (g) is missing in the regular expression supplied to the `replaceAll` method.")
@@ -301,6 +304,7 @@ fn mixed_is_regexp(c: Cx, callee: u32) -> bool {
 }
 
 pub fn oxc_bad_min_max_func(c: Cx, _o: Opts, mut out: Out) {
+    if !c.spells("Math") { return }
     for n in c.all(.CallExpression) {
         let x = c.n(n)
         let outer = bad_min_max_method(c, n)

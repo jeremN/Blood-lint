@@ -99,6 +99,7 @@ pub fn no_bitwise(c: Cx, o: Opts, mut out: Out) {
 }
 
 pub fn no_caller(c: Cx, o: Opts, mut out: Out) {
+    if !c.spells("arguments") { return }
     for i in c.all(.MemberExpression) {
         let x = c.n(i)
         if x.flags & COMPUTED != 0 || !c.is_id(x.a, "arguments") { continue }
@@ -151,6 +152,7 @@ priv fn Cx.past_self(c: Cx, id: u32, name: [u8]) -> u32 {
 const EVAL_MSG: str = "`eval` can be harmful."
 
 pub fn no_eval(c: Cx, o: Opts, mut out: Out) {
+    if !c.spells("eval") { return }
     let indirect = o.flag("allowIndirect", false)
     for i in c.all(.CallExpression) {
         let x = c.n(i)
@@ -226,6 +228,7 @@ priv fn is_text(c: Cx, n: u32) -> bool {
 }
 
 pub fn no_iterator(c: Cx, o: Opts, mut out: Out) {
+    if !c.spells("__iterator__") { return }
     for i in c.all(.MemberExpression) {
         if c.name_is(i, "__iterator__") { out.node(c.n(i), "Reserved name '__iterator__'.") }
     }

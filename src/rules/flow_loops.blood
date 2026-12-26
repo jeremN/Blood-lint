@@ -36,7 +36,7 @@ pub fn no_loop_func(c: Cx, o: Opts, mut out: Out) {
             }
             if names.len() == 0 { continue }
             let list = ""
-            for x in names { list = "${list}${if list == "" { "" } else { ", " }}'${show(c.s.names.all[x.to_u64()])}'" }
+            for x in names { list = "${list}${if list == "" { "" } else { ", " }}'${show(c.s.names.text(x))}'" }
             out.node(c.n(f), "Function declared in a loop contains unsafe references to variable(s) $list.")
         }
     }

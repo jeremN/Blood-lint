@@ -151,16 +151,16 @@ priv fn vars_in_comment(c: Cx, comment: u32, name: [u8]) -> (u32, u32) {
 pub fn no_undef(c: Cx, o: Opts, mut out: Out) {
     let with_typeof = o.flag("typeof", false)
     // What each name turned out to be: 0 not looked up yet, 1 unknown, 2 known.
-    let known: Vec<u8> = Vec.filled<u8>(c.s.names.all.len(), 0)
+    let known: Vec<u8> = Vec.filled<u8>(c.s.names.len(), 0)
     for r in c.s.refs {
         if r.var != NO { continue }
         let sym = c.s.sym_of[r.ident.to_u64()].to_u64()
-        if known[sym] == 0 { known[sym] = if c.global(c.s.names.all[sym]) != 0 { 2 } else { 1 } }
+        if known[sym] == 0 { known[sym] = if c.global(c.s.names.text(sym.to_u32())) != 0 { 2 } else { 1 } }
         if known[sym] == 2 { continue }
         let up = c.n(c.up(r.ident))
         if !with_typeof && up.kind == .UnaryExpression && up.op == .Typeof { continue }
-        if c.opts.ts && r.flags & TYPE_REF != 0 && (is_ts_lib_name(c.s.names.all[sym]) || c.oxlint && r.flags & VALUE_REF == 0) { continue }
-        out.node(c.n(r.ident), "'${show(c.s.names.all[sym])}' is not defined.")
+        if c.opts.ts && r.flags & TYPE_REF != 0 && (is_ts_lib_name(c.s.names.text(sym.to_u32())) || c.oxlint && r.flags & VALUE_REF == 0) { continue }
+        out.node(c.n(r.ident), "'${show(c.s.names.text(sym.to_u32()))}' is not defined.")
     }
 }
 
@@ -631,7 +631,7 @@ priv fn shadows(c: Cx, o: Opts, ts: bool, mut out: Out) {
         type_value: o.flag("ignoreTypeValueShadow", true), fn_type_names: o.flag("ignoreFunctionTypeParameterNameValueShadow", true), ts,
     }
     // A name only one scope declares can't shadow anything but a configured global.
-    let count: Vec<u32> = Vec.filled<u32>(c.s.names.all.len(), 0)
+    let count: Vec<u32> = Vec.filled<u32>(c.s.names.len(), 0)
     for v in c.s.vars { count[v.sym.to_u64()] += 1 }
     for v in 0..c.s.vars.len().to_u32() {
         let x = c.var(v)

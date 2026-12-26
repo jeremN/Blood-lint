@@ -45,7 +45,10 @@ pub fn no_control_regex(c: Cx, o: Opts, mut out: Out) {
 
 priv fn control_chars(n: Node, pattern: [u8], flags: [u8], mut out: Out) {
     let relevant = false
-    for b in pattern { if b < 32 || b == '\\' { relevant = true } }
+    for i in 0..pattern.len() {
+        let b = pattern[i]
+        if b < 32 || b == '\\' && (peek(pattern, i + 1) == 'x' || peek(pattern, i + 1) == 'u') { relevant = true }
+    }
     if !relevant { return }
     // An invalid pattern still counts up to its error.
     let r = parse_flagged(pattern, flags)
@@ -295,7 +298,7 @@ priv fn Cx.is_static_string(c: Cx, n: u32) -> bool {
 
 pub fn no_useless_escape(c: Cx, o: Opts, mut out: Out) {
     for i in c.all(.StringLit) {
-        if !(c.kind(c.up(i)) is .JSXAttribute | .JSXElement | .JSXFragment) { string_escapes(c, i, mut out) }
+        if c.n(i).flags & BACKSLASH != 0 { string_escapes(c, i, mut out) }
     }
     for i in c.all(.TemplateElement) {
         let up = c.up(i)

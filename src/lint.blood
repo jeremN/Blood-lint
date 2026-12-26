@@ -259,7 +259,7 @@ priv fn names_of_scripts(src: [u8], scripts: Vec<Script>, ecma: u32) -> Vec<Scri
         let opts = Options { ts: s.ts, jsx: s.jsx, module: true, commonjs: false, implied_strict: false, es5: ecma <= 5, es2015: ecma <= 2015, global_return: false }
         try {
             let (tree, scopes) = bind(parse(to_vec(src[s.start.to_u64()..s.end.to_u64()]), opts)?, opts)
-            for v in scopes.vars { if scopes.scopes[v.scope.to_u64()].kind is .Global | .Module { names.push(scopes.names.all[v.sym.to_u64()].clone()) } }
+            for v in scopes.vars { if scopes.scopes[v.scope.to_u64()].kind is .Global | .Module { names.push(to_vec(scopes.names.text(v.sym))) } }
             options = default_options(move tree, move scopes, opts)
         } catch { SyntaxError { .. } => {} }
         out.push(ScriptNames { names: move names, options: move options })
@@ -297,6 +297,9 @@ pub struct Linter {
     /// typescript-eslint's versions of ESLint's rules.
     pub versions: Map<u32, u32>
     pub graph: Graph = Graph {}
+    /// Which rules are about JSDoc comments, and which about tests.
+    docs: Vec<bool>
+    tests: Vec<bool>
 }
 
 pub fn Linter.new() -> Linter {
@@ -305,7 +308,13 @@ pub fn Linter.new() -> Linter {
     for name in EXTENDED {
         if index.lookup(name) is .Some(core) { if index.lookup("typescript/$name") is .Some(own) { versions.insert(core, own) } }
     }
-    Linter { index: move index, versions: move versions }
+    let docs: Vec<bool> = []
+    let tests: Vec<bool> = []
+    for r in RULES {
+        docs.push(r.name.starts_with("jsdoc/"))
+        tests.push(r.name.starts_with("jest/") || r.name.starts_with("vitest/"))
+    }
+    Linter { index: move index, versions: move versions, docs: move docs, tests: move tests }
 }
 
 /// The rule to run for a configured one: as oxlint does, typescript-eslint's version in TypeScript.
@@ -392,13 +401,13 @@ priv fn Linter.names(l: Linter, x: Comment, rest: [u8], known: Option<Map<str, b
 const RUNES: [str; 7] = ["$$state", "$$derived", "$$effect", "$$props", "$$bindable", "$$inspect", "$$host"]
 
 /// Parses code as a module, or as a script when it isn't one, as oxlint does.
-priv fn parse_either(move text: Vec<u8>, mut opts: Options) -> Ast fails { SyntaxError } {
+priv fn parse_either(text: Vec<u8>, mut opts: Options) -> Ast fails { SyntaxError } {
     let sloppy = opts
     sloppy.module = false
     let strict: Result<Ast, SyntaxError> = try parse(text.clone(), opts)
     match strict {
         .Ok(t) => t,
-        .Err(e) => match try parse(move text, sloppy) {
+        .Err(e) => match try parse(text.clone(), sloppy) {
             .Ok(t) => {
                 opts = sloppy
                 t
@@ -447,10 +456,10 @@ pub fn Linter.lint_parsed(l: Linter, src: Vec<u8>, path: str, set: Ruleset, move
             let t = match move known {
                 .Some(p) => p.tree,
                 .None => {
-                    let text = if whole { src.clone() } else { to_vec(src[s.start.to_u64()..s.end.to_u64()]) }
+                    let cut: Vec<u8> = if whole { [] } else { to_vec(src[s.start.to_u64()..s.end.to_u64()]) }
                     if set.oxlint && set.source_type is .None && lang.opts.module && one_of(ext, ["js", "jsx", "ts", "tsx"]) {
-                        parse_either(move text, mut lang.opts)?
-                    } else { parse(move text, lang.opts)? }
+                        if whole { parse_either(src, mut lang.opts)? } else { parse_either(cut, mut lang.opts)? }
+                    } else { parse(if whole { src.clone() } else { move cut }, lang.opts)? }
                 },
             }
             let (t2, scopes) = bind(move t, lang.opts)
@@ -507,9 +516,8 @@ priv fn Linter.run(l: Linter, mut c: Cx, set: Ruleset, part: bool, mut out: Vec<
     let tests = false
     for list in [set.active.view_of(), inline.view_of()] {
         for a in list {
-            let name = RULES[a.rule.to_u64()].name
-            if name.starts_with("jsdoc/") { docs = true }
-            if name.starts_with("jest/") || name.starts_with("vitest/") { tests = true }
+            if l.docs[a.rule.to_u64()] { docs = true }
+            if l.tests[a.rule.to_u64()] { tests = true }
         }
     }
     if docs { c.docs = c.read_docs() }

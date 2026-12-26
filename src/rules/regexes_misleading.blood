@@ -32,8 +32,20 @@ pub fn no_misleading_character_class(c: Cx, o: Opts, mut out: Out) {
     }
 }
 
+/// Whether a pattern has a class, and a way to write something past U+0300, which is where the characters that join others start.
+priv fn may_mislead(pattern: [u8]) -> bool {
+    let class = false
+    let wide = false
+    for i in 0..pattern.len() {
+        let b = pattern[i]
+        if b == '[' { class = true }
+        if b >= 0xCC || b == '\\' && peek(pattern, i + 1) == 'u' { wide = true }
+    }
+    class && wide
+}
+
 priv fn misled_in_source(c: Cx, n: u32, pattern: [u8], flags: [u8], escapes: bool, mut out: Out) {
-    if !has_byte(pattern, '[') { return }
+    if !may_mislead(pattern) { return }
     let r = parse_flagged(pattern, flags)
     let start = c.n(n).start + 1
     for m in r.misled(|k| escapes && is_acceptable_escape(r.raw(k), r.n(k).value)) {
@@ -42,7 +54,7 @@ priv fn misled_in_source(c: Cx, n: u32, pattern: [u8], flags: [u8], escapes: boo
 }
 
 priv fn misled_in_string(c: Cx, n: u32, pattern: [u8], flags: [u8], escapes: bool, mut out: Out) {
-    if !has_byte(pattern, '[') { return }
+    if !may_mislead(pattern) { return }
     let r = parse_flagged(pattern, flags)
     let x = c.n(n)
     let template = c.is_static_template(n)

@@ -79,7 +79,7 @@ pub struct Scopes {
     pub names: NameTable
     pub sym_of: Vec<u32>
     /// `scope << 32 | sym` to variable.
-    pub index: Map<u64, u32>
+    pub index: VarIndex
     /// For the links of very long chains, such as `a.b().c()...`, the outermost one.
     pub tops: Map<u32, u32>
 }
@@ -167,12 +167,24 @@ priv fn Binder.sym(mut b: Binder, n: u32) -> u32 {
 
 /// The distinct names of a file, found by their text. Name 0 is none.
 pub struct NameTable {
-    pub all: Vec<Vec<u8>>
-    /// Indices into `all` by hash, 0 where free; a power of two long, and never more than half full.
+    /// All names in a row, and where each ends.
+    bytes: std.bytes.Bytes
+    ends: Vec<u32>
+    /// Names by hash, 0 where free; a power of two long, and never more than half full.
     slots: Vec<u32>
 }
 
-pub fn NameTable.new() -> NameTable { NameTable { all: [[]], slots: Vec.filled<u32>(256, 0) } }
+pub fn NameTable.new() -> NameTable { NameTable { bytes: std.bytes.Bytes.with_capacity(2048), ends: [0], slots: Vec.filled<u32>(256, 0) } }
+
+/// How many names there are, with name 0.
+pub fn NameTable.len(t: NameTable) -> u64 { t.ends.len() }
+
+@inline
+pub fn NameTable.text(t: NameTable, i: u32) -> [u8] {
+    let k = i.to_u64()
+    let from: u32 = if k == 0 { 0 } else { t.ends[k - 1] }
+    t.bytes.view_of()[from.to_u64()..t.ends[k].to_u64()]
+}
 
 /// The slot that holds a name, or the free one where it belongs.
 priv fn NameTable.slot(t: NameTable, text: [u8]) -> u64 {
@@ -180,7 +192,7 @@ priv fn NameTable.slot(t: NameTable, text: [u8]) -> u64 {
     let i = name_hash(text) & mask
     loop {
         let at = t.slots[i]
-        if at == 0 || std.bytes.eq(t.all[at.to_u64()], text) { return i }
+        if at == 0 || std.bytes.eq(t.text(at), text) { return i }
         i = (i + 1) & mask
     }
 }
@@ -192,19 +204,58 @@ pub fn NameTable.find(t: NameTable, text: [u8]) -> u32 { t.slots[t.slot(text)] }
 pub fn NameTable.intern(mut t: NameTable, text: [u8]) -> u32 {
     let i = t.slot(text)
     if t.slots[i] != 0 { return t.slots[i] }
-    let id = t.all.len().to_u32()
-    let copy = std.bytes.Bytes.with_capacity(text.len())
-    copy.push_bytes(text)
-    t.all.push(copy.into_vec())
+    let id = t.ends.len().to_u32()
+    t.bytes.push_bytes(text)
+    t.ends.push(t.bytes.len().to_u32())
     t.slots[i] = id
-    if t.all.len() * 2 > t.slots.len() {
+    if t.ends.len() * 2 > t.slots.len() {
         t.slots = Vec.filled<u32>(t.slots.len() * 2, 0)
-        for k in 1..t.all.len() {
-            let to = t.slot(t.all[k])
-            t.slots[to] = k.to_u32()
+        for k in 1..t.ends.len().to_u32() {
+            let to = t.slot(t.text(k))
+            t.slots[to] = k
         }
     }
     id
+}
+
+/// The variable of each name in each scope, by `scope << 32 | sym`, which is never 0.
+pub struct VarIndex {
+    keys: Vec<u64>
+    vars: Vec<u32>
+    used: u64 = 0
+}
+
+pub fn VarIndex.new() -> VarIndex { VarIndex { keys: Vec.filled<u64>(128, 0), vars: Vec.filled<u32>(128, 0) } }
+
+@inline
+priv fn VarIndex.slot(x: VarIndex, key: u64) -> u64 {
+    let mask = x.keys.len() - 1
+    let h = key.wrapping_mul(0x9E3779B97F4A7C15)
+    let i = (h ^ h >> 32) & mask
+    while x.keys[i] != 0 && x.keys[i] != key { i = (i + 1) & mask }
+    i
+}
+
+@inline
+pub fn VarIndex.lookup(x: VarIndex, key: u64) -> Option<u32> {
+    let i = x.slot(key)
+    if x.keys[i] == 0 { .None } else { .Some(x.vars[i]) }
+}
+
+priv fn VarIndex.insert(mut x: VarIndex, key: u64, v: u32) {
+    let i = x.slot(key)
+    x.keys[i] = key
+    x.vars[i] = v
+    x.used += 1
+    if x.used * 2 <= x.keys.len() { return }
+    let bigger = VarIndex { keys: Vec.filled<u64>(x.keys.len() * 2, 0), vars: Vec.filled<u32>(x.keys.len() * 2, 0), used: x.used }
+    for k in 0..x.keys.len() {
+        if x.keys[k] == 0 { continue }
+        let to = bigger.slot(x.keys[k])
+        bigger.keys[to] = x.keys[k]
+        bigger.vars[to] = x.vars[k]
+    }
+    x = move bigger
 }
 
 priv fn name_hash(text: [u8]) -> u64 {
@@ -880,7 +931,7 @@ pub fn bind(move t: Ast, opts: Options) -> (Ast, Scopes) {
         t: move t,
         s: Scopes {
             scopes: [], vars: [], defs: [], refs: [], defs_by_var: [], refs_by_var: [], names: NameTable.new(),
-            sym_of: Vec.filled<u32>(n, 0), index: [], tops: [],
+            sym_of: Vec.filled<u32>(n, 0), index: VarIndex.new(), tops: [],
         },
         cur: 0, ts: opts.ts, es5: opts.es5, defaults: [], pragma_done: false, body_at: [0],
     }
@@ -906,7 +957,7 @@ pub fn bind(move t: Ast, opts: Options) -> (Ast, Scopes) {
 priv fn Binder.resolve(mut b: Binder) {
     let nrefs = b.s.refs.len()
     // Most names have one variable or none: `only` has it plus 1, or `NO_VAR` for several.
-    let only: Vec<u32> = Vec.filled<u32>(b.s.names.all.len(), 0)
+    let only: Vec<u32> = Vec.filled<u32>(b.s.names.len(), 0)
     for i in 0..b.s.vars.len() {
         let k = b.s.vars[i].sym.to_u64()
         only[k] = if only[k] == 0 { i.to_u32() + 1 } else { NO_VAR }

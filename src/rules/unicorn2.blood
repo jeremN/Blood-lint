@@ -93,6 +93,7 @@ pub fn unicorn_no_process_exit(c: Cx, _o: Opts, mut out: Out) {
 }
 
 pub fn unicorn_no_single_promise_in_promise_methods(c: Cx, _o: Opts, mut out: Out) {
+    if !c.spells("Promise") { return }
     for n in c.all(.CallExpression) {
         let x = c.n(n)
         if x.flags & OPTIONAL != 0 { continue }
@@ -170,8 +171,7 @@ priv fn u2_then_key(c: Cx, n: u32) -> u32 {
 }
 
 pub fn unicorn_no_thenable(c: Cx, _o: Opts, mut out: Out) {
-    // A `then` that isn't written out can only be escaped.
-    if !has_text(c.t.src, "then") && !has_byte(c.t.src, '\\') { return }
+    if !c.spells("then") { return }
     for n in c.all(.Property) { if c.kind(c.up(n)) == .ObjectExpression { u2_thenable(c.n(u2_then_key(c, n)), "Do not add `then` to an object.", mut out) } }
     for k in [K.PropertyDefinition, .MethodDefinition] {
         for n in c.all(k) { u2_thenable(c.n(u2_then_key(c, n)), "Do not add `then` to a class.", mut out) }

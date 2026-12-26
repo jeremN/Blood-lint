@@ -102,7 +102,7 @@ pub fn is_hex(c: u8) -> bool { is_digit(c) || ((c | 32) >= 'a' && (c | 32) <= 'f
 pub fn Cx.str_value(c: Cx, n: u32) -> Vec<u8> {
     let x = c.n(n)
     let raw = c.src(x.start + 1, x.end - 1)
-    if !has_byte(raw, '\\') { return to_vec(raw) }
+    if x.flags & BACKSLASH == 0 && !has_byte(raw, '\\') { return to_vec(raw) }
     cook(raw, false) ?? []
 }
 

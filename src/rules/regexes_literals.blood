@@ -3,6 +3,7 @@ namespace bloodlint
 
 pub fn no_nonoctal_decimal_escape(c: Cx, o: Opts, mut out: Out) {
     for i in c.all(.StringLit) {
+        if c.n(i).flags & BACKSLASH == 0 { continue }
         let raw = c.text(i)
         let at = next_escape(raw, 0)
         while at < raw.len() {
@@ -28,6 +29,7 @@ priv fn next_escape(raw: [u8], from: u64) -> u64 {
 
 pub fn no_octal_escape(c: Cx, o: Opts, mut out: Out) {
     for i in c.all(.StringLit) {
+        if c.n(i).flags & BACKSLASH == 0 { continue }
         let raw = c.text(i)
         let at = next_escape(raw, 0)
         while at < raw.len() {

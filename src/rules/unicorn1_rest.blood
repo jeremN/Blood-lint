@@ -370,6 +370,7 @@ priv fn u1_fetch_method(c: Cx, n: u32) -> Option<str> {
 }
 
 pub fn unicorn_no_invalid_remove_event_listener(c: Cx, _o: Opts, mut out: Out) {
+    if !c.spells("removeEventListener") { return }
     for n in c.all(.CallExpression) {
         let m = c.method_call(n, [], ["removeEventListener"], 2, NO)
         let x = c.n(n)

@@ -62,7 +62,7 @@ priv fn assignment_parts(x: Node) -> (u32, u32) { (x.a, if x.kind == .UpdateExpr
 
 /// Whether an `exported` comment names a global variable.
 priv fn is_exported_name(c: Cx, sym: u32) -> bool {
-    for x in c.exported { if same(x, c.s.names.all[sym.to_u64()]) { return true } }
+    for x in c.exported { if same(x, c.s.names.text(sym)) { return true } }
     false
 }
 

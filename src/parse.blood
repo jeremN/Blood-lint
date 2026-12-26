@@ -35,6 +35,7 @@ pub struct Parser {
     pub nodes: Vec<Node>
     pub lists: Vec<u32>
     pub toks: Vec<Tok>
+    pub spelled: Vec<u8>
     pub cx: Ctx
     pub no_in: bool
     /// Inside `( .. )` that may turn out to be parameters, so `a?` can mean "optional".
@@ -98,12 +99,14 @@ pub fn Parser.reset(mut p: Parser, m: Mark) {
     while p.defaults.len() > 0 && p.defaults[p.defaults.len() - 1].to_u64() >= m.nodes { p.defaults.truncate(p.defaults.len() - 1) }
 }
 
-@inline
+@inline(always)
 priv fn Parser.classify(mut p: Parser) {
     if p.tok.kind != .Name {
         p.w = .None
     } else if !p.tok.flag {
-        p.w = word(p.src[p.tok.start.to_u64()..p.tok.end.to_u64()])
+        let name = p.src[p.tok.start.to_u64()..p.tok.end.to_u64()]
+        mark_spelled(mut p.spelled, name)
+        p.w = word(name)
     } else {
         p.w = p.escaped_word()
     }
@@ -111,7 +114,9 @@ priv fn Parser.classify(mut p: Parser) {
 
 /// Both parsers read an escaped keyword as that keyword and then complain about the escape;
 /// TypeScript does so for words such as `let` too, unless they're names.
-priv fn Parser.escaped_word(p: Parser) -> W {
+@inline(never)
+priv fn Parser.escaped_word(mut p: Parser) -> W {
+    mark_spelled(mut p.spelled, decode_name(p.token_text()))
     let w = p.spelled()
     if p.opts.ts || w.is_keyword() && w != .In && w != .Instanceof { w } else { .None }
 }
@@ -278,8 +283,11 @@ pub fn Parser.private_name(mut p: Parser) -> u32 fails { SyntaxError } {
 
 pub fn Parser.string(mut p: Parser) -> u32 fails { SyntaxError } {
     let s = p.tok.start
+    let escapes = p.tok.flag
     p.expect(.Str)?
-    p.leaf(.StringLit, s)
+    let raw = p.src[s.to_u64() + 1..p.prev_end.to_u64() - 1]
+    if escapes { mark_spelled(mut p.spelled, cook(raw, false) ?? []) } else { mark_spelled(mut p.spelled, raw) }
+    p.add(.StringLit, s, flags: if escapes { BACKSLASH } else { 0 })
 }
 
 pub fn Parser.expr(mut p: Parser) -> u32 fails { SyntaxError } { p.js_expr(true)? }
@@ -889,6 +897,7 @@ pub fn Parser.template(mut p: Parser, tagged: bool) -> u32 fails { SyntaxError }
         exprs.push(p.fresh_expr()?)
         p.resume_template()?
     }
+    if exprs.len() == 0 { mark_spelled(mut p.spelled, cook(p.src[s.to_u64() + 1..p.prev_end.to_u64() - 1], true) ?? []) }
     let a = p.list(quasis)
     let b = p.list(exprs)
     p.add(.TemplateLiteral, s, a: a, b: b)

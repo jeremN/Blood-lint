@@ -50,7 +50,7 @@ priv fn dump_scopes(t: Ast, s: Scopes, mut out: std.bytes.Bytes) {
     }
     for v in s.vars {
         out.push_str("V ${v.scope} ")
-        out.push_bytes(s.names.all[v.sym.to_u64()])
+        out.push_bytes(s.names.text(v.sym))
         out.push_str(" |")
         for i in v.def_at..v.def_at + v.defs {
             let d = s.defs[s.defs_by_var[i.to_u64()].to_u64()]

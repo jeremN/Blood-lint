@@ -18,6 +18,7 @@ pub fn parse(move src: Vec<u8>, opts: Options) -> Ast fails { SyntaxError } {
     }
     let n = src.len()
     let p = Parser {
+        spelled: Vec.filled<u8>(SPELLED, 0),
         src: move src, opts, lx: Lexer { at: start, comments: move hashbang, html: !opts.module && !opts.ts, ts: opts.ts, strict: opts.module && !opts.ts },
         tok: Tok { kind: .Eof, start: 0, end: 0 }, w: .None, prev_end: 0,
         nodes: Vec.with_capacity(n / 6 + 16), lists: Vec.with_capacity(n / 12 + 16), toks: Vec.with_capacity(n / 4 + 16),
@@ -39,9 +40,9 @@ pub fn parse(move src: Vec<u8>, opts: Options) -> Ast fails { SyntaxError } {
     let l = p.list(body)
     let root = p.add(.Program, first, a: l)
     if body.len() == 0 { p.nodes[root.to_u64()].end = p.tok.end }
-    let Parser { src, lx, nodes, lists, toks, .. } = move p
+    let Parser { src, lx, nodes, lists, toks, spelled, .. } = move p
     let Lexer { comments, .. } = move lx
-    let t = Ast { src: move src, nodes: move nodes, lists: move lists, toks: move toks, comments: move comments, root }
+    let t = Ast { src: move src, nodes: move nodes, lists: move lists, toks: move toks, comments: move comments, root, spelled: move spelled }
     t.link()
     t
 }

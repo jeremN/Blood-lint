@@ -280,7 +280,7 @@ priv fn IdMatch.report(mut r: IdMatch, c: Cx, n: u32, mut out: Out) {
 pub fn id_match(c: Cx, o: Opts, mut out: Out) {
     let pattern = o.mode(0, "^.+$")
     let .Some(re) = option_regex(pattern, "u", mut out) else { return }
-    let r = IdMatch { re: move re, pattern: move pattern, known: Vec.filled<u8>(c.s.names.all.len() + 1, 0) }
+    let r = IdMatch { re: move re, pattern: move pattern, known: Vec.filled<u8>(c.s.names.len() + 1, 0) }
     let properties = o.flag("properties", false)
     let fields = o.flag("classFields", false)
     let only_declarations = o.flag("onlyDeclarations", false)
