@@ -64,10 +64,19 @@ function binary() {
 	return path;
 }
 
+/** Why the system couldn't run the program, when that's what an exit code or a signal says. */
+function refusal(code, signal) {
+	// Windows' STATUS_DLL_NOT_FOUND and STATUS_ILLEGAL_INSTRUCTION.
+	if (code === 0xc0000135) return "a library is missing: install Microsoft's Visual C++ Redistributable (https://aka.ms/vs/17/release/vc_redist.x64.exe)";
+	if (code === 0xc000001d || signal === 'SIGILL') return 'this processor is too old: bloodlint needs one with AVX2 (x64) or Armv8.2 (arm64)';
+	return '';
+}
+
 /** Runs the native program with its output going to ours; gives the exit code. */
 function run(args, { cwd, input } = {}) {
 	const r = spawnSync(binary(), args, { cwd, input, stdio: [input === undefined ? 'inherit' : 'pipe', 'inherit', 'inherit'] });
-	if (r.error) throw r.error;
+	const why = refusal(r.status, r.signal);
+	if (r.error || why) throw r.error ?? new Error(why);
 	return r.status ?? 2;
 }
 
@@ -131,4 +140,4 @@ async function start(args) {
 	return (await import('./cli.mjs')).main(args);
 }
 
-module.exports = { binary, run, take, findConfig, isFlat, isNative, start };
+module.exports = { binary, refusal, run, take, findConfig, isFlat, isNative, start };

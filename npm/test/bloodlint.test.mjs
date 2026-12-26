@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, sep } from 'node:path';
@@ -223,6 +223,17 @@ test('a mistake in the setup ends with exit code 2 and says why', () => {
 	const r = cli(dir, ['a.js']);
 	assert.equal(r.code, 2);
 	assert.match(r.err, /^bloodlint: .*function/);
+});
+
+test('a program that this machine cannot run says why', { skip: process.platform === 'win32' && 'it needs a shell script' }, async () => {
+	const dir = project({ '.bloodlintrc.json': {}, 'a.js': '', broken: '#!/bin/sh\nkill -ILL $$\n' });
+	chmodSync(join(dir, 'broken'), 0o755);
+	process.env.BLOODLINT_BINARY = join(dir, 'broken');
+	try {
+		await assert.rejects(lintFiles('a.js', { cwd: dir }), /processor is too old/);
+	} finally {
+		delete process.env.BLOODLINT_BINARY;
+	}
 });
 
 test('runes are defined where Svelte\'s parser reads the file', async () => {

@@ -10,7 +10,11 @@ export function capture(args, { input, cwd } = {}) {
 		child.stdout.on('data', (d) => out.push(d));
 		child.stderr.on('data', (d) => err.push(d));
 		child.on('error', reject);
-		child.on('close', (code) => resolve({ code, stdout: Buffer.concat(out).toString(), stderr: Buffer.concat(err).toString() }));
+		child.on('close', (code, signal) => {
+			const why = start.refusal(code, signal);
+			if (why) reject(new Error(why));
+			else resolve({ code, stdout: Buffer.concat(out).toString(), stderr: Buffer.concat(err).toString() });
+		});
 		child.stdin.on('error', () => {});
 		child.stdin.end(input ?? '');
 	});

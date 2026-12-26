@@ -1,5 +1,7 @@
 # bloodlint
 
+[![CI](https://github.com/jeremN/Blood-lint/actions/workflows/ci.yml/badge.svg)](https://github.com/jeremN/Blood-lint/actions/workflows/ci.yml)
+
 A JavaScript and TypeScript linter written in [Blood](https://github.com/anomalyco/blood). It runs ESLint's and oxlint's rules natively, reads the configuration files of both, and works from Node.
 
 It lints `.js`, `.jsx`, `.ts`, `.tsx` (and their `.c`/`.m` forms) and the scripts in `.svelte`, `.vue` and `.astro` files.
@@ -93,6 +95,8 @@ Rules that ESLint runs for you take as long as they do in ESLint.
 - `syntax-diff.mjs`: which programs are syntax errors, against espree, on Test262's parser tests
 - `ast-diff.mjs`, `scope-diff.mjs`: syntax trees and scopes, against espree, typescript-eslint and eslint-scope
 
+Every push is also built and tested on Linux, macOS and Windows (`.github/workflows/ci.yml`). `digest.mjs` lints the same 4,567 files on each, and the reports have to be identical. The programs of each run can be downloaded from its page under [Actions](https://github.com/jeremN/Blood-lint/actions).
+
 | Compared with | Result |
 | --- | --- |
 | ESLint 10.17's rule tests | 34,749 of 34,758 cases the same |
@@ -112,7 +116,6 @@ On real code, bloodlint gives the same messages as ESLint, with all of ESLint's 
 - oxlint finds some mistakes in code that ESLint's parsers accept, such as a function signature without its body. bloodlint accepts that code too.
 - Half of a surrogate pair in a message (`"\ud83d"` in a string, say) prints as `�`.
 - Code nested more than 1,200 levels deep is a syntax error.
-- Prebuilt programs exist for Linux only. On macOS and Windows, build on the machine itself. That is untested.
 
 ## Build
 
@@ -127,6 +130,8 @@ npm test
 ```
 
 `node build.mjs --train=DIR` makes programs that are about 10% faster. It lints the code in `DIR` first and compiles for what that ran; any large `node_modules` will do. It needs `llvm-profdata` and clang's profiling runtime (`apt install llvm libclang-rt-18-dev`).
+
+On macOS (15 or later) and Windows, Blood also needs Apple's or Microsoft's C++ build tools, and on Windows LLVM; its own [guide](https://github.com/anomalyco/blood) says how to install them. On an Apple Silicon Mac, `node build.mjs darwin-x64` makes the program for Intel Macs. On Windows the program needs Microsoft's Visual C++ Redistributable, which most machines have.
 
 To build the package for other Linux machines, name them: `node build.mjs linux-x64 linux-arm64 linux-x64-musl linux-arm64-musl`. The regular programs need glibc 2.34 or later, and a processor with AVX2 (x64) or Armv8.2 (arm64). The `-musl` ones run on any Linux and any 64-bit processor but are slower, so the launcher uses them only where the regular one can't run.
 
