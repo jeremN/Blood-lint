@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, relative, sep } from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { lintFiles, lintText } from '../lib/index.mjs';
@@ -29,6 +29,8 @@ function cli(cwd, args, input) {
 	return { code: r.status, out: r.stdout, err: r.stderr };
 }
 
+/** A path in a project, with `/` on every system. */
+const inside = (dir, path) => relative(dir, path).replaceAll(sep, '/');
 const messages = (r) => r.messages.map((m) => `${m.line}:${m.column} ${m.ruleId}`);
 const local = `const local = { rules: { 'no-foo': {
 	meta: { fixable: 'code' },
@@ -54,9 +56,23 @@ test('a configuration written in JavaScript applies to files, text and other dir
 		'src/a.js': 'debugger;\n', 'src/gen/b.js': 'debugger;\n', 'other.js': 'debugger;\n',
 	});
 	const results = await lintFiles('.', { cwd: dir });
-	assert.deepEqual(results.filter((r) => r.messages.length).map((r) => r.filePath.slice(dir.length + 1)), ['src/a.js']);
+	assert.deepEqual(results.filter((r) => r.messages.length).map((r) => inside(dir, r.filePath)), ['src/a.js']);
 	assert.deepEqual(messages(await lintText('debugger;', { cwd: dir, filePath: 'src/x.js' })), ['1:1 no-debugger']);
 	assert.equal(cli(join(dir, 'src'), ['a.js']).code, 1);
+});
+
+test('paths are taken and given as the system writes them', async () => {
+	const dir = project({ 'conf/base.json': { rules: { 'no-debugger': 'error' } }, 'conf/main.json': { extends: './base.json' }, 'src/a.js': 'debugger;\n', 'src/b.js': '' });
+	const file = join(dir, 'src', 'a.js');
+	for (const config of [join('conf', 'main.json'), join(dir, 'conf', 'main.json')]) {
+		for (const path of [join('src', 'a.js'), `.${sep}${join('src', 'a.js')}`, 'src/a.js', file]) {
+			const r = await lintFiles(path, { cwd: dir, args: ['-c', config] });
+			assert.deepEqual(r.map((x) => [x.filePath, messages(x).join()]), [[file, '1:1 no-debugger']]);
+		}
+		assert.deepEqual((await lintFiles(join(dir, 'src'), { cwd: dir, args: ['-c', config] })).map((x) => x.filePath), [file, join(dir, 'src', 'b.js')]);
+		assert.equal((await lintText('debugger;', { cwd: join(dir, 'src'), filePath: join('..', 'src', 'x.js'), config: { rules: { 'no-debugger': 2 } } })).filePath, join(dir, 'src', 'x.js'));
+	}
+	assert.match(cli(join(dir, 'conf'), ['-c', 'main.json', '-f', 'unix', '../src']).out, /a\.js:1:1: .*no-debugger/);
 });
 
 test('text can be linted and fixed with a configuration given as an object', async () => {
@@ -113,7 +129,7 @@ test('each file uses the configuration nearest to it', withEslint, async () => {
 	const native = (rule) => ({ categories: { correctness: 'off' }, rules: { [rule]: 'error' } });
 	const code = 'var a = foo;\ndebugger;\n';
 	const files = { 'a.js': code, 'p/a.js': code, 'p/q/a.js': code, 'r/a.js': code, 'gen/a.js': code };
-	const all = async (dir, paths = '.') => Object.fromEntries((await lintFiles(paths, { cwd: dir })).map((r) => [r.filePath.slice(dir.length + 1), r.messages.map((m) => m.ruleId).join()]));
+	const all = async (dir, paths = '.') => Object.fromEntries((await lintFiles(paths, { cwd: dir })).map((r) => [inside(dir, r.filePath), r.messages.map((m) => m.ruleId).join()]));
 
 	const json = project({ ...files, '.oxlintrc.json': { ...native('no-var'), ignorePatterns: ['gen'] }, 'p/.oxlintrc.json': native('no-debugger'), 'gen/.oxlintrc.json': native('no-debugger') });
 	assert.deepEqual(await all(json), { 'a.js': 'no-var', 'p/a.js': 'no-debugger', 'p/q/a.js': 'no-debugger', 'r/a.js': 'no-var' });
@@ -198,7 +214,7 @@ missing();
 		'B.vue': '<script setup>\nimport Foo from "./Foo.vue";\nconst bar = 1, baz = 2;\n</script>\n<template><Foo :a="bar" /></template>\n',
 		'c.svelte.ts': 'export const n = $state(0);\n$other();\n',
 	});
-	const found = Object.fromEntries((await lintFiles('.', { cwd: dir })).map((r) => [r.filePath.slice(dir.length + 1), messages(r).join()]));
+	const found = Object.fromEntries((await lintFiles('.', { cwd: dir })).map((r) => [inside(dir, r.filePath), messages(r).join()]));
 	assert.deepEqual(found, { 'A.svelte': '9:5 no-unused-vars,11:1 no-undef', 'B.vue': '3:16 no-unused-vars', 'c.svelte.ts': '2:1 no-undef' });
 });
 
