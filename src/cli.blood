@@ -29,6 +29,11 @@ Fixing
       --fix              fix what can be fixed, in place
       --fix-dry-run      as --fix, but don't write the files
 
+Speed
+      --cache            only lint what changed since the last run; with rules that follow imports, that's all
+                         files that use them once any changed
+      --cache-location F keep the cache in this file or directory; otherwise in .bloodlintcache here
+
 Output
   -f, --format NAME      stylish (default), json, unix, github, checkstyle or junit
       --quiet            report errors only
@@ -78,6 +83,10 @@ struct Args {
     /// Print the configurations in use as JSON, and stop.
     configs: bool = false
     nested: bool = true
+    cache: bool = false
+    cache_at: str = ""
+    /// The launcher asks for exit code 77 when there may be an `eslint.config` to read first.
+    launched: bool = false
     /// A JSON file of problems found elsewhere, to report with ours.
     merge: str = ""
 }
@@ -109,7 +118,7 @@ priv fn parse_args(words: Vec<str>) -> Args fails { Stop } {
             word = word[..2].clone()
         }
         let takes = match word {
-            "-c" | "--config" | "--flat-config" | "--env" | "--ignore-pattern" | "-A" | "--allow" | "-W" | "--warn" | "-D" | "--deny" | "-f" | "--format" | "--max-warnings" | "--stdin-filename" | "--merge" => true,
+            "-c" | "--config" | "--flat-config" | "--env" | "--ignore-pattern" | "-A" | "--allow" | "-W" | "--warn" | "-D" | "--deny" | "-f" | "--format" | "--max-warnings" | "--stdin-filename" | "--merge" | "--cache-location" | "--cache-strategy" => true,
             _ => false,
         }
         if !takes && given is .Some(_) { fail Stop { msg: "$word doesn't take a value" } }
@@ -161,6 +170,12 @@ priv fn parse_args(words: Vec<str>) -> Args fails { Stop } {
             "--disable-nested-config" => { a.nested = false },
             "--list-files" => { a.files_only = true },
             "--merge" => { a.merge = value },
+            "--cache" => { a.cache = true },
+            "--no-cache" => { a.cache = false },
+            "--cache-location" => { a.cache_at = value },
+            // ESLint's: the cache always goes by content.
+            "--cache-strategy" => {},
+            "--launched" => { a.launched = true },
             _ => fail Stop { msg: "unknown option '$word'; see --help" },
         }
     }
@@ -231,12 +246,13 @@ priv fn load(mut cfg: Config, path: str, l: Linter, depth: u64) needs { std.sys.
         }
     }
     cfg.add_rc(v, l.index, eslintrc)
+    cfg.print = std.hash.wyhash("$eslintrc ${std.json.encode(v)}", cfg.print)
     cfg.docs.push(move v)
 }
 
 /// Reads the launcher's `{"base": DIR, "entries": [..], "known": [..]}`.
 priv fn flat_source(v: std.json.Value, cwd: str, l: Linter) -> Source {
-    let cfg = Config { flat: true }
+    let cfg = Config { flat: true, print: std.hash.wyhash(std.json.encode(v), 1) }
     let dir = if v.get_view("base") is .Some(b) { b.as_str() ?? cwd } else { cwd.clone() }
     if v.get_view("known") is .Some(list) { for n in strings(list) { cfg.known.insert(n.clone(), true) } }
     if v.get_view("entries") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(x) { cfg.add(x, l.index, false) } } }
@@ -246,6 +262,9 @@ priv fn flat_source(v: std.json.Value, cwd: str, l: Linter) -> Source {
 /// Adds what the command line says to a configuration, and names the rules nobody can run.
 priv fn Config.finish(mut cfg: Config, a: Args, last: Entry, mut unknown: Vec<str>) {
     cfg.entries.push(last.clone())
+    for x in a.levels { cfg.print = std.hash.wyhash("${x.0} ${x.1}", cfg.print) }
+    for e in a.envs { cfg.print = std.hash.wyhash("env $e", cfg.print) }
+    if a.unused { cfg.print = std.hash.wyhash("unused", cfg.print) }
     for p in a.ignores { cfg.ignores.push(parse_glob(p, true)) }
     for n in cfg.unknown { if !has(unknown, n) { unknown.push(n.clone()) } }
 }
@@ -357,6 +376,7 @@ priv fn run_cli(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sy
             let dir = f.clone()
             while !(looked.lookup(dir) ?? false) && near.lookup(dir) is .None {
                 looked.insert(dir.clone(), true)
+                if a.launched { for n in FLAT_CONFIGS { if exists("$dir/$n") { return 77 } } }
                 for n in names {
                     if exists("$dir/$n") {
                         found.insert(dir.clone(), "$dir/$n")
@@ -377,6 +397,7 @@ priv fn run_cli(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sy
         while w.next() is .Some(e) {
             if !(e.kind is .File) { continue }
             let path = if e.path.starts_with("./") { e.path[2..].clone() } else { e.path.clone() }
+            if a.launched && one_of(e.name, FLAT_CONFIGS) && !has_text("/$path", "/node_modules/") { return 77 }
             if nested && one_of(e.name, names) {
                 let dir = dir_of(full_path(cwd, path))
                 if near.lookup(dir) is .None && !has_text("$dir/", "/node_modules/") { note_config(mut found, names, dir, e.name) }
@@ -480,26 +501,41 @@ priv fn run_cli(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sy
         for i in 0..jobs.len() { jobs[i].size = sizes[i] }
         jobs.sort_by { x, y => y.size.cmp(x.size) }
     }
+    let graphs: Vec<bool> = []
+    for s in sets { graphs.push(s.needs_graph()) }
     let linked: Vec<str> = []
     let jsx = false
     for j in jobs {
-        if !sets[j.set].needs_graph() { continue }
+        if !graphs[j.set] { continue }
         linked.push(j.path.clone())
         jsx = jsx || (sets[j.set].jsx ?? false)
     }
+    let cache = Cache {}
+    if a.cache || a.cache_at != "" {
+        let at = if a.cache_at == "" { CACHE_FILE } else { a.cache_at.clone() }
+        let dir = try { std.sys.Fs.stat(at)?.kind is .Dir } catch { std.sys.IoError { .. } => at.ends_with("/") }
+        cache = try { Cache.open(if dir { "$at/$CACHE_FILE" } else { at })? } catch { std.sys.IoError { .. } => fail Stop { msg: "the cache only works on Linux so far" } }
+    }
     let trees: Vec<Option<Parsed>> = []
     l.graph = Graph.of(linked, cwd, .None, jsx, mut trees)
+    // What a rule that follows imports says also depends on other files.
+    let modules: u64 = if cache.on && linked.len() > 0 { l.graph.print() } else { 0 }
     let kept = Vec.new_linear<std.sync.Mutex<Option<Parsed>>>()
     for t in move trees { kept.push_linear(std.sync.Mutex.new(move t)) }
     let locks = kept.view_linear()
     let done = std.tasks.par_map_dynamic(jobs.view_of(), 1, |j: Job| -> Checked {
         let at = l.graph.file(j.path).to_u64()
         let tree: Option<Parsed> = if at < locks.len() { locks[at].with { mut t => std.mem.replace(mut t, .None) } } else { .None }
-        let f = check_file(a, l, sets, j, move tree)
+        let f = check_file(a, l, sets, j, cwd, cache, if graphs[j.set] { modules } else { 0 }, move tree)
         if a.merge == "" { a.shape(mut f, cwd, color) }
         f
     })
     kept.drain_with { move m => { let _ = std.sync.Mutex.into_inner(move m) } }
+    if cache.on {
+        let fresh: Map<str, Fresh> = []
+        for f in mut done { if std.mem.replace(mut f.fresh, .None) is .Some(x) { fresh.insert(full_path(cwd, f.path), x) } }
+        if fresh.len() > 0 { try { cache.save(fresh)? } catch { std.sys.IoError { path, .. } => std.sys.Stdio.write_err_bytes("bloodlint: can't write the cache $path\n")? } }
+    }
     if a.merge != "" {
         add_merged(read_json(a.merge)?, cwd, mut done)
         for f in mut done { a.shape(mut f, cwd, color) }
@@ -573,12 +609,16 @@ priv fn Config.set_for(cfg: Config, source: u64, rel: str, l: Linter, mut sets: 
     }
     if seen.lookup(key) is .Some(i) { return .Some(i) }
     let at = sets.len()
-    sets.push(cfg.resolve(hit, RULES.len()))
+    let set = cfg.resolve(hit, RULES.len())
+    let bits: Vec<u8> = []
+    for x in hit { bits.push(if x { 1 } else { 0 }) }
+    set.print = std.hash.wyhash(bits, cfg.print)
+    sets.push(move set)
     seen.insert(move key, at)
     .Some(at)
 }
 
-priv fn check_file(a: Args, l: Linter, sets: Vec<Ruleset>, j: Job, move tree: Option<Parsed>) -> Checked needs { std.sys.Fs } {
+priv fn check_file(a: Args, l: Linter, sets: Vec<Ruleset>, j: Job, cwd: str, cache: Cache, modules: u64, move tree: Option<Parsed>) -> Checked needs { std.sys.Fs } {
     let out = Checked { path: j.path.clone(), messages: [], fixed: false, failed: "" }
     let src = try { std.sys.Fs.read(j.path)? } catch {
         std.sys.IoError { .. } => {
@@ -586,7 +626,11 @@ priv fn check_file(a: Args, l: Linter, sets: Vec<Ruleset>, j: Job, move tree: Op
             return out
         },
     }
-    if a.fix {
+    let key: u64 = if cache.on { cache_key(sets[j.set], modules, j.path, src) } else { 0 }
+    let known = cache.find(full_path(cwd, j.path), key, src.len())
+    // There's something to fix: the text changes.
+    if a.fix && known is .Some(m) && totals(m).fix_errors + totals(m).fix_warnings > 0 { known = .None }
+    if known is .Some(m) { out.messages = m.clone() } else if a.fix {
         let (text, left) = l.fix(src.clone(), j.path, sets[j.set])
         out.messages = move left
         if !text.eq(src) {
@@ -595,6 +639,7 @@ priv fn check_file(a: Args, l: Linter, sets: Vec<Ruleset>, j: Job, move tree: Op
         }
         src = move text
     } else { out.messages = l.lint_parsed(src, j.path, sets[j.set], move tree) }
+    if cache.on && known is .None && !out.fixed { out.fresh = .Some(Fresh.new(key, src.len(), out.messages)) }
     if a.format == "json" {
         let units = Units.new(src)
         // Offsets start after a byte order mark; the mark itself is at -1.

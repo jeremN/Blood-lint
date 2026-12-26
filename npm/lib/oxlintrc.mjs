@@ -8,14 +8,6 @@ const { types: TYPES, compiler: COMPILER } = JSON.parse(readFileSync(new URL('no
 const JSX = { ecmaFeatures: { jsx: true } };
 const SCRIPTS = ['**/*.{js,mjs,cjs,jsx,ts,mts,cts,tsx}'];
 
-/** Whether a JSON configuration asks for something that only Node can run. */
-export function needsNode(path, args) {
-	if (args.includes('--type-aware') || args.includes('--react-compiler')) return true;
-	const text = readFileSync(path, 'utf8');
-	if (/"?(jsPlugins|typeAware)"?\s*:/.test(text)) return true;
-	return [...text.matchAll(/["'](react(?:-hooks)?\/[a-z-]+)["']\s*:/g)].some(([, name]) => COMPILER[canonical(name)]);
-}
-
 /** The prefix oxlint gives a plugin's rules: `eslint-plugin-foo` is `foo`, `@a/eslint-plugin` is `@a`. */
 function prefixOf(name) {
 	const [, scope, rest] = /^(?:(@[^/]+)\/)?(.*)$/.exec(name);

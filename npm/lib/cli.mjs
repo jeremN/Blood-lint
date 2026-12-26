@@ -1,22 +1,10 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { capture, run } from './native.mjs';
-import { findConfig, isFlat } from './config.mjs';
+import { capture } from './native.mjs';
+import start from './start.cjs';
 
-/** Takes `--name VALUE` or `--name=VALUE` out of the arguments. */
-function take(args, names) {
-	const rest = [];
-	let value;
-	for (let i = 0; i < args.length; i++) {
-		const a = args[i];
-		if (a === '--') return { value, rest: rest.concat(args.slice(i)) };
-		const name = names.find((n) => a === n || (n.startsWith('--') && a.startsWith(`${n}=`)));
-		if (!name) rest.push(a);
-		else value = a === name ? args[++i] : a.slice(name.length + 1);
-	}
-	return { value, rest };
-}
+const { findConfig, isFlat, isNative, run, take } = start;
 
 /**
  * Runs the linter with command-line arguments. A configuration written in JavaScript is read here, and rules that
@@ -26,11 +14,10 @@ function take(args, names) {
  */
 export async function lint(args, { cwd = process.cwd(), input, inherit = false } = {}) {
 	const go = (a, text = input) => (inherit ? run(a, { cwd, input: text }) : capture(a, { cwd, input: text }));
+	if (isNative(args, cwd) === true) return go(args);
 	const { value: config, rest } = take(args, ['-c', '--config']);
-	if (rest.some((a) => ['-h', '--help', '-V', '--version', '--rules', '--no-config'].includes(a))) return go(args);
 	const found = config ? { path: resolve(cwd, config), flat: isFlat(config) } : findConfig(cwd);
 	const json = found && !found.flat;
-	if (json && (rest.includes('--list-files') || !(await import('./oxlintrc.mjs')).needsNode(found.path, args))) return go(args);
 
 	const dir = mkdtempSync(join(tmpdir(), 'bloodlint-'));
 	try {

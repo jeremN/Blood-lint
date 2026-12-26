@@ -12,6 +12,8 @@ pub struct Checked {
     /// The messages as they're printed, and how many there are of each kind, once `shape` has run.
     pub text: std.bytes.Bytes = std.bytes.Bytes.new()
     pub sum: Totals = Totals {}
+    /// For the cache.
+    pub fresh: Option<Fresh> = .None
 }
 
 pub const FORMATS: [str; 6] = ["stylish", "json", "unix", "github", "checkstyle", "junit"]

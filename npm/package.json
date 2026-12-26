@@ -4,7 +4,7 @@
 	"description": "A fast JavaScript and TypeScript linter that runs ESLint and oxlint rules natively",
 	"type": "module",
 	"license": "MIT",
-	"bin": { "bloodlint": "bin/bloodlint.mjs" },
+	"bin": { "bloodlint": "bin/bloodlint.cjs" },
 	"exports": { ".": { "types": "./lib/index.d.ts", "default": "./lib/index.mjs" } },
 	"files": ["bin", "lib", "native", "THIRD-PARTY-NOTICES.md"],
 	"engines": { "node": ">=20" },

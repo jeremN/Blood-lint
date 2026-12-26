@@ -22,6 +22,8 @@ npx bloodlint -D correctness -W suspicious src
 npx bloodlint --help
 ```
 
+With `--cache`, a run only lints what changed since the last one. The results are kept in `.bloodlintcache`, or where `--cache-location` says; leave that file out of version control. A file is linted again when its text, its path, the configuration or bloodlint itself is different; dates don't count, so a cache also works in CI. When a configuration has rules that follow imports, a change to any module lints all the files under it again. Rules that ESLint runs aren't cached.
+
 It exits with 0 when the code is clean, 1 when there are problems and 2 when the options or the configuration are wrong.
 
 From Node:
@@ -120,7 +122,7 @@ npm test
 
 `node build.mjs --train=DIR` makes programs that are about 10% faster. It lints the code in `DIR` first and compiles for what that ran; any large `node_modules` will do. It needs `llvm-profdata` and clang's profiling runtime (`apt install llvm libclang-rt-18-dev`).
 
-To build the package for other Linux machines, name them: `node build.mjs linux-x64 linux-arm64 linux-x64-musl linux-arm64-musl`. The regular programs need glibc 2.34 or later. The `-musl` ones run on any Linux but are slower, so the launcher uses them only where glibc is missing or too old.
+To build the package for other Linux machines, name them: `node build.mjs linux-x64 linux-arm64 linux-x64-musl linux-arm64-musl`. The regular programs need glibc 2.34 or later, and a processor with AVX2 (x64) or Armv8.2 (arm64). The `-musl` ones run on any Linux and any 64-bit processor but are slower, so the launcher uses them only where the regular one can't run.
 
 - `-musl` needs musl's static C library (`apt install musl-dev`). For the other processor type, unpack that architecture's `musl-dev` package and point `BLOOD_MUSL_SYSROOT` at it.
 - `linux-arm64` on an x64 machine needs `gcc-aarch64-linux-gnu`, and `ARM64_CC` set to a script that runs clang with that toolchain's `-B` and `-L` directories.

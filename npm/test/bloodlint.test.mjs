@@ -8,7 +8,7 @@ import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { lintFiles, lintText } from '../lib/index.mjs';
 
-const bin = fileURLToPath(new URL('../bin/bloodlint.mjs', import.meta.url));
+const bin = fileURLToPath(new URL('../bin/bloodlint.cjs', import.meta.url));
 const dirs = [];
 after(() => dirs.forEach((d) => rmSync(d, { recursive: true, force: true })));
 
@@ -216,4 +216,55 @@ test('runes are defined where Svelte\'s parser reads the file', async () => {
 	});
 	const found = (await lintFiles(['a.svelte.js', 'b.js'], { cwd: dir })).map((r) => messages(r).join());
 	assert.deepEqual(found, ['2:1 no-undef', '1:1 no-undef']);
+});
+
+test('the cache gives what a run without it gives', () => {
+	const dir = project({
+		'.oxlintrc.json': { plugins: ['import'], rules: { 'no-debugger': 'error', 'import/named': 'error' } },
+		'a.js': "import { x } from './b.js';\nx();\n", 'b.js': 'export const x = () => 1;\n', 'c.js': 'debugger;\n',
+	});
+	const same = (...args) => {
+		const [plain, first, again] = [cli(dir, ['-f', 'json', ...args]), cli(dir, ['--cache', '-f', 'json', ...args]), cli(dir, ['--cache', '-f', 'json', ...args])];
+		assert.deepEqual(first, plain);
+		assert.deepEqual(again, plain);
+		return JSON.parse(plain.out).map((r) => r.messages.length);
+	};
+	assert.deepEqual(same(), [0, 0, 1]);
+	// The file itself doesn't change, but what it imports does.
+	writeFileSync(join(dir, 'b.js'), 'export const y = () => 1;\n');
+	assert.deepEqual(same(), [1, 0, 1]);
+	assert.deepEqual(same('-A', 'no-debugger'), [1, 0, 0]);
+	assert.deepEqual(same('--quiet'), [1, 0, 1]);
+	writeFileSync(join(dir, 'c.js'), 'debugger; debugger;\n');
+	assert.deepEqual(same(), [1, 0, 2]);
+	const at = join(dir, '.bloodlintcache');
+	const good = readFileSync(at);
+	for (const bad of [good.subarray(0, 50), good.subarray(0, 7), Buffer.concat([good, good]), Buffer.from('no cache')]) {
+		writeFileSync(at, bad);
+		assert.deepEqual(same(), [1, 0, 2]);
+	}
+	rmSync(join(dir, 'c.js'));
+	assert.deepEqual(same(), [1, 0]);
+});
+
+test('--fix works with a cache, and a cache can be elsewhere', () => {
+	const dir = project({ '.bloodlintrc.json': { rules: { 'prefer-const': 'error' } }, 'a.js': 'let a = 1; f(a);\n', 'sub/x': '' });
+	const args = ['--cache', '--cache-location', 'sub', 'a.js'];
+	assert.equal(cli(dir, args).code, 1);
+	assert.equal(cli(dir, args).code, 1);
+	assert.equal(cli(dir, ['--fix', ...args]).code, 0);
+	assert.equal(readFileSync(join(dir, 'a.js'), 'utf8'), 'const a = 1; f(a);\n');
+	assert.equal(cli(dir, args).code, 0);
+	assert.ok(readFileSync(join(dir, 'sub/.bloodlintcache')).length > 24);
+});
+
+test('without a configuration, one further down still counts', () => {
+	const dir = project({ 'a.js': 'debugger;\n', 'sub/b.js': 'var a;\n' });
+	assert.match(cli(dir, ['-f', 'unix']).out, /a\.js:1:1.*no-debugger/);
+	writeFileSync(join(dir, 'sub/eslint.config.mjs'), "export default [{ rules: { 'no-var': 'error' } }];");
+	const r = cli(dir, ['-f', 'unix']);
+	assert.match(r.out, /b\.js:1:1.*no-var/);
+	assert.equal(r.code, 1);
+	assert.match(cli(dir, ['--stdin-filename', 'x.js', '-f', 'unix'], 'debugger;').out, /x\.js:1:1.*no-debugger/);
+	assert.match(cli(dir, ['--no-config', '--stdin-filename', 'x.js', '-f', 'unix'], 'debugger;').out, /x\.js:1:1.*no-debugger/);
 });

@@ -21,6 +21,8 @@ pub struct Module {
     pub others: Vec<Load> = []
     /// Somewhere in `node_modules`.
     pub vendored: bool = false
+    /// A hash of its text.
+    print: u64 = 0
 }
 
 /// Empty when no rule that's on needs it.
@@ -30,10 +32,22 @@ pub struct Graph {
     /// The ring of imports each file is in, as a number: leaving out imports of types alone, and with them.
     pub rings: Vec<u32> = []
     pub typed_rings: Vec<u32> = []
+    /// Whether it was read with JSX in plain JavaScript.
+    jsx: bool = false
+}
+
+/// A hash of all that rules can learn from the graph.
+pub fn Graph.print(g: Graph) -> u64 {
+    let h: u64 = if g.jsx { 1 } else { 0 }
+    for f in g.files {
+        h = std.hash.wyhash(f.path, h ^ f.print)
+        for list in [f.loads.view_of(), f.others.view_of()] { for l in list { h = std.hash.wyhash(l.spec, h) ^ std.hash.mix64(l.to.to_u64()) } }
+    }
+    h
 }
 
 /// A file read and parsed, with the paths of what it imports.
-priv struct Reached { records: Vec<Record>, found: Vec<(Vec<u8>, str)>, tree: Option<Parsed> }
+priv struct Reached { records: Vec<Record>, found: Vec<(Vec<u8>, str)>, tree: Option<Parsed>, print: u64 }
 
 /// How much source text may have its trees kept until it's linted; a tree takes about ten times that.
 const KEEP_BYTES: u64 = 32 << 20
@@ -60,7 +74,7 @@ priv fn split_paths(s: str) -> Vec<str> {
 /// Reads files, all given as absolute paths, and everything they lead to. `text` stands for the first file's contents.
 /// `trees` gets the trees of the given files, in their order.
 pub fn Graph.build(files: Vec<str>, text: Option<Vec<u8>>, jsx: bool, mut trees: Vec<Option<Parsed>>) -> Graph needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
-    let g = Graph {}
+    let g = Graph { jsx }
     let shards = Vec.new_linear<std.sync.Mutex<Resolver>>()
     let extra = if text is .Some(_) && files.len() > 0 { files[0].clone() } else { "" }
     let globals: Vec<str> = []
@@ -76,7 +90,8 @@ pub fn Graph.build(files: Vec<str>, text: Option<Vec<u8>>, jsx: bool, mut trees:
         for i in from..g.files.len() { wave.push(g.files[i].path.clone()) }
         let locks = shards.view_linear()
         let done = std.tasks.par_map_dynamic(wave.view_of(), 1, |path: str| -> Reached {
-            let src = if path == extra { text.clone() ?? [] } else { try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => { return Reached { records: [], found: [], tree: .None } } } }
+            let src = if path == extra { text.clone() ?? [] } else { try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => { return Reached { records: [], found: [], tree: .None, print: 0 } } } }
+            let print = std.hash.wyhash(src, 0)
             let keep = first && room.with { mut left =>
                 let fits = left >= src.len()
                 if fits { left -= src.len() }
@@ -85,14 +100,14 @@ pub fn Graph.build(files: Vec<str>, text: Option<Vec<u8>>, jsx: bool, mut trees:
             let (records, tree) = records_of(src, path, jsx, keep)
             let found: Vec<(Vec<u8>, str)> = []
             // Import and export declarations are errors in CommonJS files.
-            if path.ends_with(".cjs") { for r in records { if r.syntax { return Reached { records: [], found: [], tree: .None } } } }
+            if path.ends_with(".cjs") { for r in records { if r.syntax { return Reached { records: [], found: [], tree: .None, print } } } }
             let specs = specs_of(records)
             if specs.len() > 0 {
                 locks[shard_of(path_dir(path))].with { mut r =>
                     for s in specs { if r.resolve(path, show(s)) is .Some(p) { if can_lint(p) { found.push((s.clone(), p)) } } }
                 }
             }
-            Reached { records: move records, found: move found, tree: move tree }
+            Reached { records: move records, found: move found, tree: move tree, print }
         })
         let at = from
         from = g.files.len()
@@ -143,6 +158,7 @@ priv fn Graph.add(mut g: Graph, path: str) -> u32 {
 }
 
 priv fn Graph.link(mut g: Graph, at: u64, move d: Reached) {
+    g.files[at].print = d.print
     if d.records.len() == 0 { return }
     let ids: Map<Vec<u8>, u32> = []
     for f in d.found { ids.insert(f.0.clone(), g.add(f.1)) }

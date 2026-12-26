@@ -46,6 +46,8 @@ pub struct Config {
     pub shown: Map<u32, str> = []
     /// The files it was read from, as they were, for the launcher.
     pub docs: Vec<std.json.Value> = []
+    /// A hash of what it was made from.
+    pub print: u64 = 0
 }
 
 /// A rule that's on for a file.
@@ -67,6 +69,8 @@ pub struct Ruleset {
     pub oxlint: bool = false
     /// For flat configurations: report comments that name rules nobody has, as ESLint does.
     pub known: Option<Map<str, bool>> = .None
+    /// A hash of everything these settings come from.
+    pub print: u64 = 0
 }
 
 /// Whether a rule that's on looks at the modules a file loads.

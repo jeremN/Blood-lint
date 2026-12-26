@@ -1,24 +1,9 @@
-import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { dirname, join, resolve } from 'node:path';
+import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 /** What Svelte's parser defines in the files it reads. */
 const RUNES = Object.fromEntries(['$state', '$derived', '$effect', '$props', '$bindable', '$inspect', '$host'].map((n) => [n, 'readonly']));
-
-const NATIVE = ['.bloodlintrc.json', '.oxlintrc.json', '.oxlintrc.jsonc', '.eslintrc.json'];
-const FLAT = ['js', 'mjs', 'cjs', 'ts', 'mts', 'cts'].map((x) => `eslint.config.${x}`);
-
-/** The nearest configuration, looking up from a directory; a native one wins in the same directory. */
-export function findConfig(from) {
-	for (let dir = resolve(from); ; dir = dirname(dir)) {
-		for (const name of NATIVE) if (existsSync(join(dir, name))) return { path: join(dir, name), flat: false };
-		for (const name of FLAT) if (existsSync(join(dir, name))) return { path: join(dir, name), flat: true };
-		if (dir === dirname(dir)) return null;
-	}
-}
-
-export const isFlat = (path) => /\.[cm]?[jt]s$/.test(path);
 
 /** Whether a project's ESLint uses the configuration nearest to each file: from version 10, which is also assumed without one. */
 export function readsNested(base) {

@@ -2,7 +2,7 @@
 // usage: node build.mjs [--train=DIR] [linux-x64] [linux-arm64] [linux-x64-musl] [linux-arm64-musl]
 // With `--train`, a first build lints the JavaScript and TypeScript in DIR, and the programs are then compiled for what it
 // spent its time on, which makes them about 10% faster. That needs `llvm-profdata` and clang's profiling runtime.
-// The regular Linux programs need glibc 2.34; the slower `-musl` ones run on any Linux. The README says what each needs to build.
+// The regular Linux programs need glibc 2.34; the slower `-musl` ones run on any Linux and processor. The README says what each needs to build.
 import { execFileSync } from 'node:child_process';
 import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -35,7 +35,9 @@ try {
 		const out = dir + (platform.startsWith('win32') ? 'bloodlint.exe' : 'bloodlint');
 		// Only this one needs another C compiler, on a machine of the other kind.
 		const cc = platform === 'linux-arm64' && platform !== here && process.env.ARM64_CC;
-		const env = cc ? { ...process.env, BLOOD_CC: cc, BLOOD_RELEASE_CC: cc } : process.env;
+		const env = { ...process.env, ...(cc && { BLOOD_CC: cc, BLOOD_RELEASE_CC: cc }) };
+		// These also stand in where the processor is too old for the regular ones.
+		if (platform.endsWith('-musl')) env.BLOOD_CPU = 'generic';
 		build([...(platform === here ? [] : ['--target', TARGETS[platform]]), ...profile, '-o', out], env);
 	}
 } finally {
