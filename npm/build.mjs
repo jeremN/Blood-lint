@@ -25,7 +25,7 @@ if (unknown) throw new Error(`can't build for ${unknown} from here; run "npm run
 const root = fileURLToPath(new URL('..', import.meta.url));
 const build = (more, env = process.env) => execFileSync('blood', ['build', 'bloodlint.main', ...more], { cwd: root, env, stdio: 'inherit' });
 // The package's own copies of what goes with it.
-for (const name of ['README.md', 'THIRD-PARTY-NOTICES.md']) copyFileSync(join(root, name), fileURLToPath(new URL(name, import.meta.url)));
+for (const name of ['README.md', 'LICENSE', 'THIRD-PARTY-NOTICES.md']) copyFileSync(join(root, name), fileURLToPath(new URL(name, import.meta.url)));
 const temp = mkdtempSync(join(tmpdir(), 'bloodlint-'));
 try {
 	const profile = train ? ['--pgo', `use=${learn(resolve(train))}`] : [];

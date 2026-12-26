@@ -139,3 +139,7 @@ To build the package for other Linux machines, name them: `node build.mjs linux-
 3. Run `node gen/registry.mjs` and build.
 
 A rule that follows imports between files takes `g: Graph` before `out`, and its line in `gen/rules.txt` ends with `graph`.
+
+## License
+
+[MIT](LICENSE). The rules are ported from other projects, whose licenses are in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
