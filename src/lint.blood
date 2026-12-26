@@ -781,6 +781,12 @@ priv fn Linter.read_comments(l: Linter, c: Cx, known: Option<Map<str, bool>>, mu
                         for k in 1..items.len() { list.push(items[k].clone()) }
                         (if items.len() > 0 { level_of(items[0]) } else { .None }, std.json.Value.List { items: move list })
                     } else { (level_of(v), std.json.Value.List { items: std.buf.new<std.json.Value>() }) }
+                    let name = RULES[rule.to_u64()].name
+                    let wrong = if level is .Some(n) { if n == OFF { "" } else { wrong_options(name, name, opts, false, .None, false) } } else { "" }
+                    if wrong != "" {
+                        out.comment_problem(x, "Inline configuration for rule \"${keys[j]}\" is invalid:\n\t${std.text.trim(wrong)}\n", keys[j], false)
+                        continue
+                    }
                     match level {
                         .Some(n) if n == OFF => off.push(rule),
                         .Some(n) => inline.push(Active { rule, level: n, opts: Opts { v: move opts } }),

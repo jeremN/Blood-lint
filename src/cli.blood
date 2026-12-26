@@ -201,7 +201,7 @@ const CONFIGS: [str; 4] = [".bloodlintrc.json", ".oxlintrc.json", ".oxlintrc.jso
 const FLAT_CONFIGS: [str; 6] = ["eslint.config.js", "eslint.config.mjs", "eslint.config.cjs", "eslint.config.ts", "eslint.config.mts", "eslint.config.cts"]
 
 /// A configuration and the directory its patterns start from.
-struct Source { dir: str, cfg: Config }
+struct Source { dir: str, cfg: Config, file: str }
 
 /// Keeps a directory's most important configuration file.
 priv fn note_config(mut found: Map<str, str>, names: [str], dir: str, name: str) {
@@ -247,17 +247,31 @@ priv fn load(mut cfg: Config, path: str, l: Linter, depth: u64) needs { std.sys.
         }
     }
     cfg.add_rc(v, l.index, eslintrc)
+    refuse(path, cfg.bad)?
     cfg.print = std.hash.wyhash("$eslintrc ${std.json.encode(v)}", cfg.print)
     cfg.docs.push(move v)
 }
 
-/// Reads the launcher's `{"base": DIR, "entries": [..], "known": [..]}`.
-priv fn flat_source(v: std.json.Value, cwd: str, l: Linter) -> Source {
+/// Ends the run when a configuration has something wrong in it.
+priv fn refuse(file: str, bad: Vec<str>) fails { Stop } {
+    if bad.len() > 0 { fail Stop { msg: "the configuration in ${native_path(file)} has mistakes:\n${std.text.trim_end(std.text.join(bad, ""))}" } }
+}
+
+/// Reads the launcher's `{"file": PATH, "base": DIR, "entries": [..], "known": [..], "schemas": {RULE: [SCHEMA, DEFAULTS]}}`.
+priv fn flat_source(v: std.json.Value, cwd: str, l: Linter) -> Source fails { Stop } {
     let cfg = Config { flat: true, print: std.hash.wyhash(std.json.encode(v), 1) }
     let dir = if v.get_view("base") is .Some(b) { tidy_path((b.as_str() ?? cwd).clone()) } else { cwd.clone() }
     if v.get_view("known") is .Some(list) { for n in strings(list) { cfg.known.insert(n.clone(), true) } }
     if v.get_view("entries") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(x) { cfg.add(x, l.index, false) } } }
-    Source { dir, cfg: move cfg }
+    if v.get_view("schemas") is .Some(std.json.Value.Object { keys, values }) {
+        for i in 0..keys.len() {
+            let .Some(rule) = rule_named(l.index, keys[i], false) else { continue }
+            if values[i].at_view(0) is .Some(schema) && values[i].at_view(1) is .Some(defaults) { cfg.own.insert(rule, OwnSchema { schema: schema.to_owned(), defaults: defaults.to_owned() }) }
+        }
+    }
+    let file = tidy_path(if v.get_view("file") is .Some(f) { (f.as_str() ?? "").clone() } else { join_name(dir, FLAT_CONFIGS[0]) })
+    refuse(file, cfg.bad)?
+    Source { dir, cfg: move cfg, file }
 }
 
 /// Adds what the command line says to a configuration, and names the rules nobody can run.
@@ -307,15 +321,15 @@ priv fn run_cli(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sy
     if path == "" {
         let cfg = Config {}
         cfg.add_rc(std.json.Value.Null, l.index, false)
-        sources.push(Source { dir: cwd.clone(), cfg: move cfg })
+        sources.push(Source { dir: cwd.clone(), cfg: move cfg, file: "" })
     } else if a.flat {
         let v = read_json(path)?
-        for i in 0..v.len() { if v.at_view(i) is .Some(x) { sources.push(flat_source(x, cwd, l)) } }
+        for i in 0..v.len() { if v.at_view(i) is .Some(x) { sources.push(flat_source(x, cwd, l)?) } }
         if sources.len() == 0 { fail Stop { msg: "$path holds no configuration" } }
     } else {
         let cfg = Config {}
         load(mut cfg, full_path(cwd, path), l, 0)?
-        sources.push(Source { dir: dir_of(full_path(cwd, path)), cfg: move cfg })
+        sources.push(Source { dir: dir_of(full_path(cwd, path)), cfg: move cfg, file: full_path(cwd, path) })
     }
     let last = Entry {}
     for e in a.envs {
@@ -430,11 +444,11 @@ priv fn run_cli(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sy
                 if !a.no_ignore && ignored_by(sources[0].cfg.ignores, rel_path(root, cwd, "$dir/x")) { passed.push(dir.clone()) } else {
                     at = sources.len()
                     let cfg = Config { flat: a.flat }
-                    if a.find { used.push(config) } else {
+                    if a.find { used.push(config.clone()) } else {
                         load(mut cfg, config, l, 0)?
                         cfg.finish(a, last, mut unknown)
                     }
-                    sources.push(Source { dir: dir.clone(), cfg: move cfg })
+                    sources.push(Source { dir: dir.clone(), cfg: move cfg, file: config.clone() })
                     near.insert(dir.clone(), at)
                     break
                 }
@@ -449,7 +463,10 @@ priv fn run_cli(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sy
             if !f.1 && has_text("/$rel", "/node_modules/") || ignored_by(sources[at].cfg.ignores, rel) { continue }
             if at != 0 && !a.flat && ignored_by(sources[0].cfg.ignores, rel_path(root, cwd, full)) { continue }
         }
-        if sources[at].cfg.set_for(at, rel, l, mut sets, mut seen) is .Some(set) { jobs.push(Job { path: f.0.clone(), set }) }
+        if sources[at].cfg.set_for(at, rel, l, mut sets, mut seen) is .Some(set) {
+            refuse(sources[at].file, sets[set].bad)?
+            jobs.push(Job { path: f.0.clone(), set })
+        }
     }
     if a.find {
         for u in used { std.sys.Stdio.write_out("${native_path(u)}\n")? }

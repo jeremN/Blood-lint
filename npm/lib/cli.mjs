@@ -73,7 +73,7 @@ async function flatParts({ dir, found, config, rest, cwd }) {
 	const { loadFlat, readsNested, split } = await import('./config.mjs');
 	const { stdout } = await capture(['--rules']);
 	const names = stdout.split('\n').filter((l) => l.includes('\t')).map((l) => l.split('\t')[0]);
-	const load = async (path) => split(await loadFlat(path), names, dirname(path));
+	const load = async (path) => split(await loadFlat(path), names, dirname(path), path);
 	const parts = [found ? await load(found.path) : split([], names, cwd)];
 	const save = () => writeFileSync(flat, JSON.stringify(parts.map((p) => p.native)));
 	save();

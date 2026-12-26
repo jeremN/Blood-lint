@@ -133,7 +133,8 @@ pub fn Resolver.dir(mut r: Resolver, path: str) -> u32 needs { std.sys.Fs } {
         if !up.there && up.names.len() == 0 { there = false } else if up.names.len() > 0 {
             there = match up.names.lookup(name) {
                 .Some(.Dir) | .Some(.Link) => true,
-                _ => false,
+                // Windows also finds a name in other letter cases, and by its short form (`RUNNER~1`).
+                _ => std.os.windows() && name != "node_modules" && kind_behind(path) == .Dir,
             }
         }
     }

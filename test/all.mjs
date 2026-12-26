@@ -34,6 +34,7 @@ try {
 	await Promise.all([
 		run("ESLint's rule tests", 'conform.mjs', ['--show', '0']),
 		run("oxlint's rule tests", 'ox.mjs', ['--show', '0']),
+		run("rules' options", 'options.mjs', []),
 		run('syntax errors', 'syntax-diff.mjs', []),
 		run('syntax errors without JSX', 'syntax-diff.mjs', [], { NOJSX: '1' }),
 		run("syntax trees of ESLint's cases", 'ast-diff.mjs', [eslintCases], { SUITE: 'ast' }),

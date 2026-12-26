@@ -228,11 +228,13 @@ test('a mistake in the setup ends with exit code 2 and says why', () => {
 test('a program that this machine cannot run says why', { skip: process.platform === 'win32' && 'it needs a shell script' }, async () => {
 	const dir = project({ '.bloodlintrc.json': {}, 'a.js': '', broken: '#!/bin/sh\nkill -ILL $$\n' });
 	chmodSync(join(dir, 'broken'), 0o755);
+	const before = process.env.BLOODLINT_BINARY;
 	process.env.BLOODLINT_BINARY = join(dir, 'broken');
 	try {
 		await assert.rejects(lintFiles('a.js', { cwd: dir }), /processor is too old/);
 	} finally {
-		delete process.env.BLOODLINT_BINARY;
+		if (before === undefined) delete process.env.BLOODLINT_BINARY;
+		else process.env.BLOODLINT_BINARY = before;
 	}
 });
 
@@ -284,6 +286,53 @@ test('--fix works with a cache, and a cache can be elsewhere', () => {
 	assert.equal(readFileSync(join(dir, 'a.js'), 'utf8'), 'const a = 1; f(a);\n');
 	assert.equal(cli(dir, args).code, 0);
 	assert.ok(readFileSync(join(dir, 'sub/.bloodlintcache')).length > 24);
+});
+
+test('a configuration with mistakes stops the run and says what they are', () => {
+	const rules = { eqeqeq: ['error', 'alwayz'], 'max-lines': ['error', { mx: 1 }], 'no-var': 'eror', 'no-debugger': 'error' };
+	const dir = project({ 'a.js': 'debugger;\n', 'sub/a.js': '' });
+	for (const [name, text] of [['.bloodlintrc.json', { rules }], ['.oxlintrc.json', { overrides: [{ files: ['*.ts'], rules }] }], ['.eslintrc.json', { rules }], ['eslint.config.mjs', `export default [{ rules: ${JSON.stringify(rules)} }];`]]) {
+		writeFileSync(join(dir, name), typeof text === 'string' ? text : JSON.stringify(text));
+		const r = cli(dir, ['a.js']);
+		assert.equal(r.code, 2, name);
+		assert.equal(r.out, '');
+		assert.ok(r.err.startsWith(`bloodlint: the configuration in ${join(dir, name)} has mistakes:\n`), r.err);
+		assert.match(r.err, /The rule "no-var" has the level "eror"/);
+		// ESLint gets to the options once the levels are right.
+		if (name.includes('eslint')) {
+			writeFileSync(join(dir, name), readFileSync(join(dir, name), 'utf8').replace('eror', 'error'));
+			r.err = cli(dir, ['a.js']).err;
+		}
+		assert.match(r.err, /The rule "eqeqeq" has wrong options:\n\tValue "alwayz" should be one of "always", "smart"/);
+		assert.match(r.err, /The rule "max-lines" has wrong options:\n[^]*Unexpected property "mx"\. Expected properties: "max", /);
+		rmSync(join(dir, name));
+	}
+});
+
+test('a comment with wrong options is reported, and the configuration stays', () => {
+	const dir = project({ '.eslintrc.json': { rules: { eqeqeq: ['error', 'smart'] } }, 'a.js': '/* eslint eqeqeq: ["error", "alwayz"] */\na == b;\na == null;\n' });
+	const [{ messages: found }] = JSON.parse(cli(dir, ['-f', 'json', 'a.js']).out);
+	assert.deepEqual(found.map((m) => `${m.line} ${m.ruleId}`), ['1 eqeqeq', '2 eqeqeq']);
+	assert.match(found[0].message, /^Inline configuration for rule "eqeqeq" is invalid:\n\tValue "alwayz" should be equal to one of the allowed values\.\n/);
+});
+
+test("a plugin's rule takes what the plugin says", () => {
+	const config = (options) => `const plugin = { rules: { 'rules-of-hooks': { meta: { schema: [{ enum: ['mine', 'yours'] }] }, create: () => ({}) } } };
+		export default [{ plugins: { 'react-hooks': plugin }, rules: { 'react-hooks/rules-of-hooks': ['error', ${options}] } }];`;
+	const dir = project({ 'eslint.config.mjs': config("'mine'"), 'a.js': 'f();\n' });
+	assert.deepEqual(cli(dir, ['a.js']), { code: 0, out: '', err: '' });
+	writeFileSync(join(dir, 'eslint.config.mjs'), config("'theirs'"));
+	const r = cli(dir, ['a.js']);
+	assert.equal(r.code, 2);
+	// JSON has no Infinity, so nobody checks these here.
+	writeFileSync(join(dir, 'eslint.config.mjs'), config("'theirs'").replace('meta: {', 'meta: { defaultOptions: [Infinity],'));
+	assert.equal(cli(dir, ['a.js']).code, 0);
+	assert.match(r.err, /The rule "react-hooks\/rules-of-hooks" has wrong options:\n\tValue "theirs" should be one of "mine", "yours"\./);
+});
+
+test('Windows finds a project by any spelling of its path', { skip: process.platform !== 'win32' && 'only there' }, () => {
+	const dir = project({ '.oxlintrc.json': { plugins: ['import'], rules: { 'import/named': 'error' } }, 'a.js': "import { x } from './b.js';\nx();\n", 'b.js': 'export const y = 1;\n' });
+	for (const at of [dir, dir.toUpperCase(), dir.toLowerCase()]) assert.match(cli(at, ['-f', 'unix', 'a.js']).out, /import\/named/, at);
 });
 
 test('without a configuration, one further down still counts', () => {

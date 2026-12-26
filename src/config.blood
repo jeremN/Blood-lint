@@ -44,6 +44,10 @@ pub struct Config {
     pub unknown: Vec<str> = []
     /// Rules the configuration names with another plugin prefix than bloodlint does.
     pub shown: Map<u32, str> = []
+    /// What's wrong with the levels and, for oxlint, the options of rules.
+    pub bad: Vec<str> = []
+    /// The schemas of the rules' options that the launcher found in plugins.
+    pub own: Map<u32, OwnSchema> = []
     /// The files it was read from, as they were, for the launcher.
     pub docs: Vec<std.json.Value> = []
     /// A hash of what it was made from.
@@ -69,6 +73,8 @@ pub struct Ruleset {
     pub oxlint: bool = false
     /// For flat configurations: report comments that name rules nobody has, as ESLint does.
     pub known: Option<Map<str, bool>> = .None
+    /// What's wrong with the options of the rules that are on.
+    pub bad: Vec<str> = []
     /// A hash of everything these settings come from.
     pub print: u64 = 0
 }
@@ -206,11 +212,16 @@ pub fn Config.add(mut cfg: Config, v: std.json.Value, index: Map<str, u32>, base
                     (level_of(items[0]), if items.len() > 1 { .Some(std.json.Value.List { items: move rest }) } else { .None })
                 }
             } else { (level_of(x), .None) }
-            let .Some(l) = level else { continue }
+            let .Some(l) = level else {
+                cfg.bad.push("The rule \"${keys[i]}\" has the level ${bad_level(x)}: expected \"off\", 0, \"warn\", 1, \"error\", or 2.\n")
+                continue
+            }
             let .Some(rule) = rule_named(index, keys[i], cfg.oxlint) else {
                 if l != OFF { cfg.unknown.push(keys[i].clone()) }
                 continue
             }
+            // oxlint looks at the options of every rule; ESLint only at the ones it uses in the end.
+            if cfg.oxlint { if opts is .Some(o) { note_wrong(mut cfg.bad, keys[i], wrong_options(name, RULES[rule.to_u64()].name, o, true, .None, true)) } }
             if name != keys[i] && RULES[rule.to_u64()].name == name { cfg.shown.insert(rule, keys[i].clone()) }
             e.rules.push(Setting { rule, level: l, opts: move opts })
         }
@@ -256,12 +267,20 @@ pub fn Config.add(mut cfg: Config, v: std.json.Value, index: Map<str, u32>, base
     cfg.entries.push(move e)
 }
 
+/// The level in a rule's setting, as it's written there.
+priv fn bad_level(x: std.json.Value) -> str {
+    if x is std.json.Value.List { items } { if items.len() > 0 { return js_json(items[0]) } }
+    js_json(x)
+}
+
+priv fn note_wrong(mut list: Vec<str>, name: str, wrong: str) { if wrong != "" { list.push("The rule \"$name\" has wrong options:\n$wrong") } }
+
 pub fn edition(v: std.json.Value) -> u32 {
     if v.as_u64() is .Some(n) { if n >= 6 && n < 1000 { n.to_u32() + 2009 } else { n.to_u32() } } else { 2026 }
 }
 
 /// Two JSON values with the second winning, key by key through objects.
-priv fn merged(a: std.json.Value, b: std.json.Value) -> std.json.Value {
+pub fn merged(a: std.json.Value, b: std.json.Value) -> std.json.Value {
     if !(a is std.json.Value.Object { .. } && b is std.json.Value.Object { .. }) { return b.clone() }
     let keys = std.buf.new<str>()
     let values = std.buf.new<std.json.Value>()
@@ -309,6 +328,10 @@ pub fn Config.resolve(cfg: Config, hit: Vec<bool>, rule_count: u64) -> Ruleset {
     }
     for i in 0..rule_count {
         if level[i] == OFF { continue }
+        if !cfg.oxlint { if opts[i] is .Some(o) {
+            let name = RULES[i].name
+            note_wrong(mut out.bad, cfg.shown.lookup(i.to_u32()) ?? name, wrong_options(name, name, o, false, cfg.own.lookup(i.to_u32()), true))
+        } }
         let v = if opts[i] is .Some(x) { x.clone() } else { std.json.Value.List { items: std.buf.new<std.json.Value>() } }
         out.active.push(Active { rule: i.to_u32(), level: level[i], opts: Opts { v: move v } })
     }
@@ -363,7 +386,9 @@ pub fn Config.add_rc(mut cfg: Config, v: std.json.Value, index: Map<str, u32>, e
         if v.get_view("categories") is .Some(std.json.Value.Object { keys, values }) {
             for i in 0..keys.len() {
                 given = true
-                if level_of(values[i]) is .Some(l) { base.set_category(keys[i], plugins, l) }
+                if level_of(values[i]) is .Some(l) { base.set_category(keys[i], plugins, l) } else {
+                    cfg.bad.push("The category \"${keys[i]}\" has the level ${js_json(values[i])}: expected \"off\", 0, \"warn\", 1, \"error\", or 2.\n")
+                }
             }
         }
         if !given { base.set_category("correctness", plugins, WARN) }

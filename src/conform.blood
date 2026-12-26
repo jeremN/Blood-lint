@@ -19,6 +19,24 @@ pub fn conform(ox: bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.tas
     std.sys.Stdio.write_out(out)?
 }
 
+/// Reads one `{"rule": .., "options": [..], "ox": bool}` per line and answers each with what's wrong with the options.
+pub fn conform_options() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let input = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+    let out = std.bytes.Bytes.with_capacity(1 << 20)
+    for line in std.text.split(show(input.view_of()), "\n") {
+        if line == "" { continue }
+        try {
+            let v = std.json.Value.parse_bytes(line)?
+            let rule = v.get("rule")?.as_str() ?? ""
+            // A plugin's own `[schema, defaults]`.
+            let own: Option<OwnSchema> = if v.get_view("own") is .Some(o) { .Some(OwnSchema { schema: o.at(0)?, defaults: o.at(1)? }) } else { .None }
+            push_json(mut out, wrong_options(rule, rule, v.get("options")?, truthy(v, "ox"), own, false))
+        } catch { std.json.Bad { .. } | NotFound { .. } => out.push_str("\"bad case\"") }
+        out.push_byte('\n')
+    }
+    std.sys.Stdio.write_out(out.view_of())?
+}
+
 priv fn run_case(line: [u8], mut out: std.bytes.Bytes) {
     try {
         let v = std.json.Value.parse_bytes(line)?

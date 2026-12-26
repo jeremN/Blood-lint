@@ -1,0 +1,429 @@
+/// Checks the options a configuration gives a rule against the JSON schema that ESLint or oxlint has for them, in the order
+/// and with the words of ajv 6, which ESLint uses: it stops at the first thing that's wrong, but tells about every alternative.
+namespace bloodlint
+
+/// Where a schema is looked at.
+struct Sheet {
+    /// The whole schema, for `$$ref`.
+    root: std.json.Value
+    /// As oxlint does, take a list for an object, and `null` for a property that isn't there.
+    lax: bool
+    /// Say which values are right, which ESLint doesn't.
+    helpful: bool
+}
+
+/// A schema that comes with a plugin, and the options its rule has by itself.
+pub struct OwnSchema { pub schema: std.json.Value, pub defaults: std.json.Value }
+
+/// What's wrong with a rule's options, a line for each thing; empty when nothing is, or nobody knows.
+/// `named` is the rule's name in the configuration's words, `rule` the registry's. Without `helpful` the words are ESLint's.
+pub fn wrong_options(named: str, rule: str, opts: std.json.Value, oxlint: bool, own: Option<OwnSchema>, helpful: bool) -> str {
+    if opts.len() == 0 { return "" }
+    if own is .Some(o) { return problems(o.schema, with_options(o.defaults, opts), false, helpful) }
+    let core = schema_of(ESLINT_SCHEMAS[..], rule)
+    if oxlint {
+        let theirs = schema_of(OXLINT_SCHEMAS[..], named)
+        if theirs is .None { theirs = schema_of(OXLINT_SCHEMAS[..], rule) }
+        if theirs is .Some(i) {
+            if OXLINT_SCHEMAS[i].schema == "" { return "" }
+            let found = problems(parsed(OXLINT_SCHEMAS[i].schema), opts, true, helpful)
+            // The rules of ESLint also take what they take there.
+            if found != "" && core is .Some(j) { if ESLINT_SCHEMAS[j].schema != "" && core_problems(j, opts, helpful) == "" { return "" } }
+            return found
+        }
+    }
+    if core is .Some(j) { core_problems(j, opts, helpful) } else { "" }
+}
+
+priv fn core_problems(j: u64, opts: std.json.Value, helpful: bool) -> str {
+    let s = ESLINT_SCHEMAS[j]
+    let schema = if s.schema == "" { "{\"type\":\"array\",\"minItems\":0,\"maxItems\":0}" } else { s.schema }
+    problems(parsed(schema), if s.defaults == "" { opts.clone() } else { with_options(parsed(s.defaults), opts) }, false, helpful)
+}
+
+priv fn parsed(text: str) -> std.json.Value { try { std.json.Value.parse_bytes(text)? } catch { _ => std.json.Value.Null } }
+
+priv fn schema_of(list: [RuleSchema], name: str) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = list.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if list[mid].name < name { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < list.len() && list[lo].name == name { .Some(lo) } else { .None }
+}
+
+priv fn problems(schema: std.json.Value, opts: std.json.Value, lax: bool, helpful: bool) -> str {
+    let out: Vec<str> = []
+    let _ = fits(Sheet { root: schema.clone(), lax, helpful }, schema, opts, false, mut out)
+    std.text.join(if helpful { condensed(out) } else { out }, "")
+}
+
+const ONE_OF: str = " should be one of "
+
+/// One line for all the values an option could have, and none for alternatives when it's clear what each of them wants.
+priv fn condensed(lines: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in lines {
+        if lines.len() > 1 && (l.ends_with(" schema in anyOf.\n") || l.ends_with(" schema in oneOf.\n")) { continue }
+        let again = false
+        let at = (try std.text.rfind(l, ONE_OF)).ok()
+        for i in 0..out.len() {
+            if out[i] == l { again = true } else if at is .Some(n) {
+                let head = l[..n + ONE_OF.len()]
+                if out[i].starts_with(head) && !again {
+                    out[i] = "${out[i][..out[i].len() - 2]}, ${l[head.len()..]}"
+                    again = true
+                }
+            }
+        }
+        if !again { out.push(l.clone()) }
+    }
+    out
+}
+
+/// The options over the ones a rule has by itself, as ESLint merges them.
+priv fn with_options(defaults: std.json.Value, opts: std.json.Value) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for i in 0..defaults.len() {
+        if defaults.at_view(i) is .Some(d) { items.push(if opts.at_view(i) is .Some(o) { merged(d, o) } else { d.to_owned() }) }
+    }
+    for i in defaults.len()..opts.len() { if opts.at_view(i) is .Some(o) { items.push(o.to_owned()) } }
+    std.json.Value.List { items: move items }
+}
+
+priv fn wrong(v: std.json.Value, what: str, mut out: Vec<str>) -> bool {
+    out.push("\tValue ${js_json(v)} $what.\n")
+    false
+}
+
+/// Whether a value fits a schema; what doesn't goes to `out`. `nested`: inside of alternatives, where ajv fills in no defaults.
+priv fn fits(p: Sheet, s: std.json.Value, value: std.json.Value, nested: bool, mut out: Vec<str>) -> bool {
+    if s.as_bool() is .Some(b) { return b || wrong(value, "boolean schema is false", mut out) }
+    if s.get_view("$$ref") is .Some(r) {
+        if target(p.root, r.as_str() ?? "") is .Some(t) { return fits(p, t, value, nested, mut out) }
+        return true
+    }
+    if s.get_view("type") is .Some(t) {
+        let names: Vec<str> = if t.as_str() is .Some(one) { [one.clone()] } else { strings(t) }
+        let ok = false
+        for n in names { if is_type(value, n) || p.lax && n == "object" && value.is_array() { ok = true } }
+        if !ok {
+            let _ = wrong(value, "should be ${std.text.join(names, ",")}", mut out)
+            // Within alternatives ajv only stops after the next group of keywords, unless the type came with its own.
+            if nested && !p.helpful && !(names.len() == 1 && uses(s, names[0])) {
+                let kind = if value.is_object() { "object" } else if value.is_array() { "array" } else if value.is_str() { "string" } else if value.is_number() { "number" } else { "" }
+                for group in ["number", "string", "array", "object"] {
+                    if !uses(s, group) { continue }
+                    if group == kind { let _ = own_fits(p, s, value, nested, mut out) }
+                    return false
+                }
+                let _ = choice_fits(p, s, value, nested, mut out)
+            }
+            return false
+        }
+    }
+    let v = if nested { value.clone() } else { with_defaults(s, value) }
+    own_fits(p, s, v, nested, mut out) && choice_fits(p, s, v, nested, mut out)
+}
+
+/// Whether a schema has keywords that only look at one type.
+priv fn uses(s: std.json.Value, kind: str) -> bool {
+    let keys: [str] = match kind {
+        "number" | "integer" => ["maximum", "minimum", "exclusiveMaximum", "exclusiveMinimum", "multipleOf"],
+        "string" => ["maxLength", "minLength", "pattern"],
+        "array" => ["maxItems", "minItems", "items", "contains", "uniqueItems"],
+        "object" => ["maxProperties", "minProperties", "required", "dependencies", "propertyNames", "properties", "additionalProperties", "patternProperties"],
+        _ => [],
+    }
+    for k in keys { if s.get_view(k) is .Some(_) { return true } }
+    false
+}
+
+/// The keywords for the value's own type.
+priv fn own_fits(p: Sheet, s: std.json.Value, v: std.json.Value, nested: bool, mut out: Vec<str>) -> bool {
+    match v {
+        std.json.Value.Number { .. } => number_fits(s, v, mut out),
+        std.json.Value.Str { value: text } => text_fits(s, v, text, mut out),
+        std.json.Value.List { .. } => list_fits(p, s, v, nested, mut out),
+        std.json.Value.Object { .. } => object_fits(p, s, v, nested, mut out),
+        _ => true,
+    }
+}
+
+/// Follows `#/definitions/name`.
+priv fn target(root: std.json.Value, ref: str) -> Option<std.json.Value> {
+    if !ref.starts_with("#") { return .None }
+    let at = root.clone()
+    for part in std.text.split(ref[1..].clone(), "/") {
+        if part == "" { continue }
+        let next = if at is std.json.Value.List { .. } { at.at_view((try { std.text.parse_u64(part)? } catch { _ => NO.to_u64() })) } else { at.get_view(part) }
+        let found = if next is .Some(x) { x.to_owned() } else { return .None }
+        at = move found
+    }
+    .Some(at)
+}
+
+priv fn is_type(v: std.json.Value, name: str) -> bool {
+    match name {
+        "string" => v.is_str(),
+        "boolean" => v.is_bool(),
+        "null" => v.is_null(),
+        "array" => v.is_array(),
+        "object" => v.is_object(),
+        "number" => v.is_number(),
+        "integer" => if v.as_f64() is .Some(x) { v.is_number() && std.f64.trunc(x) == x } else { false },
+        _ => true,
+    }
+}
+
+/// The value with what the schema's `default`s add.
+priv fn with_defaults(s: std.json.Value, v: std.json.Value) -> std.json.Value {
+    let out = v.clone()
+    if v is std.json.Value.Object { keys, values } {
+        if s.get_view("properties") is .Some(std.json.Value.Object { keys: names, values: parts }) {
+            let to = std.json.object()
+            for i in 0..keys.len() { to.push(keys[i], values[i].clone()) }
+            for i in 0..names.len() {
+                if v.get_view(names[i]) is .None { if parts[i].get_view("default") is .Some(d) { to.push(names[i], d.to_owned()) } }
+            }
+            out = to.finish()
+        }
+    }
+    if v is std.json.Value.List { items } {
+        if s.get_view("items") is .Some(std.json.Value.List { items: parts }) {
+            let to = std.buf.new<std.json.Value>()
+            for i in 0..items.len() { to.push(items[i].clone()) }
+            for i in items.len()..parts.len() {
+                let .Some(d) = parts[i].get_view("default") else { break }
+                to.push(d.to_owned())
+            }
+            out = std.json.Value.List { items: move to }
+        }
+    }
+    out
+}
+
+priv fn number_of(s: std.json.Value, key: str) -> Option<f64> { if s.get_view(key) is .Some(x) { x.as_f64() } else { .None } }
+
+priv fn number_fits(s: std.json.Value, v: std.json.Value, mut out: Vec<str>) -> bool {
+    let x = v.as_f64() ?? 0.0
+    if number_of(s, "maximum") is .Some(n) { if x > n { return wrong(v, "should be <= ${js_number(n)}", mut out) } }
+    if number_of(s, "exclusiveMaximum") is .Some(n) { if x >= n { return wrong(v, "should be < ${js_number(n)}", mut out) } }
+    if number_of(s, "minimum") is .Some(n) { if x < n { return wrong(v, "should be >= ${js_number(n)}", mut out) } }
+    if number_of(s, "exclusiveMinimum") is .Some(n) { if x <= n { return wrong(v, "should be > ${js_number(n)}", mut out) } }
+    true
+}
+
+priv fn text_fits(s: std.json.Value, v: std.json.Value, text: str, mut out: Vec<str>) -> bool {
+    let size: f64 = 0.0
+    for b in std.bytes.of_str(text) { if b & 0xC0 != 0x80 { size += 1.0 } }
+    if number_of(s, "maxLength") is .Some(n) { if size > n { return wrong(v, "should NOT be longer than ${js_number(n)} characters", mut out) } }
+    if number_of(s, "minLength") is .Some(n) { if size < n { return wrong(v, "should NOT be shorter than ${js_number(n)} characters", mut out) } }
+    if s.get_view("pattern") is .Some(x) {
+        let re = x.as_str() ?? ""
+        if !matches(re, text) { return wrong(v, "should match pattern \"$re\"", mut out) }
+    }
+    true
+}
+
+/// Whether a pattern matches; one that can't be read matches everything.
+priv fn matches(re: str, text: str) -> bool { try { js_regex(re, "")?.test(text) } catch { BadRegex { .. } => true } }
+
+priv fn list_fits(p: Sheet, s: std.json.Value, v: std.json.Value, nested: bool, mut out: Vec<str>) -> bool {
+    let std.json.Value.List { items } = v else { return true }
+    let size = items.len().to_f64()
+    if number_of(s, "maxItems") is .Some(n) { if size > n {
+        if p.helpful && n == 0.0 {
+            out.push("\tIt takes no options, but is given ${js_json(v)}.\n")
+            return false
+        }
+        return wrong(v, "should NOT have more than ${js_number(n)} items", mut out)
+    } }
+    if number_of(s, "minItems") is .Some(n) { if size < n { return wrong(v, "should NOT have fewer than ${js_number(n)} items", mut out) } }
+    let kinds: Vec<str> = []
+    if s.get_view("items") is .Some(each) {
+        if each is std.json.Value.List { items: parts } {
+            let more = s.get_view("additionalItems")
+            if more is .Some(m) { if m.as_bool() == .Some(false) && items.len() > parts.len() { return wrong(v, "should NOT have more than ${parts.len()} items", mut out) } }
+            for i in 0..std.num.min(items.len(), parts.len()) { if !fits(p, parts[i], items[i], nested, mut out) { return false } }
+            if more is .Some(m) { for i in parts.len()..items.len() { if !fits(p, m, items[i], nested, mut out) { return false } } }
+        } else {
+            for i in 0..items.len() { if !fits(p, each, items[i], nested, mut out) { return false } }
+            if each.get_view("type") is .Some(t) { kinds = if t.as_str() is .Some(one) { [one.clone()] } else { strings(t) } }
+        }
+    }
+    if truthy(s, "uniqueItems") {
+        // Which of equal items are named depends on how ajv looks for them.
+        let scalar = kinds.len() > 0 && !has(kinds, "object") && !has(kinds, "array")
+        for back in 0..items.len() {
+            let i = items.len() - 1 - back
+            if scalar {
+                for j in i + 1..items.len() { if json_equal(items[i], items[j]) { return wrong(v, "should NOT have duplicate items (items ## $j and $i are identical)", mut out) } }
+            } else {
+                for k in 0..i {
+                    let j = i - 1 - k
+                    if json_equal(items[i], items[j]) { return wrong(v, "should NOT have duplicate items (items ## $j and $i are identical)", mut out) }
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn json_equal(a: std.json.Value, b: std.json.Value) -> bool {
+    if a.len() != b.len() || a.kind() != b.kind() { return false }
+    match a {
+        std.json.Value.Null => true,
+        std.json.Value.Bool { value } => b.as_bool() == .Some(value),
+        std.json.Value.Number { .. } => a.as_f64() == b.as_f64(),
+        std.json.Value.Str { value } => (b.as_str() ?? "") == value,
+        std.json.Value.List { items } => {
+            for i in 0..items.len() { if b.at_view(i) is .Some(x) { if !json_equal(items[i], x) { return false } } }
+            true
+        },
+        std.json.Value.Object { keys, values } => {
+            for i in 0..keys.len() {
+                let .Some(x) = b.get_view(keys[i]) else { return false }
+                if !json_equal(values[i], x) { return false }
+            }
+            true
+        },
+    }
+}
+
+priv fn object_fits(p: Sheet, s: std.json.Value, v: std.json.Value, nested: bool, mut out: Vec<str>) -> bool {
+    let std.json.Value.Object { keys, values } = v else { return true }
+    let size = keys.len().to_f64()
+    if number_of(s, "maxProperties") is .Some(n) { if size > n { return wrong(v, "should NOT have more than ${js_number(n)} properties", mut out) } }
+    if number_of(s, "minProperties") is .Some(n) { if size < n { return wrong(v, "should NOT have fewer than ${js_number(n)} properties", mut out) } }
+    let known = s.get_view("properties")
+    let needed: Vec<str> = if s.get_view("required") is .Some(r) { strings(r) } else { [] }
+    // The ones that also have a schema are looked for further down.
+    for n in needed {
+        let later = if known is .Some(k) { k.get_view(n) is .Some(_) } else { false }
+        if !later && v.get_view(n) is .None { return wrong(v, "should have required property '${missing_name(n)}'", mut out) }
+    }
+    if s.get_view("dependencies") is .Some(std.json.Value.Object { keys: when, values: then }) {
+        for i in 0..when.len() { if v.get_view(when[i]) is .Some(_) && then[i].is_object() { if !fits(p, then[i], v, nested, mut out) { return false } } }
+    }
+    if s.get_view("propertyNames") is .Some(x) {
+        for i in 0..keys.len() {
+            if !fits(p, x, std.json.Value.Str { value: keys[i].clone() }, true, mut out) { return wrong(v, "property name '${keys[i]}' is invalid", mut out) }
+        }
+    }
+    let shapes = s.get_view("patternProperties")
+    if s.get_view("additionalProperties") is .Some(more) {
+        if more.as_bool() != .Some(true) {
+            for i in 0..keys.len() {
+                let expected = if known is .Some(k) { k.get_view(keys[i]) is .Some(_) } else { false }
+                if shapes is .Some(std.json.Value.Object { keys: res, .. }) { for j in 0..res.len() { if matches(res[j], keys[i]) { expected = true } } }
+                if expected { continue }
+                if more.is_bool() {
+                    let _ = wrong(v, "should NOT have additional properties", mut out)
+                    if known is .Some(std.json.Value.Object { keys: names, .. }) {
+                        let list: Vec<str> = []
+                        for j in 0..names.len() { list.push("\"${names[j]}\"") }
+                        out.push("\t\tUnexpected property \"${keys[i]}\". Expected properties: ${std.text.join(list, ", ")}.\n")
+                    }
+                    return false
+                }
+                if !fits(p, more, values[i], nested, mut out) { return false }
+            }
+        }
+    }
+    if known is .Some(std.json.Value.Object { keys: names, values: parts }) {
+        for i in 0..names.len() {
+            if v.get_view(names[i]) is .Some(x) { if !(p.lax && x.is_null()) && !fits(p, parts[i], x, nested, mut out) { return false } } else if has(needed, names[i]) {
+                return wrong(v, "should have required property '${names[i]}'", mut out)
+            }
+        }
+    }
+    if shapes is .Some(std.json.Value.Object { keys: res, values: parts }) {
+        for i in 0..res.len() {
+            for j in 0..keys.len() { if matches(res[i], keys[j]) { if !fits(p, parts[i], values[j], nested, mut out) { return false } } }
+        }
+    }
+    true
+}
+
+/// A property the way ajv spells a missing one: `.name`, or `['a-name']`.
+priv fn missing_name(name: str) -> str {
+    let b = std.bytes.of_str(name)
+    let plain = b.len() > 0 && !(b[0] >= '0' && b[0] <= '9')
+    for x in b { if !is_id_part(x) || x >= 128 { plain = false } }
+    if plain { ".$name" } else { "['$name']" }
+}
+
+/// The keywords that look at every kind of value.
+priv fn choice_fits(p: Sheet, s: std.json.Value, v: std.json.Value, nested: bool, mut out: Vec<str>) -> bool {
+    if s.get_view("const") is .Some(x) { if !json_equal(x, v) { return wrong(v, if p.helpful { "should be one of ${js_json(x)}" } else { "should be equal to constant" }, mut out) } }
+    if s.get_view("enum") is .Some(std.json.Value.List { items }) {
+        let found = false
+        for i in 0..items.len() { if json_equal(items[i], v) { found = true } }
+        if !found {
+            let list = js_json(std.json.Value.List { items: items.clone() })
+            return wrong(v, if p.helpful { "should be one of ${std.text.replace(list[1..list.len() - 1].clone(), "\",\"", "\", \"")}" } else { "should be equal to one of the allowed values" }, mut out)
+        }
+    }
+    let from = out.len()
+    if s.get_view("not") is .Some(x) {
+        let bad = fits(p, x, v, true, mut out)
+        out.truncate(from)
+        if bad { return wrong(v, "should NOT be valid", mut out) }
+    }
+    if s.get_view("anyOf") is .Some(std.json.Value.List { items }) {
+        let found = false
+        for i in 0..items.len() { if !found && fits(p, items[i], v, true, mut out) { found = true } }
+        if !found { return wrong(v, "should match some schema in anyOf", mut out) }
+        out.truncate(from)
+    }
+    if s.get_view("oneOf") is .Some(std.json.Value.List { items }) {
+        let found: u64 = 0
+        for i in 0..items.len() { if found < 2 && fits(p, items[i], v, true, mut out) { found += 1 } }
+        if found != 1 { return wrong(v, "should match exactly one schema in oneOf", mut out) }
+        out.truncate(from)
+    }
+    if s.get_view("allOf") is .Some(std.json.Value.List { items }) { for i in 0..items.len() { if !fits(p, items[i], v, nested, mut out) { return false } } }
+    if s.get_view("if") is .Some(x) {
+        let yes = fits(p, x, v, true, mut out)
+        out.truncate(from)
+        let word = if yes { "then" } else { "else" }
+        if s.get_view(word) is .Some(y) { if !fits(p, y, v, nested, mut out) { return nested && wrong(v, "should match \"$word\" schema", mut out) } }
+    }
+    true
+}
+
+/// `JSON.stringify(v)`.
+pub fn js_json(v: std.json.Value) -> str {
+    let out = std.bytes.Bytes.with_capacity(64)
+    write_js_json(v, mut out)
+    show(out.view_of())
+}
+
+priv fn write_js_json(v: std.json.Value, mut out: std.bytes.Bytes) {
+    match v {
+        std.json.Value.Null => out.push_str("null"),
+        std.json.Value.Bool { value } => out.push_str(if value { "true" } else { "false" }),
+        std.json.Value.Number { .. } => out.push_str(js_number(v.as_f64() ?? 0.0)),
+        std.json.Value.Str { value } => push_json(mut out, value),
+        std.json.Value.List { items } => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                write_js_json(items[i], mut out)
+            }
+            out.push_byte(']')
+        },
+        std.json.Value.Object { keys, values } => {
+            out.push_byte('{')
+            for i in 0..keys.len() {
+                if i > 0 { out.push_byte(',') }
+                push_json(mut out, keys[i])
+                out.push_byte(':')
+                write_js_json(values[i], mut out)
+            }
+            out.push_byte('}')
+        },
+    }
+}

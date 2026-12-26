@@ -30,6 +30,7 @@ export function checkout(url, commit, dir) {
 }
 
 export function npmInstall(dir, ...args) {
+	mkdirSync(dir, { recursive: true });
 	if (!existsSync(join(dir, 'package.json'))) writeFileSync(join(dir, 'package.json'), '{ "private": true }\n');
 	execFileSync('npm', ['install', '--ignore-scripts', '--no-save', '--no-audit', '--no-fund', '--no-package-lock', ...args], { cwd: dir, stdio: 'inherit', shell: process.platform === 'win32' });
 }

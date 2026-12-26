@@ -1,0 +1,38 @@
+namespace bloodlint
+
+priv fn json_of(text: str) -> std.json.Value { try { std.json.Value.parse_bytes(text)? } catch { _ => std.json.Value.Null } }
+
+priv fn verdict(rule: str, opts: str, oxlint: bool, helpful: bool) -> str {
+    wrong_options(rule, rule, json_of(opts), oxlint, .None, helpful)
+}
+
+test "options that a rule takes are fine" {
+    for ox in [false, true] {
+        assert verdict("eqeqeq", "[\"always\", {\"null\": \"ignore\"}]", ox, true) == ""
+        assert verdict("max-lines", "[300]", ox, true) == ""
+        assert verdict("max-lines", "[{\"max\": 300}]", ox, true) == ""
+        assert verdict("no-var", "[]", ox, true) == ""
+        assert verdict("nobody/knows-it", "[1]", ox, true) == ""
+    }
+}
+
+test "the words for wrong options are ESLint's" {
+    assert verdict("eqeqeq", "[\"alwayz\"]", false, false) == "\tValue \"alwayz\" should be equal to one of the allowed values.\n\tValue \"alwayz\" should be equal to one of the allowed values.\n\tValue [\"alwayz\"] should match some schema in anyOf.\n"
+    assert verdict("no-var", "[1]", false, false) == "\tValue [1] should NOT have more than 0 items.\n"
+}
+
+test "the helpful words say what is right" {
+    assert verdict("eqeqeq", "[\"alwayz\"]", false, true) == "\tValue \"alwayz\" should be one of \"always\", \"smart\", \"allow-null\".\n"
+    assert verdict("max-lines", "[{\"mx\": 1}]", true, true).ends_with("Unexpected property \"mx\". Expected properties: \"max\", \"skipBlankLines\", \"skipComments\".\n")
+    assert verdict("no-var", "[1]", false, true) == "\tIt takes no options, but is given [1].\n"
+}
+
+test "a plugin's own schema counts" {
+    let own = OwnSchema {
+        schema: json_of("{\"type\": \"array\", \"items\": [{\"$$ref\": \"#/definitions/a\"}], \"definitions\": {\"a\": {\"type\": \"object\", \"required\": [\"x-y\"], \"patternProperties\": {\"^x\": {\"minimum\": 2}}}}}"),
+        defaults: json_of("[]"),
+    }
+    assert wrong_options("a/b", "a/b", json_of("[{\"x-y\": 2}]"), false, .Some(own.clone()), false) == ""
+    assert wrong_options("a/b", "a/b", json_of("[{}]"), false, .Some(own.clone()), false) == "\tValue {} should have required property '['x-y']'.\n"
+    assert wrong_options("a/b", "a/b", json_of("[{\"x-y\": 1}]"), false, .Some(own.clone()), false) == "\tValue 1 should be >= 2.\n"
+}

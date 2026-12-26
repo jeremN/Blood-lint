@@ -79,6 +79,7 @@ pub fn main() -> u8 {
                 "--dump-scopes" => dump(true)?,
                 "--conform" => conform(false)?,
                 "--conform-ox" => conform(true)?,
+                "--conform-options" => conform_options()?,
                 _ => return cli(args)?,
             }
             0

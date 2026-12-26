@@ -51,6 +51,16 @@ With ESLint 9 installed, one `eslint.config` file applies to the whole run, as i
 
 `eslint-disable` and `oxlint-disable` comments work too. They follow the rules of the tool whose configuration format you use. In oxlint's format, for example, `// eslint-disable` works as a line comment, and `/* eslint no-var: 0 */` does nothing.
 
+A rule with a wrong level or wrong options stops the run, and the message lists all of them:
+
+```
+bloodlint: the configuration in /home/me/app/.oxlintrc.json has mistakes:
+The rule "eqeqeq" has wrong options:
+	Value "alwayz" should be one of "always", "smart".
+```
+
+What's wrong is what ESLint or oxlint refuses, whichever format you use. In oxlint's format, ESLint's rules take ESLint's options too.
+
 `.eslintrc.json` files can extend `eslint:recommended`, `eslint:all` and other JSON files, but not packages.
 
 ## What runs where
@@ -92,10 +102,11 @@ Rules that ESLint runs for you take as long as they do in ESLint.
 
 - `conform.mjs`: every case from ESLint's rule tests: messages, positions and fixes
 - `ox.mjs`: the same for oxlint's plugin rules
+- `options.mjs`: random right and wrong options for every rule, and what each tool says about them
 - `syntax-diff.mjs`: which programs are syntax errors, against espree, on Test262's parser tests
 - `ast-diff.mjs`, `scope-diff.mjs`: syntax trees and scopes, against espree, typescript-eslint and eslint-scope
 
-`test/cases/` keeps the recorded cases, and `known.txt` lists the few that differ: a comparison fails when another one does. `extract-eslint.mjs` and `extract-oxlint.mjs` record them again from a newer version.
+`test/cases/` keeps the recorded cases, and `known.txt` lists the few that differ: a comparison fails when another one does. `extract-eslint.mjs`, `extract-oxlint.mjs` and `extract-options.mjs` record them again from a newer version, and `gen/schemas.mjs` reads which options the rules take.
 
 Every push is also built and tested on Linux, macOS and Windows (`.github/workflows/ci.yml`). `digest.mjs` lints the same 4,567 files on each, and the reports have to be identical. The programs of each run can be downloaded from its page under [Actions](https://github.com/jeremN/Blood-lint/actions).
 
@@ -103,6 +114,8 @@ Every push is also built and tested on Linux, macOS and Windows (`.github/workfl
 | --- | --- |
 | ESLint 10.17's rule tests | 34,749 of 34,758 cases the same |
 | oxlint 1.99's plugin rule tests | 31,237 of 31,288 cases the same; 94 more are left out, as oxlint can't parse them |
+| What ESLint says about 6,194 sets of options | all the same, word for word |
+| Which of 9,006 sets of options oxlint takes | bloodlint takes all of those, and 222 of the 5,008 that oxlint refuses |
 | espree on Test262's parser tests | all 3,380 the same, messages and positions included |
 
 The 9 ESLint cases that differ involve comments that configure a second rule, which the script doesn't run. In a full run they agree. Most of the oxlint cases that differ come from errors only one of the two parsers reports.
@@ -114,7 +127,7 @@ On real code, bloodlint gives the same messages as ESLint, with all of ESLint's 
 - ESLint's own rules follow ESLint even with a configuration in oxlint's format. Where oxlint's version of a rule differs, so do the reports: `no-unused-vars`, for example, finds more here than in oxlint.
 - `import/no-duplicates`, `import/export` and the two `prefer-importing-*-globals` rules may report another of several equal places than oxlint, whose choice depends on the order of its hash tables.
 - ESLint's suggestions (the fixes an editor offers but `--fix` doesn't apply) aren't reported.
-- Rule options aren't checked against a schema, so a misspelt option is ignored.
+- In oxlint's format, a list where a rule wants an object isn't noticed. In `.eslintrc.json`, neither are wrong options for the rules of plugins.
 - oxlint finds some mistakes in code that ESLint's parsers accept, such as a function signature without its body. bloodlint accepts that code too.
 - Half of a surrogate pair in a message (`"\ud83d"` in a string, say) prints as `�`.
 - Code nested more than 1,200 levels deep is a syntax error.

@@ -52,14 +52,14 @@ export const isOff = (x) => [0, 'off'].includes(Array.isArray(x) ? x[0] : x);
 
 /** Whether a value survives being written as JSON. */
 const isPlain = (x) =>
-	x === null || ['string', 'number', 'boolean'].includes(typeof x) || x === undefined ||
+	x === null || ['string', 'boolean', 'undefined'].includes(typeof x) || Number.isFinite(x) ||
 	(Array.isArray(x) ? x.every(isPlain) : typeof x === 'object' && Object.getPrototypeOf(x) === Object.prototype && Object.values(x).every(isPlain));
 
 /**
  * Splits a flat configuration in two: what the native program runs, as JSON, and what ESLint has to run because the
  * rule or one of its options only exists in JavaScript.
  */
-export function split(entries, nativeRules, baseDir) {
+export function split(entries, nativeRules, baseDir, file) {
 	const has = new Set(nativeRules);
 	// A rule goes to one side for the whole project, so that a later entry can still turn it off.
 	const toNode = new Set();
@@ -99,7 +99,22 @@ export function split(entries, nativeRules, baseDir) {
 		node.push(other);
 	}
 	const known = entries.flatMap((e) => Object.entries(e.plugins ?? {}).flatMap(([prefix, p]) => Object.keys(p?.rules ?? {}).map((r) => `${prefix}/${r}`)));
-	return { native: { base: baseDir, entries: native, known: [...new Set(known)] }, node: toNode.size ? node : null, rules: [...toNode] };
+	return { native: { file, base: baseDir, entries: native, known: [...new Set(known)], schemas: schemasOf(entries, native) }, node: toNode.size ? node : null, rules: [...toNode] };
+}
+
+/** What the plugins' own rules say about their options, for those that the native program runs and that get some. */
+function schemasOf(entries, native) {
+	const plugins = Object.assign({}, ...entries.map((e) => e.plugins));
+	const out = {};
+	for (const name of new Set(native.flatMap((e) => Object.entries(e.rules ?? {}).filter(([, x]) => x?.length > 1 && typeof x !== 'string').map(([n]) => n)))) {
+		const at = name.lastIndexOf('/');
+		const meta = at > 0 && (plugins[name.slice(0, at)]?.rules?.[name.slice(at + 1)] ?? plugins[name.slice(0, name.indexOf('/'))]?.rules?.[name.slice(name.indexOf('/') + 1)])?.meta;
+		// `false` turns the check off, as an object without a schema would; a rule that has none takes no options.
+		if (!meta || meta.schema === false) continue;
+		const schema = Array.isArray(meta.schema ?? []) ? { type: 'array', items: meta.schema ?? [], minItems: 0, maxItems: meta.schema?.length ?? 0 } : meta.schema;
+		if (isPlain(schema) && isPlain(meta.defaultOptions)) out[name] = [schema, meta.defaultOptions ?? []];
+	}
+	return out;
 }
 
 const pick = (x, keys) => Object.fromEntries(keys.filter((k) => x[k] !== undefined).map((k) => [k, x[k]]));
