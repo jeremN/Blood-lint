@@ -6,7 +6,7 @@
 	"license": "MIT",
 	"bin": { "bloodlint": "bin/bloodlint.mjs" },
 	"exports": { ".": { "types": "./lib/index.d.ts", "default": "./lib/index.mjs" } },
-	"files": ["bin", "lib", "native"],
+	"files": ["bin", "lib", "native", "THIRD-PARTY-NOTICES.md"],
 	"engines": { "node": ">=20" },
 	"scripts": { "build": "node build.mjs", "test": "node --test test/*.test.mjs" },
 	"peerDependencies": { "eslint": ">=9" },

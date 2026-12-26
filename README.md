@@ -4,6 +4,15 @@ A JavaScript and TypeScript linter written in [Blood](https://github.com/anomaly
 
 It lints `.js`, `.jsx`, `.ts`, `.tsx` (and their `.c`/`.m` forms) and the scripts in `.svelte`, `.vue` and `.astro` files.
 
+## Install
+
+The package isn't on npm yet. [Build it](#build), then install the archive in your project:
+
+```sh
+cd npm && npm run build && npm pack
+npm install --save-dev /path/to/bloodlint-0.1.0.tgz
+```
+
 ## Use
 
 ```sh
@@ -44,13 +53,29 @@ With ESLint 9 installed, one `eslint.config` file applies to the whole run, as i
 
 | Rules | Run by |
 | --- | --- |
-| ESLint's own rules | bloodlint |
-| oxlint's rules: typescript, unicorn, react, jsx-a11y, import, jest, vitest, vue, promise, node, nextjs, jsdoc, oxc | bloodlint |
+| ESLint's own rules (292) | bloodlint |
+| oxlint's plugin rules (637): typescript, unicorn, react, jsx-a11y, import, jest, vitest, vue, promise, node, nextjs, jsdoc, oxc | bloodlint |
 | Rules that need types (`--type-aware`) | your project's ESLint, with typescript-eslint |
 | The React Compiler's rules (`--react-compiler`) | your project's ESLint, with eslint-plugin-react-hooks |
 | Any other plugin, and rules of your own | your project's ESLint |
 
 When a configuration names rules of the last three kinds, `npx bloodlint` starts ESLint for just those and merges the results. Without such rules, ESLint needn't be installed.
+
+## Speed
+
+Wall time in milliseconds on a 4-core Linux machine. bloodlint and oxlint 1.99 both start from Node and print one line per problem; each figure is the median of 11 runs.
+
+| Linted | bloodlint | oxlint |
+| --- | --- | --- |
+| 6,902 JavaScript files, default rules | 338 | 294 |
+| The same files, 137 of ESLint's rules | 559 | 902 |
+| The same files, every rule both have | 1763 | 1836 |
+| 583 TypeScript files, default rules | 64 | 65 |
+| A project of 102 files, default rules | 40 | 41 |
+
+ESLint 10.17 takes 2.36 s for the 390 files of its own `lib/` with those 137 rules, where bloodlint takes 0.07 s and reports the same 11,798 problems.
+
+Rules that ESLint runs for you take as long as they do in ESLint.
 
 ## How it's checked
 
@@ -64,16 +89,21 @@ When a configuration names rules of the last three kinds, `npx bloodlint` starts
 | Compared with | Result |
 | --- | --- |
 | ESLint 10.17's rule tests | 34,749 of 34,758 cases the same |
-| oxlint 1.99's plugin rule tests, for the 246 rules ported so far | 13,794 of 13,821 cases the same |
+| oxlint 1.99's plugin rule tests | 31,237 of 31,288 cases the same; 94 more are left out, as oxlint can't parse them |
 | espree on Test262's parser tests | all 3,380 the same, messages and positions included |
 
-The 9 ESLint cases that differ involve comments that configure a second rule, which the script doesn't run. Most of the oxlint cases that differ come from errors only oxlint's parser reports.
+The 9 ESLint cases that differ involve comments that configure a second rule, which the script doesn't run. In a full run they agree. Most of the oxlint cases that differ come from errors only one of the two parsers reports.
+
+On real code, bloodlint gives the same messages as ESLint, with all of ESLint's rules on, except about comments that name plugins the comparison didn't load. The plugin rules report the same places as oxlint on 7,469 files, but for a few of the cases listed below.
 
 ## Known gaps
 
+- ESLint's own rules follow ESLint even with a configuration in oxlint's format. Where oxlint's version of a rule differs, so do the reports: `no-unused-vars`, for example, finds more here than in oxlint.
+- `import/no-duplicates`, `import/export` and the two `prefer-importing-*-globals` rules may report another of several equal places than oxlint, whose choice depends on the order of its hash tables.
 - ESLint's suggestions (the fixes an editor offers but `--fix` doesn't apply) aren't reported.
 - Rule options aren't checked against a schema, so a misspelt option is ignored.
 - oxlint finds some mistakes in code that ESLint's parsers accept, such as a function signature without its body. bloodlint accepts that code too.
+- Half of a surrogate pair in a message (`"\ud83d"` in a string, say) prints as `�`.
 - Code nested more than 1,200 levels deep is a syntax error.
 - Prebuilt programs exist for Linux only. On macOS and Windows, build on the machine itself. That is untested.
 
@@ -88,13 +118,17 @@ cd npm && npm run build                        # the program for this machine, i
 npm test
 ```
 
+`node build.mjs --train=DIR` makes programs that are about 10% faster. It lints the code in `DIR` first and compiles for what that ran; any large `node_modules` will do. It needs `llvm-profdata` and clang's profiling runtime (`apt install llvm libclang-rt-18-dev`).
+
 To build the package for other Linux machines, name them: `node build.mjs linux-x64 linux-arm64 linux-x64-musl linux-arm64-musl`. The regular programs need glibc 2.34 or later. The `-musl` ones run on any Linux but are slower, so the launcher uses them only where glibc is missing or too old.
 
 - `-musl` needs musl's static C library (`apt install musl-dev`). For the other processor type, unpack that architecture's `musl-dev` package and point `BLOOD_MUSL_SYSROOT` at it.
-- `linux-arm64` on an x64 machine needs `gcc-aarch64-linux-gnu`, and `BLOOD_CC` and `BLOOD_RELEASE_CC` set to a script that runs clang with that toolchain's `-B` and `-L` directories.
+- `linux-arm64` on an x64 machine needs `gcc-aarch64-linux-gnu`, and `ARM64_CC` set to a script that runs clang with that toolchain's `-B` and `-L` directories.
 
 ## Adding a rule
 
 1. Write `pub fn my_rule(c: Cx, o: Opts, mut out: Out)` in `src/rules/`.
 2. Add `my-rule my_rule` to `gen/rules.txt`.
 3. Run `node gen/registry.mjs` and build.
+
+A rule that follows imports between files takes `g: Graph` before `out`, and its line in `gen/rules.txt` ends with `graph`.

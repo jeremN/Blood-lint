@@ -4,7 +4,7 @@
 // spent its time on, which makes them about 10% faster. That needs `llvm-profdata` and clang's profiling runtime.
 // The regular Linux programs need glibc 2.34; the slower `-musl` ones run on any Linux. The README says what each needs to build.
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -23,7 +23,9 @@ if (!platforms.length) platforms.push(here);
 const unknown = platforms.find((p) => p !== here && !TARGETS[p]);
 if (unknown) throw new Error(`can't build for ${unknown} from here; run "npm run build" on such a machine`);
 const root = fileURLToPath(new URL('..', import.meta.url));
-const build = (...more) => execFileSync('blood', ['build', 'bloodlint.main', ...more], { cwd: root, stdio: 'inherit' });
+const build = (more, env = process.env) => execFileSync('blood', ['build', 'bloodlint.main', ...more], { cwd: root, env, stdio: 'inherit' });
+// The package's own copies of what goes with it.
+for (const name of ['README.md', 'THIRD-PARTY-NOTICES.md']) copyFileSync(join(root, name), fileURLToPath(new URL(name, import.meta.url)));
 const temp = mkdtempSync(join(tmpdir(), 'bloodlint-'));
 try {
 	const profile = train ? ['--pgo', `use=${learn(resolve(train))}`] : [];
@@ -31,7 +33,10 @@ try {
 		const dir = fileURLToPath(new URL(`native/${platform}/`, import.meta.url));
 		mkdirSync(dir, { recursive: true });
 		const out = dir + (platform.startsWith('win32') ? 'bloodlint.exe' : 'bloodlint');
-		build(...(platform === here ? [] : ['--target', TARGETS[platform]]), ...profile, '-o', out);
+		// Only this one needs another C compiler, on a machine of the other kind.
+		const cc = platform === 'linux-arm64' && platform !== here && process.env.ARM64_CC;
+		const env = cc ? { ...process.env, BLOOD_CC: cc, BLOOD_RELEASE_CC: cc } : process.env;
+		build([...(platform === here ? [] : ['--target', TARGETS[platform]]), ...profile, '-o', out], env);
 	}
 } finally {
 	rmSync(temp, { recursive: true });
@@ -40,7 +45,7 @@ try {
 /** Lints a folder with a program that counts what it runs, and returns the file with the counts. */
 function learn(folder) {
 	const program = join(temp, 'counting');
-	build('--pgo', `generate=${temp}`, '-o', program);
+	build(['--pgo', `generate=${temp}`, '-o', program]);
 	const all = ['correctness', 'suspicious', 'pedantic', 'perf', 'style', 'restriction'];
 	const configs = [
 		{ categories: { correctness: 'off' } },
