@@ -152,7 +152,7 @@ cd npm && npm run build                        # the program for this machine, i
 npm test
 ```
 
-A tag such as `v0.1.0` makes CI build, test and then publish a release; the version in `npm/package.json` and `src/cli.blood` has to be the same.
+A tag such as `v0.1.0`, or a release made with one on GitHub, makes CI build, test and then add the files to that release; the version in `npm/package.json` and `src/cli.blood` has to be the same.
 
 `node build.mjs --train=DIR` makes programs that are about 10% faster. It lints the code in `DIR` first and compiles for what that ran; any large `node_modules` will do. It needs `llvm-profdata` and clang's profiling runtime (`apt install llvm libclang-rt-18-dev`).
 

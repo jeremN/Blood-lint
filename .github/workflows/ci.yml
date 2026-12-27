@@ -238,6 +238,10 @@ jobs:
           path: release
       - run: |
           test -s "release/bloodlint-${GITHUB_REF_NAME#v}.tgz"
-          gh release create "$GITHUB_REF_NAME" release/* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --title "bloodlint ${GITHUB_REF_NAME#v}"
+          # The release is there already when the tag was made with one on GitHub's page.
+          gh release view "$GITHUB_REF_NAME" > /dev/null ||
+            gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --title "bloodlint ${GITHUB_REF_NAME#v}"
+          gh release upload "$GITHUB_REF_NAME" release/*
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
