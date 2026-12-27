@@ -8,13 +8,12 @@ It lints `.js`, `.jsx`, `.ts`, `.tsx` (and their `.c`/`.m` forms) and the script
 
 ## Install
 
-The package isn't on npm yet; install it from its [release](https://github.com/jeremN/Blood-lint/releases):
+The package isn't published yet. [Build it](#build), then install the archive in your project:
 
 ```sh
-npm install --save-dev https://github.com/jeremN/Blood-lint/releases/download/v0.1.0/bloodlint-0.1.0.tgz
+cd npm && npm run build && npm pack
+npm install --save-dev /path/to/bloodlint-0.1.0.tgz
 ```
-
-It has the programs for Linux and macOS on x64 and arm64, and for Windows on x64. Without Node, take the program for your system from the same page: it does everything but read `eslint.config` files and run other plugins' rules. macOS holds back a program that a browser downloaded until you run `xattr -d com.apple.quarantine bloodlint`. `SHA256SUMS` has the sums of all the files.
 
 ## Use
 
