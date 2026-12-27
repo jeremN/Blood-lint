@@ -8,21 +8,26 @@ It lints `.js`, `.jsx`, `.ts`, `.tsx` (and their `.c`/`.m` forms) and the script
 
 ## Install
 
-The package isn't on npm yet. [Build it](#build), then install the archive in your project:
+The package isn't on npm yet; install it from its [release](https://github.com/jeremN/Blood-lint/releases):
 
 ```sh
-cd npm && npm run build && npm pack
-npm install --save-dev /path/to/bloodlint-0.1.0.tgz
+npm install --save-dev https://github.com/jeremN/Blood-lint/releases/download/v0.1.0/bloodlint-0.1.0.tgz
 ```
+
+It has the programs for Linux and macOS on x64 and arm64, and for Windows on x64. Without Node, take the program for your system from the same page: it does everything but read `eslint.config` files and run other plugins' rules. macOS holds back a program that a browser downloaded until you run `xattr -d com.apple.quarantine bloodlint`. `SHA256SUMS` has the sums of all the files.
 
 ## Use
 
 ```sh
 npx bloodlint                  # the current directory
 npx bloodlint src --fix        # fix what can be fixed
+npx bloodlint --changed        # only files with changes that aren't committed
+npx bloodlint --changed=main   # and those changed since leaving main, as for a pull request
 npx bloodlint -D correctness -W suspicious src
 npx bloodlint --help
 ```
+
+`--changed` asks Git which files are new or different and reports what a full run would for those. It doesn't notice that a change breaks a file that didn't change, such as an import of something that's gone. In CI, `--changed=origin/main` needs the history: with `actions/checkout`, set `fetch-depth: 0`.
 
 With `--cache`, a run only lints what changed since the last one. The results are kept in `.bloodlintcache`, or where `--cache-location` says; leave that file out of version control. A file is linted again when its text, its path, the configuration or bloodlint itself is different; dates don't count, so a cache also works in CI. When a configuration has rules that follow imports, a change to any module lints all the files under it again. Rules that ESLint runs aren't cached.
 
@@ -146,6 +151,8 @@ blood test                                     # its unit tests
 cd npm && npm run build                        # the program for this machine, inside the npm package
 npm test
 ```
+
+A tag such as `v0.1.0` makes CI build, test and then publish a release; the version in `npm/package.json` and `src/cli.blood` has to be the same.
 
 `node build.mjs --train=DIR` makes programs that are about 10% faster. It lints the code in `DIR` first and compiles for what that ran; any large `node_modules` will do. It needs `llvm-profdata` and clang's profiling runtime (`apt install llvm libclang-rt-18-dev`).
 

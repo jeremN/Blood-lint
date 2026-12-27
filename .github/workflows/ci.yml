@@ -1,8 +1,10 @@
 # Builds and tests bloodlint on each system it runs on, then checks that they all report the same.
+# A tag like v1.2.3 also makes a release of the programs that passed.
 name: CI
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
 permissions:
@@ -65,8 +67,12 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -qq -y clang-18 lld-18 musl-dev
+          sudo apt-get install -qq -y clang-18 lld-18 llvm-18 libclang-rt-18-dev musl-dev
           echo BLOOD_CC=clang-18 >> "$GITHUB_ENV"
+          echo LLVM_PROFDATA=llvm-profdata-18 >> "$GITHUB_ENV"
+      - name: Prepare macOS
+        if: runner.os == 'macOS'
+        run: echo "LLVM_PROFDATA=$(xcrun -f llvm-profdata)" >> "$GITHUB_ENV"
       - name: Prepare Windows
         if: runner.os == 'Windows'
         shell: pwsh
@@ -84,8 +90,11 @@ jobs:
         run: blood pkg fetch
       - name: Unit tests
         run: blood test
+      - name: Install the test packages
+        run: npm ci --ignore-scripts --no-audit --no-fund
+        working-directory: test/packages
       - name: Build
-        run: node npm/build.mjs ${{ matrix.targets }}
+        run: node npm/build.mjs --train=test/packages/node_modules ${{ matrix.targets }}
       - name: The Linux programs need no recent C library
         if: runner.os == 'Linux'
         run: |
@@ -100,9 +109,6 @@ jobs:
           name: native-${{ matrix.platform }}
           path: npm/native/
           if-no-files-found: error
-      - name: Install the test packages
-        run: npm ci --ignore-scripts --no-audit --no-fund
-        working-directory: test/packages
       - name: Package tests
         run: npm test
         working-directory: npm
@@ -184,3 +190,52 @@ jobs:
             diff linux-x64.txt "$file" || same=false
           done
           $same
+
+  package:
+    name: What a release has
+    needs: [build, darwin-x64]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: native-*
+          path: npm/native/
+          merge-multiple: true
+      - run: bash .github/package.sh
+      - name: The package works once installed
+        run: |
+          mkdir "$RUNNER_TEMP/app" && cd "$RUNNER_TEMP/app"
+          npm init -y > /dev/null
+          npm install --no-audit --no-fund "$GITHUB_WORKSPACE"/release/bloodlint-*.tgz
+          echo 'debugger;' > a.js
+          npx bloodlint -D no-debugger -f unix a.js | tee out || test $? = 1
+          grep -q 'a.js:1:1: .*no-debugger' out
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release
+          path: release/
+          if-no-files-found: error
+
+  release:
+    name: Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [package, compare]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release
+          path: release
+      - run: |
+          test -s "release/bloodlint-${GITHUB_REF_NAME#v}.tgz"
+          gh release create "$GITHUB_REF_NAME" release/* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --title "bloodlint ${GITHUB_REF_NAME#v}"
+        env:
+          GH_TOKEN: ${{ github.token }}

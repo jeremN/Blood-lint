@@ -398,6 +398,56 @@ test('a file named twice is linted once, and Git\'s ignored directories stay out
 	assert.deepEqual(found(project({ ...files, '.eslintrc.json': { root: true, rules: { 'no-debugger': 'error' } } }), 'out/in'), ['out/in/c.js']);
 });
 
+test('--changed lints what Git says changed', () => {
+	const dir = project({
+		'.oxlintrc.json': { rules: { 'no-debugger': 'error' }, ignorePatterns: ['gen'] }, '.gitignore': 'out\n', 'lib/é b.js': 'debugger;\n',
+		'app/old.js': 'debugger;\n', 'app/edited.js': 'debugger;\n', 'app/staged.js': 'debugger;\n', 'app/gone.js': 'debugger;\n', 'gen/g.js': 'debugger;\n',
+	});
+	const git = (...args) => {
+		const r = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', ...args], { cwd: dir, encoding: 'utf8' });
+		assert.equal(r.status, 0, r.stderr);
+	};
+	const edit = (...paths) => paths.forEach((p) => writeFileSync(join(dir, p), 'debugger;\n// changed\n'));
+	const nowhere = cli(project({ 'a.js': '' }), ['--changed']);
+	assert.equal(nowhere.code, 2);
+	assert.match(nowhere.err, /--changed: .*not a git repository/);
+	git('init', '-q', '-b', 'main');
+	// Before the first commit, everything is new.
+	assert.equal(found(dir, '--changed').length, 5);
+	git('add', '.');
+	git('commit', '-qm', 'one');
+	assert.deepEqual(cli(dir, ['--changed']), { code: 0, out: '', err: '' });
+	edit('app/edited.js', 'app/staged.js', 'app/new.js', 'gen/g.js', 'lib/é b.js');
+	mkdirSync(join(dir, 'out'));
+	edit('out/o.js');
+	rmSync(join(dir, 'app/gone.js'));
+	git('add', 'app/staged.js');
+	const changed = ['app/edited.js', 'app/new.js', 'app/staged.js', 'lib/é b.js'];
+	assert.deepEqual(found(dir, '--changed'), changed);
+	assert.deepEqual(found(dir, '--changed', 'app', 'app/old.js'), changed.slice(0, 3));
+	assert.deepEqual(found(join(dir, 'app'), '--changed'), ['edited.js', 'new.js', 'staged.js']);
+	// A branch also has what was committed on it, but not what the other one got since.
+	git('checkout', '-qb', 'topic');
+	git('add', '.');
+	git('commit', '-qm', 'two');
+	git('checkout', '-q', 'main');
+	edit('app/old.js');
+	git('commit', '-qam', 'three');
+	git('checkout', '-q', 'topic');
+	edit('app/newer.js');
+	assert.deepEqual(found(dir, '--changed'), ['app/newer.js']);
+	assert.deepEqual(found(dir, '--changed=main'), [...changed.slice(0, 2), 'app/newer.js', ...changed.slice(2)].sort());
+	for (const [ref, says] of [['nope', /--changed: .*nope/], ['', /needs a branch or commit/], ['--output=x', /needs a branch or commit/]]) {
+		const r = cli(dir, [`--changed=${ref}`]);
+		assert.equal(r.code, 2);
+		assert.match(r.err, says);
+	}
+	if (link(dir, { 'app/lib': 'lib' })) {
+		writeFileSync(join(dir, 'lib/é b.js'), 'debugger;\n// again\n');
+		assert.ok(found(dir, '--changed').includes('app/lib/é b.js'));
+	}
+});
+
 test("a plugin's rule takes what the plugin says", () => {
 	const config = (options) => `const plugin = { rules: { 'rules-of-hooks': { meta: { schema: [{ enum: ['mine', 'yours'] }] }, create: () => ({}) } } };
 		export default [{ plugins: { 'react-hooks': plugin }, rules: { 'react-hooks/rules-of-hooks': ['error', ${options}] } }];`;

@@ -7,14 +7,18 @@ const HELP: str = r"usage: bloodlint [options] [path ...]
 
 Lints JavaScript and TypeScript, and the scripts in .svelte, .vue and .astro files. Without a path, the current directory.
 
+Files
+      --changed[=REF]    only lint files with changes that aren't committed, new ones included;
+                         with a branch or commit, also those changed since leaving it
+      --no-ignore        lint ignored files too
+      --ignore-pattern P leave out what the pattern matches; can be repeated
+
 Configuration
   -c, --config FILE      use this file; otherwise the nearest .bloodlintrc.json, .oxlintrc.json or .eslintrc.json
       --no-config        don't look for a configuration file
       --disable-nested-config
                          use one configuration for everything, not the nearest one above each file
       --env NAME         define an environment's globals (browser, node, vitest, ...); can be repeated
-      --ignore-pattern P leave out what the pattern matches; can be repeated
-      --no-ignore        lint ignored files too
   -A, --allow NAME       turn off a rule or category
   -W, --warn NAME        report a rule or category as warnings
   -D, --deny NAME        report a rule or category as errors
@@ -65,6 +69,9 @@ struct Args {
     envs: Vec<str> = []
     ignores: Vec<str> = []
     no_ignore: bool = false
+    /// Only files that Git says changed; since leaving `since`, when there's one.
+    changed: bool = false
+    since: str = ""
     /// `(level, rule or category)`, in order.
     levels: Vec<(u8, str)> = []
     fix: bool = false
@@ -121,12 +128,13 @@ priv fn parse_args(words: Vec<str>) -> Args fails { Stop } {
             "-c" | "--config" | "--flat-config" | "--env" | "--ignore-pattern" | "-A" | "--allow" | "-W" | "--warn" | "-D" | "--deny" | "-f" | "--format" | "--max-warnings" | "--stdin-filename" | "--merge" | "--cache-location" | "--cache-strategy" => true,
             _ => false,
         }
-        if !takes && given is .Some(_) { fail Stop { msg: "$word doesn't take a value" } }
+        if !takes && given is .Some(_) && word != "--changed" { fail Stop { msg: "$word doesn't take a value" } }
         if takes && given is .None {
             if i >= words.len() { fail Stop { msg: "$word needs a value" } }
             given = .Some(words[i].clone())
             i += 1
         }
+        let empty = given is .Some("")
         let value = given ?? ""
         match word {
             "-c" | "--config" => { a.config = value },
@@ -138,6 +146,12 @@ priv fn parse_args(words: Vec<str>) -> Args fails { Stop } {
             "--env" => a.envs.push(value),
             "--ignore-pattern" => a.ignores.push(value),
             "--no-ignore" => { a.no_ignore = true },
+            "--changed" => {
+                // An unset variable, most likely; that mustn't pass for "nothing changed".
+                if empty { fail Stop { msg: "--changed= needs a branch or commit" } }
+                a.changed = true
+                a.since = value
+            },
             "-A" | "--allow" => a.levels.push((OFF, value)),
             "-W" | "--warn" => a.levels.push((WARN, value)),
             "-D" | "--deny" => a.levels.push((ERROR, value)),
@@ -465,6 +479,15 @@ priv fn run_cli(words: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.FsSys, std.sy
             }
             for e in w.all_errors() { failed.push(Checked { path: e.clone(), messages: [], fixed: false, failed: "can't read it" }) }
         } }
+    }
+
+    // The whole run's files, less those that didn't change.
+    if a.changed && a.stdin == "" {
+        let changed = Changed.of(cwd, a.since)?
+        let kept = std.tasks.par_map_dynamic(files.view_of(), 64, |f: (str, bool)| -> bool { changed.has(full_path(cwd, f.0)) })
+        let left: Vec<(str, bool)> = []
+        for i in 0..files.len() { if kept[i] { left.push(files[i].clone()) } }
+        files = move left
     }
 
     let jobs: Vec<Job> = []

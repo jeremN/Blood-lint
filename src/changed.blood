@@ -1,0 +1,33 @@
+/// `--changed`: the files that are new or different, as Git tells.
+namespace bloodlint
+
+pub struct Changed { files: Map<str, bool> }
+
+/// What isn't committed yet, new files included; with `since`, also what was committed after leaving that branch or commit.
+pub fn Changed.of(cwd: str, since: str) -> Changed needs { std.sys.Process } fails { Stop } {
+    if since.starts_with("-") { fail Stop { msg: "--changed needs a branch or commit, not '$since'" } }
+    let out = Changed { files: [] }
+    let top = tidy_path(git(cwd, ["rev-parse", "--show-toplevel"])?.trim())
+    // Two letters and a space come before each path.
+    for entry in git(cwd, ["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames", "--ignore-submodules=all"])?.split("\0") {
+        if entry.len > 3 { out.files.insert(full_path(top, entry[3..].clone()), true) }
+    }
+    if since != "" {
+        for path in git(cwd, ["-c", "diff.relative=false", "diff", "--name-only", "-z", "--no-renames", "--ignore-submodules=all", "$since...HEAD", "--"])?.split("\0") {
+            if path.len > 0 { out.files.insert(full_path(top, path.clone()), true) }
+        }
+    }
+    out
+}
+
+/// Whether a file changed, or the one that a link leads to.
+pub fn Changed.has(c: Changed, full: str) -> bool needs { std.sys.Fs } { c.files.lookup(full) is .Some(_) || c.files.lookup(tidy_path(real_path(full))) is .Some(_) }
+
+priv fn git(cwd: str, args: Vec<str>) -> str needs { std.sys.Process } fails { Stop } {
+    let cmd = std.sys.command("git")
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.in_dir(mut cmd, cwd)
+    let out = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => fail Stop { msg: "--changed needs Git, which can't be started" } }
+    if !(out.status is .Code(0)) { fail Stop { msg: "--changed: ${out.stderr.trim()}" } }
+    out.stdout
+}
